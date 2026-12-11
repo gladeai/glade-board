@@ -62,16 +62,22 @@ async function makeUserHttpBoard() {
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const { port } = server.address() as AddressInfo
-  const client = createVercelBoard({
-    url: `http://127.0.0.1:${port}/api/board`,
-    token: 'test-token',
-  } as Parameters<typeof createVercelBoard>[0])
+  const boardUrl = `http://127.0.0.1:${port}/api/board`
+  const prevBoardUrl = process.env.BOARD_URL
+  const prevBoardToken = process.env.BOARD_TOKEN
+  process.env.BOARD_URL = boardUrl
+  process.env.BOARD_TOKEN = 'test-token'
+  const client = createVercelBoard()
   await ensureCollaborationSchemas(client)
   const handle = createVercelBoardHandle(client)
 
   return {
     handle,
     async close() {
+      if (prevBoardUrl === undefined) delete process.env.BOARD_URL
+      else process.env.BOARD_URL = prevBoardUrl
+      if (prevBoardToken === undefined) delete process.env.BOARD_TOKEN
+      else process.env.BOARD_TOKEN = prevBoardToken
       await new Promise<void>((resolve) => server.close(() => resolve()))
       await (serverBoard as { close?: () => Promise<void> }).close?.()
     },

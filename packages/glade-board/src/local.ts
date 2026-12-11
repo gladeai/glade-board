@@ -1,0 +1,328 @@
+import { spawn } from 'node:child_process'
+import { openSync } from 'node:fs'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { board as createVercelBoard } from '@vercel/board'
+import { ensureCollaborationSchemas } from './index.ts'
+
+export interface LocalBoardPaths {
+  readonly rootDir: string
+  readonly boardDir: string
+  readonly stateFile: string
+  readonly logFile: string
+}
+
+export interface LocalBoardState {
+  readonly url: string
+  readonly inspectorUrl: string
+  readonly port: number
+  readonly pid: number
+  readonly boardDir: string
+  readonly startedAt: string
+}
+
+export interface LocalBoardOptions {
+  readonly rootDir?: string | undefined
+  readonly port?: number | undefined
+  readonly host?: string | undefined
+  readonly tailscaleHost?: string | undefined
+}
+
+export const DEFAULT_LOCAL_BOARD_PORT = 4100
+
+/**
+ * Resolve the user-private directory for the singleton personal Local Board
+ * across macOS, Linux, and Windows.
+ */
+export function resolveLocalBoardPaths(rootDir?: string): LocalBoardPaths {
+  const base =
+    rootDir ??
+    process.env.GLADE_BOARD_HOME ??
+    (process.platform === 'win32'
+      ? join(
+          process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'),
+          'glade-board',
+        )
+      : join(
+          process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share'),
+          'glade-board',
+        ))
+  return {
+    rootDir: base,
+    boardDir: join(base, 'board'),
+    stateFile: join(base, 'server.json'),
+    logFile: join(base, 'board.log'),
+  }
+}
+
+export async function isBoardReachable(
+  url: string,
+  timeoutMs = 1500,
+): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+export async function readLocalBoardState(
+  paths: LocalBoardPaths,
+): Promise<LocalBoardState | null> {
+  try {
+    const raw = await readFile(paths.stateFile, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<LocalBoardState>
+    if (
+      typeof parsed.url === 'string' &&
+      typeof parsed.pid === 'number' &&
+      typeof parsed.port === 'number' &&
+      typeof parsed.boardDir === 'string'
+    ) {
+      return {
+        url: parsed.url,
+        inspectorUrl:
+          parsed.inspectorUrl ?? parsed.url.replace(/\/api\/board\/?$/, ''),
+        port: parsed.port,
+        pid: parsed.pid,
+        boardDir: parsed.boardDir,
+        startedAt: parsed.startedAt ?? '',
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function resolveVbCliPath(): string {
+  const require = createRequire(import.meta.url)
+  const pkgPath = require.resolve('@vercel/board/package.json')
+  return join(pkgPath, '..', 'dist', 'cli.mjs')
+}
+
+export type LocalBoardStatus =
+  | {
+      readonly running: true
+      readonly source: 'env' | 'managed'
+      readonly url: string
+      readonly inspectorUrl: string
+      readonly pid?: number | undefined
+      readonly boardDir?: string | undefined
+      readonly logFile?: string | undefined
+    }
+  | {
+      readonly running: false
+      readonly stalePid?: number | undefined
+      readonly stateFile: string
+      readonly logFile: string
+    }
+
+/**
+ * Inspect whether a Board is reachable via `BOARD_URL` or the managed local
+ * singleton `vb serve` process. Performs no mutations.
+ */
+export async function localBoardStatus(
+  options: LocalBoardOptions = {},
+): Promise<LocalBoardStatus> {
+  const envUrl = process.env.BOARD_URL
+  if (envUrl && envUrl.trim().length > 0) {
+    const reachable = await isBoardReachable(envUrl)
+    if (reachable) {
+      return {
+        running: true,
+        source: 'env',
+        url: envUrl,
+        inspectorUrl: envUrl.replace(/\/api\/board\/?$/, ''),
+      }
+    }
+  }
+
+  const paths = resolveLocalBoardPaths(options.rootDir)
+  const state = await readLocalBoardState(paths)
+  if (state && (await isBoardReachable(state.url))) {
+    return {
+      running: true,
+      source: 'managed',
+      url: state.url,
+      inspectorUrl: state.inspectorUrl,
+      pid: state.pid,
+      boardDir: state.boardDir,
+      logFile: paths.logFile,
+    }
+  }
+
+  return {
+    running: false,
+    ...(state ? { stalePid: state.pid } : {}),
+    stateFile: paths.stateFile,
+    logFile: paths.logFile,
+  }
+}
+
+/**
+ * Start (or reuse) the explicit singleton local `vb serve` instance on a fixed
+ * port, wait until `/api/board` responds, persist `server.json` (`0600`), and
+ * ensure the five `glade.*@1` schemas are registered.
+ */
+export async function startLocalBoard(
+  options: LocalBoardOptions = {},
+): Promise<LocalBoardState> {
+  const paths = resolveLocalBoardPaths(options.rootDir)
+  const existing = await readLocalBoardState(paths)
+  if (existing && (await isBoardReachable(existing.url))) {
+    return existing
+  }
+
+  const port = options.port ?? DEFAULT_LOCAL_BOARD_PORT
+  const url = `http://127.0.0.1:${port}/api/board`
+  const inspectorUrl = `http://127.0.0.1:${port}`
+
+  if (await isBoardReachable(url)) {
+    throw new Error(
+      `A board is already listening on ${url}, but it is not managed by ${paths.stateFile}. Set BOARD_URL=${url} or pick a different port.`,
+    )
+  }
+
+  await mkdir(paths.rootDir, { recursive: true, mode: 0o700 })
+  await mkdir(paths.boardDir, { recursive: true, mode: 0o700 })
+
+  const cliPath = resolveVbCliPath()
+  const args = [
+    cliPath,
+    'serve',
+    '--port',
+    String(port),
+    '--dir',
+    paths.boardDir,
+  ]
+  if (options.tailscaleHost) {
+    args.push('--tailscale', options.tailscaleHost)
+  }
+
+  const logFd = openSync(paths.logFile, 'a', 0o600)
+  const child = spawn(process.execPath, args, {
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+    env: { ...process.env },
+  })
+  child.unref()
+
+  const pid = child.pid
+  if (!pid) {
+    throw new Error('Failed to spawn local vb serve process.')
+  }
+
+  const deadline = Date.now() + 15_000
+  let ready = false
+  while (Date.now() < deadline) {
+    if (await isBoardReachable(url, 500)) {
+      ready = true
+      break
+    }
+    await new Promise((r) => setTimeout(r, 150))
+  }
+
+  if (!ready) {
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch {
+      // ignore
+    }
+    const recentLog = await readLocalBoardLogs(paths, 40)
+    throw new Error(
+      `Local vb serve did not become ready at ${url} within 15s.\nRecent log (${paths.logFile}):\n${recentLog}`,
+    )
+  }
+
+  const state: LocalBoardState = {
+    url,
+    inspectorUrl,
+    port,
+    pid,
+    boardDir: paths.boardDir,
+    startedAt: new Date().toISOString(),
+  }
+  await writeFile(paths.stateFile, JSON.stringify(state, null, 2) + '\n', {
+    mode: 0o600,
+  })
+
+  // Register glade.*@1 schemas idempotently against the running local board.
+  const prevUrl = process.env.BOARD_URL
+  process.env.BOARD_URL = url
+  try {
+    const client = createVercelBoard()
+    await ensureCollaborationSchemas(client)
+  } finally {
+    if (prevUrl === undefined) delete process.env.BOARD_URL
+    else process.env.BOARD_URL = prevUrl
+  }
+
+  return state
+}
+
+/**
+ * Stop the managed local `vb serve` singleton cleanly (`SIGTERM`, waiting up
+ * to 5s for `close()` to remove its token file before removing `server.json`).
+ */
+export async function stopLocalBoard(
+  options: LocalBoardOptions = {},
+): Promise<{ readonly stopped: boolean; readonly pid?: number | undefined }> {
+  const paths = resolveLocalBoardPaths(options.rootDir)
+  const state = await readLocalBoardState(paths)
+  if (!state) {
+    return { stopped: false }
+  }
+
+  let signaled = false
+  try {
+    process.kill(state.pid, 'SIGTERM')
+    signaled = true
+  } catch {
+    // Already exited
+  }
+
+  if (signaled) {
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      if (!(await isBoardReachable(state.url, 300))) break
+      await new Promise((r) => setTimeout(r, 150))
+    }
+  }
+
+  await rm(paths.stateFile, { force: true })
+  return { stopped: signaled, pid: state.pid }
+}
+
+export async function readLocalBoardLogs(
+  paths: LocalBoardPaths,
+  tailLines = 80,
+): Promise<string> {
+  try {
+    const text = await readFile(paths.logFile, 'utf8')
+    const lines = text.split('\n')
+    return lines.slice(-tailLines).join('\n')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Require a reachable Board URL (either `BOARD_URL` or the managed local
+ * singleton). Fails fast with an actionable error instead of silently spawning
+ * racing background servers.
+ */
+export async function requireBoardUrl(
+  options: LocalBoardOptions = {},
+): Promise<string> {
+  const status = await localBoardStatus(options)
+  if (status.running) return status.url
+  throw new Error(
+    `No local Board is running (checked BOARD_URL and ${status.stateFile}). Start one explicitly with: glade-board up`,
+  )
+}

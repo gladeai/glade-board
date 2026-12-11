@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { board as createVercelBoard } from '@vercel/board'
+import {
+  createAssignment,
+  readCollaborationThread,
+  recordReviewAndSettle,
+  type AttestedWorker,
+  type GladeAssignmentV1,
+} from '@gladeai/agent-plugins/collaboration'
+import { createVercelBoardHandle } from '../src/index.ts'
+import {
+  localBoardStatus,
+  startLocalBoard,
+  stopLocalBoard,
+} from '../src/local.ts'
+import { parseTargetsToml } from '../src/targets.ts'
+import { createFileClaimStore, runWorkerTask } from '../src/worker.ts'
+
+describe('targets.toml parser', () => {
+  it('preserves saved-assignment entries alongside new colleague targets', () => {
+    const sample = `
+[targets.work-neon]
+backend = "ahp"
+assignment = { config = "/tmp/neon-config.json", receipt = "/tmp/neon-receipt.json" }
+
+[targets.neon]
+backend = "ahp"
+model = "gemini-4-neon"
+reasoning = "high"
+account = "wycats"
+projects = ["agent-plugins", "vscode-vercel"]
+`
+    const parsed = parseTargetsToml(sample)
+    assert.equal(parsed.length, 2)
+    assert.deepEqual(parsed[0], {
+      kind: 'saved_assignment',
+      name: 'work-neon',
+      backend: 'ahp',
+      configPath: '/tmp/neon-config.json',
+      receiptPath: '/tmp/neon-receipt.json',
+    })
+    assert.deepEqual(parsed[1], {
+      kind: 'colleague',
+      name: 'neon',
+      backend: 'ahp',
+      model: 'gemini-4-neon',
+      reasoning: 'high',
+      account: 'wycats',
+      projects: ['agent-plugins', 'vscode-vercel'],
+      profile: undefined,
+    })
+  })
+})
+
+describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
+  it('starts a real local vb serve, runs a fail-closed worker with persisted claim store, and stops cleanly', async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), 'glade-board-slice2-'))
+    const port = 4200 + Math.floor(Math.random() * 500)
+    const prevBoardUrl = process.env.BOARD_URL
+    delete process.env.BOARD_URL
+
+    try {
+      const before = await localBoardStatus({ rootDir: tmpHome })
+      assert.equal(before.running, false)
+
+      const state = await startLocalBoard({ rootDir: tmpHome, port })
+      assert.equal(state.port, port)
+
+      const running = await localBoardStatus({ rootDir: tmpHome })
+      assert.equal(running.running, true)
+      if (running.running) {
+        assert.equal(running.source, 'managed')
+        assert.equal(running.url, state.url)
+      }
+
+      // Connect a real @vercel/board client via BOARD_URL (using vb serve's local:user token)
+      process.env.BOARD_URL = state.url
+      const raw = createVercelBoard()
+      const handle = createVercelBoardHandle(raw)
+
+      const assignment: GladeAssignmentV1 = {
+        assignmentId: 'slice2-assign-1',
+        project: { name: 'agent-plugins' },
+        target: {
+          profile: 'neon',
+          constraints: {
+            host: 'ahp',
+            model: 'gemini-4-neon',
+            account: 'wycats',
+          },
+        },
+        guidance: { artifactDigest: 'sha256:g1', revision: 'v1' },
+        brief: {
+          promptHash: 'sha256:p1',
+          summary: 'Review Slice 2 local Board worker',
+        },
+        reviewPolicy: 'independent_review',
+      }
+
+      const taskMsg = await createAssignment(
+        handle,
+        'delegation/agent-plugins',
+        assignment,
+      )
+
+      const attested: AttestedWorker = {
+        host: 'ahp',
+        accountPrincipal: 'wycats',
+        model: 'gemini-4-neon',
+        modelAttestation: 'catalog',
+        capabilities: {
+          streaming: true,
+          steering: false,
+          liveSkillServing: true,
+        },
+      }
+      const claimStore = createFileClaimStore(join(tmpHome, 'claims'))
+
+      const outcome = await runWorkerTask({
+        board: handle,
+        taskId: taskMsg.id,
+        claimStore,
+        executor: {
+          profile: 'neon',
+          attested,
+          allowedProjects: ['agent-plugins'],
+          async executeTurn() {
+            return {
+              outcome: 'completed_turn',
+              hasWrittenReply: true,
+              summary: 'Slice 2 worker verified cleanly against live vb serve.',
+              conversationRef: 'ahp://session/slice2-neon',
+            }
+          },
+        },
+      })
+
+      assert.equal(outcome.status, 'verdict_posted')
+      assert.ok(outcome.verdictMessageId)
+      assert.equal(await claimStore.load(taskMsg.id, 'neon'), null)
+
+      // Coordinator settles after independent review
+      await recordReviewAndSettle(
+        handle,
+        taskMsg.id,
+        {
+          assignmentId: 'slice2-assign-1',
+          contributionId: `contrib-${outcome.attemptId}`,
+          verdictMessageId: outcome.verdictMessageId!,
+          decision: 'accepted',
+          notes: 'Live vb serve + worker verified.',
+        },
+        { coordinatorProfile: 'coordinator' },
+      )
+
+      const view = readCollaborationThread(await handle.readThread(taskMsg.id))
+      assert.equal(view.taskState?.state, 'completed')
+      assert.equal(view.deliveries.length, 2)
+      assert.equal(view.verdicts.length, 1)
+      assert.equal(view.reviews.length, 1)
+      assert.deepEqual(view.diagnostics, [])
+
+      // Verify project allowlist fails closed on an unauthorized project
+      const deniedMsg = await createAssignment(handle, 'delegation/unrelated', {
+        ...assignment,
+        assignmentId: 'slice2-assign-denied',
+        project: { name: 'unrelated' },
+      })
+      const deniedOutcome = await runWorkerTask({
+        board: handle,
+        taskId: deniedMsg.id,
+        claimStore,
+        executor: {
+          profile: 'neon',
+          attested,
+          allowedProjects: ['agent-plugins'],
+          async executeTurn() {
+            throw new Error('should never execute for unauthorized project')
+          },
+        },
+      })
+      assert.equal(deniedOutcome.status, 'project_denied')
+      const deniedView = readCollaborationThread(
+        await handle.readThread(deniedMsg.id),
+      )
+      assert.equal(deniedView.taskState?.state, 'failed')
+    } finally {
+      await stopLocalBoard({ rootDir: tmpHome })
+      if (prevBoardUrl === undefined) delete process.env.BOARD_URL
+      else process.env.BOARD_URL = prevBoardUrl
+      await rm(tmpHome, { recursive: true, force: true })
+    }
+  })
+})

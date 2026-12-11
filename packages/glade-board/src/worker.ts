@@ -1,0 +1,326 @@
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { BoardClaimProof, BoardHandle } from '@gladeai/agent-plugins/board'
+import {
+  canDispatchAssignment,
+  checkTargetConstraints,
+  postDelivery,
+  postVerdictAndHold,
+  readCollaborationThread,
+  type AttestedWorker,
+  type GladeAssignmentV1,
+  type GladeVerdictV1,
+} from '@gladeai/agent-plugins/collaboration'
+
+export interface PersistedClaim {
+  readonly taskId: string
+  readonly profile: string
+  readonly epoch: number
+  readonly token: string
+  readonly assignmentId: string
+  readonly attemptId: string
+  readonly claimedAt: string
+}
+
+export interface ClaimStore {
+  save(claim: PersistedClaim): Promise<void>
+  load(taskId: string, profile: string): Promise<PersistedClaim | null>
+  remove(taskId: string, profile: string): Promise<void>
+}
+
+export function createFileClaimStore(dir: string): ClaimStore {
+  const fileFor = (taskId: string, profile: string) =>
+    join(dir, `${profile.replace(/[^a-zA-Z0-9_-]/g, '_')}-${taskId}.json`)
+
+  return {
+    async save(claim: PersistedClaim): Promise<void> {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      await writeFile(
+        fileFor(claim.taskId, claim.profile),
+        JSON.stringify(claim, null, 2) + '\n',
+        { mode: 0o600 },
+      )
+    },
+    async load(
+      taskId: string,
+      profile: string,
+    ): Promise<PersistedClaim | null> {
+      try {
+        const raw = await readFile(fileFor(taskId, profile), 'utf8')
+        return JSON.parse(raw) as PersistedClaim
+      } catch {
+        return null
+      }
+    },
+    async remove(taskId: string, profile: string): Promise<void> {
+      await rm(fileFor(taskId, profile), { force: true })
+    },
+  }
+}
+
+export interface TurnExecutionResult {
+  readonly outcome: 'completed_turn' | 'interrupted' | 'failed'
+  readonly hasWrittenReply: boolean
+  readonly summary: string
+  readonly conversationRef?: string | undefined
+  readonly artifactRefs?: readonly string[] | undefined
+  readonly error?: string | undefined
+}
+
+export interface DelegationExecutor {
+  readonly profile: string
+  readonly attested: AttestedWorker
+  readonly allowedProjects?: readonly string[] | undefined
+  executeTurn(request: {
+    readonly threadId: string
+    readonly assignment: GladeAssignmentV1
+    readonly attemptId: string
+    readonly signal: AbortSignal
+  }): Promise<TurnExecutionResult>
+}
+
+export interface RunWorkerTaskOptions {
+  readonly board: BoardHandle
+  readonly taskId: string
+  readonly executor: DelegationExecutor
+  readonly claimStore?: ClaimStore | undefined
+  readonly attemptId?: string | undefined
+  readonly leaseSeconds?: number | undefined
+  readonly signal?: AbortSignal | undefined
+}
+
+export interface RunWorkerTaskOutcome {
+  readonly taskId: string
+  readonly assignmentId: string
+  readonly attemptId: string
+  readonly status:
+    | 'verdict_posted'
+    | 'constraint_mismatch'
+    | 'project_denied'
+    | 'skipped_uncertain'
+    | 'skipped_settled'
+  readonly verdictMessageId?: string | undefined
+}
+
+/**
+ * Claim and execute a single delegated Board task fail-closed:
+ * 1. Claim under a fenced lease and persist `{ epoch, token }` if a ClaimStore is supplied.
+ * 2. Read the latest `glade.assignment@1` block and enforce `replay: 'never'` (`canDispatchAssignment`).
+ * 3. Check `allowedProjects` and `checkTargetConstraints` fail-closed before dispatching.
+ * 4. Post `--no-sync` `glade.delivery@1` (`started` -> `answered` or `sent_unanswered`),
+ *    renew the lease while running, post immutable `glade.verdict@1`, and hold (`awaiting_review`).
+ */
+export async function runWorkerTask(
+  options: RunWorkerTaskOptions,
+): Promise<RunWorkerTaskOutcome> {
+  const { board, taskId, executor, claimStore } = options
+  const workerHandle =
+    board.profile === executor.profile ? board : board.as(executor.profile)
+  const controller = new AbortController()
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort(options.signal.reason)
+    else {
+      options.signal.addEventListener(
+        'abort',
+        () => controller.abort(options.signal?.reason),
+        { once: true },
+      )
+    }
+  }
+
+  // Rehydrate an existing persisted claim if present, otherwise claim fresh.
+  const existingProof = claimStore
+    ? await claimStore.load(taskId, executor.profile)
+    : null
+  let proof: BoardClaimProof
+  let held = existingProof
+    ? workerHandle.tasks.held(taskId, {
+        epoch: existingProof.epoch,
+        token: existingProof.token,
+      })
+    : undefined
+
+  if (existingProof) {
+    proof = { epoch: existingProof.epoch, token: existingProof.token }
+  } else {
+    const claim = await workerHandle.tasks.claim(taskId, {
+      leaseSeconds: options.leaseSeconds,
+      signal: controller.signal,
+    })
+    proof = { epoch: claim.epoch, token: claim.token }
+    held = claim.held
+  }
+
+  const thread = await workerHandle.readThread(taskId)
+  const view = readCollaborationThread(thread)
+  const latestAssignment = view.assignments.at(-1)?.data
+  if (!latestAssignment) {
+    await held!.release()
+    await claimStore?.remove(taskId, executor.profile)
+    throw new Error(`Task "${taskId}" has no valid glade.assignment@1 block.`)
+  }
+
+  const assignmentId = latestAssignment.assignmentId
+  const attemptId =
+    existingProof?.attemptId ??
+    options.attemptId ??
+    `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+  if (!existingProof && claimStore) {
+    await claimStore.save({
+      taskId,
+      profile: executor.profile,
+      epoch: proof.epoch,
+      token: proof.token,
+      assignmentId,
+      attemptId,
+      claimedAt: new Date().toISOString(),
+    })
+  }
+
+  // Enforce replay: 'never' before invoking any harness.
+  const readiness = canDispatchAssignment(view, assignmentId)
+  if (!readiness.allowed) {
+    await held!.release()
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId: readiness.attemptId,
+      status:
+        readiness.reason === 'uncertain_delivery'
+          ? 'skipped_uncertain'
+          : 'skipped_settled',
+    }
+  }
+
+  // Enforce explicit project allowlist fail-closed.
+  if (
+    executor.allowedProjects &&
+    executor.allowedProjects.length > 0 &&
+    !executor.allowedProjects.includes(latestAssignment.project.name)
+  ) {
+    const verdictMsg = await postVerdictAndHold(workerHandle, held!, taskId, {
+      assignmentId,
+      attemptId,
+      contributionId: `contrib-${attemptId}`,
+      outcome: 'constraint_mismatch',
+      hasWrittenReply: false,
+      summary: `Project "${latestAssignment.project.name}" is not authorized for worker "${executor.profile}".`,
+      error: `Unauthorized project "${latestAssignment.project.name}".`,
+    })
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId,
+      status: 'project_denied',
+      verdictMessageId: verdictMsg.id,
+    }
+  }
+
+  // Enforce pinned colleague constraints fail-closed.
+  const constraintCheck = checkTargetConstraints(
+    latestAssignment.target.constraints,
+    executor.attested,
+  )
+  if (!constraintCheck.ok) {
+    const detail = constraintCheck.violations
+      .map((v) => `${v.field}: expected "${v.expected}", got "${v.actual}"`)
+      .join('; ')
+    const verdictMsg = await postVerdictAndHold(workerHandle, held!, taskId, {
+      assignmentId,
+      attemptId,
+      contributionId: `contrib-${attemptId}`,
+      outcome: 'constraint_mismatch',
+      hasWrittenReply: false,
+      summary: `Pinned colleague constraints did not match worker "${executor.profile}".`,
+      error: detail,
+    })
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId,
+      status: 'constraint_mismatch',
+      verdictMessageId: verdictMsg.id,
+    }
+  }
+
+  // Record delivery start before invoking harness.
+  await postDelivery(workerHandle, taskId, {
+    assignmentId,
+    attemptId,
+    transportState: 'started',
+    attested: executor.attested,
+    observedAt: new Date().toISOString(),
+  })
+
+  // Renew lease periodically while the harness runs.
+  const renewIntervalMs = Math.max(
+    10_000,
+    Math.floor(((options.leaseSeconds ?? 300) * 1000) / 3),
+  )
+  const renewTimer = setInterval(() => {
+    void held!.renew(options.leaseSeconds).catch(() => {
+      controller.abort(new Error('Lease renewal failed (claim_lost).'))
+    })
+  }, renewIntervalMs)
+
+  let result: TurnExecutionResult
+  try {
+    result = await executor.executeTurn({
+      threadId: taskId,
+      assignment: latestAssignment,
+      attemptId,
+      signal: controller.signal,
+    })
+  } catch (err) {
+    clearInterval(renewTimer)
+    await postDelivery(workerHandle, taskId, {
+      assignmentId,
+      attemptId,
+      transportState: 'sent_unanswered',
+      attested: executor.attested,
+      observedAt: new Date().toISOString(),
+    })
+    throw err
+  }
+  clearInterval(renewTimer)
+
+  await postDelivery(workerHandle, taskId, {
+    assignmentId,
+    attemptId,
+    transportState: 'answered',
+    attested: executor.attested,
+    conversationRef: result.conversationRef,
+    observedAt: new Date().toISOString(),
+    lastChangedAt: new Date().toISOString(),
+  })
+
+  const verdict: GladeVerdictV1 = {
+    assignmentId,
+    attemptId,
+    contributionId: `contrib-${attemptId}`,
+    outcome: result.outcome,
+    hasWrittenReply: result.hasWrittenReply,
+    summary: result.summary,
+    artifactRefs: result.artifactRefs,
+    error: result.error,
+  }
+  const verdictMsg = await postVerdictAndHold(
+    workerHandle,
+    held!,
+    taskId,
+    verdict,
+  )
+  await claimStore?.remove(taskId, executor.profile)
+
+  return {
+    taskId,
+    assignmentId,
+    attemptId,
+    status: 'verdict_posted',
+    verdictMessageId: verdictMsg.id,
+  }
+}
