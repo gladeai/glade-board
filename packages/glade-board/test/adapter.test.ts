@@ -1,0 +1,308 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { board as createVercelBoard } from '@vercel/board'
+import { local } from '@vercel/board/backend-local'
+import {
+  checkTargetConstraints,
+  continueOnThread,
+  createAssignment,
+  evaluateSteer,
+  postDelivery,
+  postVerdictAndHold,
+  readCollaborationThread,
+  recordReviewAndSettle,
+  type AttestedWorker,
+  type GladeAssignmentV1,
+} from '@gladeai/agent-plugins/collaboration'
+import {
+  createVercelBoardHandle,
+  ensureCollaborationSchemas,
+} from '../src/index.ts'
+
+async function makeTestBoard() {
+  const raw = createVercelBoard({ backend: local({ memory: true }) })
+  await ensureCollaborationSchemas(raw)
+  const handle = createVercelBoardHandle(raw)
+  return { raw, handle }
+}
+
+const neonWorker: AttestedWorker = {
+  host: 'ahp',
+  accountPrincipal: 'wycats',
+  model: 'gemini-4-neon',
+  modelAttestation: 'catalog',
+  capabilities: {
+    streaming: true,
+    steering: false,
+    liveSkillServing: true,
+  },
+}
+
+describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', () => {
+  it('runs a full single-thread multi-round delegation with awaiting_review and race-free settlement', async () => {
+    const { raw, handle } = await makeTestBoard()
+    try {
+      const coordinator = handle
+      const neon = handle.as('neon')
+
+      const round1: GladeAssignmentV1 = {
+        assignmentId: 'assign-r1',
+        project: { name: 'agent-plugins' },
+        target: {
+          profile: 'neon',
+          constraints: { host: 'ahp', model: 'gemini-4-neon' },
+        },
+        guidance: { artifactDigest: 'sha256:g1', revision: 'v1' },
+        brief: {
+          promptHash: 'sha256:p1',
+          summary: 'Review RFC 0003 board capability',
+        },
+        reviewPolicy: 'independent_review',
+      }
+
+      const taskMsg = await createAssignment(
+        coordinator,
+        'delegation/agent-plugins',
+        round1,
+        { labels: { step: 'review' } },
+      )
+
+      // Worker claims, verifies constraints fail-closed, posts --no-sync delivery, posts verdict & holds
+      const claim1 = await neon.tasks.claim(taskMsg.id)
+      assert.equal(claim1.taskId, taskMsg.id)
+      assert.deepEqual(
+        checkTargetConstraints(round1.target.constraints, neonWorker),
+        { ok: true },
+      )
+
+      const delivery1 = await postDelivery(neon, taskMsg.id, {
+        assignmentId: 'assign-r1',
+        attemptId: 'att-1',
+        transportState: 'started',
+        attested: neonWorker,
+        conversationRef: 'ahp://session/neon-1',
+        observedAt: '2026-12-11T22:00:00Z',
+      })
+      assert.equal(delivery1.noSync, true)
+
+      const verdict1 = await postVerdictAndHold(neon, taskMsg.id, {
+        assignmentId: 'assign-r1',
+        attemptId: 'att-1',
+        contributionId: 'contrib-1',
+        outcome: 'completed_turn',
+        hasWrittenReply: true,
+        summary: 'Clarify lazy vb serve port-conflict behavior.',
+      })
+
+      const afterR1 = readCollaborationThread(
+        await coordinator.readThread(taskMsg.id),
+      )
+      assert.equal(afterR1.taskState?.state, 'blocked')
+      assert.equal(afterR1.taskState?.blockKind, 'awaiting_review')
+      assert.equal(afterR1.assignments.length, 1)
+      assert.equal(afterR1.deliveries.length, 1)
+      assert.equal(afterR1.verdicts.length, 1)
+
+      // Coordinator continues on the SAME thread (needs_followup -> Round 2 assignment -> unblock)
+      const round2: GladeAssignmentV1 = {
+        ...round1,
+        assignmentId: 'assign-r2',
+        brief: {
+          promptHash: 'sha256:p2',
+          summary: 'Discuss port-0 discovery file for lazy vb serve',
+        },
+        predecessor: {
+          threadId: taskMsg.id,
+          contributionId: 'contrib-1',
+          conversationRef: 'ahp://session/neon-1',
+        },
+      }
+      await continueOnThread(
+        coordinator,
+        taskMsg.id,
+        {
+          assignmentId: 'assign-r1',
+          contributionId: 'contrib-1',
+          verdictMessageId: verdict1.id,
+          decision: 'needs_followup',
+          notes: 'Good catch — let us settle the lazy vb serve discovery file.',
+        },
+        round2,
+      )
+
+      // Neon claims Round 2 on the same thread, posts Round 2 verdict, holds for review
+      await neon.tasks.claim(taskMsg.id)
+      await postDelivery(neon, taskMsg.id, {
+        assignmentId: 'assign-r2',
+        attemptId: 'att-2',
+        transportState: 'answered',
+        attested: neonWorker,
+        conversationRef: 'ahp://session/neon-1',
+        observedAt: '2026-12-11T22:05:00Z',
+      })
+      const verdict2 = await postVerdictAndHold(neon, taskMsg.id, {
+        assignmentId: 'assign-r2',
+        attemptId: 'att-2',
+        contributionId: 'contrib-2',
+        outcome: 'completed_turn',
+        hasWrittenReply: true,
+        summary: 'Bind port 0 and write discovery JSON atomically.',
+      })
+
+      // Coordinator independently reviews and settles race-free
+      await recordReviewAndSettle(
+        coordinator,
+        taskMsg.id,
+        {
+          assignmentId: 'assign-r2',
+          contributionId: 'contrib-2',
+          verdictMessageId: verdict2.id,
+          decision: 'accepted',
+          notes: 'Verified in prototype and RFC 0003.',
+        },
+        {
+          coordinatorProfile: 'coordinator',
+          verdictOutcome: 'completed_turn',
+        },
+      )
+
+      const finalView = readCollaborationThread(
+        await coordinator.readThread(taskMsg.id),
+      )
+      assert.equal(finalView.taskState?.state, 'completed')
+      assert.equal(finalView.assignments.length, 2)
+      assert.equal(finalView.deliveries.length, 2)
+      assert.equal(finalView.verdicts.length, 2)
+      assert.equal(finalView.reviews.length, 2)
+      assert.equal(finalView.reviews[0]?.data.decision, 'needs_followup')
+      assert.equal(finalView.reviews[1]?.data.decision, 'accepted')
+    } finally {
+      await (raw as { close?: () => Promise<void> }).close?.()
+    }
+  })
+
+  it('fails closed on constraint mismatch and refuses accepting a failed verdict', async () => {
+    const { raw, handle } = await makeTestBoard()
+    try {
+      const coordinator = handle
+      const wrongWorker = handle.as('neon')
+
+      const assignment: GladeAssignmentV1 = {
+        assignmentId: 'assign-strict',
+        project: { name: 'agent-plugins' },
+        target: {
+          profile: 'neon',
+          constraints: { host: 'claude', model: 'claude-opus-4-6' },
+        },
+        guidance: { artifactDigest: 'sha256:g1', revision: 'v1' },
+        brief: { promptHash: 'sha256:p3', summary: 'Strict Claude review' },
+        reviewPolicy: 'independent_review',
+      }
+
+      const taskMsg = await createAssignment(
+        coordinator,
+        'delegation/agent-plugins',
+        assignment,
+      )
+
+      await wrongWorker.tasks.claim(taskMsg.id)
+      const check = checkTargetConstraints(
+        assignment.target.constraints,
+        neonWorker,
+      )
+      assert.equal(check.ok, false)
+
+      const verdict = await postVerdictAndHold(wrongWorker, taskMsg.id, {
+        assignmentId: 'assign-strict',
+        attemptId: 'att-strict',
+        contributionId: 'contrib-strict',
+        outcome: 'constraint_mismatch',
+        hasWrittenReply: false,
+        summary: 'Pinned host/model did not match worker.',
+        error: 'Expected claude/claude-opus-4-6, got ahp/gemini-4-neon',
+      })
+
+      const view = readCollaborationThread(
+        await coordinator.readThread(taskMsg.id),
+      )
+      assert.equal(view.taskState?.state, 'failed')
+
+      await assert.rejects(
+        () =>
+          recordReviewAndSettle(
+            coordinator,
+            taskMsg.id,
+            {
+              assignmentId: 'assign-strict',
+              contributionId: 'contrib-strict',
+              verdictMessageId: verdict.id,
+              decision: 'accepted',
+              notes: 'Should never succeed',
+            },
+            {
+              coordinatorProfile: 'coordinator',
+              verdictOutcome: 'constraint_mismatch',
+            },
+          ),
+        /Cannot accept a verdict with outcome "constraint_mismatch"/,
+      )
+    } finally {
+      await (raw as { close?: () => Promise<void> }).close?.()
+    }
+  })
+
+  it('tracks idempotent glade.steer@1 blocks and honest capability refusal', async () => {
+    const { raw, handle } = await makeTestBoard()
+    try {
+      const taskMsg = await createAssignment(
+        handle,
+        'delegation/agent-plugins',
+        {
+          assignmentId: 'assign-steer',
+          project: { name: 'agent-plugins' },
+          target: { profile: 'claude', constraints: { host: 'claude' } },
+          guidance: { artifactDigest: 'sha256:g1', revision: 'v1' },
+          brief: { promptHash: 'sha256:p4', summary: 'Steerable turn' },
+          reviewPolicy: 'independent_review',
+        },
+      )
+
+      const steer1 = {
+        steerId: 'steer-uuid-1',
+        payloadHash: 'sha256:s1',
+        message: 'Focus on fail-closed auth.',
+      }
+      await handle.reply(taskMsg.id, {
+        text: handle.block('glade.steer@1', steer1),
+        noSync: true,
+      })
+
+      const view = readCollaborationThread(await handle.readThread(taskMsg.id))
+      assert.equal(view.steers.length, 1)
+
+      const claudeWorker: AttestedWorker = {
+        ...neonWorker,
+        host: 'claude',
+        capabilities: { ...neonWorker.capabilities, steering: true },
+      }
+      assert.equal(
+        evaluateSteer(steer1, view.steers, claudeWorker).status,
+        'duplicate',
+      )
+      assert.equal(
+        evaluateSteer(
+          { ...steer1, payloadHash: 'sha256:other', message: 'Mutated' },
+          view.steers,
+          claudeWorker,
+        ).status,
+        'conflict',
+      )
+      assert.equal(
+        evaluateSteer(steer1, view.steers, neonWorker).status,
+        'unsupported_capability',
+      )
+    } finally {
+      await (raw as { close?: () => Promise<void> }).close?.()
+    }
+  })
+})

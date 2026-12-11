@@ -1,0 +1,51 @@
+{
+  "name": "@gladeai/agent-plugins-board",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Vercel Board (@vercel/board) adapter for @gladeai/agent-plugins/board and @gladeai/agent-plugins/collaboration",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gladeai/agent-plugins.git",
+    "directory": "packages/agent-plugins-board"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "lint": "oxlint --deny-warnings .",
+    "format:check": "oxfmt --check ."
+  },
+  "dependencies": {
+    "@gladeai/agent-plugins": "workspace:*"
+  },
+  "peerDependencies": {
+    "@vercel/board": ">=0.71.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.4",
+    "@vercel/board": "0.71.2",
+    "oxfmt": "0.73.0",
+    "oxlint": "1.88.0",
+    "typescript": "5.9.3"
+  }
+}

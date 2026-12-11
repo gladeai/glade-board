@@ -1,0 +1,32 @@
+{
+  "ignorePatterns": [
+    "dist/**",
+    "artifacts/**",
+    ".build/**",
+    ".local/**",
+    "review/**",
+    "vendor/**",
+    "packages/model-companion/types/**"
+  ],
+  "overrides": [
+    {
+      "files": ["packages/agent-host-protocol/**/*.ts"],
+      "rules": {
+        "typescript/consistent-type-imports": [
+          "error",
+          { "fixStyle": "inline-type-imports" }
+        ]
+      }
+    }
+  ],
+  "rules": {
+    "eslint/no-unused-vars": [
+      "warn",
+      {
+        "ignoreRestSiblings": true,
+        "argsIgnorePattern": "^_",
+        "varsIgnorePattern": "^_"
+      }
+    ]
+  }
+}

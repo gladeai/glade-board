@@ -1,0 +1,17 @@
+{
+  "semi": false,
+  "singleQuote": true,
+  "printWidth": 80,
+  "sortPackageJson": false,
+  "ignorePatterns": [
+    "dist/**",
+    "artifacts/**",
+    ".build/**",
+    ".local/**",
+    "review/**",
+    "vendor/**",
+    "packages/agent-plugins/test/**/fixtures/**",
+    "pnpm-lock.yaml",
+    "packages/model-companion/types/**"
+  ]
+}
