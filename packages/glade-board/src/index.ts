@@ -1,6 +1,7 @@
 import type {
   Board as VercelBoard,
   ClaimedTask,
+  HeldTask,
   MessageView,
   TaskView,
   ThreadView,
@@ -10,6 +11,7 @@ import {
   type BoardAuthor,
   type BoardBlock,
   type BoardClaim,
+  type BoardClaimProof,
   type BoardHandle,
   type BoardMessage,
   type BoardMessageInput,
@@ -18,6 +20,7 @@ import {
   type BoardTaskState,
   type BoardTaskStatus,
   type BoardThread,
+  type HeldBoardTask,
 } from '@gladeai/agent-plugins/board'
 import { COLLABORATION_BOARD_SCHEMAS } from '@gladeai/agent-plugins/collaboration'
 
@@ -28,16 +31,14 @@ function toAuthor(message: MessageView): BoardAuthor {
     readonly profile?: string | null | undefined
   }
   const principal = by.principal ?? by.actor ?? 'unknown'
+  const actor = by.actor ?? principal
   const profile =
     typeof by.profile === 'string' && by.profile.length > 0
       ? by.profile
       : principal.startsWith('board:client:')
         ? principal.slice('board:client:'.length)
         : undefined
-  return {
-    principal,
-    profile,
-  }
+  return { actor, principal, profile }
 }
 
 function toBlocks(message: MessageView): readonly BoardBlock[] {
@@ -102,6 +103,44 @@ function splitSchemaId(id: `${string}@${number}`): {
   }
 }
 
+function wrapHeldTask(taskId: string, nativeHeld: HeldTask): HeldBoardTask {
+  return {
+    async renew(leaseSeconds?: number): Promise<BoardClaim> {
+      const renewed = await nativeHeld.renew(leaseSeconds)
+      return toBoardClaim(renewed)
+    },
+    async release(): Promise<void> {
+      await nativeHeld.release()
+    },
+    async block(
+      reason: string,
+      opts?: { readonly kind?: string | undefined },
+    ): Promise<void> {
+      await nativeHeld.block(
+        reason,
+        opts?.kind !== undefined ? { kind: opts.kind } : undefined,
+      )
+    },
+    async complete(result?: string): Promise<void> {
+      await nativeHeld.complete(result)
+    },
+    async fail(reason: string): Promise<void> {
+      await nativeHeld.fail(reason)
+    },
+  }
+}
+
+function toBoardClaim(claimed: ClaimedTask): BoardClaim {
+  const taskId = claimed.task.id
+  return {
+    taskId,
+    epoch: claimed.epoch,
+    token: claimed.token,
+    expiresAt: claimed.until,
+    held: wrapHeldTask(taskId, claimed),
+  }
+}
+
 /**
  * Register all five `glade.*@1` collaboration schemas on a `@vercel/board`
  * instance. Idempotent: existing identical definitions are left untouched.
@@ -122,34 +161,31 @@ export async function ensureCollaborationSchemas(
 
 export interface VercelBoardAdapterOptions {
   readonly profile?: string | undefined
-  readonly claims?: Map<string, ClaimedTask> | undefined
 }
 
 async function resolveProfileActor(
   board: VercelBoard,
   profile: string,
-): Promise<string | null> {
+): Promise<string> {
   if (profile.includes('+') || profile.includes(':')) {
     return profile
   }
   const me = await board.me()
-  // In-process deployment handles (`board:client`) distinguish profiles via
-  // `board:client:<profile>` rather than user-owned `<principal>+<profile>`,
-  // so `for: <principal>+<profile>` would reject `board.as(profile)` claims.
   if (me.kind === 'deployment' && me.principal === 'board:client') {
-    return null
+    throw new Error(
+      `Cannot assign task to profile "${profile}" on an in-process "board:client" deployment handle. Use an authenticated user/HTTP board handle (e.g. vb serve or a custom authenticate principal) so profile assignment is genuinely enforced.`,
+    )
   }
   return `${me.principal}+${profile}`
 }
 
 /**
  * Project a `@vercel/board` handle (hosted Vercel API, local `vb serve`, or
- * in-process `local({ memory: true })`) onto `@gladeai/agent-plugins/board`'s
+ * authenticated HTTP test board) onto `@gladeai/agent-plugins/board`'s
  * `BoardHandle` contract.
  *
- * Tracks active fenced `ClaimedTask` handles per `(profile, taskId)` so
- * callers can invoke `tasks.renew`, `tasks.release`, `tasks.block`,
- * `tasks.complete`, and `tasks.fail` cleanly by task ID.
+ * Exposes native `@vercel/board` fencing proofs (`{ epoch, token }`) and
+ * `tasks.held(taskId, proof)` directly—no hidden process-local claim Map.
  */
 export function createVercelBoardHandle(
   rootBoard: VercelBoard,
@@ -157,26 +193,11 @@ export function createVercelBoardHandle(
 ): BoardHandle {
   const profile = options.profile
   const board = profile ? rootBoard.as(profile) : rootBoard
-  const claims = options.claims ?? new Map<string, ClaimedTask>()
-  const claimKey = (taskId: string) => `${profile ?? ''}:${taskId}`
-
-  function requireClaim(taskId: string): ClaimedTask {
-    const held = claims.get(claimKey(taskId))
-    if (!held) {
-      throw new Error(
-        `No active claim held for task "${taskId}" under profile "${profile ?? '(default)'}".`,
-      )
-    }
-    return held
-  }
 
   return {
     profile,
     as(nextProfile: string): BoardHandle {
-      return createVercelBoardHandle(rootBoard, {
-        profile: nextProfile,
-        claims,
-      })
+      return createVercelBoardHandle(rootBoard, { profile: nextProfile })
     },
     async post(
       channel: string,
@@ -231,77 +252,61 @@ export function createVercelBoardHandle(
           ...(input.labels !== undefined
             ? { labels: { ...input.labels } }
             : {}),
-          ...(assignee !== undefined && assignee !== null
-            ? { for: assignee }
-            : {}),
+          ...(assignee !== undefined ? { for: assignee } : {}),
           ...(input.needs !== undefined ? { needs: [...input.needs] } : {}),
         })
         return toMessage(res.task)
       },
       async claim(
         target: string | BoardTaskClaimTarget,
-        opts?: { readonly leaseSeconds?: number | undefined },
+        opts?: {
+          readonly leaseSeconds?: number | undefined
+          readonly signal?: AbortSignal | undefined
+        },
       ): Promise<BoardClaim> {
         const claimed =
           typeof target === 'string'
-            ? await board.tasks.claim(
-                target,
-                opts?.leaseSeconds !== undefined
-                  ? { lease: opts.leaseSeconds }
-                  : undefined,
-              )
-            : await board.tasks.claim({
-                channel: target.ready,
-                ...(target.labels !== undefined
-                  ? { label: { ...target.labels } }
-                  : {}),
-                ...(target.from !== undefined
-                  ? { from: [...target.from] }
-                  : {}),
+            ? await board.tasks.claim(target, {
                 ...(opts?.leaseSeconds !== undefined
                   ? { lease: opts.leaseSeconds }
                   : {}),
+                ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
               })
+            : await board.tasks.claim(
+                {
+                  channel: target.ready,
+                  ...(target.labels !== undefined
+                    ? { label: { ...target.labels } }
+                    : {}),
+                  ...(target.from !== undefined
+                    ? { from: [...target.from] }
+                    : {}),
+                  ...(opts?.leaseSeconds !== undefined
+                    ? { lease: opts.leaseSeconds }
+                    : {}),
+                },
+                opts?.signal !== undefined
+                  ? { signal: opts.signal }
+                  : undefined,
+              )
         if (!claimed) {
           throw new Error('No ready task available to claim.')
         }
-        const taskId = claimed.task.id
-        claims.set(claimKey(taskId), claimed)
-        return {
-          taskId,
-          epoch: claimed.epoch,
-          expiresAt: claimed.until,
-        }
+        return toBoardClaim(claimed)
       },
-      async renew(taskId: string): Promise<void> {
-        const held = requireClaim(taskId)
-        const renewed = await held.renew()
-        claims.set(claimKey(taskId), renewed)
-      },
-      async release(taskId: string): Promise<void> {
-        const held = requireClaim(taskId)
-        await held.release()
-        claims.delete(claimKey(taskId))
+      held(taskId: string, proof: BoardClaimProof): HeldBoardTask {
+        return wrapHeldTask(taskId, board.tasks.held(taskId, proof))
       },
       async block(
         taskId: string,
         reason: string,
         opts?: { readonly kind?: string | undefined },
       ): Promise<void> {
-        const held = claims.get(claimKey(taskId))
-        if (held) {
-          await held.block(
-            reason,
-            opts?.kind !== undefined ? { kind: opts.kind } : undefined,
-          )
-          claims.delete(claimKey(taskId))
-        } else {
-          await board.tasks.block(
-            taskId,
-            reason,
-            opts?.kind !== undefined ? { kind: opts.kind } : undefined,
-          )
-        }
+        await board.tasks.block(
+          taskId,
+          reason,
+          opts?.kind !== undefined ? { kind: opts.kind } : undefined,
+        )
       },
       async unblock(taskId: string): Promise<void> {
         await board.tasks.unblock(taskId)
@@ -314,22 +319,11 @@ export function createVercelBoardHandle(
         const actor = await resolveProfileActor(board, nextProfile)
         await board.tasks.assign(taskId, actor)
       },
-      async complete(taskId: string, result?: string): Promise<void> {
-        const held = requireClaim(taskId)
-        await held.complete(result)
-        claims.delete(claimKey(taskId))
-      },
-      async fail(taskId: string, reason: string): Promise<void> {
-        const held = requireClaim(taskId)
-        await held.fail(reason)
-        claims.delete(claimKey(taskId))
-      },
       async reopen(taskId: string): Promise<void> {
         await board.tasks.reopen(taskId)
       },
       async cancel(taskId: string, reason?: string): Promise<void> {
         await board.tasks.cancel(taskId, reason ?? 'Canceled')
-        claims.delete(claimKey(taskId))
       },
     },
   }

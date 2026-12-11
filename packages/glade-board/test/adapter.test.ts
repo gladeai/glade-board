@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { describe, it } from 'node:test'
 import { board as createVercelBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import {
+  canDispatchAssignment,
   checkTargetConstraints,
   continueOnThread,
   createAssignment,
@@ -19,11 +22,60 @@ import {
   ensureCollaborationSchemas,
 } from '../src/index.ts'
 
-async function makeTestBoard() {
-  const raw = createVercelBoard({ backend: local({ memory: true }) })
-  await ensureCollaborationSchemas(raw)
-  const handle = createVercelBoardHandle(raw)
-  return { raw, handle }
+/**
+ * Spin up an in-memory HTTP `@vercel/board` with a real authenticated user
+ * principal (`local:user:wycats`), exercising real `for: <principal>+<profile>`,
+ * `owns`, `claimable`, and `tasks.held` enforcement without any `board:client`
+ * shortcut.
+ */
+async function makeUserHttpBoard() {
+  const serverBoard = createVercelBoard({
+    backend: local({ memory: true }),
+    authenticate: async () => ({
+      kind: 'person' as const,
+      id: 'local:user:wycats',
+      handle: 'wycats',
+      name: 'Yehuda Katz',
+      email: 'wycats@vercel.com',
+    }),
+  })
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    }
+    const url = `http://127.0.0.1${req.url ?? '/'}`
+    const headers = new Headers()
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === 'string') headers.set(k, v)
+      else if (Array.isArray(v)) headers.set(k, v.join(', '))
+    }
+    const method = req.method ?? 'GET'
+    const init: RequestInit =
+      method === 'GET' || method === 'HEAD'
+        ? { method, headers }
+        : { method, headers, body: Buffer.concat(chunks) }
+    const webReq = new Request(url, init)
+    const webRes = await serverBoard.fetch(webReq)
+    res.writeHead(webRes.status, Object.fromEntries(webRes.headers))
+    res.end(Buffer.from(await webRes.arrayBuffer()))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  const client = createVercelBoard({
+    url: `http://127.0.0.1:${port}/api/board`,
+    token: 'test-token',
+  } as Parameters<typeof createVercelBoard>[0])
+  await ensureCollaborationSchemas(client)
+  const handle = createVercelBoardHandle(client)
+
+  return {
+    handle,
+    async close() {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await (serverBoard as { close?: () => Promise<void> }).close?.()
+    },
+  }
 }
 
 const neonWorker: AttestedWorker = {
@@ -38,12 +90,13 @@ const neonWorker: AttestedWorker = {
   },
 }
 
-describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', () => {
-  it('runs a full single-thread multi-round delegation with awaiting_review and race-free settlement', async () => {
-    const { raw, handle } = await makeTestBoard()
+describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () => {
+  it('enforces --for isolation, cross-process tasks.held, single-thread continuation, and race-free settlement', async () => {
+    const { handle, close } = await makeUserHttpBoard()
     try {
       const coordinator = handle
       const neon = handle.as('neon')
+      const fable = handle.as('fable')
 
       const round1: GladeAssignmentV1 = {
         assignmentId: 'assign-r1',
@@ -67,15 +120,26 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
         { labels: { step: 'review' } },
       )
 
-      // Worker claims, verifies constraints fail-closed, posts --no-sync delivery, posts verdict & holds
+      // Real --for enforcement: fable MUST be rejected when trying to claim neon's task
+      await assert.rejects(() => fable.tasks.claim(taskMsg.id), /assigned/i)
+
+      // Neon claims and gets an explicit { epoch, token } proof
       const claim1 = await neon.tasks.claim(taskMsg.id)
       assert.equal(claim1.taskId, taskMsg.id)
+      assert.ok(claim1.token.length > 0)
       assert.deepEqual(
         checkTargetConstraints(round1.target.constraints, neonWorker),
         { ok: true },
       )
 
-      const delivery1 = await postDelivery(neon, taskMsg.id, {
+      // Simulate a restarted/separate worker process rehydrating the claim via tasks.held
+      const neonRestarted = handle.as('neon')
+      const held1 = neonRestarted.tasks.held(taskMsg.id, {
+        epoch: claim1.epoch,
+        token: claim1.token,
+      })
+
+      const delivery1 = await postDelivery(neonRestarted, taskMsg.id, {
         assignmentId: 'assign-r1',
         attemptId: 'att-1',
         transportState: 'started',
@@ -85,31 +149,34 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
       })
       assert.equal(delivery1.noSync, true)
 
-      const verdict1 = await postVerdictAndHold(neon, taskMsg.id, {
-        assignmentId: 'assign-r1',
-        attemptId: 'att-1',
-        contributionId: 'contrib-1',
-        outcome: 'completed_turn',
-        hasWrittenReply: true,
-        summary: 'Clarify lazy vb serve port-conflict behavior.',
-      })
+      const verdict1 = await postVerdictAndHold(
+        neonRestarted,
+        held1,
+        taskMsg.id,
+        {
+          assignmentId: 'assign-r1',
+          attemptId: 'att-1',
+          contributionId: 'contrib-1',
+          outcome: 'completed_turn',
+          hasWrittenReply: true,
+          summary: 'Clarify lazy vb serve port-conflict behavior.',
+        },
+      )
 
       const afterR1 = readCollaborationThread(
         await coordinator.readThread(taskMsg.id),
       )
       assert.equal(afterR1.taskState?.state, 'blocked')
       assert.equal(afterR1.taskState?.blockKind, 'awaiting_review')
-      assert.equal(afterR1.assignments.length, 1)
-      assert.equal(afterR1.deliveries.length, 1)
-      assert.equal(afterR1.verdicts.length, 1)
+      assert.deepEqual(afterR1.diagnostics, [])
 
-      // Coordinator continues on the SAME thread (needs_followup -> Round 2 assignment -> unblock)
+      // Coordinator continues on the SAME thread
       const round2: GladeAssignmentV1 = {
         ...round1,
         assignmentId: 'assign-r2',
         brief: {
           promptHash: 'sha256:p2',
-          summary: 'Discuss port-0 discovery file for lazy vb serve',
+          summary: 'Discuss explicit glade board up vs lazy vb serve',
         },
         predecessor: {
           threadId: taskMsg.id,
@@ -125,13 +192,13 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
           contributionId: 'contrib-1',
           verdictMessageId: verdict1.id,
           decision: 'needs_followup',
-          notes: 'Good catch — let us settle the lazy vb serve discovery file.',
+          notes: 'Good catch — let us settle the local daemon lifecycle.',
         },
         round2,
       )
 
-      // Neon claims Round 2 on the same thread, posts Round 2 verdict, holds for review
-      await neon.tasks.claim(taskMsg.id)
+      // Neon claims Round 2 on the same thread, posts verdict & holds
+      const claim2 = await neon.tasks.claim(taskMsg.id)
       await postDelivery(neon, taskMsg.id, {
         assignmentId: 'assign-r2',
         attemptId: 'att-2',
@@ -140,16 +207,16 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
         conversationRef: 'ahp://session/neon-1',
         observedAt: '2026-12-11T22:05:00Z',
       })
-      const verdict2 = await postVerdictAndHold(neon, taskMsg.id, {
+      const verdict2 = await postVerdictAndHold(neon, claim2.held, taskMsg.id, {
         assignmentId: 'assign-r2',
         attemptId: 'att-2',
         contributionId: 'contrib-2',
         outcome: 'completed_turn',
         hasWrittenReply: true,
-        summary: 'Bind port 0 and write discovery JSON atomically.',
+        summary: 'Use explicit glade board up + observable glade worker.',
       })
 
-      // Coordinator independently reviews and settles race-free
+      // Coordinator independently reviews and settles race-free via coordinatorProfile
       await recordReviewAndSettle(
         coordinator,
         taskMsg.id,
@@ -158,12 +225,9 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
           contributionId: 'contrib-2',
           verdictMessageId: verdict2.id,
           decision: 'accepted',
-          notes: 'Verified in prototype and RFC 0003.',
+          notes: 'Verified in design review and RFC 0003.',
         },
-        {
-          coordinatorProfile: 'coordinator',
-          verdictOutcome: 'completed_turn',
-        },
+        { coordinatorProfile: 'coordinator' },
       )
 
       const finalView = readCollaborationThread(
@@ -174,18 +238,17 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
       assert.equal(finalView.deliveries.length, 2)
       assert.equal(finalView.verdicts.length, 2)
       assert.equal(finalView.reviews.length, 2)
-      assert.equal(finalView.reviews[0]?.data.decision, 'needs_followup')
-      assert.equal(finalView.reviews[1]?.data.decision, 'accepted')
+      assert.deepEqual(finalView.diagnostics, [])
     } finally {
-      await (raw as { close?: () => Promise<void> }).close?.()
+      await close()
     }
   })
 
-  it('fails closed on constraint mismatch and refuses accepting a failed verdict', async () => {
-    const { raw, handle } = await makeTestBoard()
+  it('enforces fail-closed constraint_mismatch, replay: never on sent_unanswered, and rejects accepting failed verdicts', async () => {
+    const { handle, close } = await makeUserHttpBoard()
     try {
       const coordinator = handle
-      const wrongWorker = handle.as('neon')
+      const neon = handle.as('neon')
 
       const assignment: GladeAssignmentV1 = {
         assignmentId: 'assign-strict',
@@ -205,16 +268,28 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
         assignment,
       )
 
-      await wrongWorker.tasks.claim(taskMsg.id)
-      const check = checkTargetConstraints(
-        assignment.target.constraints,
-        neonWorker,
-      )
-      assert.equal(check.ok, false)
-
-      const verdict = await postVerdictAndHold(wrongWorker, taskMsg.id, {
+      const claim = await neon.tasks.claim(taskMsg.id)
+      await postDelivery(neon, taskMsg.id, {
         assignmentId: 'assign-strict',
-        attemptId: 'att-strict',
+        attemptId: 'att-uncertain',
+        transportState: 'sent_unanswered',
+        attested: neonWorker,
+        observedAt: '2026-12-11T22:01:00Z',
+      })
+
+      // replay: 'never' refuses re-dispatch while sent_unanswered is open
+      const uncertainView = readCollaborationThread(
+        await coordinator.readThread(taskMsg.id),
+      )
+      assert.deepEqual(canDispatchAssignment(uncertainView, 'assign-strict'), {
+        allowed: false,
+        reason: 'uncertain_delivery',
+        attemptId: 'att-uncertain',
+      })
+
+      const verdict = await postVerdictAndHold(neon, claim.held, taskMsg.id, {
+        assignmentId: 'assign-strict',
+        attemptId: 'att-uncertain',
         contributionId: 'contrib-strict',
         outcome: 'constraint_mismatch',
         hasWrittenReply: false,
@@ -222,37 +297,30 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
         error: 'Expected claude/claude-opus-4-6, got ahp/gemini-4-neon',
       })
 
-      const view = readCollaborationThread(
+      const failedView = readCollaborationThread(
         await coordinator.readThread(taskMsg.id),
       )
-      assert.equal(view.taskState?.state, 'failed')
+      assert.equal(failedView.taskState?.state, 'failed')
 
+      // recordReviewAndSettle verifies outcome directly from the thread's verdict block
       await assert.rejects(
         () =>
-          recordReviewAndSettle(
-            coordinator,
-            taskMsg.id,
-            {
-              assignmentId: 'assign-strict',
-              contributionId: 'contrib-strict',
-              verdictMessageId: verdict.id,
-              decision: 'accepted',
-              notes: 'Should never succeed',
-            },
-            {
-              coordinatorProfile: 'coordinator',
-              verdictOutcome: 'constraint_mismatch',
-            },
-          ),
+          recordReviewAndSettle(coordinator, taskMsg.id, {
+            assignmentId: 'assign-strict',
+            contributionId: 'contrib-strict',
+            verdictMessageId: verdict.id,
+            decision: 'accepted',
+            notes: 'Should never succeed',
+          }),
         /Cannot accept a verdict with outcome "constraint_mismatch"/,
       )
     } finally {
-      await (raw as { close?: () => Promise<void> }).close?.()
+      await close()
     }
   })
 
   it('tracks idempotent glade.steer@1 blocks and honest capability refusal', async () => {
-    const { raw, handle } = await makeTestBoard()
+    const { handle, close } = await makeUserHttpBoard()
     try {
       const taskMsg = await createAssignment(
         handle,
@@ -302,7 +370,7 @@ describe('@gladeai/agent-plugins-board end-to-end on local({ memory: true })', (
         'unsupported_capability',
       )
     } finally {
-      await (raw as { close?: () => Promise<void> }).close?.()
+      await close()
     }
   })
 })

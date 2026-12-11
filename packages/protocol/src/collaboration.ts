@@ -1,11 +1,16 @@
-import type { StandardSchemaV1 } from '@standard-schema/spec'
+import type {
+  StandardJSONSchemaV1,
+  StandardSchemaV1,
+} from '@standard-schema/spec'
 import {
   formatBoardBlock,
   type BoardBlock,
   type BoardHandle,
   type BoardMessage,
   type BoardThread,
+  type HeldBoardTask,
 } from './board.ts'
+import { parseSchema } from './operation.ts'
 
 export const GLADE_ASSIGNMENT_SCHEMA = 'glade.assignment@1' as const
 export const GLADE_DELIVERY_SCHEMA = 'glade.delivery@1' as const
@@ -114,270 +119,343 @@ export interface GladeSteerV1 {
   readonly message: string
 }
 
-// --- Lightweight Standard Schema v1 validators (zero external deps) --------
+// --- Single-source schema descriptor -> StandardSchemaV1 + StandardJSONSchemaV1 ---
+
+type FieldSpec =
+  | { readonly type: 'string'; readonly minLength?: number | undefined }
+  | { readonly type: 'boolean' }
+  | { readonly type: 'enum'; readonly values: readonly string[] }
+  | { readonly type: 'stringArray' }
+  | {
+      readonly type: 'object'
+      readonly required?: readonly string[] | undefined
+      readonly properties: Readonly<Record<string, FieldSpec>>
+    }
+
+interface SchemaIssue {
+  readonly message: string
+  readonly path: readonly string[]
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0
+function toJsonSchema(spec: FieldSpec): Record<string, unknown> {
+  switch (spec.type) {
+    case 'string':
+      return spec.minLength !== undefined
+        ? { type: 'string', minLength: spec.minLength }
+        : { type: 'string' }
+    case 'boolean':
+      return { type: 'boolean' }
+    case 'enum':
+      return { type: 'string', enum: [...spec.values] }
+    case 'stringArray':
+      return { type: 'array', items: { type: 'string' } }
+    case 'object': {
+      const properties: Record<string, unknown> = {}
+      for (const [key, prop] of Object.entries(spec.properties)) {
+        properties[key] = toJsonSchema(prop)
+      }
+      return {
+        type: 'object',
+        ...(spec.required && spec.required.length > 0
+          ? { required: [...spec.required] }
+          : {}),
+        properties,
+      }
+    }
+  }
 }
 
-function isOptionalString(value: unknown): value is string | undefined {
-  return value === undefined || typeof value === 'string'
-}
-
-function isOptionalStringArray(
+function validateSpec(
+  spec: FieldSpec,
   value: unknown,
-): value is readonly string[] | undefined {
-  return (
-    value === undefined ||
-    (Array.isArray(value) && value.every((item) => typeof item === 'string'))
-  )
+  path: readonly string[],
+  issues: SchemaIssue[],
+): void {
+  switch (spec.type) {
+    case 'string':
+      if (typeof value !== 'string') {
+        issues.push({ message: 'Expected a string.', path })
+      } else if (
+        spec.minLength !== undefined &&
+        value.length < spec.minLength
+      ) {
+        issues.push({
+          message: `Expected string of length >= ${spec.minLength}.`,
+          path,
+        })
+      }
+      return
+    case 'boolean':
+      if (typeof value !== 'boolean') {
+        issues.push({ message: 'Expected a boolean.', path })
+      }
+      return
+    case 'enum':
+      if (typeof value !== 'string' || !spec.values.includes(value)) {
+        issues.push({
+          message: `Expected one of ${spec.values.join(', ')}.`,
+          path,
+        })
+      }
+      return
+    case 'stringArray':
+      if (
+        !Array.isArray(value) ||
+        !value.every((item) => typeof item === 'string')
+      ) {
+        issues.push({ message: 'Expected an array of strings.', path })
+      }
+      return
+    case 'object': {
+      if (!isRecord(value)) {
+        issues.push({ message: 'Expected an object.', path })
+        return
+      }
+      const required = new Set(spec.required ?? [])
+      for (const [key, prop] of Object.entries(spec.properties)) {
+        const fieldValue = value[key]
+        if (fieldValue === undefined) {
+          if (required.has(key)) {
+            issues.push({
+              message: `Missing required property "${key}".`,
+              path: [...path, key],
+            })
+          }
+          continue
+        }
+        validateSpec(prop, fieldValue, [...path, key], issues)
+      }
+    }
+  }
 }
 
-function makeStandardSchema<T>(
-  validate: (value: unknown) => readonly string[],
-): StandardSchemaV1<unknown, T> {
-  return {
+export type CollaborationSchema<T> = StandardSchemaV1<unknown, T> &
+  StandardJSONSchemaV1<unknown, T>
+
+function createBlockSchema<T>(
+  spec: Extract<FieldSpec, { readonly type: 'object' }>,
+): {
+  readonly schema: CollaborationSchema<T>
+  readonly jsonSchema: Readonly<Record<string, unknown>>
+} {
+  const jsonSchema = Object.freeze(toJsonSchema(spec))
+  const schema: CollaborationSchema<T> = {
     '~standard': {
       version: 1,
       vendor: '@gladeai/agent-plugins',
       validate(value: unknown) {
-        const errors = validate(value)
-        if (errors.length === 0) {
+        const issues: SchemaIssue[] = []
+        validateSpec(spec, value, [], issues)
+        if (issues.length === 0) {
           return { value: value as T }
         }
         return {
-          issues: errors.map((message) => ({ message })),
+          issues: issues.map((issue) => ({
+            message: issue.message,
+            path: issue.path,
+          })),
         }
+      },
+      jsonSchema: {
+        input: () => ({ ...jsonSchema }),
+        output: () => ({ ...jsonSchema }),
       },
     },
   }
+  return { schema, jsonSchema }
 }
 
-export const gladeAssignmentV1Schema: StandardSchemaV1<
-  unknown,
-  GladeAssignmentV1
-> = makeStandardSchema<GladeAssignmentV1>((value) => {
-  const errors: string[] = []
-  if (!isRecord(value)) return ['Expected an object for glade.assignment@1.']
-  if (!isNonEmptyString(value.assignmentId)) {
-    errors.push('assignmentId must be a non-empty string.')
-  }
-  if (!isRecord(value.project) || !isNonEmptyString(value.project.name)) {
-    errors.push('project.name must be a non-empty string.')
-  } else if (!isOptionalString(value.project.workspace)) {
-    errors.push('project.workspace must be a string when present.')
-  }
-  if (!isRecord(value.target) || !isNonEmptyString(value.target.profile)) {
-    errors.push('target.profile must be a non-empty string.')
-  } else if (!isRecord(value.target.constraints)) {
-    errors.push('target.constraints must be an object.')
-  } else {
-    const c = value.target.constraints
-    for (const key of ['host', 'model', 'reasoning', 'account'] as const) {
-      if (!isOptionalString(c[key])) {
-        errors.push(`target.constraints.${key} must be a string when present.`)
-      }
-    }
-  }
-  if (
-    !isRecord(value.guidance) ||
-    !isNonEmptyString(value.guidance.artifactDigest) ||
-    !isNonEmptyString(value.guidance.revision) ||
-    !isOptionalStringArray(value.guidance.requiredSkills)
-  ) {
-    errors.push(
-      'guidance must include non-empty artifactDigest and revision strings.',
-    )
-  }
-  if (
-    !isRecord(value.brief) ||
-    !isNonEmptyString(value.brief.promptHash) ||
-    !isNonEmptyString(value.brief.summary) ||
-    !isOptionalStringArray(value.brief.artifactRefs)
-  ) {
-    errors.push('brief must include non-empty promptHash and summary strings.')
-  }
-  if (value.predecessor !== undefined) {
-    if (
-      !isRecord(value.predecessor) ||
-      !isNonEmptyString(value.predecessor.threadId) ||
-      !isNonEmptyString(value.predecessor.contributionId) ||
-      !isOptionalString(value.predecessor.conversationRef)
-    ) {
-      errors.push(
-        'predecessor must include non-empty threadId and contributionId.',
-      )
-    }
-  }
-  if (
-    value.reviewPolicy !== 'independent_review' &&
-    value.reviewPolicy !== 'auto_complete'
-  ) {
-    errors.push('reviewPolicy must be "independent_review" or "auto_complete".')
-  }
-  return errors
+const nonEmptyString: FieldSpec = { type: 'string', minLength: 1 }
+const anyString: FieldSpec = { type: 'string' }
+
+const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
+  type: 'object',
+  required: [
+    'assignmentId',
+    'project',
+    'target',
+    'guidance',
+    'brief',
+    'reviewPolicy',
+  ],
+  properties: {
+    assignmentId: nonEmptyString,
+    project: {
+      type: 'object',
+      required: ['name'],
+      properties: { name: nonEmptyString, workspace: anyString },
+    },
+    target: {
+      type: 'object',
+      required: ['profile', 'constraints'],
+      properties: {
+        profile: nonEmptyString,
+        constraints: {
+          type: 'object',
+          properties: {
+            host: anyString,
+            model: anyString,
+            reasoning: anyString,
+            account: anyString,
+          },
+        },
+      },
+    },
+    guidance: {
+      type: 'object',
+      required: ['artifactDigest', 'revision'],
+      properties: {
+        artifactDigest: nonEmptyString,
+        revision: nonEmptyString,
+        requiredSkills: { type: 'stringArray' },
+      },
+    },
+    brief: {
+      type: 'object',
+      required: ['promptHash', 'summary'],
+      properties: {
+        promptHash: nonEmptyString,
+        summary: nonEmptyString,
+        artifactRefs: { type: 'stringArray' },
+      },
+    },
+    predecessor: {
+      type: 'object',
+      required: ['threadId', 'contributionId'],
+      properties: {
+        threadId: nonEmptyString,
+        contributionId: nonEmptyString,
+        conversationRef: anyString,
+      },
+    },
+    reviewPolicy: {
+      type: 'enum',
+      values: ['independent_review', 'auto_complete'],
+    },
+  },
 })
 
-const TRANSPORT_STATES: ReadonlySet<string> = new Set<TransportState>([
-  'started',
-  'not_sent',
-  'sent_unanswered',
-  'answered',
-])
+const deliveryBuilt = createBlockSchema<GladeDeliveryV1>({
+  type: 'object',
+  required: [
+    'assignmentId',
+    'attemptId',
+    'transportState',
+    'attested',
+    'observedAt',
+  ],
+  properties: {
+    assignmentId: nonEmptyString,
+    attemptId: nonEmptyString,
+    transportState: {
+      type: 'enum',
+      values: ['started', 'not_sent', 'sent_unanswered', 'answered'],
+    },
+    attested: {
+      type: 'object',
+      required: [
+        'host',
+        'accountPrincipal',
+        'model',
+        'modelAttestation',
+        'capabilities',
+      ],
+      properties: {
+        host: nonEmptyString,
+        accountPrincipal: nonEmptyString,
+        model: nonEmptyString,
+        modelAttestation: {
+          type: 'enum',
+          values: ['per_turn', 'catalog', 'host_selected'],
+        },
+        reasoning: anyString,
+        capabilities: {
+          type: 'object',
+          required: ['streaming', 'steering', 'liveSkillServing'],
+          properties: {
+            streaming: { type: 'boolean' },
+            steering: { type: 'boolean' },
+            liveSkillServing: { type: 'boolean' },
+          },
+        },
+      },
+    },
+    conversationRef: anyString,
+    observedAt: nonEmptyString,
+    lastChangedAt: anyString,
+  },
+})
 
-const MODEL_ATTESTATIONS: ReadonlySet<string> = new Set<ModelAttestation>([
-  'per_turn',
-  'catalog',
-  'host_selected',
-])
+const verdictBuilt = createBlockSchema<GladeVerdictV1>({
+  type: 'object',
+  required: [
+    'assignmentId',
+    'attemptId',
+    'contributionId',
+    'outcome',
+    'hasWrittenReply',
+    'summary',
+  ],
+  properties: {
+    assignmentId: nonEmptyString,
+    attemptId: nonEmptyString,
+    contributionId: nonEmptyString,
+    outcome: {
+      type: 'enum',
+      values: [
+        'completed_turn',
+        'interrupted',
+        'failed',
+        'constraint_mismatch',
+      ],
+    },
+    hasWrittenReply: { type: 'boolean' },
+    summary: anyString,
+    artifactRefs: { type: 'stringArray' },
+    error: anyString,
+  },
+})
 
-export const gladeDeliveryV1Schema: StandardSchemaV1<unknown, GladeDeliveryV1> =
-  makeStandardSchema<GladeDeliveryV1>((value) => {
-    const errors: string[] = []
-    if (!isRecord(value)) return ['Expected an object for glade.delivery@1.']
-    if (!isNonEmptyString(value.assignmentId)) {
-      errors.push('assignmentId must be a non-empty string.')
-    }
-    if (!isNonEmptyString(value.attemptId)) {
-      errors.push('attemptId must be a non-empty string.')
-    }
-    if (
-      typeof value.transportState !== 'string' ||
-      !TRANSPORT_STATES.has(value.transportState)
-    ) {
-      errors.push('transportState must be a valid 4-state transport value.')
-    }
-    if (!isRecord(value.attested)) {
-      errors.push('attested must be an object.')
-    } else {
-      const a = value.attested
-      if (!isNonEmptyString(a.host)) errors.push('attested.host is required.')
-      if (!isNonEmptyString(a.accountPrincipal)) {
-        errors.push('attested.accountPrincipal is required.')
-      }
-      if (!isNonEmptyString(a.model)) errors.push('attested.model is required.')
-      if (
-        typeof a.modelAttestation !== 'string' ||
-        !MODEL_ATTESTATIONS.has(a.modelAttestation)
-      ) {
-        errors.push('attested.modelAttestation must be valid.')
-      }
-      if (
-        !isRecord(a.capabilities) ||
-        typeof a.capabilities.streaming !== 'boolean' ||
-        typeof a.capabilities.steering !== 'boolean' ||
-        typeof a.capabilities.liveSkillServing !== 'boolean'
-      ) {
-        errors.push('attested.capabilities must declare boolean flags.')
-      }
-    }
-    if (!isNonEmptyString(value.observedAt)) {
-      errors.push('observedAt must be a non-empty ISO timestamp.')
-    }
-    if (!isOptionalString(value.lastChangedAt)) {
-      errors.push('lastChangedAt must be a string when present.')
-    }
-    if (!isOptionalString(value.conversationRef)) {
-      errors.push('conversationRef must be a string when present.')
-    }
-    return errors
-  })
+const reviewBuilt = createBlockSchema<GladeReviewV1>({
+  type: 'object',
+  required: [
+    'assignmentId',
+    'contributionId',
+    'verdictMessageId',
+    'decision',
+    'notes',
+  ],
+  properties: {
+    assignmentId: nonEmptyString,
+    contributionId: nonEmptyString,
+    verdictMessageId: nonEmptyString,
+    decision: {
+      type: 'enum',
+      values: ['accepted', 'rejected', 'needs_followup'],
+    },
+    notes: anyString,
+  },
+})
 
-const VERDICT_OUTCOMES: ReadonlySet<string> = new Set<VerdictOutcome>([
-  'completed_turn',
-  'interrupted',
-  'failed',
-  'constraint_mismatch',
-])
+const steerBuilt = createBlockSchema<GladeSteerV1>({
+  type: 'object',
+  required: ['steerId', 'payloadHash', 'message'],
+  properties: {
+    steerId: nonEmptyString,
+    payloadHash: nonEmptyString,
+    message: nonEmptyString,
+  },
+})
 
-export const gladeVerdictV1Schema: StandardSchemaV1<unknown, GladeVerdictV1> =
-  makeStandardSchema<GladeVerdictV1>((value) => {
-    const errors: string[] = []
-    if (!isRecord(value)) return ['Expected an object for glade.verdict@1.']
-    if (!isNonEmptyString(value.assignmentId)) {
-      errors.push('assignmentId must be a non-empty string.')
-    }
-    if (!isNonEmptyString(value.attemptId)) {
-      errors.push('attemptId must be a non-empty string.')
-    }
-    if (!isNonEmptyString(value.contributionId)) {
-      errors.push('contributionId must be a non-empty string.')
-    }
-    if (
-      typeof value.outcome !== 'string' ||
-      !VERDICT_OUTCOMES.has(value.outcome)
-    ) {
-      errors.push('outcome must be a valid verdict outcome.')
-    }
-    if (typeof value.hasWrittenReply !== 'boolean') {
-      errors.push('hasWrittenReply must be a boolean.')
-    }
-    if (typeof value.summary !== 'string') {
-      errors.push('summary must be a string.')
-    }
-    if (!isOptionalStringArray(value.artifactRefs)) {
-      errors.push('artifactRefs must be a string array when present.')
-    }
-    if (!isOptionalString(value.error)) {
-      errors.push('error must be a string when present.')
-    }
-    return errors
-  })
-
-const REVIEW_DECISIONS: ReadonlySet<string> = new Set<ReviewDecision>([
-  'accepted',
-  'rejected',
-  'needs_followup',
-])
-
-export const gladeReviewV1Schema: StandardSchemaV1<unknown, GladeReviewV1> =
-  makeStandardSchema<GladeReviewV1>((value) => {
-    const errors: string[] = []
-    if (!isRecord(value)) return ['Expected an object for glade.review@1.']
-    if (!isNonEmptyString(value.assignmentId)) {
-      errors.push('assignmentId must be a non-empty string.')
-    }
-    if (!isNonEmptyString(value.contributionId)) {
-      errors.push('contributionId must be a non-empty string.')
-    }
-    if (!isNonEmptyString(value.verdictMessageId)) {
-      errors.push('verdictMessageId must be a non-empty string.')
-    }
-    if (
-      typeof value.decision !== 'string' ||
-      !REVIEW_DECISIONS.has(value.decision)
-    ) {
-      errors.push(
-        'decision must be "accepted", "rejected", or "needs_followup".',
-      )
-    }
-    if (typeof value.notes !== 'string') {
-      errors.push('notes must be a string.')
-    }
-    return errors
-  })
-
-export const gladeSteerV1Schema: StandardSchemaV1<unknown, GladeSteerV1> =
-  makeStandardSchema<GladeSteerV1>((value) => {
-    const errors: string[] = []
-    if (!isRecord(value)) return ['Expected an object for glade.steer@1.']
-    if (!isNonEmptyString(value.steerId)) {
-      errors.push('steerId must be a non-empty string.')
-    }
-    if (!isNonEmptyString(value.payloadHash)) {
-      errors.push('payloadHash must be a non-empty string.')
-    }
-    if (!isNonEmptyString(value.message)) {
-      errors.push('message must be a non-empty string.')
-    }
-    return errors
-  })
-
-// --- Board JSON Schemas for registration -----------------------------------
+export const gladeAssignmentV1Schema = assignmentBuilt.schema
+export const gladeDeliveryV1Schema = deliveryBuilt.schema
+export const gladeVerdictV1Schema = verdictBuilt.schema
+export const gladeReviewV1Schema = reviewBuilt.schema
+export const gladeSteerV1Schema = steerBuilt.schema
 
 export interface BoardSchemaRegistration {
   readonly schema: `${string}@${number}`
@@ -391,205 +469,33 @@ export const COLLABORATION_BOARD_SCHEMAS: readonly BoardSchemaRegistration[] =
       schema: GLADE_ASSIGNMENT_SCHEMA,
       description:
         'Glade delegation assignment intent and colleague constraints.',
-      jsonSchema: {
-        type: 'object',
-        required: [
-          'assignmentId',
-          'project',
-          'target',
-          'guidance',
-          'brief',
-          'reviewPolicy',
-        ],
-        properties: {
-          assignmentId: { type: 'string' },
-          project: {
-            type: 'object',
-            required: ['name'],
-            properties: {
-              name: { type: 'string' },
-              workspace: { type: 'string' },
-            },
-          },
-          target: {
-            type: 'object',
-            required: ['profile', 'constraints'],
-            properties: {
-              profile: { type: 'string' },
-              constraints: {
-                type: 'object',
-                properties: {
-                  host: { type: 'string' },
-                  model: { type: 'string' },
-                  reasoning: { type: 'string' },
-                  account: { type: 'string' },
-                },
-              },
-            },
-          },
-          guidance: {
-            type: 'object',
-            required: ['artifactDigest', 'revision'],
-            properties: {
-              artifactDigest: { type: 'string' },
-              revision: { type: 'string' },
-              requiredSkills: { type: 'array', items: { type: 'string' } },
-            },
-          },
-          brief: {
-            type: 'object',
-            required: ['promptHash', 'summary'],
-            properties: {
-              promptHash: { type: 'string' },
-              summary: { type: 'string' },
-              artifactRefs: { type: 'array', items: { type: 'string' } },
-            },
-          },
-          predecessor: {
-            type: 'object',
-            required: ['threadId', 'contributionId'],
-            properties: {
-              threadId: { type: 'string' },
-              contributionId: { type: 'string' },
-              conversationRef: { type: 'string' },
-            },
-          },
-          reviewPolicy: {
-            type: 'string',
-            enum: ['independent_review', 'auto_complete'],
-          },
-        },
-      },
+      jsonSchema: assignmentBuilt.jsonSchema,
     },
     {
       schema: GLADE_DELIVERY_SCHEMA,
       description: 'Glade worker attestation and 4-state transport accounting.',
-      jsonSchema: {
-        type: 'object',
-        required: [
-          'assignmentId',
-          'attemptId',
-          'transportState',
-          'attested',
-          'observedAt',
-        ],
-        properties: {
-          assignmentId: { type: 'string' },
-          attemptId: { type: 'string' },
-          transportState: {
-            type: 'string',
-            enum: ['started', 'not_sent', 'sent_unanswered', 'answered'],
-          },
-          attested: {
-            type: 'object',
-            required: [
-              'host',
-              'accountPrincipal',
-              'model',
-              'modelAttestation',
-              'capabilities',
-            ],
-            properties: {
-              host: { type: 'string' },
-              accountPrincipal: { type: 'string' },
-              model: { type: 'string' },
-              modelAttestation: {
-                type: 'string',
-                enum: ['per_turn', 'catalog', 'host_selected'],
-              },
-              reasoning: { type: 'string' },
-              capabilities: {
-                type: 'object',
-                required: ['streaming', 'steering', 'liveSkillServing'],
-                properties: {
-                  streaming: { type: 'boolean' },
-                  steering: { type: 'boolean' },
-                  liveSkillServing: { type: 'boolean' },
-                },
-              },
-            },
-          },
-          conversationRef: { type: 'string' },
-          observedAt: { type: 'string' },
-          lastChangedAt: { type: 'string' },
-        },
-      },
+      jsonSchema: deliveryBuilt.jsonSchema,
     },
     {
       schema: GLADE_VERDICT_SCHEMA,
       description:
         'Immutable terminal verdict from a delegated colleague turn.',
-      jsonSchema: {
-        type: 'object',
-        required: [
-          'assignmentId',
-          'attemptId',
-          'contributionId',
-          'outcome',
-          'hasWrittenReply',
-          'summary',
-        ],
-        properties: {
-          assignmentId: { type: 'string' },
-          attemptId: { type: 'string' },
-          contributionId: { type: 'string' },
-          outcome: {
-            type: 'string',
-            enum: [
-              'completed_turn',
-              'interrupted',
-              'failed',
-              'constraint_mismatch',
-            ],
-          },
-          hasWrittenReply: { type: 'boolean' },
-          summary: { type: 'string' },
-          artifactRefs: { type: 'array', items: { type: 'string' } },
-          error: { type: 'string' },
-        },
-      },
+      jsonSchema: verdictBuilt.jsonSchema,
     },
     {
       schema: GLADE_REVIEW_SCHEMA,
       description:
         'Coordinator independent review bound to a specific verdict message.',
-      jsonSchema: {
-        type: 'object',
-        required: [
-          'assignmentId',
-          'contributionId',
-          'verdictMessageId',
-          'decision',
-          'notes',
-        ],
-        properties: {
-          assignmentId: { type: 'string' },
-          contributionId: { type: 'string' },
-          verdictMessageId: { type: 'string' },
-          decision: {
-            type: 'string',
-            enum: ['accepted', 'rejected', 'needs_followup'],
-          },
-          notes: { type: 'string' },
-        },
-      },
+      jsonSchema: reviewBuilt.jsonSchema,
     },
     {
       schema: GLADE_STEER_SCHEMA,
       description: 'Idempotent mid-turn steering request.',
-      jsonSchema: {
-        type: 'object',
-        required: ['steerId', 'payloadHash', 'message'],
-        properties: {
-          steerId: { type: 'string' },
-          payloadHash: { type: 'string' },
-          message: { type: 'string' },
-        },
-      },
+      jsonSchema: steerBuilt.jsonSchema,
     },
   ])
 
-// --- Fail-closed constraint & steering checks ------------------------------
+// --- Fail-closed constraint, steering, and replay: 'never' checks ----------
 
 export interface ConstraintViolation {
   readonly field: keyof TargetConstraints
@@ -601,11 +507,6 @@ export type ConstraintCheckResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly violations: readonly ConstraintViolation[] }
 
-/**
- * Verify pinned colleague constraints fail-closed before dispatching a turn.
- * Any pinned constraint that does not exactly match the worker's attested
- * identity produces a violation.
- */
 export function checkTargetConstraints(
   constraints: TargetConstraints,
   attested: AttestedWorker,
@@ -645,10 +546,7 @@ export function checkTargetConstraints(
       actual: attested.reasoning,
     })
   }
-  if (violations.length > 0) {
-    return { ok: false, violations }
-  }
-  return { ok: true }
+  return violations.length > 0 ? { ok: false, violations } : { ok: true }
 }
 
 export type SteerCheckResult =
@@ -657,10 +555,6 @@ export type SteerCheckResult =
   | { readonly status: 'conflict'; readonly existingMessageId: string }
   | { readonly status: 'unsupported_capability' }
 
-/**
- * Enforce idempotent steering and honest capability refusal against existing
- * steers on a thread and the active worker's attested capabilities.
- */
 export function evaluateSteer(
   steer: GladeSteerV1,
   existingSteers: readonly {
@@ -683,23 +577,48 @@ export function evaluateSteer(
   return { status: 'new' }
 }
 
-// --- Board-mediated protocol operations ------------------------------------
+export type DispatchReadiness =
+  | { readonly allowed: true }
+  | {
+      readonly allowed: false
+      readonly reason: 'uncertain_delivery' | 'already_settled'
+      readonly attemptId: string
+    }
 
-function assertValid<T>(
-  schema: StandardSchemaV1<unknown, T>,
-  value: T,
-  label: string,
-): T {
-  const result = schema['~standard'].validate(value)
-  if ('then' in result) {
-    throw new Error(`${label} validator must be synchronous.`)
+/**
+ * Enforce `replay: 'never'` before dispatching a worker turn: refuses blind
+ * retry when an existing attempt for `assignmentId` is `sent_unanswered` or
+ * already has a recorded terminal verdict.
+ */
+export function canDispatchAssignment(
+  view: CollaborationThreadView,
+  assignmentId: string,
+): DispatchReadiness {
+  const verdict = view.verdicts.find(
+    (v) => v.data.assignmentId === assignmentId,
+  )
+  if (verdict) {
+    return {
+      allowed: false,
+      reason: 'already_settled',
+      attemptId: verdict.data.attemptId,
+    }
   }
-  if (result.issues !== undefined) {
-    const details = result.issues.map((i) => i.message).join('; ')
-    throw new Error(`Invalid ${label}: ${details}`)
+  const latestByAttempt = new Map<string, TransportState>()
+  for (const d of view.deliveries) {
+    if (d.data.assignmentId === assignmentId) {
+      latestByAttempt.set(d.data.attemptId, d.data.transportState)
+    }
   }
-  return result.value
+  for (const [attemptId, state] of latestByAttempt) {
+    if (state === 'sent_unanswered') {
+      return { allowed: false, reason: 'uncertain_delivery', attemptId }
+    }
+  }
+  return { allowed: true }
 }
+
+// --- Board-mediated protocol operations (idempotent, fenced, thread-verified) ---
 
 export async function createAssignment(
   board: BoardHandle,
@@ -711,11 +630,7 @@ export async function createAssignment(
     readonly needs?: readonly string[] | undefined
   },
 ): Promise<BoardMessage> {
-  const valid = assertValid(
-    gladeAssignmentV1Schema,
-    assignment,
-    GLADE_ASSIGNMENT_SCHEMA,
-  )
+  const valid = await parseSchema(gladeAssignmentV1Schema, assignment)
   const headline = opts?.headline ?? valid.brief.summary
   const block = board.block(GLADE_ASSIGNMENT_SCHEMA, valid)
   return board.tasks.create(channel, {
@@ -732,47 +647,53 @@ export async function postDelivery(
   threadId: string,
   delivery: GladeDeliveryV1,
 ): Promise<BoardMessage> {
-  const valid = assertValid(
-    gladeDeliveryV1Schema,
-    delivery,
-    GLADE_DELIVERY_SCHEMA,
-  )
+  const valid = await parseSchema(gladeDeliveryV1Schema, delivery)
   const block = board.block(GLADE_DELIVERY_SCHEMA, valid)
   return board.reply(threadId, {
     text: block,
     noSync: true,
-    labels: { 'glade.note': '1' },
+    idempotencyKey: `${valid.assignmentId}:${valid.attemptId}:delivery:${valid.transportState}`,
   })
 }
 
+/**
+ * Post an immutable `glade.verdict@1` (with deterministic idempotency key) and
+ * settle or hold the claimed task via its explicit fenced `HeldBoardTask`.
+ *
+ * Reads `reviewPolicy` from the thread's `glade.assignment@1` block rather than
+ * trusting a caller-supplied flag.
+ */
 export async function postVerdictAndHold(
   board: BoardHandle,
+  held: HeldBoardTask,
   threadId: string,
   verdict: GladeVerdictV1,
-  opts?: {
-    readonly holdReason?: string | undefined
-    readonly autoComplete?: boolean | undefined
-  },
+  opts?: { readonly holdReason?: string | undefined },
 ): Promise<BoardMessage> {
-  const valid = assertValid(gladeVerdictV1Schema, verdict, GLADE_VERDICT_SCHEMA)
+  const valid = await parseSchema(gladeVerdictV1Schema, verdict)
+  const view = readCollaborationThread(await board.readThread(threadId))
+  const assignment = view.assignments.find(
+    (a) => a.data.assignmentId === valid.assignmentId,
+  )
+  const reviewPolicy = assignment?.data.reviewPolicy ?? 'independent_review'
+
   const block = board.block(GLADE_VERDICT_SCHEMA, valid)
-  const message = await board.reply(threadId, { text: block })
+  const message = await board.reply(threadId, {
+    text: block,
+    idempotencyKey: `${valid.assignmentId}:${valid.attemptId}:verdict:${valid.contributionId}`,
+  })
 
   if (valid.outcome === 'constraint_mismatch') {
-    await board.tasks.fail(
-      threadId,
-      valid.error ?? `Constraint mismatch: ${valid.summary}`,
-    )
+    await held.fail(valid.error ?? `Constraint mismatch: ${valid.summary}`)
     return message
   }
 
-  if (opts?.autoComplete && valid.outcome === 'completed_turn') {
-    await board.tasks.complete(threadId, valid.summary)
+  if (reviewPolicy === 'auto_complete' && valid.outcome === 'completed_turn') {
+    await held.complete(valid.summary)
     return message
   }
 
-  await board.tasks.block(
-    threadId,
+  await held.block(
     opts?.holdReason ?? 'Verdict posted; ready for independent review',
     { kind: 'awaiting_review' },
   )
@@ -780,57 +701,78 @@ export async function postVerdictAndHold(
 }
 
 /**
- * Record an independent review bound to a specific verdict message and settle
- * the task race-free when decision is `accepted` or `rejected`.
+ * Record an independent review bound to a specific verdict message (verifying
+ * the verdict outcome directly from the thread's immutable block) and settle
+ * the task race-free using `coordinatorProfile`.
  *
- * Enforces the RFC 0003 invariant: a failed or interrupted verdict cannot be
- * settled as `accepted`.
+ * Idempotent on retry: skips steps already completed if a previous call
+ * crashed mid-settlement.
  */
 export async function recordReviewAndSettle(
   board: BoardHandle,
   threadId: string,
   review: GladeReviewV1,
-  opts: {
-    readonly coordinatorProfile: string
-    readonly verdictOutcome: VerdictOutcome
-  },
+  opts?: { readonly coordinatorProfile?: string | undefined },
 ): Promise<BoardMessage> {
-  const valid = assertValid(gladeReviewV1Schema, review, GLADE_REVIEW_SCHEMA)
+  const valid = await parseSchema(gladeReviewV1Schema, review)
+  const thread = await board.readThread(threadId)
+  const view = readCollaborationThread(thread)
+  const verdict = view.verdicts.find(
+    (v) => v.messageId === valid.verdictMessageId,
+  )
+  if (!verdict) {
+    throw new Error(
+      `Verdict message "${valid.verdictMessageId}" not found on thread "${threadId}".`,
+    )
+  }
   if (
     valid.decision === 'accepted' &&
-    opts.verdictOutcome !== 'completed_turn'
+    verdict.data.outcome !== 'completed_turn'
   ) {
     throw new Error(
-      `Cannot accept a verdict with outcome "${opts.verdictOutcome}". Record "rejected" or "needs_followup" instead.`,
+      `Cannot accept a verdict with outcome "${verdict.data.outcome}". Record "rejected" or "needs_followup" instead.`,
     )
   }
 
   const block = board.block(GLADE_REVIEW_SCHEMA, valid)
-  const message = await board.reply(threadId, { text: block })
+  const message = await board.reply(threadId, {
+    text: block,
+    idempotencyKey: `${valid.assignmentId}:${valid.verdictMessageId}:review:${valid.decision}`,
+  })
 
   if (valid.decision === 'needs_followup') {
     return message
   }
 
-  // Race-free settlement: assign to coordinator BEFORE unblocking so the
-  // original worker cannot re-claim the task between unblock and claim.
-  await board.tasks.assign(threadId, opts.coordinatorProfile)
-  await board.tasks.unblock(threadId)
-  await board.tasks.claim(threadId)
+  const state = thread.task?.state
+  if (state === 'completed' || state === 'failed') {
+    return message
+  }
+
+  const targetProfile = opts?.coordinatorProfile ?? board.profile
+  const claimHandle =
+    targetProfile && targetProfile !== board.profile
+      ? board.as(targetProfile)
+      : board
+
+  if (state === 'blocked') {
+    if (targetProfile) {
+      await board.tasks.assign(threadId, targetProfile)
+    } else {
+      await board.tasks.assign(threadId, null)
+    }
+    await board.tasks.unblock(threadId)
+  }
+
+  const claim = await claimHandle.tasks.claim(threadId)
   if (valid.decision === 'accepted') {
-    await board.tasks.complete(threadId, valid.notes || 'Reviewed and accepted')
+    await claim.held.complete(valid.notes || 'Reviewed and accepted')
   } else {
-    await board.tasks.fail(threadId, valid.notes || 'Rejected in review')
+    await claim.held.fail(valid.notes || 'Rejected in review')
   }
   return message
 }
 
-/**
- * Continue an active multi-round review on the same thread: post the
- * `needs_followup` review, post the next `glade.assignment@1` referencing the
- * prior contribution, and unblock the task so the assigned worker claims the
- * next round under a fresh fenced lease.
- */
 export async function continueOnThread(
   board: BoardHandle,
   threadId: string,
@@ -841,25 +783,18 @@ export async function continueOnThread(
   readonly reviewMessage: BoardMessage
   readonly assignmentMessage: BoardMessage
 }> {
-  const validReview = assertValid(
-    gladeReviewV1Schema,
-    review,
-    GLADE_REVIEW_SCHEMA,
-  )
+  const validReview = await parseSchema(gladeReviewV1Schema, review)
   if (validReview.decision !== 'needs_followup') {
     throw new Error('continueOnThread requires decision "needs_followup".')
   }
-  const validNext = assertValid(
-    gladeAssignmentV1Schema,
-    nextAssignment,
-    GLADE_ASSIGNMENT_SCHEMA,
-  )
+  const validNext = await parseSchema(gladeAssignmentV1Schema, nextAssignment)
   if (!validNext.predecessor) {
     throw new Error('Continuation assignment must include predecessor.')
   }
 
   const reviewMessage = await board.reply(threadId, {
     text: board.block(GLADE_REVIEW_SCHEMA, validReview),
+    idempotencyKey: `${validReview.assignmentId}:${validReview.verdictMessageId}:review:needs_followup`,
   })
   const headline = opts?.headline ?? validNext.brief.summary
   const assignmentMessage = await board.reply(threadId, {
@@ -867,16 +802,31 @@ export async function continueOnThread(
     idempotencyKey: validNext.assignmentId,
   })
   await board.tasks.assign(threadId, validNext.target.profile)
-  await board.tasks.unblock(threadId)
+  const latest = await board.readThread(threadId)
+  if (latest.task?.state === 'blocked') {
+    await board.tasks.unblock(threadId)
+  }
 
   return { reviewMessage, assignmentMessage }
 }
+
+// --- Pure thread reader with explicit diagnostics --------------------------
 
 export interface RecordedBlock<T> {
   readonly messageId: string
   readonly by: BoardMessage['by']
   readonly noSync: boolean
   readonly data: T
+}
+
+export interface CollaborationDiagnostic {
+  readonly messageId: string
+  readonly code:
+    | 'invalid_block'
+    | 'unsupported_version'
+    | 'dangling_review'
+    | 'self_review'
+  readonly detail: string
 }
 
 export interface CollaborationThreadView {
@@ -887,23 +837,42 @@ export interface CollaborationThreadView {
   readonly verdicts: readonly RecordedBlock<GladeVerdictV1>[]
   readonly reviews: readonly RecordedBlock<GladeReviewV1>[]
   readonly steers: readonly RecordedBlock<GladeSteerV1>[]
+  readonly diagnostics: readonly CollaborationDiagnostic[]
 }
 
-function matchBlock<T>(
+function validateBlockSync<T>(
   block: BoardBlock,
-  name: string,
-  version: number,
-  schema: StandardSchemaV1<unknown, T>,
+  expectedSchema: string,
+  schema: CollaborationSchema<T>,
+  messageId: string,
+  diagnostics: CollaborationDiagnostic[],
 ): T | undefined {
-  if (block.schema !== name || block.version !== version) return undefined
+  if (block.schema !== expectedSchema) return undefined
+  if (block.version !== 1) {
+    diagnostics.push({
+      messageId,
+      code: 'unsupported_version',
+      detail: `Unsupported ${expectedSchema}@${block.version} (expected version 1).`,
+    })
+    return undefined
+  }
   const res = schema['~standard'].validate(block.data)
-  if ('then' in res || res.issues !== undefined) return undefined
+  if ('then' in res) return undefined
+  if (res.issues !== undefined) {
+    diagnostics.push({
+      messageId,
+      code: 'invalid_block',
+      detail: `${expectedSchema}@1 failed validation: ${res.issues.map((i) => i.message).join('; ')}`,
+    })
+    return undefined
+  }
   return res.value
 }
 
 /**
  * Reconstruct the collaboration timeline of a thread strictly from
- * author-immutable typed blocks (never trusting mutable labels).
+ * author-immutable typed blocks, surfacing schema/version/epistemic anomalies
+ * as explicit diagnostics rather than silently dropping them.
  */
 export function readCollaborationThread(
   thread: BoardThread,
@@ -913,11 +882,18 @@ export function readCollaborationThread(
   const verdicts: RecordedBlock<GladeVerdictV1>[] = []
   const reviews: RecordedBlock<GladeReviewV1>[] = []
   const steers: RecordedBlock<GladeSteerV1>[] = []
+  const diagnostics: CollaborationDiagnostic[] = []
 
   const allMessages = [thread.root, ...thread.replies]
   for (const msg of allMessages) {
     for (const blk of msg.blocks) {
-      const a = matchBlock(blk, 'glade.assignment', 1, gladeAssignmentV1Schema)
+      const a = validateBlockSync(
+        blk,
+        'glade.assignment',
+        gladeAssignmentV1Schema,
+        msg.id,
+        diagnostics,
+      )
       if (a) {
         assignments.push({
           messageId: msg.id,
@@ -927,7 +903,13 @@ export function readCollaborationThread(
         })
         continue
       }
-      const d = matchBlock(blk, 'glade.delivery', 1, gladeDeliveryV1Schema)
+      const d = validateBlockSync(
+        blk,
+        'glade.delivery',
+        gladeDeliveryV1Schema,
+        msg.id,
+        diagnostics,
+      )
       if (d) {
         deliveries.push({
           messageId: msg.id,
@@ -937,7 +919,13 @@ export function readCollaborationThread(
         })
         continue
       }
-      const v = matchBlock(blk, 'glade.verdict', 1, gladeVerdictV1Schema)
+      const v = validateBlockSync(
+        blk,
+        'glade.verdict',
+        gladeVerdictV1Schema,
+        msg.id,
+        diagnostics,
+      )
       if (v) {
         verdicts.push({
           messageId: msg.id,
@@ -947,7 +935,13 @@ export function readCollaborationThread(
         })
         continue
       }
-      const r = matchBlock(blk, 'glade.review', 1, gladeReviewV1Schema)
+      const r = validateBlockSync(
+        blk,
+        'glade.review',
+        gladeReviewV1Schema,
+        msg.id,
+        diagnostics,
+      )
       if (r) {
         reviews.push({
           messageId: msg.id,
@@ -957,7 +951,13 @@ export function readCollaborationThread(
         })
         continue
       }
-      const s = matchBlock(blk, 'glade.steer', 1, gladeSteerV1Schema)
+      const s = validateBlockSync(
+        blk,
+        'glade.steer',
+        gladeSteerV1Schema,
+        msg.id,
+        diagnostics,
+      )
       if (s) {
         steers.push({
           messageId: msg.id,
@@ -969,6 +969,24 @@ export function readCollaborationThread(
     }
   }
 
+  const verdictById = new Map(verdicts.map((v) => [v.messageId, v]))
+  for (const rev of reviews) {
+    const targetVerdict = verdictById.get(rev.data.verdictMessageId)
+    if (!targetVerdict) {
+      diagnostics.push({
+        messageId: rev.messageId,
+        code: 'dangling_review',
+        detail: `Review references unknown verdict message "${rev.data.verdictMessageId}".`,
+      })
+    } else if (targetVerdict.by.actor === rev.by.actor) {
+      diagnostics.push({
+        messageId: rev.messageId,
+        code: 'self_review',
+        detail: `Review actor "${rev.by.actor}" matches verdict actor.`,
+      })
+    }
+  }
+
   return {
     threadId: thread.root.id,
     taskState: thread.task,
@@ -977,6 +995,7 @@ export function readCollaborationThread(
     verdicts,
     reviews,
     steers,
+    diagnostics,
   }
 }
 

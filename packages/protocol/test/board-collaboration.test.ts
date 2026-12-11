@@ -28,10 +28,15 @@ describe('@gladeai/agent-plugins/board', () => {
     assert.equal(req.channel, 'delegation/')
     assert.deepEqual(req.permissions, ['read', 'post', 'task'])
     assert.equal(isBoardRequirement(req), true)
+
+    const readOnly = Board.read('delegation/')
+    assert.deepEqual(readOnly.permissions, ['read'])
+    assert.equal(isBoardRequirement(readOnly), true)
   })
 
-  it('rejects empty channel or empty permissions', () => {
+  it('rejects empty, wildcard, or malformed channels and empty permissions', () => {
     assert.throws(() => Board.channel('  ', ['read']))
+    assert.throws(() => Board.channel('*', ['read']))
     assert.throws(() => Board.channel('delegation/', []))
   })
 

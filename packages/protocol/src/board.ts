@@ -1,5 +1,14 @@
+import type { AgentFeature } from './feature.ts'
 import type { AnyOperation, Requirement, Requirements } from './operation.ts'
 import { isOperation } from './operation.ts'
+import {
+  constructWork,
+  isObservation,
+  isWorkDefinition,
+  type AnyObservation,
+  type WorkDefinition,
+  type WorkPlan,
+} from './work.ts'
 
 /** The provider a host must supply for any feature or operation requiring a board. */
 export const BOARD_PROVIDER = 'board'
@@ -13,6 +22,7 @@ export interface BoardBlock<Data = unknown> {
 }
 
 export interface BoardAuthor {
+  readonly actor: string
   readonly principal: string
   readonly profile?: string | undefined
 }
@@ -73,10 +83,28 @@ export interface BoardTaskClaimTarget {
   readonly from?: readonly string[] | undefined
 }
 
-export interface BoardClaim {
-  readonly taskId: string
+/** Opaque fencing proof returned on claim and accepted by `tasks.held` across restarts. */
+export interface BoardClaimProof {
   readonly epoch: number
+  readonly token: string
+}
+
+/** Fenced operations on a task currently held under a valid claim proof. */
+export interface HeldBoardTask {
+  renew(leaseSeconds?: number): Promise<BoardClaim>
+  release(): Promise<void>
+  block(
+    reason: string,
+    opts?: { readonly kind?: string | undefined },
+  ): Promise<void>
+  complete(result?: string): Promise<void>
+  fail(reason: string): Promise<void>
+}
+
+export interface BoardClaim extends BoardClaimProof {
+  readonly taskId: string
   readonly expiresAt?: string | undefined
+  readonly held: HeldBoardTask
 }
 
 export interface BoardEventFilter {
@@ -94,14 +122,30 @@ export interface BoardEvent {
   readonly message?: BoardMessage | undefined
 }
 
+/** Read-only board surface safe to bind into repeatable `defineOperation` / `defineObservation` steps. */
+export interface BoardReads {
+  readThread(threadId: string): Promise<BoardThread>
+  wait?(
+    filter: BoardEventFilter,
+    opts?: {
+      readonly timeoutMs?: number | undefined
+      readonly signal?: AbortSignal | undefined
+    },
+  ): Promise<BoardEvent | null>
+}
+
 export interface BoardTasksHandle {
   create(channel: string, input: BoardTaskCreateInput): Promise<BoardMessage>
   claim(
     target: string | BoardTaskClaimTarget,
-    opts?: { readonly leaseSeconds?: number | undefined },
+    opts?: {
+      readonly leaseSeconds?: number | undefined
+      readonly signal?: AbortSignal | undefined
+    },
   ): Promise<BoardClaim>
-  renew(taskId: string): Promise<void>
-  release(taskId: string): Promise<void>
+  /** Rehydrate a fenced task handle from a persisted `{ epoch, token }` proof. */
+  held(taskId: string, proof: BoardClaimProof): HeldBoardTask
+  /** Owner-level hold on an unclaimed task. Claimed tasks must use `claim.held.block(...)`. */
   block(
     taskId: string,
     reason: string,
@@ -109,29 +153,21 @@ export interface BoardTasksHandle {
   ): Promise<void>
   unblock(taskId: string): Promise<void>
   assign(taskId: string, profile: string | null): Promise<void>
-  complete(taskId: string, result?: string): Promise<void>
-  fail(taskId: string, reason: string): Promise<void>
   reopen(taskId: string): Promise<void>
   cancel(taskId: string, reason?: string): Promise<void>
 }
 
 /**
  * Runtime-portable board handle supplied by a host (hosted Vercel Board, local
- * SQLite board, or an in-memory test board).
+ * `vb serve`, or an in-memory test board).
  */
-export interface BoardHandle {
+export interface BoardHandle extends BoardReads {
   readonly profile?: string | undefined
   as(profile: string): BoardHandle
   post(channel: string, input: BoardMessageInput): Promise<BoardMessage>
   reply(threadId: string, input: BoardMessageInput): Promise<BoardMessage>
-  readThread(threadId: string): Promise<BoardThread>
   block<T>(schema: `${string}@${number}`, data: T): string
   readonly tasks: BoardTasksHandle
-  wait?(
-    filter: BoardEventFilter,
-    opts?: { readonly timeoutMs?: number | undefined },
-  ): Promise<BoardEvent | null>
-  tail?(filter: BoardEventFilter): AsyncIterable<BoardEvent>
 }
 
 /** Static channel-access requirement declared by a feature or operation. */
@@ -151,12 +187,24 @@ const VALID_PERMISSIONS: ReadonlySet<string> = new Set<BoardPermission>([
   'manage',
 ])
 
+const VALID_CHANNEL = /^[a-z0-9_-]+(?:\/[a-z0-9_-]+)*\/?$/
+
 /** Format a versioned JSON data block (`json#<name>@<version>`) for a board message. */
 export function formatBoardBlock<T>(
   schema: `${string}@${number}`,
   data: T,
 ): string {
   return `\`\`\`json#${schema}\n${JSON.stringify(data)}\n\`\`\``
+}
+
+function validateChannelPattern(channelPattern: string): string {
+  const trimmed = channelPattern.trim()
+  if (trimmed.length === 0 || !VALID_CHANNEL.test(trimmed)) {
+    throw new Error(
+      `Board channel pattern "${channelPattern}" must be a valid slash-separated channel path (e.g. "delegation/").`,
+    )
+  }
+  return trimmed
 }
 
 /**
@@ -168,13 +216,10 @@ function channel(
   channelPattern: string,
   permissions: readonly BoardPermission[],
 ): BoardRequirement<BoardHandle> {
-  const trimmed = channelPattern.trim()
-  if (trimmed.length === 0) {
-    throw new Error('Board channel pattern must be a non-empty string.')
-  }
+  const normalized = validateChannelPattern(channelPattern)
   if (permissions.length === 0) {
     throw new Error(
-      `Board requirement for "${trimmed}" must declare at least one permission.`,
+      `Board requirement for "${normalized}" must declare at least one permission.`,
     )
   }
   const unique: BoardPermission[] = []
@@ -190,19 +235,33 @@ function channel(
   }
   return Object.freeze({
     provider: BOARD_PROVIDER,
-    channel: trimmed,
+    channel: normalized,
     permissions: Object.freeze(unique),
+  })
+}
+
+/**
+ * Declare read-only access to a board channel or prefix, safe for repeatable
+ * `defineOperation` and `defineObservation` steps.
+ */
+function read(channelPattern: string): BoardRequirement<BoardReads> {
+  const normalized = validateChannelPattern(channelPattern)
+  return Object.freeze({
+    provider: BOARD_PROVIDER,
+    channel: normalized,
+    permissions: Object.freeze(['read'] as const),
   })
 }
 
 export const Board: {
   readonly channel: typeof channel
-} = Object.freeze({ channel })
+  readonly read: typeof read
+} = Object.freeze({ channel, read })
 
 export function isBoardRequirement(
   requirement: Requirement<unknown>,
-): requirement is BoardRequirement<BoardHandle> {
-  const candidate = requirement as Partial<BoardRequirement<BoardHandle>>
+): requirement is BoardRequirement<unknown> {
+  const candidate = requirement as Partial<BoardRequirement<unknown>>
   return (
     requirement.provider === BOARD_PROVIDER &&
     typeof candidate.channel === 'string' &&
@@ -215,25 +274,85 @@ export interface DeclaredBoardAccess {
   readonly permissions: readonly BoardPermission[]
 }
 
+export type BoardAccessSource =
+  | AnyOperation
+  | AnyObservation
+  | WorkDefinition
+  | WorkPlan
+  | AgentFeature
+  | Requirements
+
+function isWorkPlan(value: unknown): value is WorkPlan {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Array.isArray((value as Partial<WorkPlan>).steps) &&
+    'input' in value &&
+    'output' in value
+  )
+}
+
+function isAgentFeature(value: unknown): value is AgentFeature {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as Partial<AgentFeature>).name === 'string' &&
+    Array.isArray((value as Partial<AgentFeature>).capabilities) &&
+    Array.isArray((value as Partial<AgentFeature>).guidances)
+  )
+}
+
+function collectRequirementsFromSource(
+  source: BoardAccessSource,
+): readonly Requirements[] {
+  if (isOperation(source) || isObservation(source)) {
+    return [source.requires]
+  }
+  if (isWorkDefinition(source)) {
+    return collectRequirementsFromSource(constructWork(source))
+  }
+  if (isWorkPlan(source)) {
+    const out: Requirements[] = []
+    for (const planned of source.steps) {
+      if (planned.kind === 'observation') {
+        out.push(planned.step.requires)
+      } else if (planned.kind === 'act') {
+        out.push(planned.step.observe.requires)
+      }
+    }
+    return out
+  }
+  if (isAgentFeature(source)) {
+    const out: Requirements[] = [source.needs]
+    for (const cap of source.capabilities) {
+      out.push(cap.requirements)
+    }
+    return out
+  }
+  return [source]
+}
+
 /**
- * Collect static board channel access declared across one or more operations
- * or requirement maps so a host can inspect permissions before a turn starts.
+ * Collect static board channel access declared across features, work plans,
+ * observations, operations, or requirement maps so a host can inspect
+ * permissions before a turn starts.
  */
 export function boardAccessOf(
-  entries: readonly (AnyOperation | Requirements)[],
+  entries: readonly BoardAccessSource[],
 ): readonly DeclaredBoardAccess[] {
   const byChannel = new Map<string, Set<BoardPermission>>()
   for (const entry of entries) {
-    const reqs = isOperation(entry) ? entry.requires : entry
-    for (const requirement of Object.values(reqs)) {
-      if (!isBoardRequirement(requirement)) continue
-      let set = byChannel.get(requirement.channel)
-      if (!set) {
-        set = new Set<BoardPermission>()
-        byChannel.set(requirement.channel, set)
-      }
-      for (const perm of requirement.permissions) {
-        set.add(perm)
+    for (const reqs of collectRequirementsFromSource(entry)) {
+      for (const requirement of Object.values(reqs)) {
+        if (!isBoardRequirement(requirement)) continue
+        let set = byChannel.get(requirement.channel)
+        if (!set) {
+          set = new Set<BoardPermission>()
+          byChannel.set(requirement.channel, set)
+        }
+        for (const perm of requirement.permissions) {
+          set.add(perm)
+        }
       }
     }
   }
