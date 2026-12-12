@@ -35,6 +35,14 @@
     "./targets": {
       "types": "./dist/targets.d.ts",
       "default": "./dist/targets.js"
+    },
+    "./executor": {
+      "types": "./dist/executor.d.ts",
+      "default": "./dist/executor.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "default": "./dist/mcp.js"
     }
   },
   "files": [

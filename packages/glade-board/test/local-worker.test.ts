@@ -32,7 +32,7 @@ backend = "ahp"
 model = "gemini-4-neon"
 reasoning = "high"
 account = "wycats"
-projects = ["agent-plugins", "vscode-vercel"]
+projects = ["agent-plugins", "example-app"]
 `
     const parsed = parseTargetsToml(sample)
     assert.equal(parsed.length, 2)
@@ -50,7 +50,7 @@ projects = ["agent-plugins", "vscode-vercel"]
       model: 'gemini-4-neon',
       reasoning: 'high',
       account: 'wycats',
-      projects: ['agent-plugins', 'vscode-vercel'],
+      projects: ['agent-plugins', 'example-app'],
       profile: undefined,
     })
   })
