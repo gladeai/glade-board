@@ -254,6 +254,14 @@ export function createAgentDelegationExecutor(
         const actionStore = join(runDir, 'ahp-action-store')
         await mkdir(actionStore, { recursive: true, mode: 0o700 })
         const routePath = join(runDir, 'route.json')
+        if (!target.model) {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: `AHP colleague target "${target.name}" must specify an explicit model ID.`,
+            error: 'Missing required model ID on AHP colleague target.',
+          }
+        }
         const route = {
           cli: codeBin,
           ...(target.userDataDir ? { profile: target.userDataDir } : {}),
@@ -261,7 +269,7 @@ export function createAgentDelegationExecutor(
           workspace: workspace ?? process.cwd(),
           provider: target.provider ?? 'copilotcli',
           model: {
-            id: target.model ?? 'vscode-vercel/openai/gpt-6.3-astra',
+            id: target.model,
             ...(target.reasoning ? { thinkingLevel: target.reasoning } : {}),
           },
           sessionPolicy: {
