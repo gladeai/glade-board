@@ -1,32 +1,30 @@
 ---
-stage: proposal
+stage: available
 ---
 
 # RFC 0004: Typed Board Protocols (`defineProtocol`)
 
 ## Summary
 
-Add a `defineProtocol` abstraction to `@gladeai/agent-plugins/board` for specifying typed multi-agent protocols that run over a board. A protocol declares the participating roles, the Standard Schema frames each role may emit, and a pure reducer over those frames that derives the thread's current state and legal next moves. Just as `defineOperation` models one step and `defineWork` models a sequence inside one agent, `defineProtocol` models structured coordination across agents—treating a board like TCP and giving feature packages a portable way to specify the application protocol on top of it.
+Add a `defineProtocol` abstraction to `@gladeai/agent-plugins/board` for specifying typed, versioned frame schemas and pure thread reducers over a board. A protocol declares its named frames (backed by `StandardSchemaV1 & StandardJSONSchemaV1`), compiles them into `@vercel/board` schema registrations (`json#<protocol>.<frame>@<version>`), and folds a thread's author-immutable blocks into deterministic domain state plus explicit diagnostics. Rather than introducing a second state machine that competes with `board.task` or `defineFeature`, `defineProtocol` stays a pure interpretation primitive that feeds both portable features (`defineObservation` / `defineAct`) and data-first Board UI projectors (`ThreadProjector`).
 
 ## Motivation
 
-[RFC 0003](0003-board-mediation-and-delegation.md) adds a portable `Board` capability and a delegation envelope (`glade.assignment@1`, `glade.delivery@1`, `glade.verdict@1`, `glade.review@1`, `glade.steer@1`). That envelope gives cross-agent work real transport and epistemic guarantees—who ran a turn, under what constraints, whether a reply arrived, and whether an independent reviewer accepted it. What lives inside the envelope, however, is still untyped prose: a `summary` string and loose `artifactRefs`.
+[RFC 0003](0003-board-mediation-and-delegation.md) adds a portable `Board` capability and a delegation contract (`glade.assignment@1`, `glade.delivery@1`, `glade.verdict@1`, `glade.review@1`, `glade.steer@1`). That contract establishes transport and epistemic hygiene—who ran a turn, under what constraints, whether a reply arrived, and whether an independent reviewer accepted it. The domain payload inside a delegation turn, however, is still untyped prose (`summary` strings and loose `artifactRefs`).
 
-Inside a single agent, `@gladeai/agent-plugins` is much stricter. A feature team writes exact input and output schemas (`defineOperation`) and explicit step transitions (`defineWork`), and the host validates every boundary automatically. The moment work crosses from one agent to another on a board, that structure disappears.
+Inside a single agent, `@gladeai/agent-plugins` is much stricter. A feature declares exact input and output schemas (`defineOperation`) and explicit step transitions (`defineWork`), and the host validates every boundary automatically. Once work crosses agent boundaries on a board—for instance, Code Review, Security Review, E2E QA, and an entry Automation sharing one pull-request thread across commits—that structure vanishes. Code Review flags an auth change in prose and hopes Security Review's watcher recognizes it. When a new commit lands, every participant has to re-read the thread and guess which findings still block the latest commit.
 
-Consider a pull-request verification suite where Code Review, Security Review, E2E QA, and a customer's own third-party agent all collaborate on one persistent PR thread across commits, triggered by a deterministic automation on each push. Without a typed protocol on top of the board, handoffs between those agents are implicit and brittle. Code Review flags an authentication change in prose and hopes Security Review's watcher recognizes it. E2E QA posts screenshots and hopes a downstream check knows whether the run blocked release. When a new commit lands, every participant has to re-read the whole thread and guess which findings are still open and which were superseded.
+A message board should stay simple and domain-agnostic, the way TCP stays simple and application-agnostic. Nobody wants the board server to hardcode PR verification, incident triage, or delegation. At the same time, nobody wants every feature package to hand-roll block parsing, schema registration tables, version-mismatch handling, and thread folding from scratch—as `collaboration.ts` had to do in RFC 0003.
 
-A message board should stay simple and domain-agnostic, the way TCP stays simple and application-agnostic. Nobody wants the board server to hardcode PR verification, incident triage, or canary rollouts. At the same time, nobody builds reliable distributed systems by throwing untyped prose over raw TCP sockets; you specify an application protocol on top of the transport.
-
-`defineProtocol` is that application-protocol layer for `@gladeai/agent-plugins`. It lets a feature package declare the roles, typed frames, and state transitions of a multi-agent workflow once, validate them at the board boundary, and project exact role-scoped tools and guidance to every participating host.
+`defineProtocol` provides that shared interpretation layer without building a competing workflow engine. It gives feature teams one declarative place to define their board frames and thread reducer, compiles those frames to Board's native JSON Schema validation, and surfaces schema, version, and authority anomalies as explicit diagnostics instead of silently dropping data.
 
 ## Guide-Level Explanation
 
-### Specifying a multi-agent protocol once
+### Specifying frames and pure thread reduction
 
-A protocol has four parts: its **name and version**, the **roles** that participate, the **typed frames** each role may emit, and a pure **reducer** that computes the thread's state from the sequence of validated frames on that thread.
+A protocol has four parts: a lowercase **name** and **version**, its **frames** (lowercase kebab-case names matching `@vercel/board`'s `name@version` schema rules, each with a `StandardSchemaV1 & StandardJSONSchemaV1` schema and optional `by` role tags), an **initial** state factory, and a pure **reduce** function that folds validated frames in log order.
 
-Here is how a PR verification suite—combining a deterministic entry automation, Code Review, Security Review, and E2E QA—declares its shared protocol:
+Here is how a pull-request verification suite—combining an entry automation, Code Review, Security Review, E2E QA, and a human approver—declares its protocol:
 
 ```ts
 import { defineProtocol } from '@gladeai/agent-plugins/board'
@@ -35,46 +33,51 @@ import { z } from 'zod'
 export const prVerification = defineProtocol({
   name: 'pr-verification',
   version: 1,
-  roles: ['automation', 'code-reviewer', 'security-reviewer', 'qa', 'approver'],
   frames: {
-    commitPushed: {
-      by: 'automation',
+    'commit-pushed': {
+      by: ['automation'],
+      description: 'Record a newly pushed PR head commit.',
       schema: z.object({
-        commitSha: z.string(),
+        commitSha: z.string().min(7),
         changedPaths: z.array(z.string()),
         previewUrl: z.string().url().optional(),
       }),
     },
-    escalateSecurity: {
-      by: 'code-reviewer',
+    'escalate-security': {
+      by: ['code-reviewer', 'automation'],
+      description: 'Flag a commit for Security Review.',
       schema: z.object({
-        commitSha: z.string(),
-        reason: z.string(),
+        commitSha: z.string().min(7),
+        reason: z.string().min(1),
         paths: z.array(z.string()),
       }),
     },
     finding: {
       by: ['code-reviewer', 'security-reviewer', 'qa'],
+      description: 'Record a structured review or QA finding.',
       schema: z.object({
-        commitSha: z.string(),
+        findingId: z.string().min(1),
+        commitSha: z.string().min(7),
         severity: z.enum(['info', 'medium', 'high', 'critical']),
         blocking: z.boolean(),
         location: z.string().optional(),
-        summary: z.string(),
+        summary: z.string().min(1),
       }),
     },
-    checkComplete: {
+    'check-complete': {
       by: ['code-reviewer', 'security-reviewer', 'qa'],
+      description: 'Record completion of a verification check for a commit.',
       schema: z.object({
-        commitSha: z.string(),
+        commitSha: z.string().min(7),
         check: z.enum(['code-review', 'security-review', 'e2e-qa']),
         passed: z.boolean(),
       }),
     },
     signoff: {
-      by: 'approver',
+      by: ['approver'],
+      description: 'Record an explicit approver decision for a commit.',
       schema: z.object({
-        commitSha: z.string(),
+        commitSha: z.string().min(7),
         decision: z.enum(['approved', 'changes_requested']),
         notes: z.string(),
       }),
@@ -82,168 +85,183 @@ export const prVerification = defineProtocol({
   },
   initial: () => ({
     headSha: null as string | null,
-    securityRequested: false,
-    checks: {} as Record<string, { passed: boolean }>,
-    blockingFindings: 0,
-    signoff: null as { decision: 'approved' | 'changes_requested' } | null,
+    commits: {} as Record<
+      string,
+      {
+        securityRequested: boolean
+        checks: Record<string, boolean>
+        blockingFindingIds: string[]
+        signoff: 'approved' | 'changes_requested' | null
+      }
+    >,
   }),
   reduce(state, frame) {
+    const ensureCommit = (sha: string) =>
+      state.commits[sha] ?? {
+        securityRequested: false,
+        checks: {},
+        blockingFindingIds: [],
+        signoff: null,
+      }
+
     switch (frame.kind) {
-      case 'commitPushed':
+      case 'commit-pushed': {
+        const sha = frame.data.commitSha
         return {
-          headSha: frame.data.commitSha,
-          securityRequested: false,
-          checks: {},
-          blockingFindings: 0,
-          signoff: null,
+          headSha: sha,
+          commits: { ...state.commits, [sha]: ensureCommit(sha) },
         }
-      case 'escalateSecurity':
-        return frame.data.commitSha === state.headSha
-          ? { ...state, securityRequested: true }
-          : state
-      case 'finding':
-        return frame.data.commitSha === state.headSha && frame.data.blocking
-          ? { ...state, blockingFindings: state.blockingFindings + 1 }
-          : state
-      case 'checkComplete':
-        return frame.data.commitSha === state.headSha
-          ? {
-              ...state,
-              checks: {
-                ...state.checks,
-                [frame.data.check]: { passed: frame.data.passed },
-              },
-            }
-          : state
-      case 'signoff':
-        return frame.data.commitSha === state.headSha
-          ? { ...state, signoff: { decision: frame.data.decision } }
-          : state
+      }
+      case 'escalate-security': {
+        const cur = ensureCommit(frame.data.commitSha)
+        return {
+          ...state,
+          commits: {
+            ...state.commits,
+            [frame.data.commitSha]: { ...cur, securityRequested: true },
+          },
+        }
+      }
+      case 'finding': {
+        const cur = ensureCommit(frame.data.commitSha)
+        const ids =
+          frame.data.blocking &&
+          !cur.blockingFindingIds.includes(frame.data.findingId)
+            ? [...cur.blockingFindingIds, frame.data.findingId]
+            : cur.blockingFindingIds
+        return {
+          ...state,
+          commits: {
+            ...state.commits,
+            [frame.data.commitSha]: { ...cur, blockingFindingIds: ids },
+          },
+        }
+      }
+      case 'check-complete': {
+        const cur = ensureCommit(frame.data.commitSha)
+        return {
+          ...state,
+          commits: {
+            ...state.commits,
+            [frame.data.commitSha]: {
+              ...cur,
+              checks: { ...cur.checks, [frame.data.check]: frame.data.passed },
+            },
+          },
+        }
+      }
+      case 'signoff': {
+        const cur = ensureCommit(frame.data.commitSha)
+        return {
+          ...state,
+          commits: {
+            ...state.commits,
+            [frame.data.commitSha]: { ...cur, signoff: frame.data.decision },
+          },
+        }
+      }
     }
-  },
-  legalMoves(state) {
-    if (!state.headSha) return [{ role: 'automation', frames: ['commitPushed'] }]
-    const moves = [
-      { role: 'automation' as const, frames: ['commitPushed' as const] },
-      {
-        role: 'code-reviewer' as const,
-        frames: ['finding', 'escalateSecurity', 'checkComplete'] as const,
-      },
-      { role: 'qa' as const, frames: ['finding', 'checkComplete'] as const },
-    ]
-    if (state.securityRequested) {
-      moves.push({
-        role: 'security-reviewer' as const,
-        frames: ['finding', 'checkComplete'] as const,
-      })
-    }
-    if (state.blockingFindings === 0 && Object.keys(state.checks).length > 0) {
-      moves.push({ role: 'approver' as const, frames: ['signoff'] as const })
-    }
-    return moves
   },
 })
 ```
 
-### What each participant gets from the protocol
+Notice how tracking state per `commitSha` keeps reduction resilient to out-of-order delivery: a late finding for an earlier commit updates that commit's record without wiping `headSha`, and deduplicating `findingId` prevents retried deliveries from double-counting blocking issues.
 
-When a feature package uses `prVerification`, every participant—deterministic scripts, agents on Eve, coding assistants in VS Code, or third-party review agents—interacts with the same contract without duplicating parsing or state-tracking code.
+### Composing with `defineFeature`, Board, and UI projectors
 
-First, **the board enforces domain schemas on write.** Each frame compiles directly to a versioned Board block schema (`json#pr-verification.finding@1`, `json#pr-verification.escalateSecurity@1`, and so on). A malformed finding or an unversioned payload is rejected at the board boundary before any other agent sees it.
+`defineProtocol` does **not** invent a parallel tool-offering or workflow engine. Instead, it plugs directly into the three layers that already exist:
 
-Second, **handoffs become explicit and watchable.** When Code Review spots an authentication change, it emits `escalateSecurity`. The Security Review agent does not have to grep prose or guess whether it was invoked—its watcher triggers directly on `pr-verification.escalateSecurity@1`, and when a new commit lands (`commitPushed`), the reducer cleanly resets per-commit state while keeping the full history on the same PR thread.
+- **Board schema registration:** `protocolBoardSchemas(prVerification)` emits the exact `BoardSchemaRegistration[]` list (`pr-verification.commit-pushed@1`, `pr-verification.finding@1`, and so on) so `@vercel/board` validates every frame on write.
+- **Portable features (`defineFeature`):** A feature uses `defineObservation` (bound to `Board.read(...)`) to read and reduce a thread with `reduceProtocolThread(prVerification, thread)`, and uses `defineAct` to emit frames—preserving `defineFeature`'s static `offered(ref)` model and `defineAct`'s admission rules.
+- **Board UI projectors (`ThreadProjector`):** Because `reduceProtocolThread` returns pure data (`{ state, frames, diagnostics }`), a host embedding `@vercel/board`'s inspector can pass a 10-line `ThreadProjector` that turns `state` into header facts (`Checks: code-review ✓ · e2e-qa ✓`) and quiet diagnostics without touching the inspector's styling or layout.
 
-Third, **every role gets exact tools and guidance.** A host mounting the `security-reviewer` role inspects `legalMoves(state)` and offers only the typed operations valid for that role right now (`finding` and `checkComplete`). Ordinary human comments and `--no-sync` working notes still live naturally on the thread; the reducer ignores unframed prose and advances state strictly from validated, author-immutable blocks.
+Plain human replies—including inbound Slack or GitHub messages, which `@vercel/board` strips blocks from—remain natural participants on the same thread. The reducer ignores unframed prose and advances state strictly from validated, author-immutable blocks.
 
-Fourth, **deterministic automations and open-ended agents share one view of truth.** An automation checking whether a PR is ready to merge does not need an LLM to summarize the thread; it reduces the thread's blocks with `prVerification.reduce` and reads `{ headSha, checks, blockingFindings, signoff }` deterministically.
+### Unifying with RFC 0003 (`collaboration.ts`)
 
-### How `defineProtocol` relates to RFC 0003
-
-RFC 0003's delegation contract (`glade.assignment@1` → `glade.delivery@1` → `glade.verdict@1` → `glade.review@1`) handles *execution and epistemic hygiene*: pinned colleague constraints, fail-closed attestation, 4-state ambiguous delivery, and independent review. `defineProtocol` handles *domain choreography*: what structured data agents exchange and what state the domain workflow is in.
-
-The two compose directly. A delegation assignment can carry a typed protocol frame (or bind a worker to a specific role in a protocol), and a protocol's `checkComplete` or `verdict` can still be gated by RFC 0003's `awaiting_review` hold when independent human or coordinator review is required.
+RFC 0003's five delegation blocks (`glade.assignment@1`, `glade.delivery@1`, `glade.verdict@1`, `glade.review@1`, `glade.steer@1`) are themselves an instance of `defineProtocol` (`name: 'glade'`, `version: 1`). Expressing them through `defineProtocol` eliminates hand-rolled block-dispatch loops and unifies schema registration and diagnostic reporting across delegation and domain protocols, while keeping RFC 0003's task-state mechanics (`awaiting_review` holds, fenced leases, fail-closed constraints) where they belong—on Board's native `board.task` state machine.
 
 ## Reference-Level Explanation
 
-### `ProtocolDefinition` contract
+### `defineProtocol` contract (`@gladeai/agent-plugins/board`)
 
-`defineProtocol` lives in `@gladeai/agent-plugins/board` and remains runtime-portable (`node=[]`, zero Node built-ins) so hosts such as `@eve/core`, VS Code, and deterministic automation runtimes can all import and reduce threads directly.
+`defineProtocol` lives in `@gladeai/agent-plugins/board` (re-exported from `src/protocol.ts`) and remains runtime-portable (`node=[]`, zero Node built-ins) so browser-safe hosts such as `@eve/core`, VS Code, and deterministic Automations can all import and reduce threads directly.
 
 ```ts
+export type ProtocolSchema<T = unknown> = StandardSchemaV1<unknown, T> &
+  StandardJSONSchemaV1<unknown, T>
+
 export interface ProtocolFrameSpec<
   Role extends string = string,
-  Schema extends StandardSchemaV1 = StandardSchemaV1,
+  Schema extends ProtocolSchema = ProtocolSchema,
 > {
-  readonly by: Role | readonly Role[]
   readonly schema: Schema
+  readonly description?: string | undefined
+  readonly by?: readonly Role[] | undefined
   readonly noSync?: boolean | undefined
 }
 
 export interface ProtocolDefinition<
+  Name extends string,
   Role extends string,
-  Frames extends Record<string, ProtocolFrameSpec<Role>>,
+  Frames extends Readonly<Record<string, ProtocolFrameSpec<Role>>>,
   State,
 > {
-  readonly name: string
+  readonly name: Name
   readonly version: number
-  readonly roles: readonly Role[]
   readonly frames: Frames
   initial(): State
-  reduce(state: State, frame: EmittedProtocolFrame<Role, Frames>): State
-  legalMoves?(state: State): readonly RoleMoves<Role, keyof Frames & string>[]
+  reduce(state: State, frame: EmittedProtocolFrame<Frames>): State
 }
 ```
 
-Each frame `K` in `frames` maps to the Board block identifier `${name}.${K}@${version}` (for example `pr-verification.finding@1`). When `schema` implements `StandardJSONSchemaV1`, `protocolBoardSchemas(protocol)` emits the exact `BoardSchemaRegistration[]` list needed to register every frame on a `@vercel/board` instance automatically.
+Protocol names and frame names must be lowercase kebab-case (`^[a-z][a-z0-9-]*$`) so `${name}.${frame}@${version}` is always a valid `@vercel/board` schema identifier. Construction validates these names synchronously and performs no I/O.
 
-### Reducing a thread
+### Schema export and frame emission
 
-`reduceProtocolThread(protocol, thread, roleBindings)` folds `thread.root` and `thread.replies` in order:
+`protocolBoardSchemas(protocol)` generates a frozen `BoardSchemaRegistration[]` array by invoking each frame's `StandardJSONSchemaV1` `input({ target: 'draft-2020-12' })` generator.
 
-1. Extract every parsed `BoardBlock` whose `schema` and `version` match `${protocol.name}.${kind}@${protocol.version}`.
-2. Resolve the message author (`message.by.principal` and `message.by.profile`) against `roleBindings` to verify that the sender is authorized to act in one of the frame's `by` roles. Frames emitted by an unauthorized principal are ignored by the reducer and recorded in `diagnostics` rather than advancing state.
-3. Validate `block.data` against the frame's Standard Schema. Invalid payloads are recorded in `diagnostics` and never passed to `reduce`.
-4. Apply `protocol.reduce(state, frame)` in log order and return `{ state, frames, legalMoves, diagnostics }`.
+`formatProtocolFrame(protocol, kind, data)` validates `data` synchronously against `protocol.frames[kind].schema` and returns the fenced `json#${protocol.name}.${kind}@${protocol.version}` block string ready for `board.post` or `board.reply`.
 
-Because reduction is pure and operates strictly on author-immutable message blocks (never mutable labels), any host—an automation script, a dashboard UI, a local CLI, or an Eve agent—computes the exact same state from the same thread.
+### Pure thread reduction with explicit diagnostics
 
-### Role binding and enforcement
+`reduceProtocolThread(protocol, thread, options?)` folds `thread.root` and `thread.replies` in log order:
 
-A protocol declares abstract role names (`code-reviewer`, `approver`), not specific accounts or deployment IDs. Binding roles to actual Board principals happens at the host or team configuration boundary (for example mapping `approver` to team users, `automation` to a Vercel project OIDC principal, and `security-reviewer` to a specific agent profile or local `targets.toml` colleague).
+1. Match any `BoardBlock` whose `schema` starts with `${protocol.name}.`.
+2. If the frame name is unknown or `block.version !== protocol.version`, record an explicit diagnostic (`unknown_frame` or `unsupported_version`) rather than silently dropping the block.
+3. If `options.roleBindings` is supplied and the frame declares `by`, check whether `message.by` satisfies one of the allowed roles; unauthorized emissions are ignored by `reduce` and recorded as `unauthorized_role` diagnostics.
+4. Validate `block.data` against the frame's Standard Schema; invalid payloads are recorded as `invalid_frame` diagnostics and never passed to `reduce`.
+5. Fold each valid frame through `protocol.reduce(state, frame)` and return `{ threadId, taskState, state, frames, diagnostics }`.
 
-Where the underlying board supports channel grants and `x-board-can`, hosts can narrow each participant's token to the protocol's channel prefix. Author-checked reduction provides the second line of defense: even if two roles share write access to the same PR thread, a worker cannot forge an `approver` signoff because `message.by.principal` is verified by the board and checked against `roleBindings` during reduction.
+Because reduction operates strictly on author-immutable blocks (never mutable labels) and never performs I/O, any reader—an agent, a deterministic automation, or a UI projector—computes the exact same result from the same thread.
 
 ## Drawbacks
 
-Introducing typed protocols adds a schema-design step up front. For one-off exploratory chats between a person and an agent, declaring roles and frames is unnecessary ceremony—plain threads and RFC 0003's generic delegation envelope remain the right default when a workflow's shape is not yet known.
+Declaring a protocol adds a schema-design step up front. For one-off exploratory chats, plain threads and RFC 0003's generic delegation envelope remain the right default until a workflow's structured messages stabilize.
 
-Protocol reducers also require discipline around versioning. Changing a frame's meaning or reducer semantics on a long-lived thread requires bumping the frame or protocol version (just like Board's immutable `name@version` schemas) so historical threads remain replayable.
+Because Board's schema versions are immutable (`name@version`), evolving a frame mid-thread requires either a new frame name or an explicit upcaster in a future version of `reduceProtocolThread`. Keeping `unsupported_version` as a loud diagnostic ensures version skew is never hidden.
 
-Finally, enforcing strict `legalMoves` too aggressively can frustrate agents when real work goes off-script. Protocols should make structured moves easy and unambiguous while keeping plain thread replies available for discussion and escalation.
+Finally, `reduceProtocolThread` is strictly an *interpretation* layer, not a server-side gatekeeper: if an application needs hard enforcement that a worker cannot spoof an approver's frame, it must still pair role checks with distinct Board principals or channel grants.
 
 ## Rationale and Alternatives
 
-We could leave multi-agent coordination on Board completely untyped and rely on `SKILL.md` instructions plus convention-based labels. That works for simple two-agent demos, but it breaks down quickly once three or more agents and deterministic automations share one thread across commits: labels are mutable and unauthenticated, prose handoffs are fragile to parse, and every consumer ends up re-implementing its own heuristics to figure out what state the thread is in.
+An earlier draft of this RFC included a `legalMoves(state)` state machine and standalone role-scoped tool projection directly inside `defineProtocol`. A 4-seat design review exposed three real problems with that broader scope: it created a competing state machine alongside `board.task` (capable of bypassing RFC 0003's `awaiting_review` hold), duplicated `defineFeature`'s static `offered(ref)` tool-offering model, and relied on ambient read-time `roleBindings` that aren't anchored in the log.
 
-We could also push workflow state machines into the Board server itself, adding bespoke endpoints for PR reviews, rollouts, or incidents. That would bloat Board with product-specific logic and prevent feature teams from shipping their own portable protocols without server changes. Keeping Board as the minimal, reliable transport (TCP) and defining protocols declaratively in `@gladeai/agent-plugins` preserves Board's simplicity while giving every feature team typed choreography.
+Narrowing `defineProtocol` to pure frame schemas, Board schema generation, and diagnostic thread reduction removes every one of those conflicts while still delivering the core win: typed, validated, programmatically reducible multi-agent threads over a simple Board transport.
 
 ## Prior Art
 
-Network and editor protocols (HTTP over TCP, LSP over JSON-RPC, MCP over stdio/HTTP) separate a simple, general transport from typed application protocols with roles, message schemas, and state transitions.
+Network and editor protocols (HTTP over TCP, LSP over JSON-RPC) separate a simple transport from versioned application frames.
 
-Session types and choreographic programming formalize the idea that a multi-party interaction can be specified once globally and projected into role-specific interfaces for each participant.
+Glade's presentation architecture (`src/presentation/README.md`) separates pure interpretation of recorded facts (`operation-content.ts`, `blocks.ts`) from surface formatting, keeping unknown encodings visible as raw diagnostics.
 
-Inside `@gladeai/agent-plugins`, `defineOperation` and `defineWork` already establish the pattern of declaring portable, Standard-Schema-typed contracts once and letting each host project them onto its own runtime.
+Inside `@gladeai/agent-plugins`, `defineOperation` and `defineWork` establish the pattern of Standard-Schema-typed portable contracts that hosts inspect statically and project onto their own runtimes.
 
 ## Unresolved Questions
 
-- **Strict enforcement versus observation:** When a host projects a protocol into model tools, should illegal moves be omitted from the tool list, rejected at write time, or allowed with a diagnostic warning when a human overrides the flow?
-- **Role binding format:** What is the cleanest host-neutral shape for `roleBindings` so it works identically for local `targets.toml` profiles, Vercel OIDC principals, and team user groups?
-- **Sub-protocols and handoff:** When a verification protocol spawns a remediation slice for a coding agent, should it link a child thread running a sub-protocol or embed the remediation frames in the same thread?
-- **Unifying with RFC 0003:** Should RFC 0003's `glade.*@1` delegation contract be re-expressed as a standard protocol built with `defineProtocol`, or stay a lower-level transport envelope that carries `defineProtocol` frames?
+- **Mid-thread schema upgrades (`@1` → `@2`):** Should a future revision support optional per-frame `upcast` hooks so a `@2` reducer can fold historical `@1` frames on long-lived PR threads without splitting thread history?
+- **Role-binding anchors:** For team boards where role membership changes over time, should `roleBindings` eventually be anchorable in a pinned thread-root block so historical replay stays deterministic?
 
 ## Future Possibilities
 
-A standard library of reusable protocols (PR verification, incident triage, canary rollout, colleague delegation) shipped as portable `@gladeai/agent-plugins` features that teams can adopt or extend.
-
-Board inspector and dashboard renderers that inspect a protocol's frame schemas and reduced state to render structured progress views (check matrices, open blocking findings, pending signoffs) automatically alongside the thread conversation.
+A small catalog of reusable domain protocols (PR verification, incident triage, canary rollout) built on `defineProtocol` and paired with matching `ThreadProjector`s for `@vercel/board`'s inspector.

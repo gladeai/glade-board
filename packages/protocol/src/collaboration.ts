@@ -3,8 +3,10 @@ import type {
   StandardSchemaV1,
 } from '@standard-schema/spec'
 import {
+  defineProtocol,
   formatBoardBlock,
-  type BoardBlock,
+  protocolBoardSchemas,
+  reduceProtocolThread,
   type BoardHandle,
   type BoardMessage,
   type BoardThread,
@@ -463,37 +465,81 @@ export interface BoardSchemaRegistration {
   readonly jsonSchema: Readonly<Record<string, unknown>>
 }
 
-export const COLLABORATION_BOARD_SCHEMAS: readonly BoardSchemaRegistration[] =
-  Object.freeze([
-    {
-      schema: GLADE_ASSIGNMENT_SCHEMA,
+export const gladeDelegationProtocol = defineProtocol({
+  name: 'glade',
+  version: 1,
+  frames: {
+    assignment: {
       description:
         'Glade delegation assignment intent and colleague constraints.',
-      jsonSchema: assignmentBuilt.jsonSchema,
+      schema: gladeAssignmentV1Schema,
     },
-    {
-      schema: GLADE_DELIVERY_SCHEMA,
+    delivery: {
       description: 'Glade worker attestation and 4-state transport accounting.',
-      jsonSchema: deliveryBuilt.jsonSchema,
+      noSync: true,
+      schema: gladeDeliveryV1Schema,
     },
-    {
-      schema: GLADE_VERDICT_SCHEMA,
+    verdict: {
       description:
         'Immutable terminal verdict from a delegated colleague turn.',
-      jsonSchema: verdictBuilt.jsonSchema,
+      schema: gladeVerdictV1Schema,
     },
-    {
-      schema: GLADE_REVIEW_SCHEMA,
+    review: {
       description:
         'Coordinator independent review bound to a specific verdict message.',
-      jsonSchema: reviewBuilt.jsonSchema,
+      schema: gladeReviewV1Schema,
     },
-    {
-      schema: GLADE_STEER_SCHEMA,
+    steer: {
       description: 'Idempotent mid-turn steering request.',
-      jsonSchema: steerBuilt.jsonSchema,
+      noSync: true,
+      schema: gladeSteerV1Schema,
     },
-  ])
+  },
+  initial: () => ({
+    assignments: [] as RecordedBlock<GladeAssignmentV1>[],
+    deliveries: [] as RecordedBlock<GladeDeliveryV1>[],
+    verdicts: [] as RecordedBlock<GladeVerdictV1>[],
+    reviews: [] as RecordedBlock<GladeReviewV1>[],
+    steers: [] as RecordedBlock<GladeSteerV1>[],
+  }),
+  reduce(state, frame) {
+    const entry = {
+      messageId: frame.messageId,
+      by: frame.by,
+      noSync: frame.noSync,
+    }
+    switch (frame.kind) {
+      case 'assignment':
+        return {
+          ...state,
+          assignments: [...state.assignments, { ...entry, data: frame.data }],
+        }
+      case 'delivery':
+        return {
+          ...state,
+          deliveries: [...state.deliveries, { ...entry, data: frame.data }],
+        }
+      case 'verdict':
+        return {
+          ...state,
+          verdicts: [...state.verdicts, { ...entry, data: frame.data }],
+        }
+      case 'review':
+        return {
+          ...state,
+          reviews: [...state.reviews, { ...entry, data: frame.data }],
+        }
+      case 'steer':
+        return {
+          ...state,
+          steers: [...state.steers, { ...entry, data: frame.data }],
+        }
+    }
+  },
+})
+
+export const COLLABORATION_BOARD_SCHEMAS: readonly BoardSchemaRegistration[] =
+  protocolBoardSchemas(gladeDelegationProtocol)
 
 // --- Fail-closed constraint, steering, and replay: 'never' checks ----------
 
@@ -840,135 +886,27 @@ export interface CollaborationThreadView {
   readonly diagnostics: readonly CollaborationDiagnostic[]
 }
 
-function validateBlockSync<T>(
-  block: BoardBlock,
-  expectedSchema: string,
-  schema: CollaborationSchema<T>,
-  messageId: string,
-  diagnostics: CollaborationDiagnostic[],
-): T | undefined {
-  if (block.schema !== expectedSchema) return undefined
-  if (block.version !== 1) {
-    diagnostics.push({
-      messageId,
-      code: 'unsupported_version',
-      detail: `Unsupported ${expectedSchema}@${block.version} (expected version 1).`,
-    })
-    return undefined
-  }
-  const res = schema['~standard'].validate(block.data)
-  if ('then' in res) return undefined
-  if (res.issues !== undefined) {
-    diagnostics.push({
-      messageId,
-      code: 'invalid_block',
-      detail: `${expectedSchema}@1 failed validation: ${res.issues.map((i) => i.message).join('; ')}`,
-    })
-    return undefined
-  }
-  return res.value
-}
-
 /**
  * Reconstruct the collaboration timeline of a thread strictly from
- * author-immutable typed blocks, surfacing schema/version/epistemic anomalies
- * as explicit diagnostics rather than silently dropping them.
+ * author-immutable typed blocks via `reduceProtocolThread`, surfacing
+ * schema/version/epistemic anomalies as explicit diagnostics.
  */
 export function readCollaborationThread(
   thread: BoardThread,
 ): CollaborationThreadView {
-  const assignments: RecordedBlock<GladeAssignmentV1>[] = []
-  const deliveries: RecordedBlock<GladeDeliveryV1>[] = []
-  const verdicts: RecordedBlock<GladeVerdictV1>[] = []
-  const reviews: RecordedBlock<GladeReviewV1>[] = []
-  const steers: RecordedBlock<GladeSteerV1>[] = []
-  const diagnostics: CollaborationDiagnostic[] = []
+  const reduced = reduceProtocolThread(gladeDelegationProtocol, thread)
+  const diagnostics: CollaborationDiagnostic[] = reduced.diagnostics.map(
+    (d) => ({
+      messageId: d.messageId,
+      code:
+        d.code === 'unsupported_version'
+          ? 'unsupported_version'
+          : 'invalid_block',
+      detail: d.detail,
+    }),
+  )
 
-  const allMessages = [thread.root, ...thread.replies]
-  for (const msg of allMessages) {
-    for (const blk of msg.blocks) {
-      const a = validateBlockSync(
-        blk,
-        'glade.assignment',
-        gladeAssignmentV1Schema,
-        msg.id,
-        diagnostics,
-      )
-      if (a) {
-        assignments.push({
-          messageId: msg.id,
-          by: msg.by,
-          noSync: msg.noSync,
-          data: a,
-        })
-        continue
-      }
-      const d = validateBlockSync(
-        blk,
-        'glade.delivery',
-        gladeDeliveryV1Schema,
-        msg.id,
-        diagnostics,
-      )
-      if (d) {
-        deliveries.push({
-          messageId: msg.id,
-          by: msg.by,
-          noSync: msg.noSync,
-          data: d,
-        })
-        continue
-      }
-      const v = validateBlockSync(
-        blk,
-        'glade.verdict',
-        gladeVerdictV1Schema,
-        msg.id,
-        diagnostics,
-      )
-      if (v) {
-        verdicts.push({
-          messageId: msg.id,
-          by: msg.by,
-          noSync: msg.noSync,
-          data: v,
-        })
-        continue
-      }
-      const r = validateBlockSync(
-        blk,
-        'glade.review',
-        gladeReviewV1Schema,
-        msg.id,
-        diagnostics,
-      )
-      if (r) {
-        reviews.push({
-          messageId: msg.id,
-          by: msg.by,
-          noSync: msg.noSync,
-          data: r,
-        })
-        continue
-      }
-      const s = validateBlockSync(
-        blk,
-        'glade.steer',
-        gladeSteerV1Schema,
-        msg.id,
-        diagnostics,
-      )
-      if (s) {
-        steers.push({
-          messageId: msg.id,
-          by: msg.by,
-          noSync: msg.noSync,
-          data: s,
-        })
-      }
-    }
-  }
-
+  const { assignments, deliveries, verdicts, reviews, steers } = reduced.state
   const verdictById = new Map(verdicts.map((v) => [v.messageId, v]))
   for (const rev of reviews) {
     const targetVerdict = verdictById.get(rev.data.verdictMessageId)
@@ -988,8 +926,8 @@ export function readCollaborationThread(
   }
 
   return {
-    threadId: thread.root.id,
-    taskState: thread.task,
+    threadId: reduced.threadId,
+    taskState: reduced.taskState,
     assignments,
     deliveries,
     verdicts,

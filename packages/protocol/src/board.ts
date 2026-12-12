@@ -10,6 +10,24 @@ import {
   type WorkPlan,
 } from './work.ts'
 
+export {
+  defineProtocol,
+  formatProtocolFrame,
+  protocolBoardSchemas,
+  reduceProtocolThread,
+  type EmittedProtocolFrame,
+  type FramePayload,
+  type ProtocolBoardSchemaRegistration,
+  type ProtocolDefinition,
+  type ProtocolDiagnostic,
+  type ProtocolDiagnosticCode,
+  type ProtocolFrameSpec,
+  type ProtocolSchema,
+  type ReducedProtocolThread,
+  type ReduceProtocolOptions,
+  type RoleMatcher,
+} from './protocol.ts'
+
 /** The provider a host must supply for any feature or operation requiring a board. */
 export const BOARD_PROVIDER = 'board'
 
