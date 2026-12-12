@@ -107,31 +107,9 @@ export interface BoardClaim extends BoardClaimProof {
   readonly held: HeldBoardTask
 }
 
-export interface BoardEventFilter {
-  readonly channel?: string | undefined
-  readonly threadId?: string | undefined
-  readonly after?: string | undefined
-  readonly labels?: Readonly<Record<string, string>> | undefined
-}
-
-export interface BoardEvent {
-  readonly id: string
-  readonly type: string
-  readonly channel: string
-  readonly threadId?: string | undefined
-  readonly message?: BoardMessage | undefined
-}
-
 /** Read-only board surface safe to bind into repeatable `defineOperation` / `defineObservation` steps. */
 export interface BoardReads {
   readThread(threadId: string): Promise<BoardThread>
-  wait?(
-    filter: BoardEventFilter,
-    opts?: {
-      readonly timeoutMs?: number | undefined
-      readonly signal?: AbortSignal | undefined
-    },
-  ): Promise<BoardEvent | null>
 }
 
 export interface BoardTasksHandle {

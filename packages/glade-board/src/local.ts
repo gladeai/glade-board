@@ -253,17 +253,33 @@ export async function startLocalBoard(
   })
 
   // Register glade.*@1 schemas idempotently against the running local board.
+  const { raw } = connectBoardAtUrl(url)
+  await ensureCollaborationSchemas(raw)
+
+  return state
+}
+
+/**
+ * Bind a `@vercel/board` client and `BoardHandle` to an explicit board URL
+ * without leaking `BOARD_URL` mutations across callers.
+ */
+export function connectBoardAtUrl(url: string): {
+  readonly url: string
+  readonly inspectorUrl: string
+  readonly raw: ReturnType<typeof createVercelBoard>
+} {
   const prevUrl = process.env.BOARD_URL
   process.env.BOARD_URL = url
   try {
-    const client = createVercelBoard()
-    await ensureCollaborationSchemas(client)
+    return {
+      url,
+      inspectorUrl: url.replace(/\/api\/board\/?$/, ''),
+      raw: createVercelBoard(),
+    }
   } finally {
     if (prevUrl === undefined) delete process.env.BOARD_URL
     else process.env.BOARD_URL = prevUrl
   }
-
-  return state
 }
 
 /**

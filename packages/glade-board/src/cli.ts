@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { join } from 'node:path'
-import { board as createVercelBoard } from '@vercel/board'
 import {
   createAgentDelegationExecutor,
   resolveAgentDelegationBinary,
 } from './executor.ts'
 import { createVercelBoardHandle } from './index.ts'
 import {
+  connectBoardAtUrl,
   DEFAULT_LOCAL_BOARD_PORT,
   localBoardStatus,
   readLocalBoardLogs,
@@ -135,8 +135,7 @@ switch (command) {
       flagValue(args, '--binary'),
     )
     const boardUrl = await requireBoardUrl({ rootDir })
-    process.env.BOARD_URL = boardUrl
-    const raw = createVercelBoard()
+    const { raw } = connectBoardAtUrl(boardUrl)
     const handle = createVercelBoardHandle(raw)
     const paths = resolveLocalBoardPaths(rootDir)
     const claimStore = createFileClaimStore(join(paths.rootDir, 'claims'))
@@ -166,20 +165,21 @@ switch (command) {
         continue
       }
       const taskId = next.task.id
-      await claimStore.save({
+      const existingClaim = {
         taskId,
-        profile: executor.profile,
         epoch: next.epoch,
         token: next.token,
-        assignmentId: 'pending',
-        attemptId: `att-${Date.now()}`,
-        claimedAt: new Date().toISOString(),
-      })
+        expiresAt: next.until,
+        held: handle
+          .as(executor.profile)
+          .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
+      }
       console.log(`[glade-board worker] claimed task #${taskId}`)
       const outcome = await runWorkerTask({
         board: handle,
         taskId,
         executor,
+        existingClaim,
         claimStore,
         signal: controller.signal,
       })

@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
-import { board as createVercelBoard } from '@vercel/board'
 import {
   continueOnThread,
   createAssignment,
@@ -10,6 +9,7 @@ import {
 } from '@gladeai/agent-plugins/collaboration'
 import { createVercelBoardHandle } from './index.ts'
 import {
+  connectBoardAtUrl,
   localBoardStatus,
   requireBoardUrl,
   type LocalBoardOptions,
@@ -105,18 +105,11 @@ const TOOL_DEFINITIONS = [
 
 async function connectBoard(options: BoardMcpOptions) {
   const url = await requireBoardUrl(options)
-  const prevUrl = process.env.BOARD_URL
-  process.env.BOARD_URL = url
-  try {
-    const raw = createVercelBoard()
-    return {
-      url,
-      inspectorUrl: url.replace(/\/api\/board\/?$/, ''),
-      handle: createVercelBoardHandle(raw),
-    }
-  } finally {
-    if (prevUrl === undefined) delete process.env.BOARD_URL
-    else process.env.BOARD_URL = prevUrl
+  const { raw, inspectorUrl } = connectBoardAtUrl(url)
+  return {
+    url,
+    inspectorUrl,
+    handle: createVercelBoardHandle(raw),
   }
 }
 

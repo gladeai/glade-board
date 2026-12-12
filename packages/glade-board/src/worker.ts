@@ -1,6 +1,10 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { BoardClaimProof, BoardHandle } from '@gladeai/agent-plugins/board'
+import type {
+  BoardClaim,
+  BoardClaimProof,
+  BoardHandle,
+} from '@gladeai/agent-plugins/board'
 import {
   canDispatchAssignment,
   checkTargetConstraints,
@@ -83,6 +87,7 @@ export interface RunWorkerTaskOptions {
   readonly board: BoardHandle
   readonly taskId: string
   readonly executor: DelegationExecutor
+  readonly existingClaim?: BoardClaim | undefined
   readonly claimStore?: ClaimStore | undefined
   readonly attemptId?: string | undefined
   readonly leaseSeconds?: number | undefined
@@ -128,20 +133,21 @@ export async function runWorkerTask(
     }
   }
 
-  // Rehydrate an existing persisted claim if present, otherwise claim fresh.
-  const existingProof = claimStore
-    ? await claimStore.load(taskId, executor.profile)
-    : null
+  // Use a caller-provided claim, rehydrate a persisted claim, or claim fresh.
+  const persistedProof =
+    !options.existingClaim && claimStore
+      ? await claimStore.load(taskId, executor.profile)
+      : null
   let proof: BoardClaimProof
-  let held = existingProof
-    ? workerHandle.tasks.held(taskId, {
-        epoch: existingProof.epoch,
-        token: existingProof.token,
-      })
-    : undefined
-
-  if (existingProof) {
-    proof = { epoch: existingProof.epoch, token: existingProof.token }
+  let held = options.existingClaim?.held
+  if (options.existingClaim) {
+    proof = {
+      epoch: options.existingClaim.epoch,
+      token: options.existingClaim.token,
+    }
+  } else if (persistedProof) {
+    proof = { epoch: persistedProof.epoch, token: persistedProof.token }
+    held = workerHandle.tasks.held(taskId, proof)
   } else {
     const claim = await workerHandle.tasks.claim(taskId, {
       leaseSeconds: options.leaseSeconds,
@@ -162,11 +168,11 @@ export async function runWorkerTask(
 
   const assignmentId = latestAssignment.assignmentId
   const attemptId =
-    existingProof?.attemptId ??
+    persistedProof?.attemptId ??
     options.attemptId ??
     `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
-  if (!existingProof && claimStore) {
+  if (!persistedProof && claimStore) {
     await claimStore.save({
       taskId,
       profile: executor.profile,
