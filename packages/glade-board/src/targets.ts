@@ -19,6 +19,10 @@ export interface ColleagueTarget {
   readonly account?: string | undefined
   readonly projects?: readonly string[] | undefined
   readonly profile?: string | undefined
+  readonly code?: string | undefined
+  readonly userDataDir?: string | undefined
+  readonly provider?: string | undefined
+  readonly autoApprove?: 'default' | 'assisted' | 'autoApprove' | undefined
 }
 
 export type DelegationTarget = SavedAssignmentTarget | ColleagueTarget
@@ -152,6 +156,9 @@ export function parseTargetsToml(source: string): readonly DelegationTarget[] {
       }
       continue
     }
+    const autoApproveRaw = fields.auto_approve
+      ? unquoteTomlString(fields.auto_approve)
+      : undefined
     targets.push({
       kind: 'colleague',
       name,
@@ -163,6 +170,19 @@ export function parseTargetsToml(source: string): readonly DelegationTarget[] {
       account: fields.account ? unquoteTomlString(fields.account) : undefined,
       projects: fields.projects ? parseStringArray(fields.projects) : undefined,
       profile: fields.profile ? unquoteTomlString(fields.profile) : undefined,
+      code: fields.code ? unquoteTomlString(fields.code) : undefined,
+      userDataDir: fields.user_data_dir
+        ? unquoteTomlString(fields.user_data_dir)
+        : undefined,
+      provider: fields.provider
+        ? unquoteTomlString(fields.provider)
+        : undefined,
+      autoApprove:
+        autoApproveRaw === 'default' ||
+        autoApproveRaw === 'assisted' ||
+        autoApproveRaw === 'autoApprove'
+          ? autoApproveRaw
+          : undefined,
     })
   }
   return targets

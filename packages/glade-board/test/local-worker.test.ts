@@ -52,6 +52,10 @@ projects = ["agent-plugins", "example-app"]
       account: 'wycats',
       projects: ['agent-plugins', 'example-app'],
       profile: undefined,
+      code: undefined,
+      userDataDir: undefined,
+      provider: undefined,
+      autoApprove: undefined,
     })
   })
 })

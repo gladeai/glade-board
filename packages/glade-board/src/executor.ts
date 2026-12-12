@@ -214,6 +214,227 @@ export function createAgentDelegationExecutor(
       const env = sanitizedEnv()
       const workspace = assignment.project.workspace ?? defaultWorkspace
 
+      if (target.backend === 'ahp' && target.kind === 'colleague') {
+        const codeBin = target.code ?? 'code'
+        const psArgs = ['agent', 'ps', '--all', '--json']
+        if (target.userDataDir) {
+          psArgs.push('--user-data-dir', target.userDataDir)
+        }
+        const psRes = await runSubprocess(codeBin, psArgs, {
+          cwd: workspace,
+          env,
+          signal,
+        })
+        if (psRes.code !== 0) {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: 'Failed to discover live VS Code AHP host.',
+            error: psRes.stderr.trim() || psRes.stdout.trim(),
+          }
+        }
+        let instanceId: string | undefined
+        try {
+          const hosts = JSON.parse(psRes.stdout) as {
+            readonly host?: { readonly instanceId?: string }
+          }[]
+          instanceId = hosts[0]?.host?.instanceId
+        } catch {
+          instanceId = undefined
+        }
+        if (!instanceId) {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: 'No live VS Code AHP editor instance found.',
+            error: 'code agent ps returned no host instanceId.',
+          }
+        }
+
+        const actionStore = join(runDir, 'ahp-action-store')
+        await mkdir(actionStore, { recursive: true, mode: 0o700 })
+        const routePath = join(runDir, 'route.json')
+        const route = {
+          cli: codeBin,
+          ...(target.userDataDir ? { profile: target.userDataDir } : {}),
+          instanceId,
+          workspace: workspace ?? process.cwd(),
+          provider: target.provider ?? 'copilotcli',
+          model: {
+            id: target.model ?? 'vscode-vercel/openai/gpt-6.3-astra',
+            ...(target.reasoning ? { thinkingLevel: target.reasoning } : {}),
+          },
+          sessionPolicy: {
+            isolation: 'folder',
+            mode: 'interactive',
+            autoApprove: target.autoApprove ?? 'default',
+          },
+        }
+        await writeFile(routePath, JSON.stringify(route, null, 2) + '\n', {
+          mode: 0o600,
+        })
+
+        const original = {
+          reference: { runId: safeAssignment, stepId: safeAttempt },
+          submissionId: safeAssignment,
+          callId: safeAttempt,
+          recordedInput: { [target.name]: assignment.brief.summary },
+        }
+        const preparePath = join(runDir, 'prepare.json')
+        const launchPath = join(runDir, 'launch.json')
+        const resultReqPath = join(runDir, 'result-req.json')
+        const promptText = `${assignment.brief.summary}${artifactLines}\n`
+        await writeFile(
+          preparePath,
+          JSON.stringify({ original, keys: [target.name] }) + '\n',
+          { mode: 0o600 },
+        )
+        await writeFile(
+          launchPath,
+          JSON.stringify({
+            original,
+            key: target.name,
+            kind: 'start',
+            target: target.name,
+            config: routePath,
+            prompt: promptText,
+          }) + '\n',
+          { mode: 0o600 },
+        )
+        await writeFile(
+          resultReqPath,
+          JSON.stringify({ original, key: target.name }) + '\n',
+          { mode: 0o600 },
+        )
+
+        const prepRes = await runSubprocess(
+          binaryPath,
+          ['action', 'prepare', actionStore, preparePath],
+          { cwd: workspace, env, signal },
+        )
+        if (prepRes.code !== 0) {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: 'AHP action prepare failed.',
+            error: prepRes.stderr.trim() || prepRes.stdout.trim(),
+          }
+        }
+        const launchRes = await runSubprocess(
+          binaryPath,
+          ['action', 'launch', actionStore, launchPath],
+          { cwd: workspace, env, signal },
+        )
+        if (launchRes.code !== 0) {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: 'AHP action launch failed.',
+            error: launchRes.stderr.trim() || launchRes.stdout.trim(),
+          }
+        }
+
+        let assignmentRef: Record<string, unknown> | undefined
+        try {
+          const launched = JSON.parse(launchRes.stdout) as {
+            readonly status?: string
+            readonly assignment?: Record<string, unknown>
+            readonly reason?: string
+          }
+          if (launched.status !== 'accepted' || !launched.assignment) {
+            return {
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary:
+                launched.reason ??
+                `AHP action launch returned status "${String(launched.status)}".`,
+              conversationRef: actionStore,
+              error: launched.reason,
+            }
+          }
+          assignmentRef = launched.assignment
+        } catch {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: 'Failed to parse AHP action launch response.',
+            error: launchRes.stdout.trim(),
+          }
+        }
+
+        await writeFile(
+          resultReqPath,
+          JSON.stringify({ assignment: assignmentRef }) + '\n',
+          { mode: 0o600 },
+        )
+
+        // Wait for exact terminal result via `action result`
+        const deadline = Date.now() + 15 * 60_000
+        while (!signal.aborted && Date.now() < deadline) {
+          const checkRes = await runSubprocess(
+            binaryPath,
+            ['action', 'result', actionStore, resultReqPath],
+            { cwd: workspace, env, signal },
+          )
+          if (checkRes.code === 0 && checkRes.stdout.trim()) {
+            try {
+              const parsed = JSON.parse(checkRes.stdout) as {
+                readonly status?: string
+                readonly turn?: {
+                  readonly state?: string
+                  readonly responseParts?: readonly {
+                    readonly kind?: string
+                    readonly content?: string
+                    readonly error?: { readonly message?: string }
+                  }[]
+                }
+              }
+              if (parsed.status === 'terminal' && parsed.turn) {
+                const parts = parsed.turn.responseParts ?? []
+                if (parsed.turn.state === 'complete') {
+                  const reply = parts
+                    .filter(
+                      (p) =>
+                        p.kind === 'markdown' && typeof p.content === 'string',
+                    )
+                    .map((p) => p.content!)
+                    .join('\n\n')
+                    .trim()
+                  return {
+                    outcome: 'completed_turn',
+                    hasWrittenReply: reply.length > 0,
+                    summary: reply || 'AHP colleague turn completed.',
+                    conversationRef: actionStore,
+                  }
+                }
+                const errPart = parts.find((p) => p.kind === 'error')
+                const errMsg =
+                  errPart?.error?.message ??
+                  `AHP colleague turn ended in state "${String(parsed.turn.state)}".`
+                return {
+                  outcome: 'failed',
+                  hasWrittenReply: false,
+                  summary: errMsg,
+                  conversationRef: actionStore,
+                  error: errMsg,
+                }
+              }
+            } catch {
+              // keep waiting
+            }
+          }
+          await new Promise((r) => setTimeout(r, 3000))
+        }
+
+        return {
+          outcome: 'interrupted',
+          hasWrittenReply: false,
+          summary:
+            'AHP colleague turn interrupted or timed out waiting for result.',
+          conversationRef: actionStore,
+        }
+      }
+
       if (target.backend === 'ahp' && target.kind === 'saved_assignment') {
         const cliArgs: string[] = []
         if (configPath) cliArgs.push('--config', configPath)
