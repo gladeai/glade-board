@@ -1,5 +1,5 @@
 ---
-stage: accepted
+stage: available
 ---
 
 # RFC 0003: Board Mediation and Cross-Agent Delegation
