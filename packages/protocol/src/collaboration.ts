@@ -702,9 +702,16 @@ export async function postDelivery(
   })
 }
 
+const BOARD_MESSAGE_MAX_CHARS = 10_000
+
 /**
  * Post an immutable `glade.verdict@1` (with deterministic idempotency key) and
  * settle or hold the claimed task via its explicit fenced `HeldBoardTask`.
+ *
+ * Follows the Board authoring convention ("the message body is for the reader,
+ * the block is for the next program"): renders the colleague's Markdown prose
+ * as the message body, keeps the `glade.verdict@1` block compact, and bounds
+ * total message text under `@vercel/board`'s 10,000-character limit.
  *
  * Reads `reviewPolicy` from the thread's `glade.assignment@1` block rather than
  * trusting a caller-supplied flag.
@@ -723,19 +730,42 @@ export async function postVerdictAndHold(
   )
   const reviewPolicy = assignment?.data.reviewPolicy ?? 'independent_review'
 
-  const block = board.block(GLADE_VERDICT_SCHEMA, valid)
+  // Keep a concise summary inside the structured block while putting full
+  // Markdown prose in the message body, respecting Board's 10,000-char limit.
+  const fullBody = valid.summary.trim()
+  const compactBlockSummary =
+    fullBody.length > 400 ? `${fullBody.slice(0, 397)}...` : fullBody
+  const compactVerdict: GladeVerdictV1 =
+    fullBody.length > 400 ? { ...valid, summary: compactBlockSummary } : valid
+  const block = board.block(GLADE_VERDICT_SCHEMA, compactVerdict)
+
+  let text: string
+  if (fullBody.length === 0) {
+    text = block
+  } else {
+    const budget = BOARD_MESSAGE_MAX_CHARS - block.length - 4
+    const suffix = '\n\n*(truncated to fit Board 10,000-char message limit)*'
+    const bodyText =
+      fullBody.length <= budget
+        ? fullBody
+        : `${fullBody.slice(0, Math.max(0, budget - suffix.length)).trimEnd()}${suffix}`
+    text = `${bodyText}\n\n${block}`
+  }
+
   const message = await board.reply(threadId, {
-    text: block,
+    text,
     idempotencyKey: `${valid.assignmentId}:${valid.attemptId}:verdict:${valid.contributionId}`,
   })
 
   if (valid.outcome === 'constraint_mismatch') {
-    await held.fail(valid.error ?? `Constraint mismatch: ${valid.summary}`)
+    await held.fail(
+      valid.error ?? `Constraint mismatch: ${compactBlockSummary}`,
+    )
     return message
   }
 
   if (reviewPolicy === 'auto_complete' && valid.outcome === 'completed_turn') {
-    await held.complete(valid.summary)
+    await held.complete(compactBlockSummary)
     return message
   }
 
