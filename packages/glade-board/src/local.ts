@@ -109,9 +109,10 @@ function resolveVbCliPath(): string {
 export type LocalBoardStatus =
   | {
       readonly running: true
-      readonly source: 'env' | 'managed'
+      readonly source: 'env' | 'team' | 'managed'
       readonly url: string
       readonly inspectorUrl: string
+      readonly team?: string | undefined
       readonly pid?: number | undefined
       readonly boardDir?: string | undefined
       readonly logFile?: string | undefined
@@ -124,12 +125,30 @@ export type LocalBoardStatus =
     }
 
 /**
- * Inspect whether a Board is reachable via `BOARD_URL` or the managed local
- * singleton `vb serve` process. Performs no mutations.
+ * Inspect whether a Board is reachable via `GLADE_BOARD_TEAM` (hosted Vercel
+ * Board via `vercel login`), `BOARD_URL`, or the managed local singleton
+ * `vb serve` process. Performs no mutations.
  */
 export async function localBoardStatus(
   options: LocalBoardOptions = {},
 ): Promise<LocalBoardStatus> {
+  const envTeam = process.env.GLADE_BOARD_TEAM?.trim()
+  if (envTeam) {
+    try {
+      const raw = createVercelBoard({ team: envTeam })
+      await raw.me()
+      return {
+        running: true,
+        source: 'team',
+        url: `vercel-team://${envTeam}`,
+        inspectorUrl: `https://vercel.com/${envTeam}/~/board`,
+        team: envTeam,
+      }
+    } catch {
+      // Fall through to BOARD_URL / local checks if team auth is unavailable
+    }
+  }
+
   const envUrl = process.env.BOARD_URL
   if (envUrl && envUrl.trim().length > 0) {
     const reachable = await isBoardReachable(envUrl)
@@ -268,6 +287,14 @@ export function connectBoardAtUrl(url: string): {
   readonly inspectorUrl: string
   readonly raw: ReturnType<typeof createVercelBoard>
 } {
+  if (url.startsWith('vercel-team://')) {
+    const team = url.slice('vercel-team://'.length)
+    return {
+      url,
+      inspectorUrl: `https://vercel.com/${team}/~/board`,
+      raw: createVercelBoard({ team }),
+    }
+  }
   const prevUrl = process.env.BOARD_URL
   process.env.BOARD_URL = url
   try {
