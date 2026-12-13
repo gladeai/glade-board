@@ -48,7 +48,13 @@ export interface AliasMapping {
   readonly personal?: string | undefined
 }
 
+export interface BoardConnectionConfig {
+  readonly team?: string | undefined
+  readonly url?: string | undefined
+}
+
 export interface TargetsConfig {
+  readonly board?: BoardConnectionConfig | undefined
   readonly targets: readonly DelegationTarget[]
   readonly aliases: readonly AliasMapping[]
   readonly projects: readonly ProjectPolicy[]
@@ -108,6 +114,14 @@ function parseBackend(v: unknown): TargetBackend | undefined {
  */
 export function parseTargetsConfig(source: string): TargetsConfig {
   const doc = asRecord(parseToml(source)) ?? {}
+
+  const boardTable = asRecord(doc.board)
+  const board: BoardConnectionConfig | undefined = boardTable
+    ? {
+        team: asString(boardTable.team),
+        url: asString(boardTable.url),
+      }
+    : undefined
 
   const targets: DelegationTarget[] = []
   const targetsTable = asRecord(doc.targets)
@@ -216,7 +230,12 @@ export function parseTargetsConfig(source: string): TargetsConfig {
     }
   }
 
-  return { targets, aliases, projects }
+  return {
+    ...(board && (board.team || board.url) ? { board } : {}),
+    targets,
+    aliases,
+    projects,
+  }
 }
 
 /**

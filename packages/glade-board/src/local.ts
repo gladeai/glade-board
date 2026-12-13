@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { board as createVercelBoard } from '@vercel/board'
 import { ensureCollaborationSchemas } from './index.ts'
+import { loadTargetsConfig } from './targets.ts'
 
 export interface LocalBoardPaths {
   readonly rootDir: string
@@ -28,6 +29,7 @@ export interface LocalBoardOptions {
   readonly port?: number | undefined
   readonly host?: string | undefined
   readonly tailscaleHost?: string | undefined
+  readonly configPath?: string | undefined
 }
 
 export const DEFAULT_LOCAL_BOARD_PORT = 4100
@@ -132,7 +134,17 @@ export type LocalBoardStatus =
 export async function localBoardStatus(
   options: LocalBoardOptions = {},
 ): Promise<LocalBoardStatus> {
-  const envTeam = process.env.GLADE_BOARD_TEAM?.trim()
+  let configTeam: string | undefined
+  let configUrl: string | undefined
+  try {
+    const cfg = await loadTargetsConfig(options.configPath)
+    configTeam = cfg.board?.team
+    configUrl = cfg.board?.url
+  } catch {
+    // targets.toml optional for status checks
+  }
+
+  const envTeam = process.env.GLADE_BOARD_TEAM?.trim() || configTeam
   if (envTeam) {
     try {
       const raw = createVercelBoard({ team: envTeam })
@@ -149,8 +161,8 @@ export async function localBoardStatus(
     }
   }
 
-  const envUrl = process.env.BOARD_URL
-  if (envUrl && envUrl.trim().length > 0) {
+  const envUrl = process.env.BOARD_URL?.trim() || configUrl
+  if (envUrl && envUrl.length > 0) {
     const reachable = await isBoardReachable(envUrl)
     if (reachable) {
       return {

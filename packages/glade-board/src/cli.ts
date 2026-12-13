@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   createAgentDelegationExecutor,
@@ -6,7 +8,7 @@ import {
   runAgentDelegationDoctor,
   type DoctorTargetHealth,
 } from './executor.ts'
-import { createVercelBoardHandle } from './index.ts'
+import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import {
   connectBoardAtUrl,
   DEFAULT_LOCAL_BOARD_PORT,
@@ -23,7 +25,66 @@ import {
   publishWorkerPresence,
   readWorkerPresence,
 } from './presence.ts'
-import { addProjectPolicy, initTargetsToml } from './setup.ts'
+import { ensureAgentDelegationBinary } from './provision.ts'
+import { installBoardService } from './service.ts'
+import {
+  addProjectPolicy,
+  initTargetsToml,
+  setBoardConnection,
+} from './setup.ts'
+
+async function discoverActiveVercelTeam(): Promise<string | null> {
+  const candidates: string[] = []
+  if (process.platform === 'darwin') {
+    candidates.push(
+      join(
+        homedir(),
+        'Library',
+        'Application Support',
+        'com.vercel.cli',
+        'config.json',
+      ),
+    )
+  } else if (process.platform === 'win32') {
+    candidates.push(
+      join(
+        process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'),
+        'com.vercel.cli',
+        'config.json',
+      ),
+    )
+  }
+  candidates.push(
+    join(
+      process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share'),
+      'com.vercel.cli',
+      'config.json',
+    ),
+    join(
+      process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'),
+      'com.vercel.cli',
+      'config.json',
+    ),
+  )
+
+  for (const cfgPath of candidates) {
+    try {
+      const parsed = JSON.parse(await readFile(cfgPath, 'utf8')) as {
+        readonly currentTeam?: string
+        readonly cachedTeamSlugs?: Readonly<
+          Record<string, { readonly slug?: string }>
+        >
+      }
+      const currentTeam = parsed.currentTeam?.trim()
+      if (!currentTeam) continue
+      const slug = parsed.cachedTeamSlugs?.[currentTeam]?.slug?.trim()
+      return slug || currentTeam
+    } catch {
+      // try next path
+    }
+  }
+  return null
+}
 import {
   loadTargetsConfig,
   resolveTargetsTomlPath,
@@ -36,6 +97,8 @@ function printHelp(): void {
   console.log(`glade-board — manage the singleton local Board, workers, and delegation MCP
 
 Commands:
+  setup [--team <slug>] [--local] [--no-service] [--config <path>]
+                                                                  One-command machine setup: provision agent-delegation, save [board] team, register schemas, and install login service
   up [--port <port>] [--dir <home>] [--tailscale <host>] [--remote] [--with-workers] [--config <path>]
                                                                   Start local Board (or connect to BOARD_URL with --remote) and optionally supervise workers
   status [--dir <home>] [--config <path>]                         Show Board status, local doctor health, and live Board worker presence
@@ -213,6 +276,87 @@ if (!command || command === '--help' || command === '-h') {
 const rootDir = flagValue(args, '--dir')
 
 switch (command) {
+  case 'setup': {
+    const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
+    const useLocal = args.includes('--local')
+    const skipService = args.includes('--no-service')
+    const explicitTeam = flagValue(args, '--team')
+
+    console.log(
+      '[glade-board setup] 1/4 Ensuring native agent-delegation binary...',
+    )
+    const provisioned = await ensureAgentDelegationBinary({ rootDir })
+    console.log(
+      `  ${provisioned.downloaded ? 'Downloaded' : 'Found'}: ${provisioned.path}`,
+    )
+
+    console.log(
+      '[glade-board setup] 2/4 Configuring targets.toml & Board connection...',
+    )
+    const initRes = await initTargetsToml({ configPath })
+    if (initRes.created) {
+      console.log(`  Created starter config: ${initRes.path}`)
+    } else {
+      console.log(`  Preserving existing config: ${initRes.path}`)
+    }
+
+    let team: string | null = null
+    if (!useLocal) {
+      team = explicitTeam ?? (await discoverActiveVercelTeam())
+      if (team) {
+        await setBoardConnection({ configPath, team })
+        console.log(`  Saved [board] team = "${team}" in ${configPath}`)
+      } else {
+        console.log(
+          '  No active Vercel team detected (run `vercel login` or pass `--team <slug>` for hosted Board; falling back to local Board).',
+        )
+      }
+    }
+
+    console.log(
+      '[glade-board setup] 3/4 Connecting to Board & registering glade.*@1 schemas...',
+    )
+    const boardUrl = team
+      ? `vercel-team://${team}`
+      : (await startLocalBoard({ rootDir })).url
+    const { raw, inspectorUrl } = connectBoardAtUrl(boardUrl)
+    await ensureCollaborationSchemas(raw)
+    console.log(`  Connected: ${boardUrl}`)
+    console.log(`  Inspector: ${inspectorUrl}`)
+
+    if (!skipService) {
+      console.log(
+        '[glade-board setup] 4/4 Installing background login service...',
+      )
+      const svc = await installBoardService({
+        remote: Boolean(team),
+        rootDir,
+      })
+      console.log(
+        svc.installed
+          ? `  Installed & started: ${svc.location}`
+          : `  ${svc.note ?? svc.location}`,
+      )
+    } else {
+      console.log(
+        '[glade-board setup] 4/4 Skipped login service (--no-service).',
+      )
+    }
+
+    const doc = await runAgentDelegationDoctor({
+      binaryPath: provisioned.path,
+      configPath,
+    })
+    const ready = doc.targets.filter((t) => t.ready).map((t) => t.name)
+    const degraded = doc.targets
+      .filter((t) => !t.ready)
+      .map((t) => `${t.name} (${t.reason ?? t.status})`)
+    console.log(`Ready local targets:    ${ready.join(', ') || '(none)'}`)
+    if (degraded.length > 0) {
+      console.log(`Degraded local targets: ${degraded.join(', ')}`)
+    }
+    break
+  }
   case 'up': {
     const remote = args.includes('--remote')
     const withWorkers = args.includes('--with-workers') || remote

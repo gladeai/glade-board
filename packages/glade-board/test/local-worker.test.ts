@@ -63,18 +63,27 @@ projects = ["agent-plugins", "example-app"]
 describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
   it('starts a real local vb serve, runs a fail-closed worker with persisted claim store, and stops cleanly', async () => {
     const tmpHome = await mkdtemp(join(tmpdir(), 'glade-board-slice2-'))
+    const isolatedConfig = join(tmpHome, 'nonexistent-targets.toml')
     const port = 4200 + Math.floor(Math.random() * 500)
     const prevBoardUrl = process.env.BOARD_URL
+    const prevTeam = process.env.GLADE_BOARD_TEAM
     delete process.env.BOARD_URL
+    delete process.env.GLADE_BOARD_TEAM
 
     try {
-      const before = await localBoardStatus({ rootDir: tmpHome })
+      const before = await localBoardStatus({
+        rootDir: tmpHome,
+        configPath: isolatedConfig,
+      })
       assert.equal(before.running, false)
 
       const state = await startLocalBoard({ rootDir: tmpHome, port })
       assert.equal(state.port, port)
 
-      const running = await localBoardStatus({ rootDir: tmpHome })
+      const running = await localBoardStatus({
+        rootDir: tmpHome,
+        configPath: isolatedConfig,
+      })
       assert.equal(running.running, true)
       if (running.running) {
         assert.equal(running.source, 'managed')
@@ -196,6 +205,8 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
       await stopLocalBoard({ rootDir: tmpHome })
       if (prevBoardUrl === undefined) delete process.env.BOARD_URL
       else process.env.BOARD_URL = prevBoardUrl
+      if (prevTeam === undefined) delete process.env.GLADE_BOARD_TEAM
+      else process.env.GLADE_BOARD_TEAM = prevTeam
       await rm(tmpHome, { recursive: true, force: true })
     }
   })

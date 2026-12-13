@@ -3,6 +3,7 @@ import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/agent-plugins/collaboration'
+import { managedAgentDelegationPath } from './provision.ts'
 import type { DelegationTarget } from './targets.ts'
 import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
 
@@ -61,10 +62,12 @@ function sanitizedEnv(): NodeJS.ProcessEnv {
 
 export async function resolveAgentDelegationBinary(
   explicitPath?: string,
+  rootDir?: string,
 ): Promise<string> {
   const candidates = [
     explicitPath,
     process.env.AGENT_DELEGATION_BIN,
+    managedAgentDelegationPath(rootDir),
     'agent-delegation',
   ].filter((v): v is string => typeof v === 'string' && v.length > 0)
 

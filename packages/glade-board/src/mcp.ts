@@ -179,7 +179,7 @@ export async function handleBoardMcpToolCall(
         ...(configError
           ? {
               remediation:
-                'Initialize targets.toml with: glade-board init (then customize project rules with glade-board project add).',
+                'Initialize glade-board in one command: npx -y @gladeai/agent-plugins-board setup',
             }
           : {}),
       }

@@ -51,6 +51,14 @@
     "./setup": {
       "types": "./dist/setup.d.ts",
       "default": "./dist/setup.js"
+    },
+    "./provision": {
+      "types": "./dist/provision.d.ts",
+      "default": "./dist/provision.js"
+    },
+    "./service": {
+      "types": "./dist/service.d.ts",
+      "default": "./dist/service.js"
     }
   },
   "files": [
@@ -68,14 +76,11 @@
   },
   "dependencies": {
     "@gladeai/agent-plugins": "workspace:*",
+    "@vercel/board": "^0.77.0",
     "smol-toml": "^1.9.1"
-  },
-  "peerDependencies": {
-    "@vercel/board": ">=0.71.0"
   },
   "devDependencies": {
     "@types/node": "24.10.4",
-    "@vercel/board": "0.77.0",
     "oxfmt": "0.73.0",
     "oxlint": "1.88.0",
     "typescript": "5.9.3"

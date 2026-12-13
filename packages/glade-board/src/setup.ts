@@ -73,6 +73,31 @@ export async function initTargetsToml(opts: {
   return { path, created: true }
 }
 
+export async function setBoardConnection(opts: {
+  readonly configPath?: string | undefined
+  readonly team?: string | undefined
+  readonly url?: string | undefined
+}): Promise<string> {
+  const path = resolveTargetsTomlPath(opts.configPath)
+  let raw = ''
+  try {
+    raw = await readFile(path, 'utf8')
+  } catch {
+    raw = starterTargetsToml()
+  }
+  const parsed = parseToml(raw) as Record<string, unknown>
+  const board: Record<string, unknown> = {}
+  if (opts.team) board.team = opts.team
+  if (opts.url) board.url = opts.url
+  if (Object.keys(board).length > 0) {
+    parsed.board = board
+  } else {
+    delete parsed.board
+  }
+  await writeAtomic(path, `${stringifyToml(parsed)}\n`)
+  return path
+}
+
 export async function addProjectPolicy(opts: {
   readonly configPath?: string | undefined
   readonly pattern: string
