@@ -1,0 +1,96 @@
+import { hostname } from 'node:os'
+import type { Board as VercelBoard } from '@vercel/board'
+import type { DoctorTargetHealth } from './executor.ts'
+
+export const WORKER_PRESENCE_CHANNEL = 'delegation/workers'
+export const WORKER_PRESENCE_PREFIX = 'GLADE_WORKER_PRESENCE_V1 '
+
+export interface WorkerPresenceRecord {
+  readonly schemaVersion: 1
+  readonly machineId: string
+  readonly platform: string
+  readonly updatedAt: string
+  readonly targets: readonly DoctorTargetHealth[]
+}
+
+export function defaultMachineId(): string {
+  if (process.env.GLADE_MACHINE_ID?.trim()) {
+    return process.env.GLADE_MACHINE_ID.trim()
+  }
+  const host = hostname().replace(/\.local$/i, '')
+  const osPrefix =
+    process.platform === 'darwin'
+      ? 'mac'
+      : process.platform === 'win32'
+        ? 'win'
+        : process.platform
+  return `${osPrefix}:${host}`
+}
+
+/**
+ * Publish this machine's live worker readiness snapshot onto
+ * `delegation/workers` so remote callers (e.g. Windows <-> Mac over Tailscale)
+ * discover all healthy targets and remediation steps without mirroring
+ * `targets.toml`.
+ */
+export async function publishWorkerPresence(
+  board: VercelBoard,
+  record: WorkerPresenceRecord,
+): Promise<void> {
+  const readyNames = record.targets
+    .filter((t) => t.ready)
+    .map((t) => t.name)
+    .join(', ')
+  const degradedNames = record.targets
+    .filter((t) => !t.ready)
+    .map((t) => `${t.name} (${t.reason ?? 'degraded'})`)
+    .join(', ')
+  const summary = `Worker presence [${record.machineId}]: ready=[${readyNames || 'none'}] degraded=[${degradedNames || 'none'}]`
+  const payload = `${summary}\n${WORKER_PRESENCE_PREFIX}${JSON.stringify(record)}`
+  await board.post(WORKER_PRESENCE_CHANNEL, {
+    text: payload,
+    noSync: true,
+    labels: {
+      'glade.presence': '1',
+      'glade.machine': record.machineId,
+    },
+  })
+}
+
+/**
+ * Read the latest worker presence record per machine from `delegation/workers`.
+ */
+export async function readWorkerPresence(
+  board: VercelBoard,
+): Promise<readonly WorkerPresenceRecord[]> {
+  try {
+    const page = await board.channel(WORKER_PRESENCE_CHANNEL).messages({
+      limit: 50,
+    })
+    const messages = page.messages ?? []
+    const latestByMachine = new Map<string, WorkerPresenceRecord>()
+    for (const msg of messages) {
+      const text = typeof msg.text === 'string' ? msg.text : ''
+      const idx = text.indexOf(WORKER_PRESENCE_PREFIX)
+      if (idx === -1) continue
+      const jsonStr = text.slice(idx + WORKER_PRESENCE_PREFIX.length).trim()
+      try {
+        const parsed = JSON.parse(jsonStr) as WorkerPresenceRecord
+        if (
+          parsed.schemaVersion === 1 &&
+          typeof parsed.machineId === 'string'
+        ) {
+          const prev = latestByMachine.get(parsed.machineId)
+          if (!prev || parsed.updatedAt >= prev.updatedAt) {
+            latestByMachine.set(parsed.machineId, parsed)
+          }
+        }
+      } catch {
+        // ignore malformed presence line
+      }
+    }
+    return [...latestByMachine.values()]
+  } catch {
+    return []
+  }
+}

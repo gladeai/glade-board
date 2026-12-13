@@ -1,11 +1,16 @@
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { parse as parseToml } from 'smol-toml'
+
+export type TargetBackend = 'ahp' | 'claude' | 'google' | 'codex'
+export type BillingDomain = 'work' | 'personal'
 
 export interface SavedAssignmentTarget {
   readonly kind: 'saved_assignment'
   readonly name: string
-  readonly backend: 'ahp' | 'claude' | 'google'
+  readonly backend: TargetBackend
+  readonly domain?: BillingDomain | undefined
   readonly configPath: string
   readonly receiptPath: string
 }
@@ -13,10 +18,13 @@ export interface SavedAssignmentTarget {
 export interface ColleagueTarget {
   readonly kind: 'colleague'
   readonly name: string
-  readonly backend: 'ahp' | 'claude' | 'google'
+  readonly backend: TargetBackend
+  readonly domain?: BillingDomain | undefined
   readonly model?: string | undefined
   readonly reasoning?: string | undefined
   readonly account?: string | undefined
+  readonly authMethod?: string | undefined
+  readonly codexHome?: string | undefined
   readonly projects?: readonly string[] | undefined
   readonly profile?: string | undefined
   readonly code?: string | undefined
@@ -26,6 +34,25 @@ export interface ColleagueTarget {
 }
 
 export type DelegationTarget = SavedAssignmentTarget | ColleagueTarget
+
+export interface ProjectPolicy {
+  readonly pattern: string
+  readonly allowedDomains: readonly BillingDomain[]
+  readonly preferDomain: BillingDomain
+  readonly workspace?: string | undefined
+}
+
+export interface AliasMapping {
+  readonly alias: string
+  readonly work?: string | undefined
+  readonly personal?: string | undefined
+}
+
+export interface TargetsConfig {
+  readonly targets: readonly DelegationTarget[]
+  readonly aliases: readonly AliasMapping[]
+  readonly projects: readonly ProjectPolicy[]
+}
 
 export function resolveTargetsTomlPath(explicitPath?: string): string {
   if (explicitPath) return explicitPath
@@ -46,152 +73,300 @@ export function resolveTargetsTomlPath(explicitPath?: string): string {
   )
 }
 
-function unquoteTomlString(raw: string): string {
-  const trimmed = raw.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : null
 }
 
-function parseInlineTable(raw: string): Record<string, string> {
-  const inner = raw.trim().replace(/^\{/, '').replace(/\}$/, '').trim()
-  const out: Record<string, string> = {}
-  if (!inner) return out
-  // Split on commas outside quotes
-  const parts: string[] = []
-  let current = ''
-  let quote: string | null = null
-  for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i]!
-    if (quote) {
-      current += ch
-      if (ch === quote && inner[i - 1] !== '\\') quote = null
-    } else if (ch === '"' || ch === "'") {
-      quote = ch
-      current += ch
-    } else if (ch === ',') {
-      parts.push(current)
-      current = ''
-    } else {
-      current += ch
+function asString(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined
+}
+
+function asStringArray(v: unknown): readonly string[] | undefined {
+  if (!Array.isArray(v)) return undefined
+  return v.filter((x): x is string => typeof x === 'string' && x.length > 0)
+}
+
+function parseDomain(v: unknown): BillingDomain | undefined {
+  return v === 'work' || v === 'personal' ? v : undefined
+}
+
+function parseBackend(v: unknown): TargetBackend | undefined {
+  return v === 'ahp' || v === 'claude' || v === 'google' || v === 'codex'
+    ? v
+    : undefined
+}
+
+/**
+ * Parse full `targets.toml` configuration using a real TOML parser (`smol-toml`):
+ * - `[targets.<name>]` (saved assignments and colleague targets, including `codex` & `domain`)
+ * - `[aliases.<name>]` (`work = "..."`, `personal = "..."`)
+ * - `[projects."<org/*|org/repo>"]` (`allowed_domains`, `prefer_domain`, `workspace`)
+ *
+ * Fails closed on malformed TOML or invalid empty `allowed_domains` policies.
+ */
+export function parseTargetsConfig(source: string): TargetsConfig {
+  const doc = asRecord(parseToml(source)) ?? {}
+
+  const targets: DelegationTarget[] = []
+  const targetsTable = asRecord(doc.targets)
+  if (targetsTable) {
+    for (const [name, rawEntry] of Object.entries(targetsTable)) {
+      const fields = asRecord(rawEntry)
+      if (!fields) continue
+      const backend = parseBackend(fields.backend)
+      if (!backend) continue
+      const domain = parseDomain(fields.domain)
+      const assignment = asRecord(fields.assignment)
+      if (assignment) {
+        const configPath = asString(assignment.config)
+        const receiptPath = asString(assignment.receipt)
+        if (configPath && receiptPath) {
+          targets.push({
+            kind: 'saved_assignment',
+            name,
+            backend,
+            ...(domain ? { domain } : {}),
+            configPath,
+            receiptPath,
+          })
+        }
+        continue
+      }
+      const autoApproveRaw = asString(fields.auto_approve)
+      targets.push({
+        kind: 'colleague',
+        name,
+        backend,
+        ...(domain ? { domain } : {}),
+        model: asString(fields.model),
+        reasoning: asString(fields.reasoning),
+        account: asString(fields.account),
+        ...(asString(fields.auth_method)
+          ? { authMethod: asString(fields.auth_method) }
+          : {}),
+        ...(asString(fields.codex_home)
+          ? { codexHome: asString(fields.codex_home) }
+          : {}),
+        projects: asStringArray(fields.projects),
+        profile: asString(fields.profile),
+        code: asString(fields.code),
+        userDataDir: asString(fields.user_data_dir),
+        provider: asString(fields.provider),
+        autoApprove:
+          autoApproveRaw === 'default' ||
+          autoApproveRaw === 'assisted' ||
+          autoApproveRaw === 'autoApprove'
+            ? autoApproveRaw
+            : undefined,
+      })
     }
   }
-  if (current.trim()) parts.push(current)
 
-  for (const part of parts) {
-    const eq = part.indexOf('=')
-    if (eq === -1) continue
-    const key = part.slice(0, eq).trim()
-    const val = unquoteTomlString(part.slice(eq + 1))
-    out[key] = val
+  const aliases: AliasMapping[] = []
+  const aliasesTable = asRecord(doc.aliases)
+  if (aliasesTable) {
+    for (const [alias, rawEntry] of Object.entries(aliasesTable)) {
+      const fields = asRecord(rawEntry)
+      if (!fields) continue
+      aliases.push({
+        alias,
+        work: asString(fields.work),
+        personal: asString(fields.personal),
+      })
+    }
   }
-  return out
-}
 
-function parseStringArray(raw: string): string[] {
-  const inner = raw.trim().replace(/^\[/, '').replace(/\]$/, '').trim()
-  if (!inner) return []
-  return inner
-    .split(',')
-    .map((s) => unquoteTomlString(s))
-    .filter((s) => s.length > 0)
+  const projects: ProjectPolicy[] = []
+  const projectsTable = asRecord(doc.projects)
+  if (projectsTable) {
+    for (const [pattern, rawEntry] of Object.entries(projectsTable)) {
+      const fields = asRecord(rawEntry)
+      if (!fields) continue
+      const rawAllowed = Array.isArray(fields.allowed_domains)
+        ? fields.allowed_domains
+        : undefined
+      if (rawAllowed === undefined || rawAllowed.length === 0) {
+        throw new Error(
+          `Invalid [projects."${pattern}"]: allowed_domains must be a non-empty array of "work" and/or "personal".`,
+        )
+      }
+      const allowedDomains = rawAllowed.filter(
+        (d): d is BillingDomain => d === 'work' || d === 'personal',
+      )
+      if (allowedDomains.length !== rawAllowed.length) {
+        throw new Error(
+          `Invalid [projects."${pattern}"]: allowed_domains may only contain "work" or "personal".`,
+        )
+      }
+      const preferDomain =
+        parseDomain(fields.prefer_domain) ?? allowedDomains[0]!
+      if (!allowedDomains.includes(preferDomain)) {
+        throw new Error(
+          `Invalid [projects."${pattern}"]: prefer_domain "${preferDomain}" must be included in allowed_domains.`,
+        )
+      }
+      projects.push({
+        pattern,
+        allowedDomains,
+        preferDomain,
+        workspace: asString(fields.workspace),
+      })
+    }
+  }
+
+  return { targets, aliases, projects }
 }
 
 /**
  * Parse machine-local `~/.config/agent-delegation/targets.toml` cleanly,
- * preserving existing `assignment = { config, receipt }` saved-conversation
- * entries alongside new colleague target definitions (`[targets.<name>]`).
+ * returning only the `[targets.*]` entries (backwards-compatible helper).
  */
 export function parseTargetsToml(source: string): readonly DelegationTarget[] {
-  const sections = new Map<string, Record<string, string>>()
-  let currentTarget: string | null = null
+  return parseTargetsConfig(source).targets
+}
 
-  for (const rawLine of source.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (line.length === 0 || line.startsWith('#')) continue
-    const header = /^\[targets\.([A-Za-z0-9_-]+)\]$/.exec(line)
-    if (header) {
-      currentTarget = header[1]!
-      if (!sections.has(currentTarget)) {
-        sections.set(currentTarget, {})
-      }
-      continue
-    }
-    if (line.startsWith('[')) {
-      currentTarget = null
-      continue
-    }
-    if (!currentTarget) continue
-    const eq = line.indexOf('=')
-    if (eq === -1) continue
-    const key = line.slice(0, eq).trim()
-    const value = line.slice(eq + 1).trim()
-    sections.get(currentTarget)![key] = value
-  }
-
-  const targets: DelegationTarget[] = []
-  for (const [name, fields] of sections) {
-    const backendRaw = fields.backend ? unquoteTomlString(fields.backend) : ''
-    if (
-      backendRaw !== 'ahp' &&
-      backendRaw !== 'claude' &&
-      backendRaw !== 'google'
-    ) {
-      continue
-    }
-    if (fields.assignment) {
-      const inline = parseInlineTable(fields.assignment)
-      if (inline.config && inline.receipt) {
-        targets.push({
-          kind: 'saved_assignment',
-          name,
-          backend: backendRaw,
-          configPath: inline.config,
-          receiptPath: inline.receipt,
-        })
-      }
-      continue
-    }
-    const autoApproveRaw = fields.auto_approve
-      ? unquoteTomlString(fields.auto_approve)
-      : undefined
-    targets.push({
-      kind: 'colleague',
-      name,
-      backend: backendRaw,
-      model: fields.model ? unquoteTomlString(fields.model) : undefined,
-      reasoning: fields.reasoning
-        ? unquoteTomlString(fields.reasoning)
-        : undefined,
-      account: fields.account ? unquoteTomlString(fields.account) : undefined,
-      projects: fields.projects ? parseStringArray(fields.projects) : undefined,
-      profile: fields.profile ? unquoteTomlString(fields.profile) : undefined,
-      code: fields.code ? unquoteTomlString(fields.code) : undefined,
-      userDataDir: fields.user_data_dir
-        ? unquoteTomlString(fields.user_data_dir)
-        : undefined,
-      provider: fields.provider
-        ? unquoteTomlString(fields.provider)
-        : undefined,
-      autoApprove:
-        autoApproveRaw === 'default' ||
-        autoApproveRaw === 'assisted' ||
-        autoApproveRaw === 'autoApprove'
-          ? autoApproveRaw
-          : undefined,
-    })
-  }
-  return targets
+export async function loadTargetsConfig(
+  explicitPath?: string,
+): Promise<TargetsConfig> {
+  const path = resolveTargetsTomlPath(explicitPath)
+  const content = await readFile(path, 'utf8')
+  return parseTargetsConfig(content)
 }
 
 export async function loadTargetsToml(
   explicitPath?: string,
 ): Promise<readonly DelegationTarget[]> {
-  const path = resolveTargetsTomlPath(explicitPath)
-  const content = await readFile(path, 'utf8')
-  return parseTargetsToml(content)
+  return (await loadTargetsConfig(explicitPath)).targets
+}
+
+export function matchesProjectPattern(
+  projectName: string,
+  pattern: string,
+): boolean {
+  if (pattern === projectName) return true
+  if (pattern.endsWith('*')) {
+    const prefix = pattern.slice(0, -1)
+    return projectName.startsWith(prefix)
+  }
+  return false
+}
+
+export function resolveProjectPolicy(
+  config: TargetsConfig,
+  projectName: string,
+): ProjectPolicy | null {
+  const exact = config.projects.find((p) => p.pattern === projectName)
+  if (exact) return exact
+  const globs = config.projects
+    .filter(
+      (p) =>
+        p.pattern.endsWith('*') &&
+        matchesProjectPattern(projectName, p.pattern),
+    )
+    .sort((a, b) => b.pattern.length - a.pattern.length)
+  return globs[0] ?? null
+}
+
+export type ResolvedColleagueSelection =
+  | {
+      readonly ok: true
+      readonly targetName: string
+      readonly resolvedViaAlias: boolean
+      readonly domain?: BillingDomain | undefined
+      readonly policy?: ProjectPolicy | undefined
+    }
+  | {
+      readonly ok: false
+      readonly code: 'unlisted_project' | 'domain_not_allowed' | 'unknown_alias'
+      readonly message: string
+      readonly remediation: string
+    }
+
+export function resolveColleagueForProject(
+  config: TargetsConfig,
+  projectName: string,
+  requestedColleague: string,
+): ResolvedColleagueSelection {
+  const hasProjectPolicies = config.projects.length > 0
+  const policy = resolveProjectPolicy(config, projectName)
+
+  if (hasProjectPolicies && !policy) {
+    const suggestedOrg = projectName.includes('/')
+      ? `${projectName.split('/')[0]}/*`
+      : projectName
+    return {
+      ok: false,
+      code: 'unlisted_project',
+      message: `Project "${projectName}" is not listed in targets.toml [projects.*] policy (fail-closed).`,
+      remediation: `Ask the user whether "${projectName}" is work or personal/OSS, then run: glade-board project add "${suggestedOrg}" --allowed personal,work --prefer personal (or --allowed work --prefer work)`,
+    }
+  }
+
+  const aliasEntry = config.aliases.find((a) => a.alias === requestedColleague)
+  if (aliasEntry) {
+    const preferred = policy?.preferDomain ?? 'work'
+    const candidate =
+      aliasEntry[preferred] ??
+      (policy?.allowedDomains.includes('work') ? aliasEntry.work : undefined) ??
+      (policy?.allowedDomains.includes('personal')
+        ? aliasEntry.personal
+        : undefined)
+    if (!candidate) {
+      return {
+        ok: false,
+        code: 'unknown_alias',
+        message: `Alias "${requestedColleague}" has no target mapped for allowed domains (${policy?.allowedDomains.join(', ') ?? 'work'}).`,
+        remediation: `Add a mapping under [aliases.${requestedColleague}] in targets.toml or pass an explicit target name.`,
+      }
+    }
+    const domain: BillingDomain =
+      candidate === aliasEntry.personal ? 'personal' : 'work'
+    if (policy && !policy.allowedDomains.includes(domain)) {
+      return {
+        ok: false,
+        code: 'domain_not_allowed',
+        message: `Target "${candidate}" (${domain}) is not authorized for project "${projectName}" (allowed: ${policy.allowedDomains.join(', ')}).`,
+        remediation: `Use a target in an allowed domain (${policy.allowedDomains.join(', ')}) or update policy with: glade-board project add "${policy.pattern}" --allowed ${[...policy.allowedDomains, domain].join(',')} --prefer ${policy.preferDomain}`,
+      }
+    }
+    return {
+      ok: true,
+      targetName: candidate,
+      resolvedViaAlias: true,
+      domain,
+      policy: policy ?? undefined,
+    }
+  }
+
+  const direct = config.targets.find((t) => t.name === requestedColleague)
+  const inferredDomain: BillingDomain | undefined =
+    direct?.domain ??
+    (requestedColleague.startsWith('work-')
+      ? 'work'
+      : requestedColleague.startsWith('personal-')
+        ? 'personal'
+        : undefined)
+
+  if (
+    policy &&
+    inferredDomain &&
+    !policy.allowedDomains.includes(inferredDomain)
+  ) {
+    return {
+      ok: false,
+      code: 'domain_not_allowed',
+      message: `Target "${requestedColleague}" (domain "${inferredDomain}") is not authorized for project "${projectName}" (allowed: ${policy.allowedDomains.join(', ')}).`,
+      remediation: `Pick a target in ${policy.allowedDomains.join('/')} or update policy via: glade-board project add "${projectName}" --allowed ${[...policy.allowedDomains, inferredDomain].join(',')} --prefer ${policy.preferDomain}`,
+    }
+  }
+
+  return {
+    ok: true,
+    targetName: requestedColleague,
+    resolvedViaAlias: false,
+    domain: inferredDomain,
+    policy: policy ?? undefined,
+  }
 }

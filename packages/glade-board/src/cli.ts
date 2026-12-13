@@ -3,6 +3,8 @@ import { join } from 'node:path'
 import {
   createAgentDelegationExecutor,
   resolveAgentDelegationBinary,
+  runAgentDelegationDoctor,
+  type DoctorTargetHealth,
 } from './executor.ts'
 import { createVercelBoardHandle } from './index.ts'
 import {
@@ -16,19 +18,34 @@ import {
   stopLocalBoard,
 } from './local.ts'
 import { runBoardMcpServer } from './mcp.ts'
-import { loadTargetsToml, resolveTargetsTomlPath } from './targets.ts'
+import {
+  defaultMachineId,
+  publishWorkerPresence,
+  readWorkerPresence,
+} from './presence.ts'
+import { addProjectPolicy, initTargetsToml } from './setup.ts'
+import {
+  loadTargetsConfig,
+  resolveTargetsTomlPath,
+  type BillingDomain,
+  type DelegationTarget,
+} from './targets.ts'
 import { createFileClaimStore, runWorkerTask } from './worker.ts'
 
 function printHelp(): void {
-  console.log(`glade-board — manage the singleton local Board and delegation worker
+  console.log(`glade-board — manage the singleton local Board, workers, and delegation MCP
 
 Commands:
-  up [--port <port>] [--dir <home>] [--tailscale <host>]          Start the singleton local Board and register glade.*@1 schemas
-  status [--dir <home>]                                           Show whether BOARD_URL or the local Board is running
+  up [--port <port>] [--dir <home>] [--tailscale <host>] [--remote] [--with-workers] [--config <path>]
+                                                                  Start local Board (or connect to BOARD_URL with --remote) and optionally supervise workers
+  status [--dir <home>] [--config <path>]                         Show Board status, local doctor health, and live Board worker presence
   logs [--dir <home>] [--lines <n>]                               Print recent local Board server logs
   stop [--dir <home>]                                             Stop the managed local Board cleanly
-  targets [--config <path>]                                       List configured targets from targets.toml
-  worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (--once for 1 task)
+  init [--config <path>] [--force]                                Scaffold targets.toml with work/personal targets, aliases, and starter org policies
+  project add <pattern> --allowed <domains> --prefer <domain> [--workspace <path>] [--config <path>]
+                                                                  Add or update a [projects."..."] policy in targets.toml
+  targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
+  worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
   mcp [--dir <home>] [--config <path>]                            Run the stdio MCP server for Board delegation callers
 `)
 }
@@ -37,6 +54,152 @@ function flagValue(args: readonly string[], name: string): string | undefined {
   const idx = args.indexOf(name)
   if (idx === -1 || idx + 1 >= args.length) return undefined
   return args[idx + 1]
+}
+
+async function runSupervisedWorkers(opts: {
+  readonly boardUrl: string
+  readonly rootDir?: string | undefined
+  readonly configPath: string
+  readonly binaryPath: string
+  readonly channel: string
+  readonly signal: AbortSignal
+}): Promise<void> {
+  const { raw } = connectBoardAtUrl(opts.boardUrl)
+  const handle = createVercelBoardHandle(raw)
+  const paths = resolveLocalBoardPaths(opts.rootDir)
+  const claimStore = createFileClaimStore(join(paths.rootDir, 'claims'))
+  const config = await loadTargetsConfig(opts.configPath)
+  const machineId = defaultMachineId()
+
+  let doctorTargets: DoctorTargetHealth[] = []
+  let doctorOk = false
+  try {
+    const report = await runAgentDelegationDoctor({
+      binaryPath: opts.binaryPath,
+      configPath: opts.configPath,
+      signal: opts.signal,
+    })
+    if (report.configError) {
+      console.error(
+        `[glade-board] doctor reported configError (fail-closed): ${report.configError}`,
+      )
+    } else {
+      doctorTargets = [...report.targets]
+      doctorOk = true
+    }
+  } catch (err) {
+    console.error(
+      `[glade-board] doctor check failed (fail-closed, admitting 0 workers): ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+
+  const healthByName = new Map(doctorTargets.map((t) => [t.name, t]))
+
+  await publishWorkerPresence(raw, {
+    schemaVersion: 1,
+    machineId,
+    platform: process.platform,
+    updatedAt: new Date().toISOString(),
+    targets: doctorTargets,
+  })
+
+  // Fail-closed preflight admission: require an affirmative, error-free doctor
+  // report with an explicit `ready: true` record for every admitted target.
+  const readyTargets: DelegationTarget[] = doctorOk
+    ? config.targets.filter((t) => {
+        const h = healthByName.get(t.name)
+        if (!h || !h.ready) {
+          console.log(
+            `[glade-board] skipping unready target "${t.name}": ${h?.reason ?? 'missing_doctor_record'} (${h?.remediation ?? ''})`,
+          )
+          return false
+        }
+        return true
+      })
+    : []
+
+  if (readyTargets.length === 0) {
+    console.log('[glade-board] no ready local targets to supervise.')
+    return
+  }
+
+  console.log(
+    `[glade-board] supervising ${readyTargets.length} ready worker(s) on ${opts.boardUrl} as ${machineId}: ${readyTargets.map((t) => t.name).join(', ')}`,
+  )
+
+  const degradedRuntime = new Set<string>()
+
+  await Promise.all(
+    readyTargets.map(async (target) => {
+      const executor = createAgentDelegationExecutor({
+        target,
+        binaryPath: opts.binaryPath,
+        runsDir: join(paths.rootDir, 'runs'),
+        configPath: opts.configPath,
+        defaultWorkspace: process.cwd(),
+        onProviderDegraded(reason, remediation) {
+          degradedRuntime.add(target.name)
+          console.error(
+            `[glade-board] target "${target.name}" marked degraded (${reason}): ${remediation}`,
+          )
+          const updated = doctorTargets.map((d) =>
+            d.name === target.name
+              ? {
+                  ...d,
+                  ready: false,
+                  status: 'degraded' as const,
+                  reason,
+                  remediation,
+                }
+              : d,
+          )
+          doctorTargets = updated
+          void publishWorkerPresence(raw, {
+            schemaVersion: 1,
+            machineId,
+            platform: process.platform,
+            updatedAt: new Date().toISOString(),
+            targets: updated,
+          }).catch(() => undefined)
+        },
+      })
+
+      while (!opts.signal.aborted && !degradedRuntime.has(target.name)) {
+        const next = await raw
+          .as(executor.profile)
+          .tasks.claim(
+            { channel: opts.channel, wait: 30 },
+            { signal: opts.signal },
+          )
+          .catch(() => null)
+        if (!next) continue
+        const taskId = next.task.id
+        const existingClaim = {
+          taskId,
+          epoch: next.epoch,
+          token: next.token,
+          expiresAt: next.until,
+          held: handle
+            .as(executor.profile)
+            .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
+        }
+        console.log(
+          `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
+        )
+        const outcome = await runWorkerTask({
+          board: handle,
+          taskId,
+          executor,
+          existingClaim,
+          claimStore,
+          signal: opts.signal,
+        })
+        console.log(
+          `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
+        )
+      }
+    }),
+  )
 }
 
 const args = process.argv.slice(2)
@@ -51,14 +214,43 @@ const rootDir = flagValue(args, '--dir')
 
 switch (command) {
   case 'up': {
-    const portStr = flagValue(args, '--port')
-    const port = portStr ? Number(portStr) : DEFAULT_LOCAL_BOARD_PORT
-    const tailscaleHost = flagValue(args, '--tailscale')
-    const state = await startLocalBoard({ rootDir, port, tailscaleHost })
-    console.log(`Local Board running (pid ${state.pid})`)
-    console.log(`  BOARD_URL: ${state.url}`)
-    console.log(`  Inspector: ${state.inspectorUrl}`)
-    console.log(`  Data dir:  ${state.boardDir}`)
+    const remote = args.includes('--remote')
+    const withWorkers = args.includes('--with-workers') || remote
+    const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
+    let boardUrl: string
+    if (remote) {
+      boardUrl = await requireBoardUrl({ rootDir })
+      console.log(`Connected to remote Board: ${boardUrl}`)
+    } else {
+      const portStr = flagValue(args, '--port')
+      const port = portStr ? Number(portStr) : DEFAULT_LOCAL_BOARD_PORT
+      const tailscaleHost = flagValue(args, '--tailscale')
+      const state = await startLocalBoard({ rootDir, port, tailscaleHost })
+      boardUrl = state.url
+      console.log(`Local Board running (pid ${state.pid})`)
+      console.log(`  BOARD_URL: ${state.url}`)
+      console.log(`  Inspector: ${state.inspectorUrl}`)
+      console.log(`  Data dir:  ${state.boardDir}`)
+    }
+
+    if (withWorkers) {
+      const binaryPath = await resolveAgentDelegationBinary(
+        flagValue(args, '--binary'),
+      )
+      const channel = flagValue(args, '--channel') ?? 'delegation/'
+      const controller = new AbortController()
+      const stop = () => controller.abort(new Error('Supervisor shutting down'))
+      process.on('SIGINT', stop)
+      process.on('SIGTERM', stop)
+      await runSupervisedWorkers({
+        boardUrl,
+        rootDir,
+        configPath,
+        binaryPath,
+        channel,
+        signal: controller.signal,
+      })
+    }
     break
   }
   case 'status': {
@@ -69,6 +261,24 @@ switch (command) {
       console.log(`  Inspector: ${status.inspectorUrl}`)
       if (status.pid) console.log(`  PID:       ${status.pid}`)
       if (status.logFile) console.log(`  Log file:  ${status.logFile}`)
+      try {
+        const { raw } = connectBoardAtUrl(status.url)
+        const workers = await readWorkerPresence(raw)
+        if (workers.length > 0) {
+          console.log(`  Board workers (${workers.length} machine(s)):`)
+          for (const w of workers) {
+            const ready = w.targets.filter((t) => t.ready).map((t) => t.name)
+            const degraded = w.targets
+              .filter((t) => !t.ready)
+              .map((t) => `${t.name}:${t.reason ?? 'degraded'}`)
+            console.log(
+              `    - ${w.machineId}: ready=[${ready.join(', ') || 'none'}] degraded=[${degraded.join(', ') || 'none'}]`,
+            )
+          }
+        }
+      } catch {
+        // ignore
+      }
     } else {
       console.log('stopped')
       if (status.stalePid) {
@@ -97,18 +307,105 @@ switch (command) {
     }
     break
   }
+  case 'init': {
+    const res = await initTargetsToml({
+      configPath: flagValue(args, '--config'),
+      force: args.includes('--force'),
+    })
+    if (res.created) {
+      console.log(`Created ${res.path}`)
+    } else {
+      console.log(
+        `${res.path} already exists (pass --force to overwrite with starter template).`,
+      )
+    }
+    break
+  }
+  case 'project': {
+    const sub = args[1]
+    const pattern = args[2]
+    if (sub !== 'add' || !pattern) {
+      console.error(
+        'Usage: glade-board project add <org/*|org/repo> --allowed <work,personal> --prefer <work|personal> [--workspace <path>] [--config <path>]',
+      )
+      process.exit(1)
+    }
+    const allowedRaw = flagValue(args, '--allowed') ?? 'work'
+    const rawTokens = allowedRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+    const allowedDomains = rawTokens.filter(
+      (s): s is BillingDomain => s === 'work' || s === 'personal',
+    )
+    if (
+      allowedDomains.length === 0 ||
+      allowedDomains.length !== rawTokens.length
+    ) {
+      console.error(
+        `Invalid --allowed "${allowedRaw}": must be a comma-separated list of "work" and/or "personal".`,
+      )
+      process.exit(1)
+    }
+    const preferRaw = flagValue(args, '--prefer')
+    const preferDomain: BillingDomain =
+      preferRaw === undefined
+        ? allowedDomains[0]!
+        : preferRaw === 'personal' || preferRaw === 'work'
+          ? preferRaw
+          : (() => {
+              console.error(
+                `Invalid --prefer "${preferRaw}": must be "work" or "personal".`,
+              )
+              process.exit(1)
+            })()
+    if (!allowedDomains.includes(preferDomain)) {
+      console.error(
+        `Invalid --prefer "${preferDomain}": must be included in --allowed (${allowedDomains.join(',')}).`,
+      )
+      process.exit(1)
+    }
+    const updatedPath = await addProjectPolicy({
+      configPath: flagValue(args, '--config'),
+      pattern,
+      allowedDomains,
+      preferDomain,
+      workspace: flagValue(args, '--workspace'),
+    })
+    console.log(
+      `Updated [projects."${pattern}"] in ${updatedPath} (allowed=${allowedDomains.join(',')}, prefer=${preferDomain})`,
+    )
+    break
+  }
   case 'targets': {
     const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
-    const targets = await loadTargetsToml(configPath)
-    console.log(`Targets in ${configPath} (${targets.length}):`)
-    for (const t of targets) {
+    const config = await loadTargetsConfig(configPath)
+    console.log(`Targets in ${configPath} (${config.targets.length}):`)
+    for (const t of config.targets) {
+      const domain = t.domain ? ` domain=${t.domain}` : ''
       if (t.kind === 'saved_assignment') {
-        console.log(`  - ${t.name} [${t.backend}, saved assignment]`)
+        console.log(`  - ${t.name} [${t.backend}, saved assignment${domain}]`)
       } else {
         const model = t.model ? ` model=${t.model}` : ''
         const projects = t.projects ? ` projects=${t.projects.join(',')}` : ''
         console.log(
-          `  - ${t.name} [${t.backend}, colleague${model}${projects}]`,
+          `  - ${t.name} [${t.backend}, colleague${domain}${model}${projects}]`,
+        )
+      }
+    }
+    if (config.aliases.length > 0) {
+      console.log(`Aliases (${config.aliases.length}):`)
+      for (const a of config.aliases) {
+        console.log(
+          `  - ${a.alias}: work=${a.work ?? '-'} personal=${a.personal ?? '-'}`,
+        )
+      }
+    }
+    if (config.projects.length > 0) {
+      console.log(`Project policies (${config.projects.length}):`)
+      for (const p of config.projects) {
+        console.log(
+          `  - ${p.pattern}: allowed=[${p.allowedDomains.join(',')}] prefer=${p.preferDomain}${p.workspace ? ` workspace=${p.workspace}` : ''}`,
         )
       }
     }
@@ -123,17 +420,40 @@ switch (command) {
     const channel = flagValue(args, '--channel') ?? 'delegation/'
     const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
     const once = args.includes('--once')
-    const targets = await loadTargetsToml(configPath)
-    const target = targets.find((t) => t.name === targetName)
+    const config = await loadTargetsConfig(configPath)
+    const target = config.targets.find((t) => t.name === targetName)
     if (!target) {
       console.error(
-        `Target "${targetName}" not found in ${configPath}. Available: ${targets.map((t) => t.name).join(', ') || '(none)'}`,
+        `Target "${targetName}" not found in ${configPath}. Available: ${config.targets.map((t) => t.name).join(', ') || '(none)'}`,
       )
       process.exit(1)
     }
     const binaryPath = await resolveAgentDelegationBinary(
       flagValue(args, '--binary'),
     )
+
+    // Gate on preflight doctor check BEFORE claiming any task (fail-closed).
+    if (!args.includes('--skip-doctor')) {
+      const report = await runAgentDelegationDoctor({
+        binaryPath,
+        configPath,
+        targetName,
+      })
+      if (report.configError) {
+        console.error(
+          `[glade-board worker] doctor configError for "${targetName}": ${report.configError}`,
+        )
+        process.exit(1)
+      }
+      const health = report.targets.find((t) => t.name === targetName)
+      if (!health || !health.ready) {
+        console.error(
+          `[glade-board worker] preflight failed for "${targetName}" (${health?.reason ?? 'missing_doctor_record'}): ${health?.remediation ?? 'fix configuration before starting worker'}`,
+        )
+        process.exit(1)
+      }
+    }
+
     const boardUrl = await requireBoardUrl({ rootDir })
     const { raw } = connectBoardAtUrl(boardUrl)
     const handle = createVercelBoardHandle(raw)

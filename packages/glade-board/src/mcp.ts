@@ -7,6 +7,7 @@ import {
   recordReviewAndSettle,
   type GladeAssignmentV1,
 } from '@gladeai/agent-plugins/collaboration'
+import { runAgentDelegationDoctor, type DoctorReport } from './executor.ts'
 import { createVercelBoardHandle } from './index.ts'
 import {
   connectBoardAtUrl,
@@ -14,11 +15,18 @@ import {
   requireBoardUrl,
   type LocalBoardOptions,
 } from './local.ts'
-import { loadTargetsToml, resolveTargetsTomlPath } from './targets.ts'
+import { readWorkerPresence, type WorkerPresenceRecord } from './presence.ts'
+import {
+  loadTargetsConfig,
+  resolveColleagueForProject,
+  resolveTargetsTomlPath,
+  type TargetsConfig,
+} from './targets.ts'
 
 export interface BoardMcpOptions extends LocalBoardOptions {
   readonly configPath?: string | undefined
   readonly coordinatorProfile?: string | undefined
+  readonly binaryPath?: string | undefined
 }
 
 interface JsonRpcRequest {
@@ -32,7 +40,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'board_list_colleagues',
     description:
-      'List configured delegation targets from machine-local targets.toml and check whether the local Board is running.',
+      'List configured delegation targets, role aliases, project policies, local doctor readiness, and live Board worker presence across machines (Mac + Windows).',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -41,25 +49,31 @@ const TOOL_DEFINITIONS = [
   {
     name: 'board_delegate',
     description:
-      'Create a delegated assignment task on the Board (recording intent before dispatch) and return immediately so the caller can move on.',
+      'Create a delegated assignment task on the Board (resolving short aliases against project domain policy, recording intent before dispatch) and return immediately so the caller can move on.',
     inputSchema: {
       type: 'object',
       required: ['project', 'colleague', 'summary'],
       properties: {
-        project: { type: 'string', description: 'Explicit project name' },
+        project: {
+          type: 'string',
+          description:
+            'Logical project name (e.g. gladeai/agent-plugins, example-org/app)',
+        },
         workspace: {
           type: 'string',
-          description: 'Optional absolute workspace path for the colleague',
+          description:
+            'Optional workspace path for same-machine runs (omit for cross-machine runs so each worker uses its local checkout)',
         },
         colleague: {
           type: 'string',
-          description: 'Target colleague profile name (e.g. neon, work-neon)',
+          description:
+            'Target colleague profile name or alias (e.g. astra, neon, fable, claude, work-astra, personal-claude)',
         },
         summary: { type: 'string', description: 'Brief for the colleague' },
         artifactRefs: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional file paths or URLs to inspect',
+          description: 'Optional repo-relative file paths or URLs to inspect',
         },
         host: { type: 'string' },
         model: { type: 'string' },
@@ -109,6 +123,7 @@ async function connectBoard(options: BoardMcpOptions) {
   return {
     url,
     inspectorUrl,
+    raw,
     handle: createVercelBoardHandle(raw),
   }
 }
@@ -122,23 +137,101 @@ export async function handleBoardMcpToolCall(
     case 'board_list_colleagues': {
       const boardStatus = await localBoardStatus(options)
       const configPath = resolveTargetsTomlPath(options.configPath)
-      let targets: unknown[] = []
+      let config: TargetsConfig = { targets: [], aliases: [], projects: [] }
       let configError: string | undefined
       try {
-        targets = [...(await loadTargetsToml(configPath))]
+        config = await loadTargetsConfig(configPath)
       } catch (err) {
         configError = err instanceof Error ? err.message : String(err)
       }
-      return { boardStatus, configPath, targets, configError }
+
+      let doctor: DoctorReport | undefined
+      let doctorError: string | undefined
+      try {
+        doctor = await runAgentDelegationDoctor({
+          binaryPath: options.binaryPath,
+          configPath,
+        })
+      } catch (err) {
+        doctorError = err instanceof Error ? err.message : String(err)
+      }
+
+      let workers: readonly WorkerPresenceRecord[] = []
+      if (boardStatus.running) {
+        try {
+          const { raw } = connectBoardAtUrl(boardStatus.url)
+          workers = await readWorkerPresence(raw)
+        } catch {
+          workers = []
+        }
+      }
+
+      return {
+        boardStatus,
+        configPath,
+        targets: [...config.targets],
+        aliases: [...config.aliases],
+        projects: [...config.projects],
+        doctor,
+        doctorError,
+        workers,
+        configError,
+        ...(configError
+          ? {
+              remediation:
+                'Initialize targets.toml with: glade-board init (then customize project rules with glade-board project add).',
+            }
+          : {}),
+      }
     }
 
     case 'board_delegate': {
       const project = String(args.project ?? '').trim()
-      const colleague = String(args.colleague ?? '').trim()
+      const requestedColleague = String(args.colleague ?? '').trim()
       const summary = String(args.summary ?? '').trim()
-      if (!project || !colleague || !summary) {
+      if (!project || !requestedColleague || !summary) {
         throw new Error('project, colleague, and summary are required.')
       }
+
+      const configPath = resolveTargetsTomlPath(options.configPath)
+      let resolvedColleague = requestedColleague
+      let resolvedViaAlias = false
+      let resolvedDomain: string | undefined
+      let policyWorkspace: string | undefined
+
+      try {
+        const config = await loadTargetsConfig(configPath)
+        const selection = resolveColleagueForProject(
+          config,
+          project,
+          requestedColleague,
+        )
+        if (!selection.ok) {
+          return {
+            status: 'refused',
+            code: selection.code,
+            message: selection.message,
+            remediation: selection.remediation,
+          }
+        }
+        resolvedColleague = selection.targetName
+        resolvedViaAlias = selection.resolvedViaAlias
+        resolvedDomain = selection.domain
+        policyWorkspace = selection.policy?.workspace
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code
+        if (code !== 'ENOENT') {
+          return {
+            status: 'refused',
+            code: 'invalid_config',
+            message: `Failed to load targets.toml (${configPath}): ${err instanceof Error ? err.message : String(err)}`,
+            remediation:
+              'Fix the syntax or policy error in targets.toml (or re-initialize with glade-board init --force) before delegating.',
+          }
+        }
+        // No local targets.toml (e.g. pure remote caller); proceed with explicit target name.
+      }
+
       const { handle, inspectorUrl } = await connectBoard(options)
       const assignmentId = `assign-${randomUUID()}`
       const promptHash = `sha256:${createHash('sha256').update(summary).digest('hex')}`
@@ -147,10 +240,12 @@ export async function handleBoardMcpToolCall(
         project: {
           name: project,
           workspace:
-            typeof args.workspace === 'string' ? args.workspace : undefined,
+            typeof args.workspace === 'string'
+              ? args.workspace
+              : policyWorkspace,
         },
         target: {
-          profile: colleague,
+          profile: resolvedColleague,
           constraints: {
             host: typeof args.host === 'string' ? args.host : undefined,
             model: typeof args.model === 'string' ? args.model : undefined,
@@ -174,6 +269,9 @@ export async function handleBoardMcpToolCall(
         threadId: msg.id,
         assignmentId,
         channel,
+        colleague: resolvedColleague,
+        resolvedViaAlias,
+        domain: resolvedDomain,
         inspectorUrl,
       }
     }
@@ -215,13 +313,24 @@ export async function handleBoardMcpToolCall(
             'followUpSummary is required when decision is "needs_followup".',
           )
         }
-        const prevAssignment = view.assignments.at(-1)?.data
-        if (!prevAssignment) {
-          throw new Error(`No prior assignment found on thread "${threadId}".`)
+        const reviewedAssignment = view.assignments.find(
+          (a) => a.data.assignmentId === verdict.data.assignmentId,
+        )?.data
+        if (!reviewedAssignment) {
+          throw new Error(
+            `Assignment "${verdict.data.assignmentId}" for verdict "${verdictMessageId}" not found on thread "${threadId}".`,
+          )
         }
         const nextId = `assign-${randomUUID()}`
         const nextPromptHash = `sha256:${createHash('sha256').update(followUpSummary).digest('hex')}`
-        const lastDelivery = view.deliveries.at(-1)?.data
+        const reviewedDelivery = [...view.deliveries]
+          .reverse()
+          .find(
+            (d) =>
+              d.data.assignmentId === verdict.data.assignmentId &&
+              d.data.attemptId === verdict.data.attemptId &&
+              d.data.conversationRef !== undefined,
+          )?.data
         const result = await continueOnThread(
           handle,
           threadId,
@@ -233,13 +342,13 @@ export async function handleBoardMcpToolCall(
             notes,
           },
           {
-            ...prevAssignment,
+            ...reviewedAssignment,
             assignmentId: nextId,
             brief: { promptHash: nextPromptHash, summary: followUpSummary },
             predecessor: {
               threadId,
               contributionId: verdict.data.contributionId,
-              conversationRef: lastDelivery?.conversationRef,
+              conversationRef: reviewedDelivery?.conversationRef,
             },
           },
         )
@@ -296,7 +405,6 @@ export async function runBoardMcpServer(
       continue
     }
     if (req.id === undefined || req.id === null) {
-      // Notification (e.g. notifications/initialized)
       continue
     }
     try {

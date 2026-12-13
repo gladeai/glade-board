@@ -43,6 +43,14 @@
     "./mcp": {
       "types": "./dist/mcp.d.ts",
       "default": "./dist/mcp.js"
+    },
+    "./presence": {
+      "types": "./dist/presence.d.ts",
+      "default": "./dist/presence.js"
+    },
+    "./setup": {
+      "types": "./dist/setup.d.ts",
+      "default": "./dist/setup.js"
     }
   },
   "files": [
@@ -59,7 +67,8 @@
     "format:check": "oxfmt --check ."
   },
   "dependencies": {
-    "@gladeai/agent-plugins": "workspace:*"
+    "@gladeai/agent-plugins": "workspace:*",
+    "smol-toml": "^1.9.1"
   },
   "peerDependencies": {
     "@vercel/board": ">=0.71.0"

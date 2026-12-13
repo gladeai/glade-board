@@ -1,0 +1,267 @@
+import assert from 'node:assert/strict'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { createAgentDelegationExecutor } from '../src/executor.ts'
+import { addProjectPolicy, initTargetsToml } from '../src/setup.ts'
+import {
+  parseTargetsConfig,
+  resolveColleagueForProject,
+} from '../src/targets.ts'
+
+describe('targets.toml policies, aliases, and setup helpers', () => {
+  it('parses real TOML (comments, multiline arrays, Windows paths), resolves aliases, and fails closed', () => {
+    const config = parseTargetsConfig(`
+[targets.work-neon]
+backend = "ahp"
+domain = "work"
+model = "provider/gemini-4-neon"
+
+[targets.personal-gemini]
+backend = "google"
+domain = "personal"
+model = "gemini-4-neon"
+
+[aliases.neon]
+work = "work-neon"
+personal = "personal-gemini"
+
+[projects."acme-work/*"] # trailing comment must be preserved
+allowed_domains = [
+  "work",
+]
+prefer_domain = "work"
+
+[projects."oss-org/*"]
+allowed_domains = ["personal", "work"]
+prefer_domain = "personal"
+workspace = "C:\\\\Users\\\\dev\\\\repo"
+`)
+
+    const ossNeon = resolveColleagueForProject(config, 'oss-org/daily', 'neon')
+    assert.equal(ossNeon.ok, true)
+    if (ossNeon.ok) {
+      assert.equal(ossNeon.targetName, 'personal-gemini')
+      assert.equal(ossNeon.domain, 'personal')
+      assert.equal(ossNeon.resolvedViaAlias, true)
+      assert.equal(ossNeon.policy?.workspace, 'C:\\Users\\dev\\repo')
+    }
+
+    const workNeon = resolveColleagueForProject(config, 'acme-work/app', 'neon')
+    assert.equal(workNeon.ok, true)
+    if (workNeon.ok) {
+      assert.equal(workNeon.targetName, 'work-neon')
+      assert.equal(workNeon.domain, 'work')
+    }
+
+    const deniedPersonalOnWork = resolveColleagueForProject(
+      config,
+      'acme-work/app',
+      'personal-gemini',
+    )
+    assert.equal(deniedPersonalOnWork.ok, false)
+    if (!deniedPersonalOnWork.ok) {
+      assert.equal(deniedPersonalOnWork.code, 'domain_not_allowed')
+    }
+
+    const unlisted = resolveColleagueForProject(
+      config,
+      'unknown-org/secret',
+      'neon',
+    )
+    assert.equal(unlisted.ok, false)
+    if (!unlisted.ok) {
+      assert.equal(unlisted.code, 'unlisted_project')
+      assert.match(unlisted.remediation, /glade-board project add/)
+    }
+
+    assert.throws(() =>
+      parseTargetsConfig(`
+[projects."bad/*"]
+allowed_domains = []
+`),
+    )
+  })
+
+  it('scaffolds targets.toml with initTargetsToml and updates policies atomically with addProjectPolicy', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-setup-'))
+    const configPath = join(dir, 'targets.toml')
+    try {
+      const init = await initTargetsToml({ configPath })
+      assert.equal(init.created, true)
+      await addProjectPolicy({
+        configPath,
+        pattern: 'example-org/*',
+        allowedDomains: ['personal', 'work'],
+        preferDomain: 'personal',
+      })
+      const raw = await readFile(configPath, 'utf8')
+      const parsed = parseTargetsConfig(raw)
+      const resolved = resolveColleagueForProject(
+        parsed,
+        'example-org/demo',
+        'reviewer',
+      )
+      assert.equal(resolved.ok, true)
+      if (resolved.ok) {
+        assert.equal(resolved.targetName, 'personal-claude')
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('AHP executor per-thread continuation, opaque refs, and interrupted completion', () => {
+  it('reuses per-thread store via opaque threadKey, addresses journal by assignmentId, and fails closed on missing predecessor ref', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-ahp-cont-'))
+    const logFile = join(dir, 'invocations.jsonl')
+    const fakeCode = join(dir, 'fake-code.mjs')
+    const fakeBin = join(dir, 'fake-agent-delegation.mjs')
+    try {
+      await writeFile(
+        fakeCode,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify([{ host: { instanceId: "inst-test-1" } }]));
+`,
+        { mode: 0o755 },
+      )
+      await chmod(fakeCode, 0o755)
+
+      await writeFile(
+        fakeBin,
+        `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const [cmd, sub, store, reqPath] = process.argv.slice(2);
+const req = JSON.parse(readFileSync(reqPath, 'utf8'));
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ cmd, sub, store, req }) + '\\n');
+if (sub === 'prepare') {
+  process.stdout.write(JSON.stringify({ status: 'prepared' }));
+} else if (sub === 'launch') {
+  process.stdout.write(JSON.stringify({
+    status: 'accepted',
+    assignment: { version: 1, operation: req.kind, key: req.key, kind: req.kind }
+  }));
+} else if (sub === 'result') {
+  process.stdout.write(JSON.stringify({
+    status: 'terminal',
+    completion: { status: 'complete', answerText: 'OK ' + req.assignment.kind },
+    turn: { state: 'complete', responseParts: [{ kind: 'markdown', content: 'OK ' + req.assignment.kind }] }
+  }));
+}
+`,
+        { mode: 0o755 },
+      )
+      await chmod(fakeBin, 0o755)
+
+      const executor = createAgentDelegationExecutor({
+        target: {
+          kind: 'colleague',
+          name: 'work-reviewer',
+          backend: 'ahp',
+          domain: 'work',
+          model: 'provider/frontier-model',
+          code: fakeCode,
+        },
+        binaryPath: fakeBin,
+        runsDir: join(dir, 'runs'),
+        defaultWorkspace: dir,
+      })
+
+      const round1 = await executor.executeTurn({
+        threadId: 'thread-42',
+        attemptId: 'att-1',
+        signal: new AbortController().signal,
+        assignment: {
+          assignmentId: 'assign-1',
+          project: { name: 'gladeai/agent-plugins', workspace: dir },
+          target: { profile: 'work-reviewer', constraints: {} },
+          guidance: { artifactDigest: 'local', revision: 'v1' },
+          brief: { promptHash: 'sha256:1', summary: 'Round 1 review' },
+          reviewPolicy: 'independent_review',
+        },
+      })
+      assert.equal(round1.outcome, 'completed_turn')
+      assert.ok(round1.conversationRef)
+      // Opaque conversationRef must not leak host absolute filesystem paths.
+      assert.ok(!round1.conversationRef.includes(dir))
+
+      // Malformed/missing predecessor ref must fail closed, never start fresh.
+      const badCont = await executor.executeTurn({
+        threadId: 'thread-42',
+        attemptId: 'att-bad',
+        signal: new AbortController().signal,
+        assignment: {
+          assignmentId: 'assign-bad',
+          project: { name: 'gladeai/agent-plugins', workspace: dir },
+          target: { profile: 'work-reviewer', constraints: {} },
+          guidance: { artifactDigest: 'local', revision: 'v1' },
+          brief: { promptHash: 'sha256:bad', summary: 'Should refuse' },
+          predecessor: {
+            threadId: 'thread-42',
+            contributionId: 'contrib-att-1',
+          },
+          reviewPolicy: 'independent_review',
+        },
+      })
+      assert.equal(badCont.outcome, 'failed')
+      assert.equal(badCont.error, 'missing_or_malformed_predecessor_ref')
+
+      const round2 = await executor.executeTurn({
+        threadId: 'thread-42',
+        attemptId: 'att-2',
+        signal: new AbortController().signal,
+        assignment: {
+          assignmentId: 'assign-2',
+          project: { name: 'gladeai/agent-plugins', workspace: dir },
+          target: { profile: 'work-reviewer', constraints: {} },
+          guidance: { artifactDigest: 'local', revision: 'v1' },
+          brief: { promptHash: 'sha256:2', summary: 'Round 2 follow-up' },
+          predecessor: {
+            threadId: 'thread-42',
+            contributionId: 'contrib-att-1',
+            conversationRef: round1.conversationRef,
+          },
+          reviewPolicy: 'independent_review',
+        },
+      })
+      assert.equal(round2.outcome, 'completed_turn')
+      assert.equal(round2.summary, 'OK continue')
+
+      const calls = (await readFile(logFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(
+          (l) =>
+            JSON.parse(l) as {
+              sub: string
+              store: string
+              req: Record<string, unknown>
+            },
+        )
+      const launches = calls.filter((c) => c.sub === 'launch')
+      assert.equal(launches.length, 2)
+      assert.equal(launches[0]!.store, launches[1]!.store)
+      assert.equal(launches[0]!.req.kind, 'start')
+      assert.ok(launches[0]!.req.config)
+      // Verify journal identity uses assignmentId alone (not attemptId).
+      const orig0 = launches[0]!.req.original as {
+        callId: string
+        submissionId: string
+      }
+      assert.equal(orig0.callId, 'assign-1')
+      assert.equal(orig0.submissionId, 'assign-1')
+      assert.equal(launches[1]!.req.kind, 'continue')
+      assert.equal(launches[1]!.req.config, undefined)
+      assert.deepEqual(launches[1]!.req.predecessor, {
+        version: 1,
+        operation: 'start',
+        key: 'work-reviewer',
+        kind: 'start',
+      })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})

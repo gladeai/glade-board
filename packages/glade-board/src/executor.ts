@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/agent-plugins/collaboration'
 import type { DelegationTarget } from './targets.ts'
 import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
@@ -12,11 +13,36 @@ export interface AgentDelegationExecutorOptions {
   readonly configPath?: string | undefined
   readonly accountPrincipal?: string | undefined
   readonly defaultWorkspace?: string | undefined
+  readonly onProviderDegraded?: (reason: string, remediation: string) => void
+}
+
+export interface DoctorTargetHealth {
+  readonly name: string
+  readonly backend: string
+  readonly domain?: string | undefined
+  readonly model?: string | undefined
+  readonly ready: boolean
+  readonly status: 'ready' | 'degraded' | 'unknown'
+  readonly reason?: string | undefined
+  readonly remediation?: string | undefined
+  readonly details?: Record<string, unknown> | undefined
+}
+
+export interface DoctorReport {
+  readonly version: string
+  readonly configPath?: string | undefined
+  readonly configExists: boolean
+  readonly configError?: string | undefined
+  readonly targets: readonly DoctorTargetHealth[]
 }
 
 const STRIPPED_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_BASE_URL',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
   'OPENAI_API_KEY',
   'OPENAI_BASE_URL',
   'GEMINI_API_KEY',
@@ -67,7 +93,7 @@ function runSubprocess(
   opts: {
     readonly cwd?: string | undefined
     readonly env: NodeJS.ProcessEnv
-    readonly signal: AbortSignal
+    readonly signal?: AbortSignal | undefined
   },
 ): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
@@ -94,21 +120,49 @@ function runSubprocess(
         // ignore
       }
     }
-    if (opts.signal.aborted) {
+    if (opts.signal?.aborted) {
       onAbort()
-    } else {
+    } else if (opts.signal) {
       opts.signal.addEventListener('abort', onAbort, { once: true })
     }
 
     child.on('error', (err) => {
-      opts.signal.removeEventListener('abort', onAbort)
+      opts.signal?.removeEventListener('abort', onAbort)
       reject(err)
     })
     child.on('close', (code, signal) => {
-      opts.signal.removeEventListener('abort', onAbort)
+      opts.signal?.removeEventListener('abort', onAbort)
       resolve({ code, signal, stdout, stderr })
     })
   })
+}
+
+/**
+ * Run read-only `agent-delegation doctor --json` preflight checks before
+ * advertising or claiming tasks.
+ */
+export async function runAgentDelegationDoctor(opts: {
+  readonly binaryPath?: string | undefined
+  readonly configPath?: string | undefined
+  readonly targetName?: string | undefined
+  readonly signal?: AbortSignal | undefined
+}): Promise<DoctorReport> {
+  const binaryPath = await resolveAgentDelegationBinary(opts.binaryPath)
+  const args: string[] = []
+  if (opts.configPath) args.push('--config', opts.configPath)
+  args.push('doctor', '--json')
+  if (opts.targetName) args.push('--target', opts.targetName)
+
+  const res = await runSubprocess(binaryPath, args, {
+    env: process.env,
+    signal: opts.signal,
+  })
+  if (res.code !== 0) {
+    throw new Error(
+      `agent-delegation doctor failed (exit ${String(res.code)}): ${res.stderr.trim() || res.stdout.trim()}`,
+    )
+  }
+  return JSON.parse(res.stdout) as DoctorReport
 }
 
 async function readTextIfExists(path: string): Promise<string | null> {
@@ -117,6 +171,70 @@ async function readTextIfExists(path: string): Promise<string | null> {
   } catch {
     return null
   }
+}
+
+interface StructuredAhpConversationRef {
+  readonly threadKey: string
+  readonly assignmentRef: Record<string, unknown>
+}
+
+function parseAhpConversationRef(
+  raw: string | undefined,
+): StructuredAhpConversationRef | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<StructuredAhpConversationRef>
+    if (
+      typeof parsed.threadKey === 'string' &&
+      parsed.threadKey.length > 0 &&
+      typeof parsed.assignmentRef === 'object' &&
+      parsed.assignmentRef !== null
+    ) {
+      return {
+        threadKey: parsed.threadKey,
+        assignmentRef: parsed.assignmentRef,
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+async function resolveAbsoluteCliPath(
+  cli: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  if (isAbsolute(cli)) return cli
+  const lookupCmd = process.platform === 'win32' ? 'where' : 'which'
+  try {
+    const res = await runSubprocess(lookupCmd, [cli], { env })
+    const first = res.stdout.trim().split(/\r?\n/)[0]?.trim()
+    if (res.code === 0 && first && isAbsolute(first)) {
+      return first
+    }
+  } catch {
+    // fallback below
+  }
+  if (process.platform === 'darwin' && cli === 'code') {
+    const macDefault =
+      '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code'
+    try {
+      await access(macDefault)
+      return macDefault
+    } catch {
+      // ignore
+    }
+  }
+  return cli
+}
+
+function isProviderSetupGateError(message: string): boolean {
+  return (
+    message.includes('Configure, then return to this chat') ||
+    message.includes('Finish setting up') ||
+    message.includes('502')
+  )
 }
 
 function buildAttestedWorker(
@@ -153,6 +271,20 @@ function buildAttestedWorker(
       },
     }
   }
+  if (target.backend === 'codex') {
+    return {
+      host: 'codex',
+      accountPrincipal,
+      model: target.kind === 'colleague' ? (target.model ?? 'codex') : 'codex',
+      modelAttestation: 'catalog',
+      reasoning: target.kind === 'colleague' ? target.reasoning : undefined,
+      capabilities: {
+        streaming: false,
+        steering: false,
+        liveSkillServing: false,
+      },
+    }
+  }
   return {
     host: 'ahp',
     accountPrincipal,
@@ -169,7 +301,7 @@ function buildAttestedWorker(
 
 /**
  * Create a fail-closed `DelegationExecutor` backed by the cross-platform
- * `agent-delegation` executable (`claude`, `google`, or `ahp` targets).
+ * `agent-delegation` executable (`claude`, `google`, `codex`, or `ahp` targets).
  */
 export function createAgentDelegationExecutor(
   options: AgentDelegationExecutorOptions,
@@ -189,10 +321,12 @@ export function createAgentDelegationExecutor(
     attested,
     allowedProjects: target.kind === 'colleague' ? target.projects : undefined,
     async executeTurn({
+      threadId,
       assignment,
       attemptId,
       signal,
     }): Promise<TurnExecutionResult> {
+      const safeThread = threadId.replace(/[^a-zA-Z0-9_-]/g, '_')
       const safeAssignment = assignment.assignmentId.replace(
         /[^a-zA-Z0-9_-]/g,
         '_',
@@ -215,100 +349,156 @@ export function createAgentDelegationExecutor(
       const workspace = assignment.project.workspace ?? defaultWorkspace
 
       if (target.backend === 'ahp' && target.kind === 'colleague') {
-        const codeBin = target.code ?? 'code'
-        const psArgs = ['agent', 'ps', '--all', '--json']
-        if (target.userDataDir) {
-          psArgs.push('--user-data-dir', target.userDataDir)
-        }
-        const psRes = await runSubprocess(codeBin, psArgs, {
-          cwd: workspace,
-          env,
-          signal,
-        })
-        if (psRes.code !== 0) {
+        const hasPredecessor = assignment.predecessor !== undefined
+        const prevRef = parseAhpConversationRef(
+          assignment.predecessor?.conversationRef,
+        )
+        if (hasPredecessor && prevRef === null) {
           return {
             outcome: 'failed',
             hasWrittenReply: false,
-            summary: 'Failed to discover live VS Code AHP host.',
-            error: psRes.stderr.trim() || psRes.stdout.trim(),
+            summary:
+              'Continuation requested with missing or malformed predecessor conversationRef (fail-closed).',
+            error: 'missing_or_malformed_predecessor_ref',
           }
         }
-        let instanceId: string | undefined
-        try {
-          const hosts = JSON.parse(psRes.stdout) as {
-            readonly host?: { readonly instanceId?: string }
-          }[]
-          instanceId = hosts[0]?.host?.instanceId
-        } catch {
-          instanceId = undefined
-        }
-        if (!instanceId) {
-          return {
-            outcome: 'failed',
-            hasWrittenReply: false,
-            summary: 'No live VS Code AHP editor instance found.',
-            error: 'code agent ps returned no host instanceId.',
-          }
-        }
-
-        const actionStore = join(runDir, 'ahp-action-store')
+        const isContinuation = prevRef !== null
+        // Per-thread action store keyed by opaque threadKey (never leaks host absolute paths).
+        const threadKey = prevRef?.threadKey ?? safeThread
+        const actionStore = join(
+          runsDir,
+          'threads',
+          threadKey,
+          'ahp-action-store',
+        )
         await mkdir(actionStore, { recursive: true, mode: 0o700 })
-        const routePath = join(runDir, 'route.json')
-        if (!target.model) {
-          return {
-            outcome: 'failed',
-            hasWrittenReply: false,
-            summary: `AHP colleague target "${target.name}" must specify an explicit model ID.`,
-            error: 'Missing required model ID on AHP colleague target.',
-          }
-        }
-        const route = {
-          cli: codeBin,
-          ...(target.userDataDir ? { profile: target.userDataDir } : {}),
-          instanceId,
-          workspace: workspace ?? process.cwd(),
-          provider: target.provider ?? 'copilotcli',
-          model: {
-            id: target.model,
-            ...(target.reasoning ? { thinkingLevel: target.reasoning } : {}),
-          },
-          sessionPolicy: {
-            isolation: 'folder',
-            mode: 'interactive',
-            autoApprove: target.autoApprove ?? 'default',
-          },
-        }
-        await writeFile(routePath, JSON.stringify(route, null, 2) + '\n', {
-          mode: 0o600,
-        })
 
+        // Address the native action journal by assignmentId alone (not attemptId)
+        // so crash recovery reconciles against the exact existing dispatch.
         const original = {
-          reference: { runId: safeAssignment, stepId: safeAttempt },
+          reference: { runId: safeAssignment, stepId: safeAssignment },
           submissionId: safeAssignment,
-          callId: safeAttempt,
+          callId: safeAssignment,
           recordedInput: { [target.name]: assignment.brief.summary },
         }
         const preparePath = join(runDir, 'prepare.json')
         const launchPath = join(runDir, 'launch.json')
         const resultReqPath = join(runDir, 'result-req.json')
         const promptText = `${assignment.brief.summary}${artifactLines}\n`
-        await writeFile(
-          preparePath,
-          JSON.stringify({ original, keys: [target.name] }) + '\n',
-          { mode: 0o600 },
-        )
-        await writeFile(
-          launchPath,
-          JSON.stringify({
+
+        let launchPayload: Record<string, unknown>
+
+        if (isContinuation) {
+          // action-wire.md: continuation uses kind: "continue", omits config,
+          // and passes predecessor structured assignmentRef in the same store.
+          launchPayload = {
+            original,
+            key: target.name,
+            kind: 'continue',
+            target: target.name,
+            predecessor: prevRef.assignmentRef,
+            prompt: promptText,
+          }
+        } else {
+          const codeBin = await resolveAbsoluteCliPath(
+            target.code ?? 'code',
+            env,
+          )
+          const psArgs = ['agent', 'ps', '--all', '--json']
+          if (target.userDataDir) {
+            psArgs.push('--user-data-dir', target.userDataDir)
+          }
+          const psRes = await runSubprocess(codeBin, psArgs, {
+            cwd: workspace,
+            env,
+            signal,
+          })
+          if (psRes.code !== 0) {
+            return {
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary: 'Failed to discover live VS Code AHP host.',
+              error: psRes.stderr.trim() || psRes.stdout.trim(),
+            }
+          }
+          let instanceId: string | undefined
+          try {
+            const hosts = JSON.parse(psRes.stdout) as {
+              readonly host?: { readonly instanceId?: string }
+            }[]
+            instanceId = hosts[0]?.host?.instanceId
+          } catch {
+            instanceId = undefined
+          }
+          if (!instanceId) {
+            return {
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary: 'No live VS Code AHP editor instance found.',
+              error: 'code agent ps returned no host instanceId.',
+            }
+          }
+
+          const defaultProfileDir =
+            process.platform === 'darwin'
+              ? join(homedir(), 'Library', 'Application Support', 'Code')
+              : process.platform === 'win32'
+                ? join(
+                    process.env.APPDATA ??
+                      join(homedir(), 'AppData', 'Roaming'),
+                    'Code',
+                  )
+                : join(
+                    process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'),
+                    'Code',
+                  )
+          const modelId = target.model
+          if (!modelId) {
+            return {
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary: `AHP colleague target "${target.name}" is missing an explicit model ID.`,
+              error: 'missing_explicit_model',
+            }
+          }
+          const routePath = join(runDir, 'route.json')
+          const route = {
+            cli: codeBin,
+            profile: target.userDataDir ?? defaultProfileDir,
+            instanceId,
+            workspace: workspace ?? process.cwd(),
+            provider: target.provider ?? 'copilotcli',
+            model: {
+              id: modelId,
+              ...(target.reasoning ? { thinkingLevel: target.reasoning } : {}),
+            },
+            sessionPolicy: {
+              isolation: 'folder',
+              mode: 'interactive',
+              autoApprove: target.autoApprove ?? 'default',
+            },
+          }
+          await writeFile(routePath, JSON.stringify(route, null, 2) + '\n', {
+            mode: 0o600,
+          })
+          launchPayload = {
             original,
             key: target.name,
             kind: 'start',
             target: target.name,
             config: routePath,
             prompt: promptText,
-          }) + '\n',
+          }
+        }
+
+        await writeFile(
+          preparePath,
+          JSON.stringify({ original, keys: [target.name] }) + '\n',
           { mode: 0o600 },
         )
+        await writeFile(launchPath, JSON.stringify(launchPayload) + '\n', {
+          mode: 0o600,
+        })
         await writeFile(
           resultReqPath,
           JSON.stringify({ original, key: target.name }) + '\n',
@@ -334,11 +524,20 @@ export function createAgentDelegationExecutor(
           { cwd: workspace, env, signal },
         )
         if (launchRes.code !== 0) {
+          const errText = launchRes.stderr.trim() || launchRes.stdout.trim()
+          if (isProviderSetupGateError(errText)) {
+            options.onProviderDegraded?.(
+              'provider_unconfigured',
+              "Run 'Vercel: Configure' in VS Code, then retry.",
+            )
+          }
           return {
             outcome: 'failed',
             hasWrittenReply: false,
-            summary: 'AHP action launch failed.',
-            error: launchRes.stderr.trim() || launchRes.stdout.trim(),
+            summary: isProviderSetupGateError(errText)
+              ? "Provider unconfigured: run 'Vercel: Configure' in VS Code."
+              : 'AHP action launch failed.',
+            error: errText,
           }
         }
 
@@ -350,13 +549,19 @@ export function createAgentDelegationExecutor(
             readonly reason?: string
           }
           if (launched.status !== 'accepted' || !launched.assignment) {
+            const reason =
+              launched.reason ??
+              `AHP action launch returned status "${String(launched.status)}".`
+            if (isProviderSetupGateError(reason)) {
+              options.onProviderDegraded?.(
+                'provider_unconfigured',
+                "Run 'Vercel: Configure' in VS Code, then retry.",
+              )
+            }
             return {
               outcome: 'failed',
               hasWrittenReply: false,
-              summary:
-                launched.reason ??
-                `AHP action launch returned status "${String(launched.status)}".`,
-              conversationRef: actionStore,
+              summary: reason,
               error: launched.reason,
             }
           }
@@ -369,6 +574,11 @@ export function createAgentDelegationExecutor(
             error: launchRes.stdout.trim(),
           }
         }
+
+        const serializedConversationRef = JSON.stringify({
+          threadKey,
+          assignmentRef,
+        } satisfies StructuredAhpConversationRef)
 
         await writeFile(
           resultReqPath,
@@ -388,6 +598,10 @@ export function createAgentDelegationExecutor(
             try {
               const parsed = JSON.parse(checkRes.stdout) as {
                 readonly status?: string
+                readonly completion?: {
+                  readonly status?: string
+                  readonly answerText?: string
+                }
                 readonly turn?: {
                   readonly state?: string
                   readonly responseParts?: readonly {
@@ -399,31 +613,60 @@ export function createAgentDelegationExecutor(
               }
               if (parsed.status === 'terminal' && parsed.turn) {
                 const parts = parsed.turn.responseParts ?? []
+                const completionStatus = parsed.completion?.status
+                if (
+                  completionStatus === 'interrupted' ||
+                  completionStatus === 'error'
+                ) {
+                  const errPart = parts.find((p) => p.kind === 'error')
+                  const errMsg =
+                    errPart?.error?.message ??
+                    `AHP colleague turn ended with completion status "${completionStatus}".`
+                  return {
+                    outcome:
+                      completionStatus === 'interrupted'
+                        ? 'interrupted'
+                        : 'failed',
+                    hasWrittenReply: false,
+                    summary: errMsg,
+                    conversationRef: serializedConversationRef,
+                    error: errMsg,
+                  }
+                }
                 if (parsed.turn.state === 'complete') {
-                  const reply = parts
-                    .filter(
-                      (p) =>
-                        p.kind === 'markdown' && typeof p.content === 'string',
-                    )
-                    .map((p) => p.content!)
-                    .join('\n\n')
-                    .trim()
+                  const reply =
+                    parsed.completion?.answerText?.trim() ||
+                    parts
+                      .filter(
+                        (p) =>
+                          p.kind === 'markdown' &&
+                          typeof p.content === 'string',
+                      )
+                      .map((p) => p.content!)
+                      .join('\n\n')
+                      .trim()
                   return {
                     outcome: 'completed_turn',
                     hasWrittenReply: reply.length > 0,
                     summary: reply || 'AHP colleague turn completed.',
-                    conversationRef: actionStore,
+                    conversationRef: serializedConversationRef,
                   }
                 }
                 const errPart = parts.find((p) => p.kind === 'error')
                 const errMsg =
                   errPart?.error?.message ??
                   `AHP colleague turn ended in state "${String(parsed.turn.state)}".`
+                if (isProviderSetupGateError(errMsg)) {
+                  options.onProviderDegraded?.(
+                    'provider_unconfigured',
+                    "Run 'Vercel: Configure' in VS Code, then retry.",
+                  )
+                }
                 return {
                   outcome: 'failed',
                   hasWrittenReply: false,
                   summary: errMsg,
-                  conversationRef: actionStore,
+                  conversationRef: serializedConversationRef,
                   error: errMsg,
                 }
               }
@@ -439,7 +682,7 @@ export function createAgentDelegationExecutor(
           hasWrittenReply: false,
           summary:
             'AHP colleague turn interrupted or timed out waiting for result.',
-          conversationRef: actionStore,
+          conversationRef: serializedConversationRef,
         }
       }
 
@@ -477,15 +720,38 @@ export function createAgentDelegationExecutor(
         }
       }
 
-      if (target.backend === 'claude' || target.backend === 'google') {
+      if (
+        target.backend === 'claude' ||
+        target.backend === 'google' ||
+        target.backend === 'codex'
+      ) {
+        if (
+          target.backend === 'codex' &&
+          assignment.predecessor !== undefined
+        ) {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary:
+              'Codex backend does not support multi-turn continuation yet (fail-closed).',
+            error: 'unsupported_continuation',
+          }
+        }
         const subRunDir = join(runDir, 'runner')
         const cliArgs: string[] = [target.backend, 'run']
         const resumeFrom = assignment.predecessor?.conversationRef
-        if (resumeFrom) {
+        if (resumeFrom && target.backend !== 'codex') {
           cliArgs.push('--resume-from', resumeFrom)
         } else {
           if (target.kind === 'colleague' && target.model) {
             cliArgs.push('--model', target.model)
+          }
+          if (
+            target.backend === 'codex' &&
+            target.kind === 'colleague' &&
+            target.codexHome
+          ) {
+            cliArgs.push('--codex-home', target.codexHome)
           }
           if (workspace) {
             cliArgs.push('--cwd', workspace)
