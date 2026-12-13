@@ -67,7 +67,7 @@ const TOOL_DEFINITIONS = [
         colleague: {
           type: 'string',
           description:
-            'Target colleague profile name or alias (e.g. astra, neon, fable, claude, work-astra, personal-claude)',
+            'Target colleague profile name or alias (e.g. reviewer, work-reviewer, personal-claude, personal-gemini)',
         },
         summary: { type: 'string', description: 'Brief for the colleague' },
         artifactRefs: {

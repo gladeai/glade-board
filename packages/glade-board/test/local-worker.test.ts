@@ -23,13 +23,13 @@ import { createFileClaimStore, runWorkerTask } from '../src/worker.ts'
 describe('targets.toml parser', () => {
   it('preserves saved-assignment entries alongside new colleague targets', () => {
     const sample = `
-[targets.work-neon]
+[targets.work-analyst]
 backend = "ahp"
-assignment = { config = "/tmp/neon-config.json", receipt = "/tmp/neon-receipt.json" }
+assignment = { config = "/tmp/analyst-config.json", receipt = "/tmp/analyst-receipt.json" }
 
-[targets.neon]
+[targets.analyst]
 backend = "ahp"
-model = "gemini-4-neon"
+model = "gemini-2.5-pro"
 reasoning = "high"
 account = "wycats"
 projects = ["agent-plugins", "example-app"]
@@ -38,16 +38,16 @@ projects = ["agent-plugins", "example-app"]
     assert.equal(parsed.length, 2)
     assert.deepEqual(parsed[0], {
       kind: 'saved_assignment',
-      name: 'work-neon',
+      name: 'work-analyst',
       backend: 'ahp',
-      configPath: '/tmp/neon-config.json',
-      receiptPath: '/tmp/neon-receipt.json',
+      configPath: '/tmp/analyst-config.json',
+      receiptPath: '/tmp/analyst-receipt.json',
     })
     assert.deepEqual(parsed[1], {
       kind: 'colleague',
-      name: 'neon',
+      name: 'analyst',
       backend: 'ahp',
-      model: 'gemini-4-neon',
+      model: 'gemini-2.5-pro',
       reasoning: 'high',
       account: 'wycats',
       projects: ['agent-plugins', 'example-app'],
@@ -99,10 +99,10 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
         assignmentId: 'slice2-assign-1',
         project: { name: 'agent-plugins' },
         target: {
-          profile: 'neon',
+          profile: 'analyst',
           constraints: {
             host: 'ahp',
-            model: 'gemini-4-neon',
+            model: 'gemini-2.5-pro',
             account: 'wycats',
           },
         },
@@ -123,7 +123,7 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
       const attested: AttestedWorker = {
         host: 'ahp',
         accountPrincipal: 'wycats',
-        model: 'gemini-4-neon',
+        model: 'gemini-2.5-pro',
         modelAttestation: 'catalog',
         capabilities: {
           streaming: true,
@@ -138,7 +138,7 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
         taskId: taskMsg.id,
         claimStore,
         executor: {
-          profile: 'neon',
+          profile: 'analyst',
           attested,
           allowedProjects: ['agent-plugins'],
           async executeTurn() {
@@ -146,7 +146,7 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
               outcome: 'completed_turn',
               hasWrittenReply: true,
               summary: 'Slice 2 worker verified cleanly against live vb serve.',
-              conversationRef: 'ahp://session/slice2-neon',
+              conversationRef: 'ahp://session/slice2-analyst',
             }
           },
         },
@@ -154,7 +154,7 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
 
       assert.equal(outcome.status, 'verdict_posted')
       assert.ok(outcome.verdictMessageId)
-      assert.equal(await claimStore.load(taskMsg.id, 'neon'), null)
+      assert.equal(await claimStore.load(taskMsg.id, 'analyst'), null)
 
       // Coordinator settles after independent review
       await recordReviewAndSettle(
@@ -188,7 +188,7 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
         taskId: deniedMsg.id,
         claimStore,
         executor: {
-          profile: 'neon',
+          profile: 'analyst',
           attested,
           allowedProjects: ['agent-plugins'],
           async executeTurn() {

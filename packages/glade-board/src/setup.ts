@@ -28,17 +28,17 @@ provider = "copilotcli"
 [targets.personal-claude]
 backend = "claude"
 domain = "personal"
-model = "claude-opus-5-5"
+model = "claude-opus-4-6"
 
 [targets.personal-gemini]
 backend = "google"
 domain = "personal"
-model = "gemini-4-neon"
+model = "gemini-2.5-pro"
 
 [targets.personal-codex]
 backend = "codex"
 domain = "personal"
-model = "gpt-6.2-astra"
+model = "gpt-5.3-codex"
 
 # --- Role aliases (resolved via each project's prefer_domain) ---
 [aliases.reviewer]

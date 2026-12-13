@@ -43,7 +43,7 @@ process.stdout.write('ok\\n');
         configPath,
         `[targets.claude-reviewer]
 backend = "claude"
-model = "claude-fable-5-2"
+model = "claude-opus-4-6"
 account = "wycats"
 projects = ["agent-plugins"]
 `,
@@ -72,7 +72,7 @@ projects = ["agent-plugins"]
           colleague: 'claude-reviewer',
           summary: 'Check MCP + worker wiring',
           host: 'claude',
-          model: 'claude-fable-5-2',
+          model: 'claude-opus-4-6',
         },
         { rootDir: tmpHome, configPath },
       )) as { threadId: string; assignmentId: string }
@@ -86,7 +86,7 @@ projects = ["agent-plugins"]
           kind: 'colleague',
           name: 'claude-reviewer',
           backend: 'claude',
-          model: 'claude-fable-5-2',
+          model: 'claude-opus-4-6',
           account: 'wycats',
           projects: ['agent-plugins'],
         },

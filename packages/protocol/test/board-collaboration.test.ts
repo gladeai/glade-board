@@ -99,7 +99,7 @@ describe('@gladeai/agent-plugins/collaboration', () => {
   const validWorker: AttestedWorker = {
     host: 'ahp',
     accountPrincipal: 'wycats',
-    model: 'gemini-4-neon',
+    model: 'gemini-2.5-pro',
     modelAttestation: 'catalog',
     reasoning: 'high',
     capabilities: {
@@ -114,8 +114,8 @@ describe('@gladeai/agent-plugins/collaboration', () => {
       assignmentId: 'assign-1',
       project: { name: 'agent-plugins' },
       target: {
-        profile: 'neon',
-        constraints: { host: 'ahp', model: 'gemini-4-neon' },
+        profile: 'analyst',
+        constraints: { host: 'ahp', model: 'gemini-2.5-pro' },
       },
       guidance: { artifactDigest: 'sha256:abc', revision: 'v1' },
       brief: { promptHash: 'sha256:def', summary: 'Review RFC 0003' },
@@ -168,7 +168,7 @@ describe('@gladeai/agent-plugins/collaboration', () => {
   it('enforces pinned colleague constraints fail-closed', () => {
     assert.deepEqual(
       checkTargetConstraints(
-        { host: 'ahp', model: 'gemini-4-neon', account: 'wycats' },
+        { host: 'ahp', model: 'gemini-2.5-pro', account: 'wycats' },
         validWorker,
       ),
       { ok: true },

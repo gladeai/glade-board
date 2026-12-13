@@ -53,18 +53,18 @@ describe('RFC 0004 multi-seat design review protocol (panel@1)', () => {
             seatId: 'seat-1',
             title: 'Standards & Protocol',
             failureDomain: 'wire-contracts',
-            colleague: 'work-astra',
+            colleague: 'work-reviewer',
           },
           {
             seatId: 'seat-2',
             title: 'Architecture & Distillation',
             failureDomain: 'layer-boundaries',
-            colleague: 'work-fable',
+            colleague: 'work-architect',
           },
         ],
       }),
       replies: [
-        msg('2', 'work-astra', 'panel.seat-verdict', {
+        msg('2', 'work-reviewer', 'panel.seat-verdict', {
           panelId: 'panel-001',
           seatId: 'seat-1',
           round: 1,
@@ -80,7 +80,7 @@ describe('RFC 0004 multi-seat design review protocol (panel@1)', () => {
             },
           ],
         }),
-        msg('3', 'work-fable', 'panel.seat-verdict', {
+        msg('3', 'work-architect', 'panel.seat-verdict', {
           panelId: 'panel-001',
           seatId: 'seat-2',
           round: 1,
@@ -95,7 +95,7 @@ describe('RFC 0004 multi-seat design review protocol (panel@1)', () => {
           focus: 'Verify fixed 64-hex scopeId derivation.',
           revisions: ['f417bb3'],
         }),
-        msg('5', 'work-astra', 'panel.seat-verdict', {
+        msg('5', 'work-reviewer', 'panel.seat-verdict', {
           panelId: 'panel-001',
           seatId: 'seat-1',
           round: 2,
@@ -117,7 +117,7 @@ describe('RFC 0004 multi-seat design review protocol (panel@1)', () => {
       roleBindings: {
         coordinator: (by) => by.profile === 'coordinator',
         seat: (by) =>
-          by.profile === 'work-astra' || by.profile === 'work-fable',
+          by.profile === 'work-reviewer' || by.profile === 'work-architect',
         synthesizer: (by) => by.profile === 'coordinator',
       },
     })

@@ -13,18 +13,18 @@ import {
 describe('targets.toml policies, aliases, and setup helpers', () => {
   it('parses real TOML (comments, multiline arrays, Windows paths), resolves aliases, and fails closed', () => {
     const config = parseTargetsConfig(`
-[targets.work-neon]
+[targets.work-analyst]
 backend = "ahp"
 domain = "work"
-model = "provider/gemini-4-neon"
+model = "provider/gemini-2.5-pro"
 
 [targets.personal-gemini]
 backend = "google"
 domain = "personal"
-model = "gemini-4-neon"
+model = "gemini-2.5-pro"
 
-[aliases.neon]
-work = "work-neon"
+[aliases.analyst]
+work = "work-analyst"
 personal = "personal-gemini"
 
 [projects."acme-work/*"] # trailing comment must be preserved
@@ -39,20 +39,28 @@ prefer_domain = "personal"
 workspace = "C:\\\\Users\\\\dev\\\\repo"
 `)
 
-    const ossNeon = resolveColleagueForProject(config, 'oss-org/daily', 'neon')
-    assert.equal(ossNeon.ok, true)
-    if (ossNeon.ok) {
-      assert.equal(ossNeon.targetName, 'personal-gemini')
-      assert.equal(ossNeon.domain, 'personal')
-      assert.equal(ossNeon.resolvedViaAlias, true)
-      assert.equal(ossNeon.policy?.workspace, 'C:\\Users\\dev\\repo')
+    const ossAnalyst = resolveColleagueForProject(
+      config,
+      'oss-org/daily',
+      'analyst',
+    )
+    assert.equal(ossAnalyst.ok, true)
+    if (ossAnalyst.ok) {
+      assert.equal(ossAnalyst.targetName, 'personal-gemini')
+      assert.equal(ossAnalyst.domain, 'personal')
+      assert.equal(ossAnalyst.resolvedViaAlias, true)
+      assert.equal(ossAnalyst.policy?.workspace, 'C:\\Users\\dev\\repo')
     }
 
-    const workNeon = resolveColleagueForProject(config, 'acme-work/app', 'neon')
-    assert.equal(workNeon.ok, true)
-    if (workNeon.ok) {
-      assert.equal(workNeon.targetName, 'work-neon')
-      assert.equal(workNeon.domain, 'work')
+    const workAnalyst = resolveColleagueForProject(
+      config,
+      'acme-work/app',
+      'analyst',
+    )
+    assert.equal(workAnalyst.ok, true)
+    if (workAnalyst.ok) {
+      assert.equal(workAnalyst.targetName, 'work-analyst')
+      assert.equal(workAnalyst.domain, 'work')
     }
 
     const deniedPersonalOnWork = resolveColleagueForProject(
@@ -68,7 +76,7 @@ workspace = "C:\\\\Users\\\\dev\\\\repo"
     const unlisted = resolveColleagueForProject(
       config,
       'unknown-org/secret',
-      'neon',
+      'analyst',
     )
     assert.equal(unlisted.ok, false)
     if (!unlisted.ok) {

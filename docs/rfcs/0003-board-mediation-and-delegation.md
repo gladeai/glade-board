@@ -274,7 +274,7 @@ Building a separate Glade-specific coordination bus and bridging it to Board lat
 
 `@vercel/board` provides the append-only log, fenced task leases, versioned JSON blocks, `local()` SQLite backend, `vb serve --tailscale`, and MCP Events that this proposal projects onto.
 
-`vercel-labs/vade` (`ade`) and `@eve/board` (`vercel/eve/packages/eve-board`) both run real agents over `@vercel/board`. `vade` established the `--no-sync` note pattern for agent-to-agent traffic and documented why mutable labels cannot carry authoritative state; `@eve/board` established narrowed `can` permissions, claim renewal hooks, and keeping durable watch records in message text rather than labels.
+Existing `@vercel/board` agent integrations established the `--no-sync` note pattern for agent-to-agent traffic, documented why mutable labels cannot carry authoritative state, and demonstrated narrowed `can` permissions, claim renewal hooks, and keeping durable watch records in message text rather than labels.
 
 The local `agent-delegation` runtime established the three-axis separation (host/account, model ID, conversation identity), fail-closed first-party auth, intent-before-dispatch, immutable verdicts, and independent review that this RFC lifts into a portable protocol.
 

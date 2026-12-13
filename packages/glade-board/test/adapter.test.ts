@@ -84,10 +84,10 @@ async function makeUserHttpBoard() {
   }
 }
 
-const neonWorker: AttestedWorker = {
+const analystWorker: AttestedWorker = {
   host: 'ahp',
   accountPrincipal: 'wycats',
-  model: 'gemini-4-neon',
+  model: 'gemini-2.5-pro',
   modelAttestation: 'catalog',
   capabilities: {
     streaming: true,
@@ -101,15 +101,15 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
     const { handle, close } = await makeUserHttpBoard()
     try {
       const coordinator = handle
-      const neon = handle.as('neon')
-      const fable = handle.as('fable')
+      const analyst = handle.as('analyst')
+      const architect = handle.as('architect')
 
       const round1: GladeAssignmentV1 = {
         assignmentId: 'assign-r1',
         project: { name: 'agent-plugins' },
         target: {
-          profile: 'neon',
-          constraints: { host: 'ahp', model: 'gemini-4-neon' },
+          profile: 'analyst',
+          constraints: { host: 'ahp', model: 'gemini-2.5-pro' },
         },
         guidance: { artifactDigest: 'sha256:g1', revision: 'v1' },
         brief: {
@@ -126,37 +126,37 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
         { labels: { step: 'review' } },
       )
 
-      // Real --for enforcement: fable MUST be rejected when trying to claim neon's task
-      await assert.rejects(() => fable.tasks.claim(taskMsg.id), /assigned/i)
+      // Real --for enforcement: architect MUST be rejected when trying to claim analyst's task
+      await assert.rejects(() => architect.tasks.claim(taskMsg.id), /assigned/i)
 
       // Neon claims and gets an explicit { epoch, token } proof
-      const claim1 = await neon.tasks.claim(taskMsg.id)
+      const claim1 = await analyst.tasks.claim(taskMsg.id)
       assert.equal(claim1.taskId, taskMsg.id)
       assert.ok(claim1.token.length > 0)
       assert.deepEqual(
-        checkTargetConstraints(round1.target.constraints, neonWorker),
+        checkTargetConstraints(round1.target.constraints, analystWorker),
         { ok: true },
       )
 
       // Simulate a restarted/separate worker process rehydrating the claim via tasks.held
-      const neonRestarted = handle.as('neon')
-      const held1 = neonRestarted.tasks.held(taskMsg.id, {
+      const analystRestarted = handle.as('analyst')
+      const held1 = analystRestarted.tasks.held(taskMsg.id, {
         epoch: claim1.epoch,
         token: claim1.token,
       })
 
-      const delivery1 = await postDelivery(neonRestarted, taskMsg.id, {
+      const delivery1 = await postDelivery(analystRestarted, taskMsg.id, {
         assignmentId: 'assign-r1',
         attemptId: 'att-1',
         transportState: 'started',
-        attested: neonWorker,
-        conversationRef: 'ahp://session/neon-1',
+        attested: analystWorker,
+        conversationRef: 'ahp://session/analyst-1',
         observedAt: '2026-12-11T22:00:00Z',
       })
       assert.equal(delivery1.noSync, true)
 
       const verdict1 = await postVerdictAndHold(
-        neonRestarted,
+        analystRestarted,
         held1,
         taskMsg.id,
         {
@@ -187,7 +187,7 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
         predecessor: {
           threadId: taskMsg.id,
           contributionId: 'contrib-1',
-          conversationRef: 'ahp://session/neon-1',
+          conversationRef: 'ahp://session/analyst-1',
         },
       }
       await continueOnThread(
@@ -204,23 +204,28 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
       )
 
       // Neon claims Round 2 on the same thread, posts verdict & holds
-      const claim2 = await neon.tasks.claim(taskMsg.id)
-      await postDelivery(neon, taskMsg.id, {
+      const claim2 = await analyst.tasks.claim(taskMsg.id)
+      await postDelivery(analyst, taskMsg.id, {
         assignmentId: 'assign-r2',
         attemptId: 'att-2',
         transportState: 'answered',
-        attested: neonWorker,
-        conversationRef: 'ahp://session/neon-1',
+        attested: analystWorker,
+        conversationRef: 'ahp://session/analyst-1',
         observedAt: '2026-12-11T22:05:00Z',
       })
-      const verdict2 = await postVerdictAndHold(neon, claim2.held, taskMsg.id, {
-        assignmentId: 'assign-r2',
-        attemptId: 'att-2',
-        contributionId: 'contrib-2',
-        outcome: 'completed_turn',
-        hasWrittenReply: true,
-        summary: 'Use explicit glade board up + observable glade worker.',
-      })
+      const verdict2 = await postVerdictAndHold(
+        analyst,
+        claim2.held,
+        taskMsg.id,
+        {
+          assignmentId: 'assign-r2',
+          attemptId: 'att-2',
+          contributionId: 'contrib-2',
+          outcome: 'completed_turn',
+          hasWrittenReply: true,
+          summary: 'Use explicit glade board up + observable glade worker.',
+        },
+      )
 
       // Coordinator independently reviews and settles race-free via coordinatorProfile
       await recordReviewAndSettle(
@@ -254,13 +259,13 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
     const { handle, close } = await makeUserHttpBoard()
     try {
       const coordinator = handle
-      const neon = handle.as('neon')
+      const analyst = handle.as('analyst')
 
       const assignment: GladeAssignmentV1 = {
         assignmentId: 'assign-strict',
         project: { name: 'agent-plugins' },
         target: {
-          profile: 'neon',
+          profile: 'analyst',
           constraints: { host: 'claude', model: 'claude-opus-4-6' },
         },
         guidance: { artifactDigest: 'sha256:g1', revision: 'v1' },
@@ -274,12 +279,12 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
         assignment,
       )
 
-      const claim = await neon.tasks.claim(taskMsg.id)
-      await postDelivery(neon, taskMsg.id, {
+      const claim = await analyst.tasks.claim(taskMsg.id)
+      await postDelivery(analyst, taskMsg.id, {
         assignmentId: 'assign-strict',
         attemptId: 'att-uncertain',
         transportState: 'sent_unanswered',
-        attested: neonWorker,
+        attested: analystWorker,
         observedAt: '2026-12-11T22:01:00Z',
       })
 
@@ -293,15 +298,20 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
         attemptId: 'att-uncertain',
       })
 
-      const verdict = await postVerdictAndHold(neon, claim.held, taskMsg.id, {
-        assignmentId: 'assign-strict',
-        attemptId: 'att-uncertain',
-        contributionId: 'contrib-strict',
-        outcome: 'constraint_mismatch',
-        hasWrittenReply: false,
-        summary: 'Pinned host/model did not match worker.',
-        error: 'Expected claude/claude-opus-4-6, got ahp/gemini-4-neon',
-      })
+      const verdict = await postVerdictAndHold(
+        analyst,
+        claim.held,
+        taskMsg.id,
+        {
+          assignmentId: 'assign-strict',
+          attemptId: 'att-uncertain',
+          contributionId: 'contrib-strict',
+          outcome: 'constraint_mismatch',
+          hasWrittenReply: false,
+          summary: 'Pinned host/model did not match worker.',
+          error: 'Expected claude/claude-opus-4-6, got ahp/gemini-2.5-pro',
+        },
+      )
 
       const failedView = readCollaborationThread(
         await coordinator.readThread(taskMsg.id),
@@ -355,9 +365,9 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
       assert.equal(view.steers.length, 1)
 
       const claudeWorker: AttestedWorker = {
-        ...neonWorker,
+        ...analystWorker,
         host: 'claude',
-        capabilities: { ...neonWorker.capabilities, steering: true },
+        capabilities: { ...analystWorker.capabilities, steering: true },
       }
       assert.equal(
         evaluateSteer(steer1, view.steers, claudeWorker).status,
@@ -372,7 +382,7 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
         'conflict',
       )
       assert.equal(
-        evaluateSteer(steer1, view.steers, neonWorker).status,
+        evaluateSteer(steer1, view.steers, analystWorker).status,
         'unsupported_capability',
       )
     } finally {
