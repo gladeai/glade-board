@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -32,6 +33,48 @@ import {
   initTargetsToml,
   setBoardConnection,
 } from './setup.ts'
+
+function isNotLoggedInError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false
+  const rec = err as { readonly code?: unknown; readonly message?: unknown }
+  return (
+    rec.code === 'not_logged_in' ||
+    (typeof rec.message === 'string' &&
+      rec.message.toLowerCase().includes('not logged in'))
+  )
+}
+
+function runInteractiveVercelLogin(): boolean {
+  console.log(
+    '  Vercel account not signed in — launching interactive `npx -y vercel login`...',
+  )
+  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx'
+  const res = spawnSync(npxBin, ['-y', 'vercel', 'login'], {
+    stdio: 'inherit',
+    shell: process.platform === 'win32',
+  })
+  return res.status === 0
+}
+
+function formatCliError(err: unknown): string {
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as {
+      readonly message?: unknown
+      readonly hint?: unknown
+      readonly code?: unknown
+    }
+    const msg =
+      typeof rec.message === 'string' && rec.message.trim().length > 0
+        ? rec.message.trim()
+        : String(err)
+    const hint =
+      typeof rec.hint === 'string' && rec.hint.trim().length > 0
+        ? `\n  Hint: ${rec.hint.trim()}`
+        : ''
+    return `${msg}${hint}`
+  }
+  return String(err)
+}
 
 async function discoverActiveVercelTeam(): Promise<string | null> {
   const candidates: string[] = []
@@ -267,404 +310,446 @@ async function runSupervisedWorkers(opts: {
   )
 }
 
-const args = process.argv.slice(2)
-const command = args[0]
+async function main(): Promise<void> {
+  const args = process.argv.slice(2)
+  const command = args[0]
 
-if (!command || command === '--help' || command === '-h') {
-  printHelp()
-  process.exit(0)
-}
+  if (!command || command === '--help' || command === '-h') {
+    printHelp()
+    process.exit(0)
+  }
 
-const rootDir = flagValue(args, '--dir')
+  const rootDir = flagValue(args, '--dir')
 
-switch (command) {
-  case 'setup': {
-    const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
-    const useLocal = args.includes('--local')
-    const skipService = args.includes('--no-service')
-    const explicitTeam = flagValue(args, '--team')
+  switch (command) {
+    case 'setup': {
+      const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
+      const useLocal = args.includes('--local')
+      const skipService = args.includes('--no-service')
+      const explicitTeam = flagValue(args, '--team')
 
-    console.log(
-      '[glade-board setup] 1/4 Ensuring native agent-delegation binary...',
-    )
-    const provisioned = await ensureAgentDelegationBinary({ rootDir })
-    console.log(
-      `  ${provisioned.downloaded ? 'Downloaded' : 'Found'}: ${provisioned.path}`,
-    )
+      console.log(
+        '[glade-board setup] 1/4 Ensuring native agent-delegation binary...',
+      )
+      const provisioned = await ensureAgentDelegationBinary({ rootDir })
+      console.log(
+        `  ${provisioned.downloaded ? 'Downloaded' : 'Found'}: ${provisioned.path}`,
+      )
 
-    console.log(
-      '[glade-board setup] 2/4 Configuring targets.toml & Board connection...',
-    )
-    const initRes = await initTargetsToml({ configPath })
-    if (initRes.created) {
-      console.log(`  Created starter config: ${initRes.path}`)
-    } else {
-      console.log(`  Preserving existing config: ${initRes.path}`)
-    }
+      console.log(
+        '[glade-board setup] 2/4 Configuring targets.toml & Board connection...',
+      )
+      const initRes = await initTargetsToml({ configPath })
+      if (initRes.created) {
+        console.log(`  Created starter config: ${initRes.path}`)
+      } else {
+        console.log(`  Preserving existing config: ${initRes.path}`)
+      }
 
-    let team: string | null = null
-    if (!useLocal) {
-      team = explicitTeam ?? (await discoverActiveVercelTeam())
-      if (team) {
-        await setBoardConnection({ configPath, team })
-        console.log(`  Saved [board] team = "${team}" in ${configPath}`)
+      let existingTeam: string | undefined
+      try {
+        existingTeam = (await loadTargetsConfig(configPath)).board?.team
+      } catch {
+        existingTeam = undefined
+      }
+
+      let team: string | null = null
+      if (!useLocal) {
+        team =
+          explicitTeam ?? existingTeam ?? (await discoverActiveVercelTeam())
+        if (!team && process.stdin.isTTY) {
+          if (runInteractiveVercelLogin()) {
+            team = await discoverActiveVercelTeam()
+          }
+        }
+        if (team) {
+          await setBoardConnection({ configPath, team })
+          console.log(`  Saved [board] team = "${team}" in ${configPath}`)
+        } else {
+          console.log(
+            '  No active Vercel team detected (run `npx -y vercel login` or pass `--team <slug>` for hosted Board; falling back to local Board).',
+          )
+        }
+      }
+
+      console.log(
+        '[glade-board setup] 3/4 Connecting to Board & registering glade.*@1 schemas...',
+      )
+      const boardUrl = team
+        ? `vercel-team://${team}`
+        : (await startLocalBoard({ rootDir })).url
+      let conn = connectBoardAtUrl(boardUrl)
+      try {
+        await ensureCollaborationSchemas(conn.raw)
+      } catch (err) {
+        if (team && isNotLoggedInError(err) && process.stdin.isTTY) {
+          if (!runInteractiveVercelLogin()) {
+            throw new Error(
+              'Vercel login did not complete. Run `npx -y vercel login` and re-run setup.',
+            )
+          }
+          conn = connectBoardAtUrl(boardUrl)
+          await ensureCollaborationSchemas(conn.raw)
+        } else {
+          throw err
+        }
+      }
+      console.log(`  Connected: ${boardUrl}`)
+      console.log(`  Inspector: ${conn.inspectorUrl}`)
+
+      if (!skipService) {
+        console.log(
+          '[glade-board setup] 4/4 Installing background login service...',
+        )
+        const svc = await installBoardService({
+          remote: Boolean(team),
+          rootDir,
+        })
+        console.log(
+          svc.installed
+            ? `  Installed & started: ${svc.location}`
+            : `  ${svc.note ?? svc.location}`,
+        )
       } else {
         console.log(
-          '  No active Vercel team detected (run `vercel login` or pass `--team <slug>` for hosted Board; falling back to local Board).',
+          '[glade-board setup] 4/4 Skipped login service (--no-service).',
         )
       }
+
+      const doc = await runAgentDelegationDoctor({
+        binaryPath: provisioned.path,
+        configPath,
+      })
+      const ready = doc.targets.filter((t) => t.ready).map((t) => t.name)
+      const degraded = doc.targets
+        .filter((t) => !t.ready)
+        .map((t) => `${t.name} (${t.reason ?? t.status})`)
+      console.log(`Ready local targets:    ${ready.join(', ') || '(none)'}`)
+      if (degraded.length > 0) {
+        console.log(`Degraded local targets: ${degraded.join(', ')}`)
+      }
+      break
     }
+    case 'up': {
+      const remote = args.includes('--remote')
+      const withWorkers = args.includes('--with-workers') || remote
+      const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
+      let boardUrl: string
+      if (remote) {
+        boardUrl = await requireBoardUrl({ rootDir })
+        console.log(`Connected to remote Board: ${boardUrl}`)
+      } else {
+        const portStr = flagValue(args, '--port')
+        const port = portStr ? Number(portStr) : DEFAULT_LOCAL_BOARD_PORT
+        const tailscaleHost = flagValue(args, '--tailscale')
+        const state = await startLocalBoard({ rootDir, port, tailscaleHost })
+        boardUrl = state.url
+        console.log(`Local Board running (pid ${state.pid})`)
+        console.log(`  BOARD_URL: ${state.url}`)
+        console.log(`  Inspector: ${state.inspectorUrl}`)
+        console.log(`  Data dir:  ${state.boardDir}`)
+      }
 
-    console.log(
-      '[glade-board setup] 3/4 Connecting to Board & registering glade.*@1 schemas...',
-    )
-    const boardUrl = team
-      ? `vercel-team://${team}`
-      : (await startLocalBoard({ rootDir })).url
-    const { raw, inspectorUrl } = connectBoardAtUrl(boardUrl)
-    await ensureCollaborationSchemas(raw)
-    console.log(`  Connected: ${boardUrl}`)
-    console.log(`  Inspector: ${inspectorUrl}`)
-
-    if (!skipService) {
-      console.log(
-        '[glade-board setup] 4/4 Installing background login service...',
+      if (withWorkers) {
+        const binaryPath = await resolveAgentDelegationBinary(
+          flagValue(args, '--binary'),
+        )
+        const channel = flagValue(args, '--channel') ?? 'delegation/'
+        const controller = new AbortController()
+        const stop = () =>
+          controller.abort(new Error('Supervisor shutting down'))
+        process.on('SIGINT', stop)
+        process.on('SIGTERM', stop)
+        await runSupervisedWorkers({
+          boardUrl,
+          rootDir,
+          configPath,
+          binaryPath,
+          channel,
+          signal: controller.signal,
+        })
+      }
+      break
+    }
+    case 'status': {
+      const status = await localBoardStatus({ rootDir })
+      if (status.running) {
+        console.log(`running (${status.source})`)
+        console.log(`  BOARD_URL: ${status.url}`)
+        console.log(`  Inspector: ${status.inspectorUrl}`)
+        if (status.pid) console.log(`  PID:       ${status.pid}`)
+        if (status.logFile) console.log(`  Log file:  ${status.logFile}`)
+        try {
+          const { raw } = connectBoardAtUrl(status.url)
+          const workers = await readWorkerPresence(raw)
+          if (workers.length > 0) {
+            console.log(`  Board workers (${workers.length} machine(s)):`)
+            for (const w of workers) {
+              const ready = w.targets.filter((t) => t.ready).map((t) => t.name)
+              const degraded = w.targets
+                .filter((t) => !t.ready)
+                .map((t) => `${t.name}:${t.reason ?? 'degraded'}`)
+              console.log(
+                `    - ${w.machineId}: ready=[${ready.join(', ') || 'none'}] degraded=[${degraded.join(', ') || 'none'}]`,
+              )
+            }
+          }
+        } catch {
+          // ignore
+        }
+      } else {
+        console.log('stopped')
+        if (status.stalePid) {
+          console.log(`  Stale PID in ${status.stateFile}: ${status.stalePid}`)
+        }
+        console.log('  Start with: glade-board up')
+        process.exitCode = 1
+      }
+      break
+    }
+    case 'logs': {
+      const linesStr = flagValue(args, '--lines')
+      const lines = linesStr ? Number(linesStr) : 80
+      const paths = resolveLocalBoardPaths(rootDir)
+      const output = await readLocalBoardLogs(paths, lines)
+      if (output) process.stdout.write(output)
+      else console.log(`(no logs yet at ${paths.logFile})`)
+      break
+    }
+    case 'stop': {
+      const result = await stopLocalBoard({ rootDir })
+      if (result.stopped) {
+        console.log(`Stopped local Board (pid ${result.pid})`)
+      } else {
+        console.log('No managed local Board was running.')
+      }
+      break
+    }
+    case 'init': {
+      const res = await initTargetsToml({
+        configPath: flagValue(args, '--config'),
+        force: args.includes('--force'),
+      })
+      if (res.created) {
+        console.log(`Created ${res.path}`)
+      } else {
+        console.log(
+          `${res.path} already exists (pass --force to overwrite with starter template).`,
+        )
+      }
+      break
+    }
+    case 'project': {
+      const sub = args[1]
+      const pattern = args[2]
+      if (sub !== 'add' || !pattern) {
+        console.error(
+          'Usage: glade-board project add <org/*|org/repo> --allowed <work,personal> --prefer <work|personal> [--workspace <path>] [--config <path>]',
+        )
+        process.exit(1)
+      }
+      const allowedRaw = flagValue(args, '--allowed') ?? 'work'
+      const rawTokens = allowedRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+      const allowedDomains = rawTokens.filter(
+        (s): s is BillingDomain => s === 'work' || s === 'personal',
       )
-      const svc = await installBoardService({
-        remote: Boolean(team),
-        rootDir,
+      if (
+        allowedDomains.length === 0 ||
+        allowedDomains.length !== rawTokens.length
+      ) {
+        console.error(
+          `Invalid --allowed "${allowedRaw}": must be a comma-separated list of "work" and/or "personal".`,
+        )
+        process.exit(1)
+      }
+      const preferRaw = flagValue(args, '--prefer')
+      const preferDomain: BillingDomain =
+        preferRaw === undefined
+          ? allowedDomains[0]!
+          : preferRaw === 'personal' || preferRaw === 'work'
+            ? preferRaw
+            : (() => {
+                console.error(
+                  `Invalid --prefer "${preferRaw}": must be "work" or "personal".`,
+                )
+                process.exit(1)
+              })()
+      if (!allowedDomains.includes(preferDomain)) {
+        console.error(
+          `Invalid --prefer "${preferDomain}": must be included in --allowed (${allowedDomains.join(',')}).`,
+        )
+        process.exit(1)
+      }
+      const updatedPath = await addProjectPolicy({
+        configPath: flagValue(args, '--config'),
+        pattern,
+        allowedDomains,
+        preferDomain,
+        workspace: flagValue(args, '--workspace'),
       })
       console.log(
-        svc.installed
-          ? `  Installed & started: ${svc.location}`
-          : `  ${svc.note ?? svc.location}`,
+        `Updated [projects."${pattern}"] in ${updatedPath} (allowed=${allowedDomains.join(',')}, prefer=${preferDomain})`,
       )
-    } else {
-      console.log(
-        '[glade-board setup] 4/4 Skipped login service (--no-service).',
-      )
+      break
     }
-
-    const doc = await runAgentDelegationDoctor({
-      binaryPath: provisioned.path,
-      configPath,
-    })
-    const ready = doc.targets.filter((t) => t.ready).map((t) => t.name)
-    const degraded = doc.targets
-      .filter((t) => !t.ready)
-      .map((t) => `${t.name} (${t.reason ?? t.status})`)
-    console.log(`Ready local targets:    ${ready.join(', ') || '(none)'}`)
-    if (degraded.length > 0) {
-      console.log(`Degraded local targets: ${degraded.join(', ')}`)
+    case 'targets': {
+      const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
+      const config = await loadTargetsConfig(configPath)
+      console.log(`Targets in ${configPath} (${config.targets.length}):`)
+      for (const t of config.targets) {
+        const domain = t.domain ? ` domain=${t.domain}` : ''
+        if (t.kind === 'saved_assignment') {
+          console.log(`  - ${t.name} [${t.backend}, saved assignment${domain}]`)
+        } else {
+          const model = t.model ? ` model=${t.model}` : ''
+          const projects = t.projects ? ` projects=${t.projects.join(',')}` : ''
+          console.log(
+            `  - ${t.name} [${t.backend}, colleague${domain}${model}${projects}]`,
+          )
+        }
+      }
+      if (config.aliases.length > 0) {
+        console.log(`Aliases (${config.aliases.length}):`)
+        for (const a of config.aliases) {
+          console.log(
+            `  - ${a.alias}: work=${a.work ?? '-'} personal=${a.personal ?? '-'}`,
+          )
+        }
+      }
+      if (config.projects.length > 0) {
+        console.log(`Project policies (${config.projects.length}):`)
+        for (const p of config.projects) {
+          console.log(
+            `  - ${p.pattern}: allowed=[${p.allowedDomains.join(',')}] prefer=${p.preferDomain}${p.workspace ? ` workspace=${p.workspace}` : ''}`,
+          )
+        }
+      }
+      break
     }
-    break
-  }
-  case 'up': {
-    const remote = args.includes('--remote')
-    const withWorkers = args.includes('--with-workers') || remote
-    const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
-    let boardUrl: string
-    if (remote) {
-      boardUrl = await requireBoardUrl({ rootDir })
-      console.log(`Connected to remote Board: ${boardUrl}`)
-    } else {
-      const portStr = flagValue(args, '--port')
-      const port = portStr ? Number(portStr) : DEFAULT_LOCAL_BOARD_PORT
-      const tailscaleHost = flagValue(args, '--tailscale')
-      const state = await startLocalBoard({ rootDir, port, tailscaleHost })
-      boardUrl = state.url
-      console.log(`Local Board running (pid ${state.pid})`)
-      console.log(`  BOARD_URL: ${state.url}`)
-      console.log(`  Inspector: ${state.inspectorUrl}`)
-      console.log(`  Data dir:  ${state.boardDir}`)
-    }
-
-    if (withWorkers) {
+    case 'worker': {
+      const targetName = flagValue(args, '--target')
+      if (!targetName) {
+        console.error('Missing required --target <name>')
+        process.exit(1)
+      }
+      const channel = flagValue(args, '--channel') ?? 'delegation/'
+      const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
+      const once = args.includes('--once')
+      const config = await loadTargetsConfig(configPath)
+      const target = config.targets.find((t) => t.name === targetName)
+      if (!target) {
+        console.error(
+          `Target "${targetName}" not found in ${configPath}. Available: ${config.targets.map((t) => t.name).join(', ') || '(none)'}`,
+        )
+        process.exit(1)
+      }
       const binaryPath = await resolveAgentDelegationBinary(
         flagValue(args, '--binary'),
       )
-      const channel = flagValue(args, '--channel') ?? 'delegation/'
+
+      // Gate on preflight doctor check BEFORE claiming any task (fail-closed).
+      if (!args.includes('--skip-doctor')) {
+        const report = await runAgentDelegationDoctor({
+          binaryPath,
+          configPath,
+          targetName,
+        })
+        if (report.configError) {
+          console.error(
+            `[glade-board worker] doctor configError for "${targetName}": ${report.configError}`,
+          )
+          process.exit(1)
+        }
+        const health = report.targets.find((t) => t.name === targetName)
+        if (!health || !health.ready) {
+          console.error(
+            `[glade-board worker] preflight failed for "${targetName}" (${health?.reason ?? 'missing_doctor_record'}): ${health?.remediation ?? 'fix configuration before starting worker'}`,
+          )
+          process.exit(1)
+        }
+      }
+
+      const boardUrl = await requireBoardUrl({ rootDir })
+      const { raw } = connectBoardAtUrl(boardUrl)
+      const handle = createVercelBoardHandle(raw)
+      const paths = resolveLocalBoardPaths(rootDir)
+      const claimStore = createFileClaimStore(join(paths.rootDir, 'claims'))
+      const executor = createAgentDelegationExecutor({
+        target,
+        binaryPath,
+        runsDir: join(paths.rootDir, 'runs'),
+        configPath,
+        defaultWorkspace: process.cwd(),
+      })
+
       const controller = new AbortController()
-      const stop = () => controller.abort(new Error('Supervisor shutting down'))
+      const stop = () => controller.abort(new Error('Worker shutting down'))
       process.on('SIGINT', stop)
       process.on('SIGTERM', stop)
-      await runSupervisedWorkers({
-        boardUrl,
-        rootDir,
-        configPath,
-        binaryPath,
-        channel,
-        signal: controller.signal,
-      })
-    }
-    break
-  }
-  case 'status': {
-    const status = await localBoardStatus({ rootDir })
-    if (status.running) {
-      console.log(`running (${status.source})`)
-      console.log(`  BOARD_URL: ${status.url}`)
-      console.log(`  Inspector: ${status.inspectorUrl}`)
-      if (status.pid) console.log(`  PID:       ${status.pid}`)
-      if (status.logFile) console.log(`  Log file:  ${status.logFile}`)
-      try {
-        const { raw } = connectBoardAtUrl(status.url)
-        const workers = await readWorkerPresence(raw)
-        if (workers.length > 0) {
-          console.log(`  Board workers (${workers.length} machine(s)):`)
-          for (const w of workers) {
-            const ready = w.targets.filter((t) => t.ready).map((t) => t.name)
-            const degraded = w.targets
-              .filter((t) => !t.ready)
-              .map((t) => `${t.name}:${t.reason ?? 'degraded'}`)
-            console.log(
-              `    - ${w.machineId}: ready=[${ready.join(', ') || 'none'}] degraded=[${degraded.join(', ') || 'none'}]`,
-            )
-          }
-        }
-      } catch {
-        // ignore
-      }
-    } else {
-      console.log('stopped')
-      if (status.stalePid) {
-        console.log(`  Stale PID in ${status.stateFile}: ${status.stalePid}`)
-      }
-      console.log('  Start with: glade-board up')
-      process.exitCode = 1
-    }
-    break
-  }
-  case 'logs': {
-    const linesStr = flagValue(args, '--lines')
-    const lines = linesStr ? Number(linesStr) : 80
-    const paths = resolveLocalBoardPaths(rootDir)
-    const output = await readLocalBoardLogs(paths, lines)
-    if (output) process.stdout.write(output)
-    else console.log(`(no logs yet at ${paths.logFile})`)
-    break
-  }
-  case 'stop': {
-    const result = await stopLocalBoard({ rootDir })
-    if (result.stopped) {
-      console.log(`Stopped local Board (pid ${result.pid})`)
-    } else {
-      console.log('No managed local Board was running.')
-    }
-    break
-  }
-  case 'init': {
-    const res = await initTargetsToml({
-      configPath: flagValue(args, '--config'),
-      force: args.includes('--force'),
-    })
-    if (res.created) {
-      console.log(`Created ${res.path}`)
-    } else {
+
       console.log(
-        `${res.path} already exists (pass --force to overwrite with starter template).`,
+        `[glade-board worker] watching "${channel}" as "${executor.profile}" on ${boardUrl}`,
       )
-    }
-    break
-  }
-  case 'project': {
-    const sub = args[1]
-    const pattern = args[2]
-    if (sub !== 'add' || !pattern) {
-      console.error(
-        'Usage: glade-board project add <org/*|org/repo> --allowed <work,personal> --prefer <work|personal> [--workspace <path>] [--config <path>]',
-      )
-      process.exit(1)
-    }
-    const allowedRaw = flagValue(args, '--allowed') ?? 'work'
-    const rawTokens = allowedRaw
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0)
-    const allowedDomains = rawTokens.filter(
-      (s): s is BillingDomain => s === 'work' || s === 'personal',
-    )
-    if (
-      allowedDomains.length === 0 ||
-      allowedDomains.length !== rawTokens.length
-    ) {
-      console.error(
-        `Invalid --allowed "${allowedRaw}": must be a comma-separated list of "work" and/or "personal".`,
-      )
-      process.exit(1)
-    }
-    const preferRaw = flagValue(args, '--prefer')
-    const preferDomain: BillingDomain =
-      preferRaw === undefined
-        ? allowedDomains[0]!
-        : preferRaw === 'personal' || preferRaw === 'work'
-          ? preferRaw
-          : (() => {
-              console.error(
-                `Invalid --prefer "${preferRaw}": must be "work" or "personal".`,
-              )
-              process.exit(1)
-            })()
-    if (!allowedDomains.includes(preferDomain)) {
-      console.error(
-        `Invalid --prefer "${preferDomain}": must be included in --allowed (${allowedDomains.join(',')}).`,
-      )
-      process.exit(1)
-    }
-    const updatedPath = await addProjectPolicy({
-      configPath: flagValue(args, '--config'),
-      pattern,
-      allowedDomains,
-      preferDomain,
-      workspace: flagValue(args, '--workspace'),
-    })
-    console.log(
-      `Updated [projects."${pattern}"] in ${updatedPath} (allowed=${allowedDomains.join(',')}, prefer=${preferDomain})`,
-    )
-    break
-  }
-  case 'targets': {
-    const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
-    const config = await loadTargetsConfig(configPath)
-    console.log(`Targets in ${configPath} (${config.targets.length}):`)
-    for (const t of config.targets) {
-      const domain = t.domain ? ` domain=${t.domain}` : ''
-      if (t.kind === 'saved_assignment') {
-        console.log(`  - ${t.name} [${t.backend}, saved assignment${domain}]`)
-      } else {
-        const model = t.model ? ` model=${t.model}` : ''
-        const projects = t.projects ? ` projects=${t.projects.join(',')}` : ''
-        console.log(
-          `  - ${t.name} [${t.backend}, colleague${domain}${model}${projects}]`,
-        )
-      }
-    }
-    if (config.aliases.length > 0) {
-      console.log(`Aliases (${config.aliases.length}):`)
-      for (const a of config.aliases) {
-        console.log(
-          `  - ${a.alias}: work=${a.work ?? '-'} personal=${a.personal ?? '-'}`,
-        )
-      }
-    }
-    if (config.projects.length > 0) {
-      console.log(`Project policies (${config.projects.length}):`)
-      for (const p of config.projects) {
-        console.log(
-          `  - ${p.pattern}: allowed=[${p.allowedDomains.join(',')}] prefer=${p.preferDomain}${p.workspace ? ` workspace=${p.workspace}` : ''}`,
-        )
-      }
-    }
-    break
-  }
-  case 'worker': {
-    const targetName = flagValue(args, '--target')
-    if (!targetName) {
-      console.error('Missing required --target <name>')
-      process.exit(1)
-    }
-    const channel = flagValue(args, '--channel') ?? 'delegation/'
-    const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
-    const once = args.includes('--once')
-    const config = await loadTargetsConfig(configPath)
-    const target = config.targets.find((t) => t.name === targetName)
-    if (!target) {
-      console.error(
-        `Target "${targetName}" not found in ${configPath}. Available: ${config.targets.map((t) => t.name).join(', ') || '(none)'}`,
-      )
-      process.exit(1)
-    }
-    const binaryPath = await resolveAgentDelegationBinary(
-      flagValue(args, '--binary'),
-    )
 
-    // Gate on preflight doctor check BEFORE claiming any task (fail-closed).
-    if (!args.includes('--skip-doctor')) {
-      const report = await runAgentDelegationDoctor({
-        binaryPath,
-        configPath,
-        targetName,
-      })
-      if (report.configError) {
-        console.error(
-          `[glade-board worker] doctor configError for "${targetName}": ${report.configError}`,
-        )
-        process.exit(1)
-      }
-      const health = report.targets.find((t) => t.name === targetName)
-      if (!health || !health.ready) {
-        console.error(
-          `[glade-board worker] preflight failed for "${targetName}" (${health?.reason ?? 'missing_doctor_record'}): ${health?.remediation ?? 'fix configuration before starting worker'}`,
-        )
-        process.exit(1)
-      }
-    }
-
-    const boardUrl = await requireBoardUrl({ rootDir })
-    const { raw } = connectBoardAtUrl(boardUrl)
-    const handle = createVercelBoardHandle(raw)
-    const paths = resolveLocalBoardPaths(rootDir)
-    const claimStore = createFileClaimStore(join(paths.rootDir, 'claims'))
-    const executor = createAgentDelegationExecutor({
-      target,
-      binaryPath,
-      runsDir: join(paths.rootDir, 'runs'),
-      configPath,
-      defaultWorkspace: process.cwd(),
-    })
-
-    const controller = new AbortController()
-    const stop = () => controller.abort(new Error('Worker shutting down'))
-    process.on('SIGINT', stop)
-    process.on('SIGTERM', stop)
-
-    console.log(
-      `[glade-board worker] watching "${channel}" as "${executor.profile}" on ${boardUrl}`,
-    )
-
-    while (!controller.signal.aborted) {
-      const next = await raw
-        .as(executor.profile)
-        .tasks.claim({ channel, wait: 30 }, { signal: controller.signal })
-      if (!next) {
-        if (once) break
-        continue
-      }
-      const taskId = next.task.id
-      const existingClaim = {
-        taskId,
-        epoch: next.epoch,
-        token: next.token,
-        expiresAt: next.until,
-        held: handle
+      while (!controller.signal.aborted) {
+        const next = await raw
           .as(executor.profile)
-          .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
+          .tasks.claim({ channel, wait: 30 }, { signal: controller.signal })
+        if (!next) {
+          if (once) break
+          continue
+        }
+        const taskId = next.task.id
+        const existingClaim = {
+          taskId,
+          epoch: next.epoch,
+          token: next.token,
+          expiresAt: next.until,
+          held: handle
+            .as(executor.profile)
+            .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
+        }
+        console.log(`[glade-board worker] claimed task #${taskId}`)
+        const outcome = await runWorkerTask({
+          board: handle,
+          taskId,
+          executor,
+          existingClaim,
+          claimStore,
+          signal: controller.signal,
+        })
+        console.log(
+          `[glade-board worker] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
+        )
+        if (once) break
       }
-      console.log(`[glade-board worker] claimed task #${taskId}`)
-      const outcome = await runWorkerTask({
-        board: handle,
-        taskId,
-        executor,
-        existingClaim,
-        claimStore,
-        signal: controller.signal,
-      })
-      console.log(
-        `[glade-board worker] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
-      )
-      if (once) break
+      break
     }
-    break
+    case 'mcp': {
+      await runBoardMcpServer({
+        rootDir,
+        configPath: flagValue(args, '--config'),
+      })
+      break
+    }
+    default:
+      console.error(`Unknown command: ${command}`)
+      printHelp()
+      process.exit(1)
   }
-  case 'mcp': {
-    await runBoardMcpServer({
-      rootDir,
-      configPath: flagValue(args, '--config'),
-    })
-    break
-  }
-  default:
-    console.error(`Unknown command: ${command}`)
-    printHelp()
-    process.exit(1)
 }
+
+main().catch((err: unknown) => {
+  console.error(`\n[glade-board] Error: ${formatCliError(err)}`)
+  if (
+    process.env.GLADE_BOARD_DEBUG === '1' &&
+    err instanceof Error &&
+    err.stack
+  ) {
+    console.error(err.stack)
+  }
+  process.exit(1)
+})
