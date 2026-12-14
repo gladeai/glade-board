@@ -1,0 +1,324 @@
+import { styleText } from 'node:util'
+import cliui from 'cliui'
+import type { DoctorTargetHealth } from './executor.ts'
+import { isWorkerPresenceFresh, type WorkerPresenceRecord } from './presence.ts'
+
+export interface RenderMachineEntry {
+  readonly machineId: string
+  readonly platform?: string | undefined
+  readonly updatedAt?: string | undefined
+  readonly ttlMs?: number | undefined
+  readonly targets: readonly DoctorTargetHealth[]
+}
+
+export interface RenderSummaryOptions {
+  readonly mode: 'setup' | 'status'
+  readonly boardLabel: string
+  readonly inspectorUrl: string
+  readonly workers: readonly RenderMachineEntry[]
+  readonly thisMachineId?: string | undefined
+  readonly serviceLabel?: string | undefined
+  readonly updates?: readonly string[] | undefined
+  readonly verbose?: boolean | undefined
+  readonly columns?: number | undefined
+  readonly color?: boolean | undefined
+}
+
+function makeStyler(useColor: boolean) {
+  const apply = (
+    format: Parameters<typeof styleText>[0],
+    text: string,
+  ): string => (useColor ? styleText(format, text) : text)
+  return {
+    bold: (s: string) => apply('bold', s),
+    dim: (s: string) => apply('dim', s),
+    green: (s: string) => apply('green', s),
+    yellow: (s: string) => apply('yellow', s),
+    cyan: (s: string) => apply('cyan', s),
+  }
+}
+
+export function friendlyMachineLabel(
+  machineId: string,
+  platform?: string,
+): string {
+  if (platform === 'darwin' || machineId.startsWith('mac:')) return 'Mac'
+  if (platform === 'win32' || machineId.startsWith('win:')) return 'Windows'
+  if (platform === 'linux' || machineId.startsWith('linux:')) return 'Linux'
+  return machineId
+}
+
+export function humanDegradedReason(
+  reason: string | undefined,
+  verbose: boolean,
+): string {
+  if (!reason) return 'unavailable'
+  if (verbose) return reason
+  if (reason.startsWith('auth_method_mismatch')) return 'needs claude.ai login'
+  if (reason.startsWith('unsupported_auth_method'))
+    return 'needs claude.ai login'
+  if (reason === 'claude_not_logged_in') return 'needs claude login'
+  if (reason === 'no_live_editor') return 'open VS Code'
+  if (reason.startsWith('provider_unconfigured')) return 'needs provider setup'
+  if (reason.startsWith('missing_env_key')) return 'missing API credential'
+  if (reason.startsWith('model_metadata_missing')) return 'model not in cache'
+  if (reason.startsWith('invalid_model_slug')) return 'invalid model slug'
+  return reason
+}
+
+function formatUsageCompact(t: DoctorTargetHealth): string | undefined {
+  const win = t.usage?.windows?.[0]
+  if (!win || win.usedPercent === undefined) return undefined
+  const reset = win.resetsAt
+    ? ` · resets ${win.resetsAt}`
+    : win.resetsIn
+      ? ` · resets in ${win.resetsIn}`
+      : ''
+  return `${String(win.usedPercent)}% ${win.label}${reset}`
+}
+
+function splitTargetDomain(t: DoctorTargetHealth): {
+  readonly domain: 'work' | 'personal' | 'other'
+  readonly shortName: string
+} {
+  if (t.domain === 'work' || t.name.startsWith('work-')) {
+    return {
+      domain: 'work',
+      shortName: t.name.replace(/^work-/, ''),
+    }
+  }
+  if (t.domain === 'personal' || t.name.startsWith('personal-')) {
+    return {
+      domain: 'personal',
+      shortName: t.name.replace(/^personal-/, ''),
+    }
+  }
+  return { domain: 'other', shortName: t.name }
+}
+
+interface ColleagueRow {
+  readonly domain: 'work' | 'personal' | 'other'
+  readonly name: string
+  readonly fullName: string
+  readonly machines: string[]
+  readonly usage?: string | undefined
+}
+
+/**
+ * Render a calm, width-responsive summary for `glade-board setup` and
+ * `glade-board status` using `cliui` + Node 24's built-in `styleText`.
+ */
+export function renderBoardSummary(opts: RenderSummaryOptions): string {
+  const rawCols = opts.columns ?? process.stdout.columns ?? 80
+  const width = Math.max(40, Math.min(rawCols, 72))
+  const narrow = width < 60
+  const useColor =
+    opts.color ?? Boolean(process.stdout.isTTY && !process.env.NO_COLOR)
+  const s = makeStyler(useColor)
+  const ui = cliui({ width, wrap: true })
+
+  // Header
+  ui.div({
+    text: `${s.green('✓')} ${s.bold('glade-board')} ${s.dim('·')} ${opts.boardLabel}`,
+    padding: [1, 0, 0, 2],
+  })
+  // Never wrap URLs mid-link (breaks terminal clickability on narrow panes)
+  const urlLine = `    ${s.dim(opts.inspectorUrl)}\n`
+
+  // Partition fresh vs offline machines
+  const freshWorkers: RenderMachineEntry[] = []
+  const offlineWorkers: RenderMachineEntry[] = []
+  for (const w of opts.workers) {
+    const isStale =
+      w.updatedAt !== undefined &&
+      !isWorkerPresenceFresh(w as WorkerPresenceRecord)
+    if (isStale) offlineWorkers.push(w)
+    else freshWorkers.push(w)
+  }
+
+  // Disambiguate machine labels if two machines share the same OS
+  const osCounts = new Map<string, number>()
+  for (const w of freshWorkers) {
+    const label = friendlyMachineLabel(w.machineId, w.platform)
+    osCounts.set(label, (osCounts.get(label) ?? 0) + 1)
+  }
+  const labelFor = (w: RenderMachineEntry): string => {
+    const base = friendlyMachineLabel(w.machineId, w.platform)
+    return (osCounts.get(base) ?? 0) > 1 ? w.machineId : base
+  }
+
+  // Aggregate ready colleagues across all online machines
+  const readyMap = new Map<string, ColleagueRow>()
+  const degradedList: {
+    readonly fullName: string
+    readonly shortName: string
+    readonly machineLabel: string
+    readonly reason: string
+  }[] = []
+
+  for (const w of freshWorkers) {
+    const mLabel = labelFor(w)
+    for (const t of w.targets) {
+      const { domain, shortName } = splitTargetDomain(t)
+      if (t.ready) {
+        const key = `${domain}:${shortName}`
+        const existing = readyMap.get(key)
+        const usage = formatUsageCompact(t)
+        if (existing) {
+          if (!existing.machines.includes(mLabel)) {
+            existing.machines.push(mLabel)
+          }
+          if (!existing.usage && usage) {
+            readyMap.set(key, { ...existing, usage })
+          }
+        } else {
+          readyMap.set(key, {
+            domain,
+            name: shortName,
+            fullName: t.name,
+            machines: [mLabel],
+            usage,
+          })
+        }
+      } else {
+        degradedList.push({
+          fullName: t.name,
+          shortName,
+          machineLabel: mLabel,
+          reason: humanDegradedReason(t.reason, Boolean(opts.verbose)),
+        })
+      }
+    }
+  }
+
+  const readyFullNames = new Set([...readyMap.values()].map((r) => r.fullName))
+
+  // Colleagues section
+  ui.div({ text: s.bold('Colleagues'), padding: [0, 0, 0, 2] })
+
+  if (readyMap.size === 0) {
+    ui.div({
+      text: s.dim('No ready colleagues online yet.'),
+      padding: [0, 0, 1, 4],
+    })
+  } else {
+    const domains: { key: 'work' | 'personal' | 'other'; label: string }[] = [
+      { key: 'work', label: 'Work' },
+      { key: 'personal', label: 'Personal' },
+      { key: 'other', label: 'Other' },
+    ]
+    for (const d of domains) {
+      const rows = [...readyMap.values()]
+        .filter((r) => r.domain === d.key)
+        .sort((a, b) => a.name.localeCompare(b.name))
+      if (rows.length === 0) continue
+
+      // Group rows with identical machine sets & no usage into one calm line
+      const grouped: {
+        readonly names: string[]
+        readonly machines: string
+        readonly usage?: string | undefined
+      }[] = []
+      for (const r of rows) {
+        const mStr = r.machines.join(', ')
+        const prev = grouped.at(-1)
+        if (prev && !r.usage && !prev.usage && prev.machines === mStr) {
+          prev.names.push(r.name)
+        } else {
+          grouped.push({ names: [r.name], machines: mStr, usage: r.usage })
+        }
+      }
+
+      if (narrow) {
+        ui.div({ text: s.cyan(d.label), padding: [0, 0, 0, 4] })
+        for (const g of grouped) {
+          const usagePart = g.usage ? ` ${s.dim(g.usage)}` : ''
+          ui.div({
+            text: `${g.names.join(', ')}${usagePart}  ${s.dim(`(${g.machines})`)}`,
+            padding: [0, 0, 0, 6],
+          })
+        }
+      } else {
+        for (let i = 0; i < grouped.length; i += 1) {
+          const g = grouped[i]!
+          const labelCol = i === 0 ? s.cyan(d.label) : ''
+          const nameText = g.usage
+            ? `${g.names.join(', ')}  ${s.dim(g.usage)}`
+            : g.names.join(', ')
+          ui.div(
+            { text: labelCol, width: 14, padding: [0, 2, 0, 4] },
+            { text: nameText, padding: [0, 2, 0, 0] },
+            {
+              text: s.dim(`(${g.machines})`),
+              align: 'right',
+              width: Math.min(22, Math.max(12, g.machines.length + 4)),
+              padding: [0, 2, 0, 0],
+            },
+          )
+        }
+      }
+    }
+    ui.div({ text: '', padding: [0, 0, 0, 0] })
+  }
+
+  // Only surface degraded targets that have NO healthy machine covering them
+  // (unless --verbose is requested, which shows every machine-level issue).
+  const visibleDegraded = opts.verbose
+    ? degradedList
+    : degradedList.filter((d) => !readyFullNames.has(d.fullName))
+
+  if (visibleDegraded.length > 0) {
+    ui.div({ text: s.yellow('Needs attention'), padding: [0, 0, 0, 2] })
+    for (const d of visibleDegraded) {
+      ui.div({
+        text: `${s.yellow('!')} ${d.fullName} ${s.dim(`(${d.machineLabel})`)} — ${d.reason}`,
+        padding: [0, 0, 0, 4],
+      })
+    }
+    ui.div({ text: '', padding: [0, 0, 0, 0] })
+  }
+
+  if (opts.verbose && offlineWorkers.length > 0) {
+    ui.div({ text: s.dim('Offline machines'), padding: [0, 0, 0, 2] })
+    for (const w of offlineWorkers) {
+      const ageMin = w.updatedAt
+        ? Math.max(
+            1,
+            Math.round((Date.now() - Date.parse(w.updatedAt)) / 60_000),
+          )
+        : 0
+      ui.div({
+        text: s.dim(`• ${w.machineId}  (last seen ${String(ageMin)}m ago)`),
+        padding: [0, 0, 0, 4],
+      })
+    }
+    ui.div({ text: '', padding: [0, 0, 0, 0] })
+  }
+
+  // Footer (setup service status + any mutations performed)
+  if (opts.mode === 'setup' && opts.serviceLabel) {
+    const thisLabel = opts.thisMachineId
+      ? friendlyMachineLabel(opts.thisMachineId)
+      : undefined
+    const machineSuffix = thisLabel
+      ? s.dim(` (this machine: ${thisLabel})`)
+      : ''
+    ui.div({
+      text: `${s.green('✓')} ${opts.serviceLabel}${machineSuffix}`,
+      padding: [0, 0, 0, 2],
+    })
+  }
+  if (opts.updates && opts.updates.length > 0) {
+    ui.div({
+      text: s.dim(`Updated: ${opts.updates.join(', ')}`),
+      padding: [0, 0, 0, 4],
+    })
+  }
+
+  const rendered = ui.toString()
+  const firstNl = rendered.indexOf('\n', 1)
+  if (firstNl !== -1) {
+    return `${rendered.slice(0, firstNl + 1)}${urlLine}\n${rendered.slice(firstNl + 1)}\n`
+  }
+  return `${rendered}\n${urlLine}\n`
+}

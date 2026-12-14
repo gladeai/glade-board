@@ -129,6 +129,18 @@ export async function installBoardService(opts: {
 
   if (process.platform === 'win32') {
     const modeFlag = opts.remote ? '--remote' : '--with-workers'
+    // Stop any previous background glade-board supervisor so upgrades take
+    // effect immediately instead of leaving an older version claiming tasks.
+    await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "Get-CimInstance Win32_Process -Filter \"Name = 'node.exe'\" | Where-Object { $_.CommandLine -match 'agent-plugins-board' -and $_.CommandLine -match '\\bup\\b' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+      ],
+      { windowsHide: true },
+    ).catch(() => undefined)
     const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming')
     const startupDir = join(
       appData,

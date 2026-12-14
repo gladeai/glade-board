@@ -59,6 +59,10 @@
     "./service": {
       "types": "./dist/service.d.ts",
       "default": "./dist/service.js"
+    },
+    "./projector": {
+      "types": "./dist/projector.d.ts",
+      "default": "./dist/projector.js"
     }
   },
   "files": [
@@ -70,13 +74,14 @@
   "scripts": {
     "build": "node scripts/build.ts",
     "check": "tsc -p tsconfig.json",
-    "test": "node --test \"test/**/*.test.ts\"",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "lint": "oxlint --deny-warnings .",
     "format:check": "oxfmt --check ."
   },
   "dependencies": {
     "@gladeai/agent-plugins": "workspace:*",
     "@vercel/board": "^0.77.0",
+    "cliui": "^9.0.1",
     "smol-toml": "^1.9.1"
   },
   "devDependencies": {

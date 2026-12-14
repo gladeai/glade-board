@@ -11,6 +11,7 @@ import {
   setBoardConnection,
 } from '../src/setup.ts'
 import { parseTargetsConfig } from '../src/targets.ts'
+import { renderBoardSummary } from '../src/ui.ts'
 
 describe('one-command setup primitives', () => {
   it('maps OS/arch to expected agent-delegation release assets and parses SHA256SUMS', () => {
@@ -103,5 +104,71 @@ model = "gemini-2.5-pro"
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('renders responsive Work/Personal colleague summary across narrow and wide terminals', () => {
+    const workers = [
+      {
+        machineId: 'mac:Studio',
+        platform: 'darwin',
+        targets: [
+          {
+            name: 'work-reviewer',
+            backend: 'ahp',
+            domain: 'work',
+            ready: true,
+            status: 'ready' as const,
+          },
+          {
+            name: 'personal-claude',
+            backend: 'claude',
+            domain: 'personal',
+            ready: false,
+            status: 'degraded' as const,
+            reason: 'auth_method_mismatch:expected=claude.ai',
+          },
+        ],
+      },
+      {
+        machineId: 'win:Laptop',
+        platform: 'win32',
+        targets: [
+          {
+            name: 'personal-claude',
+            backend: 'claude',
+            domain: 'personal',
+            ready: true,
+            status: 'ready' as const,
+          },
+        ],
+      },
+    ]
+
+    const wide = renderBoardSummary({
+      mode: 'setup',
+      boardLabel: 'connected to demo-team',
+      inspectorUrl: 'https://vercel.com/demo-team/~/board',
+      workers,
+      thisMachineId: 'win:Laptop',
+      serviceLabel: 'Login service running',
+      columns: 80,
+      color: false,
+    })
+    assert.match(wide, /Work\s+reviewer\s+\(Mac\)/)
+    assert.match(wide, /Personal\s+claude\s+\(Windows\)/)
+    assert.doesNotMatch(wide, /Needs attention/)
+    assert.match(wide, /this machine: Windows/)
+
+    const narrow = renderBoardSummary({
+      mode: 'status',
+      boardLabel: 'connected to demo-team',
+      inspectorUrl: 'https://vercel.com/demo-team/~/board',
+      workers,
+      columns: 48,
+      color: false,
+    })
+    assert.match(narrow, /https:\/\/vercel\.com\/demo-team\/~\/board/)
+    assert.match(narrow, /reviewer\s+\(Mac\)/)
+    assert.match(narrow, /claude\s+\(Windows\)/)
   })
 })

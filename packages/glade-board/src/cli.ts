@@ -24,10 +24,8 @@ import { runBoardMcpServer } from './mcp.ts'
 import {
   DEFAULT_PRESENCE_TTL_MS,
   defaultMachineId,
-  isWorkerPresenceFresh,
   publishWorkerPresence,
   readWorkerPresence,
-  type WorkerPresenceRecord,
 } from './presence.ts'
 import { ensureAgentDelegationBinary } from './provision.ts'
 import { installBoardService } from './service.ts'
@@ -37,6 +35,7 @@ import {
   initTargetsToml,
   setBoardConnection,
 } from './setup.ts'
+import { renderBoardSummary } from './ui.ts'
 
 function isNotLoggedInError(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false
@@ -492,85 +491,6 @@ async function runSupervisedWorkers(opts: {
   })
 }
 
-function formatTargetUsageBadge(t: DoctorTargetHealth): string {
-  const win = t.usage?.windows?.[0]
-  if (!win || win.usedPercent === undefined) return ''
-  const reset = win.resetsAt
-    ? ` resets ${win.resetsAt}`
-    : win.resetsIn
-      ? ` resets in ${win.resetsIn}`
-      : ''
-  return ` (${win.label} ${String(win.usedPercent)}%${reset})`
-}
-
-function humanDegradedReason(
-  reason: string | undefined,
-  verbose: boolean,
-): string {
-  if (!reason) return 'unavailable'
-  if (verbose) return reason
-  if (reason.startsWith('auth_method_mismatch')) return 'needs claude.ai login'
-  if (reason.startsWith('unsupported_auth_method'))
-    return 'needs claude.ai login'
-  if (reason === 'claude_not_logged_in') return 'needs claude login'
-  if (reason === 'no_live_editor') return 'open VS Code'
-  if (reason.startsWith('provider_unconfigured')) return 'needs provider setup'
-  if (reason.startsWith('missing_env_key')) return 'missing API credential'
-  if (reason.startsWith('model_metadata_missing')) return 'model not in cache'
-  if (reason.startsWith('invalid_model_slug')) return 'invalid model slug'
-  return reason
-}
-
-function printMachineSummary(
-  workers: readonly {
-    readonly machineId: string
-    readonly updatedAt?: string | undefined
-    readonly ttlMs?: number | undefined
-    readonly targets: readonly DoctorTargetHealth[]
-  }[],
-  verbose = false,
-): void {
-  if (workers.length === 0) {
-    console.log('  (no machines connected yet)')
-    return
-  }
-  const pad = Math.max(...workers.map((w) => w.machineId.length))
-  for (const w of workers) {
-    const stale =
-      w.updatedAt !== undefined &&
-      !isWorkerPresenceFresh(w as WorkerPresenceRecord)
-    const idCol = w.machineId.padEnd(pad)
-    if (stale) {
-      const ageMin = Math.max(
-        1,
-        Math.round((Date.now() - Date.parse(w.updatedAt!)) / 60_000),
-      )
-      console.log(`  • ${idCol}  (offline · last seen ${String(ageMin)}m ago)`)
-      continue
-    }
-    const ready = w.targets
-      .filter((t) => t.ready)
-      .map((t) => `${t.name}${formatTargetUsageBadge(t)}`)
-    const degraded = w.targets.filter((t) => !t.ready)
-    const readyStr = ready.join(', ') || '(none)'
-    if (degraded.length === 0) {
-      console.log(`  • ${idCol}  ${readyStr}`)
-    } else if (!verbose) {
-      const notes = degraded
-        .map((t) => `${t.name}: ${humanDegradedReason(t.reason, false)}`)
-        .join('; ')
-      console.log(`  • ${idCol}  ${readyStr}  [${notes}]`)
-    } else {
-      console.log(`  • ${idCol}  ${readyStr}`)
-      for (const t of degraded) {
-        console.log(
-          `      degraded: ${t.name} (${humanDegradedReason(t.reason, true)})`,
-        )
-      }
-    }
-  }
-}
-
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
   const command = args[0]
@@ -652,18 +572,21 @@ async function main(): Promise<void> {
       ).filter((w) => w.machineId !== myMachineId)
       const combinedWorkers = [
         ...remoteWorkers,
-        { machineId: myMachineId, targets: doc.targets },
+        {
+          machineId: myMachineId,
+          platform: process.platform,
+          targets: doc.targets,
+        },
       ].sort((a, b) => a.machineId.localeCompare(b.machineId))
 
-      const modeLabel = team ? `hosted (${team})` : 'local'
-      const svcLabel = skipService
-        ? 'service skipped'
+      const boardLabel = team
+        ? `connected to ${team}`
+        : 'connected to local board'
+      const serviceLabel = skipService
+        ? 'Login service skipped'
         : svc.installed
-          ? 'running at login'
-          : 'manual service'
-      console.log(
-        `✓ glade-board ready · ${modeLabel} · ${svcLabel}\n  ${conn.inspectorUrl}`,
-      )
+          ? 'Login service running'
+          : 'Manual service mode'
       const changes: string[] = []
       if (provisioned.downloaded) changes.push('downloaded agent-delegation')
       if (initRes.created) changes.push('created targets.toml')
@@ -671,10 +594,18 @@ async function main(): Promise<void> {
       if (aligned.addedAliases.length > 0) {
         changes.push(`+${String(aligned.addedAliases.length)} aliases`)
       }
-      if (changes.length > 0) {
-        console.log(`  updated: ${changes.join(', ')}`)
-      }
-      printMachineSummary(combinedWorkers, verbose)
+      process.stdout.write(
+        renderBoardSummary({
+          mode: 'setup',
+          boardLabel,
+          inspectorUrl: conn.inspectorUrl,
+          workers: combinedWorkers,
+          thisMachineId: myMachineId,
+          serviceLabel,
+          updates: changes,
+          verbose,
+        }),
+      )
       break
     }
     case 'up': {
@@ -722,19 +653,27 @@ async function main(): Promise<void> {
       const verbose = args.includes('--verbose')
       const status = await localBoardStatus({ rootDir })
       if (status.running) {
-        const label = status.team ? `hosted (${status.team})` : status.source
-        console.log(`✓ running · ${label} · ${status.inspectorUrl}`)
-        if (verbose && status.pid) console.log(`  pid: ${String(status.pid)}`)
-        if (verbose && status.logFile) console.log(`  log: ${status.logFile}`)
+        const boardLabel = status.team
+          ? `connected to ${status.team}`
+          : `local (${status.source})`
+        let workers: Awaited<ReturnType<typeof readWorkerPresence>> = []
         try {
           const { raw } = connectBoardAtUrl(status.url)
-          const workers = await readWorkerPresence(raw, {
-            includeStale: verbose,
-          })
-          printMachineSummary(workers, verbose)
+          workers = await readWorkerPresence(raw, { includeStale: verbose })
         } catch {
-          // ignore
+          workers = []
         }
+        process.stdout.write(
+          renderBoardSummary({
+            mode: 'status',
+            boardLabel,
+            inspectorUrl: status.inspectorUrl,
+            workers,
+            verbose,
+          }),
+        )
+        if (verbose && status.pid) console.log(`  pid: ${String(status.pid)}`)
+        if (verbose && status.logFile) console.log(`  log: ${status.logFile}`)
       } else {
         console.log('stopped')
         if (status.stalePid) {
