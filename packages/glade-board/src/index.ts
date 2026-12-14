@@ -143,19 +143,40 @@ function toBoardClaim(claimed: ClaimedTask): BoardClaim {
 
 /**
  * Register all five `glade.*@1` collaboration schemas on a `@vercel/board`
- * instance. Idempotent: existing identical definitions are left untouched.
+ * instance. Idempotent: schemas already registered under the same
+ * `name@version` are left untouched (since `@vercel/board` schema versions are
+ * immutable and additive optional fields are accepted by open-object `@1`
+ * schemas).
  */
 export async function ensureCollaborationSchemas(
   board: VercelBoard,
 ): Promise<void> {
+  let existingKeys = new Set<string>()
+  try {
+    const existing = await board.schemas()
+    existingKeys = new Set(
+      existing.map((s) => `${s.name}@${String(s.version)}`),
+    )
+  } catch {
+    // Fall back to direct createSchema calls if listing schemas is unavailable.
+  }
+
   for (const def of COLLABORATION_BOARD_SCHEMAS) {
+    if (existingKeys.has(def.schema)) continue
     const { name, version } = splitSchemaId(def.schema)
-    await board.createSchema({
-      name,
-      version,
-      description: def.description,
-      schema: def.jsonSchema as Record<string, unknown>,
-    })
+    try {
+      await board.createSchema({
+        name,
+        version,
+        description: def.description,
+        schema: def.jsonSchema as Record<string, unknown>,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!msg.includes('already registered')) {
+        throw err
+      }
+    }
   }
 }
 
