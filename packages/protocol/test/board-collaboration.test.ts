@@ -9,6 +9,7 @@ import {
   isBoardRequirement,
 } from '../src/board.ts'
 import {
+  canDispatchAssignment,
   checkTargetConstraints,
   evaluateSteer,
   gladeAssignmentV1Schema,
@@ -16,6 +17,7 @@ import {
   gladeReviewV1Schema,
   gladeSteerV1Schema,
   gladeVerdictV1Schema,
+  readCollaborationThread,
   type AttestedWorker,
   type GladeAssignmentV1,
 } from '../src/collaboration.ts'
@@ -217,5 +219,83 @@ describe('@gladeai/agent-plugins/collaboration', () => {
       ),
       { status: 'conflict', existingMessageId: '10' },
     )
+  })
+
+  it('refuses blind re-dispatch after started, sent_unanswered, or answered without verdict', () => {
+    const mkMsg = (
+      id: string,
+      re: string | null,
+      blocks: { schema: string; version: number; data: unknown }[],
+    ) => ({
+      id,
+      channel: 'delegation/app',
+      re,
+      text: '',
+      by: { actor: 'worker', principal: 'user:1' },
+      noSync: true,
+      labels: {},
+      createdAt: '2026-12-14T00:01:00Z',
+      blocks,
+    })
+
+    const baseView = readCollaborationThread({
+      root: mkMsg('1', null, []),
+      replies: [],
+    })
+    assert.deepEqual(canDispatchAssignment(baseView, 'assign-1'), {
+      allowed: true,
+    })
+
+    for (const transportState of [
+      'started',
+      'sent_unanswered',
+      'answered',
+    ] as const) {
+      const view = readCollaborationThread({
+        root: mkMsg('1', null, []),
+        replies: [
+          mkMsg('2', '1', [
+            {
+              schema: 'glade.delivery',
+              version: 1,
+              data: {
+                assignmentId: 'assign-1',
+                attemptId: 'att-1',
+                transportState,
+                attested: validWorker,
+                observedAt: '2026-12-14T00:01:00Z',
+              },
+            },
+          ]),
+        ],
+      })
+      assert.deepEqual(canDispatchAssignment(view, 'assign-1'), {
+        allowed: false,
+        reason: 'uncertain_delivery',
+        attemptId: 'att-1',
+      })
+    }
+
+    const notSentView = readCollaborationThread({
+      root: mkMsg('1', null, []),
+      replies: [
+        mkMsg('2', '1', [
+          {
+            schema: 'glade.delivery',
+            version: 1,
+            data: {
+              assignmentId: 'assign-1',
+              attemptId: 'att-1',
+              transportState: 'not_sent',
+              attested: validWorker,
+              observedAt: '2026-12-14T00:01:00Z',
+            },
+          },
+        ]),
+      ],
+    })
+    assert.deepEqual(canDispatchAssignment(notSentView, 'assign-1'), {
+      allowed: true,
+    })
   })
 })

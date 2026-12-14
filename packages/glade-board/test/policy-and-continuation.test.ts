@@ -349,4 +349,48 @@ workspace = ${JSON.stringify(localCheckout)}
     assert.equal(isWorkerPresenceFresh(fresh, { nowMs: now }), true)
     assert.equal(isWorkerPresenceFresh(stale, { nowMs: now }), false)
   })
+
+  it('enforces worker-side [projects.*].allowed_domains fail-closed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-policy-'))
+    const configPath = join(dir, 'targets.toml')
+    try {
+      await writeFile(
+        configPath,
+        `[projects."acme-work/*"]
+allowed_domains = ["work"]
+prefer_domain = "work"
+workspace = ${JSON.stringify(dir)}
+`,
+      )
+      const personalExec = createAgentDelegationExecutor({
+        target: {
+          kind: 'colleague',
+          name: 'personal-claude',
+          backend: 'claude',
+          domain: 'personal',
+        },
+        binaryPath: '/bin/true',
+        runsDir: join(dir, 'runs'),
+        configPath,
+      })
+      const denied = await personalExec.checkProjectPolicy?.('acme-work/secret')
+      assert.equal(denied?.allowed, false)
+
+      const workExec = createAgentDelegationExecutor({
+        target: {
+          kind: 'colleague',
+          name: 'work-fable',
+          backend: 'ahp',
+          domain: 'work',
+        },
+        binaryPath: '/bin/true',
+        runsDir: join(dir, 'runs'),
+        configPath,
+      })
+      const allowed = await workExec.checkProjectPolicy?.('acme-work/secret')
+      assert.equal(allowed?.allowed, true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

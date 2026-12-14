@@ -633,8 +633,10 @@ export type DispatchReadiness =
 
 /**
  * Enforce `replay: 'never'` before dispatching a worker turn: refuses blind
- * retry when an existing attempt for `assignmentId` is `sent_unanswered` or
- * already has a recorded terminal verdict.
+ * retry when an existing attempt for `assignmentId` already has a terminal
+ * verdict OR reached `started`, `sent_unanswered`, or `answered` without a
+ * verdict (absence of a verdict is not evidence that the turn was never
+ * dispatched). Only `not_sent` (or no prior attempt) permits a fresh dispatch.
  */
 export function canDispatchAssignment(
   view: CollaborationThreadView,
@@ -657,7 +659,11 @@ export function canDispatchAssignment(
     }
   }
   for (const [attemptId, state] of latestByAttempt) {
-    if (state === 'sent_unanswered') {
+    if (
+      state === 'started' ||
+      state === 'sent_unanswered' ||
+      state === 'answered'
+    ) {
       return { allowed: false, reason: 'uncertain_delivery', attemptId }
     }
   }
@@ -808,6 +814,16 @@ export async function recordReviewAndSettle(
   if (!verdict) {
     throw new Error(
       `Verdict message "${valid.verdictMessageId}" not found on thread "${threadId}".`,
+    )
+  }
+  const latestAssignment = view.assignments.at(-1)?.data
+  if (
+    latestAssignment &&
+    verdict.data.assignmentId !== latestAssignment.assignmentId &&
+    valid.decision !== 'needs_followup'
+  ) {
+    throw new Error(
+      `Verdict "${valid.verdictMessageId}" belongs to assignment "${verdict.data.assignmentId}", not the latest round "${latestAssignment.assignmentId}".`,
     )
   }
   if (

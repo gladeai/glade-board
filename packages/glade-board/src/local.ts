@@ -157,7 +157,14 @@ export async function localBoardStatus(
         team: envTeam,
       }
     } catch {
-      // Fall through to BOARD_URL / local checks if team auth is unavailable
+      // Fail closed: when a hosted team Board is explicitly configured, never
+      // silently drop down to a leftover local SQLite Board.
+      const paths = resolveLocalBoardPaths(options.rootDir)
+      return {
+        running: false,
+        stateFile: paths.stateFile,
+        logFile: paths.logFile,
+      }
     }
   }
 

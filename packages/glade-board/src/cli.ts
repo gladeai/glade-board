@@ -169,6 +169,7 @@ function flagValue(args: readonly string[], name: string): string | undefined {
 }
 
 const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
+const DOCTOR_PROBE_TIMEOUT_MS = 20_000
 
 async function runSupervisedWorkers(opts: {
   readonly boardUrl: string
@@ -184,9 +185,14 @@ async function runSupervisedWorkers(opts: {
   const claimStore = createFileClaimStore(join(paths.rootDir, 'claims'))
   const machineId = defaultMachineId()
 
-  const activeWorkers = new Map<string, AbortController>()
-  const quarantinedTasks = new Set<string>()
+  interface ActiveWorker {
+    readonly configHash: string
+    readonly drain: () => void
+    readonly abort: () => void
+  }
+  const activeWorkers = new Map<string, ActiveWorker>()
   let doctorTargets: DoctorTargetHealth[] = []
+  let reconcileInFlight = false
 
   const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
     await publishWorkerPresence(raw, {
@@ -200,13 +206,35 @@ async function runSupervisedWorkers(opts: {
   }
 
   const startWorkerLoop = (target: DelegationTarget) => {
-    if (activeWorkers.has(target.name)) return
-    const workerCtrl = new AbortController()
-    activeWorkers.set(target.name, workerCtrl)
+    const configHash = JSON.stringify(target)
+    const existing = activeWorkers.get(target.name)
+    if (existing) {
+      if (existing.configHash === configHash) return
+      // Configuration for this target changed; drain old loop and start fresh.
+      existing.drain()
+      activeWorkers.delete(target.name)
+    }
 
-    const onParentAbort = () => workerCtrl.abort()
+    let draining = false
+    const claimCtrl = new AbortController()
+    const runCtrl = new AbortController()
+    const entry: ActiveWorker = {
+      configHash,
+      drain: () => {
+        draining = true
+        claimCtrl.abort()
+      },
+      abort: () => {
+        draining = true
+        claimCtrl.abort()
+        runCtrl.abort()
+      },
+    }
+    activeWorkers.set(target.name, entry)
+
+    const onParentAbort = () => entry.abort()
     if (opts.signal.aborted) {
-      workerCtrl.abort()
+      entry.abort()
     } else {
       opts.signal.addEventListener('abort', onParentAbort, { once: true })
     }
@@ -216,12 +244,11 @@ async function runSupervisedWorkers(opts: {
       binaryPath: opts.binaryPath,
       runsDir: join(paths.rootDir, 'runs'),
       configPath: opts.configPath,
-      defaultWorkspace: process.cwd(),
       onProviderDegraded(reason, remediation) {
         console.error(
           `[glade-board] target "${target.name}" marked degraded (${reason}): ${remediation}`,
         )
-        workerCtrl.abort()
+        entry.drain()
         doctorTargets = doctorTargets.map((d) =>
           d.name === target.name
             ? {
@@ -244,13 +271,13 @@ async function runSupervisedWorkers(opts: {
     void (async () => {
       let backoffMs = 1000
       try {
-        while (!opts.signal.aborted && !workerCtrl.signal.aborted) {
+        while (!opts.signal.aborted && !draining) {
           try {
             const next = await raw
               .as(executor.profile)
               .tasks.claim(
                 { channel: opts.channel, wait: 30 },
-                { signal: workerCtrl.signal },
+                { signal: claimCtrl.signal },
               )
             if (!next) {
               backoffMs = 1000
@@ -267,16 +294,6 @@ async function runSupervisedWorkers(opts: {
                 .as(executor.profile)
                 .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
             }
-            if (quarantinedTasks.has(taskId)) {
-              // Hold the poison/uncertain task so it cannot livelock the claim loop.
-              await existingClaim.held
-                .block(
-                  'Previous attempt left uncertain delivery; requires explicit reconciliation.',
-                  { kind: 'needs_reconciliation' },
-                )
-                .catch(() => undefined)
-              continue
-            }
             console.log(
               `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
             )
@@ -286,16 +303,13 @@ async function runSupervisedWorkers(opts: {
               executor,
               existingClaim,
               claimStore,
-              signal: workerCtrl.signal,
+              signal: runCtrl.signal,
             })
-            if (outcome.status === 'skipped_uncertain') {
-              quarantinedTasks.add(taskId)
-            }
             console.log(
               `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
             )
           } catch (err) {
-            if (opts.signal.aborted || workerCtrl.signal.aborted) break
+            if (opts.signal.aborted || draining) break
             // Isolate per-worker failures so one claim_lost or transient network
             // error never crashes sibling workers.
             console.error(
@@ -307,7 +321,7 @@ async function runSupervisedWorkers(opts: {
         }
       } finally {
         opts.signal.removeEventListener('abort', onParentAbort)
-        if (activeWorkers.get(target.name) === workerCtrl) {
+        if (activeWorkers.get(target.name) === entry) {
           activeWorkers.delete(target.name)
         }
       }
@@ -315,45 +329,70 @@ async function runSupervisedWorkers(opts: {
   }
 
   const reconcile = async (initial: boolean) => {
-    let config: Awaited<ReturnType<typeof loadTargetsConfig>>
+    if (reconcileInFlight) return
+    reconcileInFlight = true
     try {
-      config = await loadTargetsConfig(opts.configPath)
-    } catch (err) {
-      console.error(
-        `[glade-board] failed to load targets.toml during reconcile: ${err instanceof Error ? err.message : String(err)}`,
-      )
-      return
-    }
-
-    let nextDoctorTargets: DoctorTargetHealth[] = []
-    let doctorOk = false
-    try {
-      const report = await runAgentDelegationDoctor({
-        binaryPath: opts.binaryPath,
-        configPath: opts.configPath,
-        signal: opts.signal,
-      })
-      if (report.configError) {
+      let config: Awaited<ReturnType<typeof loadTargetsConfig>>
+      try {
+        config = await loadTargetsConfig(opts.configPath)
+      } catch (err) {
         console.error(
-          `[glade-board] doctor reported configError (fail-closed): ${report.configError}`,
+          `[glade-board] failed to load targets.toml during reconcile: ${err instanceof Error ? err.message : String(err)}`,
         )
-      } else {
-        nextDoctorTargets = [...report.targets]
-        doctorOk = true
+        return
       }
-    } catch (err) {
-      console.error(
-        `[glade-board] doctor check failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+
+      const doctorCtrl = new AbortController()
+      const onParentAbort = () => doctorCtrl.abort()
+      opts.signal.addEventListener('abort', onParentAbort, { once: true })
+      const doctorTimeout = setTimeout(
+        () => doctorCtrl.abort(new Error('doctor timed out')),
+        DOCTOR_PROBE_TIMEOUT_MS,
       )
-    }
 
-    doctorTargets = nextDoctorTargets
-    await publishPresence(doctorTargets)
+      let nextDoctorTargets: DoctorTargetHealth[] = []
+      let doctorOk = false
+      try {
+        const report = await runAgentDelegationDoctor({
+          binaryPath: opts.binaryPath,
+          configPath: opts.configPath,
+          signal: doctorCtrl.signal,
+        })
+        if (report.configError) {
+          console.error(
+            `[glade-board] doctor reported configError (fail-closed): ${report.configError}`,
+          )
+        } else {
+          nextDoctorTargets = [...report.targets]
+          doctorOk = true
+        }
+      } catch (err) {
+        console.error(
+          `[glade-board] doctor check failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      } finally {
+        clearTimeout(doctorTimeout)
+        opts.signal.removeEventListener('abort', onParentAbort)
+      }
 
-    const healthByName = new Map(doctorTargets.map((t) => [t.name, t]))
-    const readyNames = new Set<string>()
+      if (!doctorOk) {
+        // On transient doctor failure after initial startup, keep existing
+        // in-flight turns alive and refresh heartbeat with last known targets.
+        if (initial) {
+          doctorTargets = []
+          await publishPresence(doctorTargets)
+        } else {
+          await publishPresence(doctorTargets)
+        }
+        return
+      }
 
-    if (doctorOk) {
+      doctorTargets = nextDoctorTargets
+      await publishPresence(doctorTargets)
+
+      const healthByName = new Map(doctorTargets.map((t) => [t.name, t]))
+      const readyNames = new Set<string>()
+
       for (const target of config.targets) {
         const h = healthByName.get(target.name)
         if (h?.ready) {
@@ -365,17 +404,20 @@ async function runSupervisedWorkers(opts: {
           )
         }
       }
-    }
 
-    // Stop workers whose target became degraded or was removed from targets.toml.
-    for (const [name, ctrl] of activeWorkers.entries()) {
-      if (!readyNames.has(name)) {
-        console.log(
-          `[glade-board] stopping worker "${name}" (no longer ready in doctor)`,
-        )
-        ctrl.abort()
-        activeWorkers.delete(name)
+      // Drain workers whose target became degraded or was removed from targets.toml
+      // without aborting an in-flight turn mid-execution.
+      for (const [name, entry] of activeWorkers.entries()) {
+        if (!readyNames.has(name)) {
+          console.log(
+            `[glade-board] draining worker "${name}" (no longer ready in doctor)`,
+          )
+          entry.drain()
+          activeWorkers.delete(name)
+        }
       }
+    } finally {
+      reconcileInFlight = false
     }
   }
 
@@ -398,7 +440,7 @@ async function runSupervisedWorkers(opts: {
       'abort',
       () => {
         clearInterval(timer)
-        for (const ctrl of activeWorkers.values()) ctrl.abort()
+        for (const entry of activeWorkers.values()) entry.abort()
         activeWorkers.clear()
         resolve()
       },
@@ -835,7 +877,6 @@ async function main(): Promise<void> {
         binaryPath,
         runsDir: join(paths.rootDir, 'runs'),
         configPath,
-        defaultWorkspace: process.cwd(),
       })
 
       const controller = new AbortController()

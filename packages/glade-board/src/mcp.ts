@@ -197,7 +197,6 @@ export async function handleBoardMcpToolCall(
       let resolvedColleague = requestedColleague
       let resolvedViaAlias = false
       let resolvedDomain: string | undefined
-      let policyWorkspace: string | undefined
 
       try {
         const config = await loadTargetsConfig(configPath)
@@ -217,7 +216,6 @@ export async function handleBoardMcpToolCall(
         resolvedColleague = selection.targetName
         resolvedViaAlias = selection.resolvedViaAlias
         resolvedDomain = selection.domain
-        policyWorkspace = selection.policy?.workspace
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | null)?.code
         if (code !== 'ENOENT') {
@@ -239,10 +237,12 @@ export async function handleBoardMcpToolCall(
         assignmentId,
         project: {
           name: project,
-          workspace:
-            typeof args.workspace === 'string'
-              ? args.workspace
-              : policyWorkspace,
+          // Never stamp the caller's machine-local [projects.*].workspace onto
+          // the Board assignment; only forward an explicit workspace argument
+          // so remote workers resolve their own local checkout.
+          ...(typeof args.workspace === 'string' && args.workspace.trim()
+            ? { workspace: args.workspace.trim() }
+            : {}),
         },
         target: {
           profile: resolvedColleague,

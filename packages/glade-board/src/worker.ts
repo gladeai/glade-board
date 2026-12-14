@@ -75,6 +75,14 @@ export interface DelegationExecutor {
   readonly profile: string
   readonly attested: AttestedWorker
   readonly allowedProjects?: readonly string[] | undefined
+  readonly checkProjectPolicy?:
+    | ((
+        projectName: string,
+      ) => Promise<
+        | { readonly allowed: true }
+        | { readonly allowed: false; readonly reason: string }
+      >)
+    | undefined
   executeTurn(request: {
     readonly threadId: string
     readonly assignment: GladeAssignmentV1
@@ -104,6 +112,7 @@ export interface RunWorkerTaskOutcome {
     | 'project_denied'
     | 'skipped_uncertain'
     | 'skipped_settled'
+    | 'lease_lost'
   readonly verdictMessageId?: string | undefined
 }
 
@@ -140,6 +149,7 @@ export async function runWorkerTask(
       : null
   let proof: BoardClaimProof
   let held = options.existingClaim?.held
+  let grantedExpiresAt = options.existingClaim?.expiresAt
   if (options.existingClaim) {
     proof = {
       epoch: options.existingClaim.epoch,
@@ -155,6 +165,7 @@ export async function runWorkerTask(
     })
     proof = { epoch: claim.epoch, token: claim.token }
     held = claim.held
+    grantedExpiresAt = claim.expiresAt
   }
 
   const thread = await workerHandle.readThread(taskId)
@@ -187,7 +198,22 @@ export async function runWorkerTask(
   // Enforce replay: 'never' before invoking any harness.
   const readiness = canDispatchAssignment(view, assignmentId)
   if (!readiness.allowed) {
-    await held!.release()
+    if (readiness.reason === 'already_settled') {
+      // Repair missing hold if a previous worker posted the verdict then crashed
+      // before calling held.block(), preventing a claim -> release -> reclaim loop.
+      await held!
+        .block('Verdict already posted; holding for independent review.', {
+          kind: 'awaiting_review',
+        })
+        .catch(() => held!.release().catch(() => undefined))
+    } else {
+      await held!
+        .block(
+          'Previous attempt left uncertain delivery; requires explicit reconciliation.',
+          { kind: 'needs_reconciliation' },
+        )
+        .catch(() => held!.release().catch(() => undefined))
+    }
     await claimStore?.remove(taskId, executor.profile)
     return {
       taskId,
@@ -200,20 +226,27 @@ export async function runWorkerTask(
     }
   }
 
-  // Enforce explicit project allowlist fail-closed.
+  // Enforce explicit project allowlist + worker-side [projects.*] domain policy fail-closed.
+  const policyResult = executor.checkProjectPolicy
+    ? await executor.checkProjectPolicy(latestAssignment.project.name)
+    : { allowed: true as const }
   if (
-    executor.allowedProjects &&
-    executor.allowedProjects.length > 0 &&
-    !executor.allowedProjects.includes(latestAssignment.project.name)
+    !policyResult.allowed ||
+    (executor.allowedProjects &&
+      executor.allowedProjects.length > 0 &&
+      !executor.allowedProjects.includes(latestAssignment.project.name))
   ) {
+    const reason = !policyResult.allowed
+      ? policyResult.reason
+      : `Project "${latestAssignment.project.name}" is not authorized for worker "${executor.profile}".`
     const verdictMsg = await postVerdictAndHold(workerHandle, held!, taskId, {
       assignmentId,
       attemptId,
       contributionId: `contrib-${attemptId}`,
       outcome: 'constraint_mismatch',
       hasWrittenReply: false,
-      summary: `Project "${latestAssignment.project.name}" is not authorized for worker "${executor.profile}".`,
-      error: `Unauthorized project "${latestAssignment.project.name}".`,
+      summary: reason,
+      error: reason,
     })
     await claimStore?.remove(taskId, executor.profile)
     return {
@@ -262,15 +295,34 @@ export async function runWorkerTask(
     observedAt: new Date().toISOString(),
   })
 
-  // Renew lease periodically while the harness runs.
+  // Renew lease periodically using the actual granted expiry (hosted Board caps
+  // leases at 5 minutes even when a longer leaseSeconds is requested). Track
+  // lease loss explicitly so an obsolete worker NEVER posts an unfenced verdict.
+  let leaseLost = false
+  const grantedMs = grantedExpiresAt
+    ? Date.parse(grantedExpiresAt) - Date.now()
+    : Number.NaN
+  const effectiveLeaseMs =
+    Number.isFinite(grantedMs) && grantedMs > 5_000
+      ? grantedMs
+      : (options.leaseSeconds ?? 300) * 1000
   const renewIntervalMs = Math.max(
-    10_000,
-    Math.floor(((options.leaseSeconds ?? 300) * 1000) / 3),
+    5_000,
+    Math.min(60_000, Math.floor(effectiveLeaseMs / 3)),
   )
+  let renewInFlight = false
   const renewTimer = setInterval(() => {
-    void held!.renew(options.leaseSeconds).catch(() => {
-      controller.abort(new Error('Lease renewal failed (claim_lost).'))
-    })
+    if (renewInFlight || leaseLost) return
+    renewInFlight = true
+    void held!
+      .renew(options.leaseSeconds)
+      .catch(() => {
+        leaseLost = true
+        controller.abort(new Error('Lease renewal failed (claim_lost).'))
+      })
+      .finally(() => {
+        renewInFlight = false
+      })
   }, renewIntervalMs)
 
   let result: TurnExecutionResult
@@ -283,50 +335,80 @@ export async function runWorkerTask(
     })
   } catch (err) {
     clearInterval(renewTimer)
+    if (!leaseLost) {
+      await postDelivery(workerHandle, taskId, {
+        assignmentId,
+        attemptId,
+        transportState: 'sent_unanswered',
+        attested: executor.attested,
+        observedAt: new Date().toISOString(),
+      })
+    }
+    await claimStore?.remove(taskId, executor.profile)
+    throw err
+  }
+
+  // Verify lease ownership before publishing any terminal delivery or verdict.
+  if (leaseLost) {
+    clearInterval(renewTimer)
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId,
+      status: 'lease_lost',
+    }
+  }
+  try {
+    await held!.renew(options.leaseSeconds)
+  } catch {
+    clearInterval(renewTimer)
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId,
+      status: 'lease_lost',
+    }
+  }
+
+  try {
     await postDelivery(workerHandle, taskId, {
       assignmentId,
       attemptId,
-      transportState: 'sent_unanswered',
+      transportState: 'answered',
       attested: executor.attested,
+      conversationRef: result.conversationRef,
       observedAt: new Date().toISOString(),
+      lastChangedAt: new Date().toISOString(),
     })
-    throw err
-  }
-  clearInterval(renewTimer)
 
-  await postDelivery(workerHandle, taskId, {
-    assignmentId,
-    attemptId,
-    transportState: 'answered',
-    attested: executor.attested,
-    conversationRef: result.conversationRef,
-    observedAt: new Date().toISOString(),
-    lastChangedAt: new Date().toISOString(),
-  })
+    const verdict: GladeVerdictV1 = {
+      assignmentId,
+      attemptId,
+      contributionId: `contrib-${attemptId}`,
+      outcome: result.outcome,
+      hasWrittenReply: result.hasWrittenReply,
+      summary: result.summary,
+      artifactRefs: result.artifactRefs,
+      error: result.error,
+    }
+    const verdictMsg = await postVerdictAndHold(
+      workerHandle,
+      held!,
+      taskId,
+      verdict,
+    )
+    await claimStore?.remove(taskId, executor.profile)
 
-  const verdict: GladeVerdictV1 = {
-    assignmentId,
-    attemptId,
-    contributionId: `contrib-${attemptId}`,
-    outcome: result.outcome,
-    hasWrittenReply: result.hasWrittenReply,
-    summary: result.summary,
-    artifactRefs: result.artifactRefs,
-    error: result.error,
-  }
-  const verdictMsg = await postVerdictAndHold(
-    workerHandle,
-    held!,
-    taskId,
-    verdict,
-  )
-  await claimStore?.remove(taskId, executor.profile)
-
-  return {
-    taskId,
-    assignmentId,
-    attemptId,
-    status: 'verdict_posted',
-    verdictMessageId: verdictMsg.id,
+    return {
+      taskId,
+      assignmentId,
+      attemptId,
+      status: 'verdict_posted',
+      verdictMessageId: verdictMsg.id,
+    }
+  } finally {
+    clearInterval(renewTimer)
   }
 }
