@@ -17,6 +17,20 @@ export interface AgentDelegationExecutorOptions {
   readonly onProviderDegraded?: (reason: string, remediation: string) => void
 }
 
+export interface DoctorUsageWindow {
+  readonly label: string
+  readonly usedPercent?: number | undefined
+  readonly remainingPercent?: number | undefined
+  readonly resetsAt?: string | undefined
+  readonly resetsIn?: string | undefined
+}
+
+export interface DoctorTargetUsage {
+  readonly source: string
+  readonly windows: readonly DoctorUsageWindow[]
+  readonly observedAt?: string | undefined
+}
+
 export interface DoctorTargetHealth {
   readonly name: string
   readonly backend: string
@@ -26,6 +40,7 @@ export interface DoctorTargetHealth {
   readonly status: 'ready' | 'degraded' | 'unknown'
   readonly reason?: string | undefined
   readonly remediation?: string | undefined
+  readonly usage?: DoctorTargetUsage | undefined
   readonly details?: Record<string, unknown> | undefined
 }
 

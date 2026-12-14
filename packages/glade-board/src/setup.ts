@@ -98,6 +98,102 @@ export async function setBoardConnection(opts: {
   return path
 }
 
+export interface AlignmentResult {
+  readonly changed: boolean
+  readonly renames: readonly { readonly from: string; readonly to: string }[]
+  readonly addedAliases: readonly string[]
+}
+
+/**
+ * Automatically normalize legacy or machine-drifted personal target names
+ * (e.g. a lone `claude` target named `fable` → `personal-claude`, or a `google`
+ * target named `personal-neon` → `personal-gemini`) and ensure standard role
+ * aliases (`[aliases.claude]`, `[aliases.fable]`, `[aliases.neon]`,
+ * `[aliases.astra]`) exist so Mac and Windows share one colleague vocabulary
+ * without manual TOML editing.
+ */
+export async function alignTargetsToml(opts: {
+  readonly configPath?: string | undefined
+}): Promise<AlignmentResult> {
+  const path = resolveTargetsTomlPath(opts.configPath)
+  let raw = ''
+  try {
+    raw = await readFile(path, 'utf8')
+  } catch {
+    return { changed: false, renames: [], addedAliases: [] }
+  }
+
+  const parsed = parseToml(raw) as Record<string, unknown>
+  const targets =
+    typeof parsed.targets === 'object' &&
+    parsed.targets !== null &&
+    !Array.isArray(parsed.targets)
+      ? ({ ...(parsed.targets as Record<string, unknown>) } as Record<
+          string,
+          Record<string, unknown>
+        >)
+      : {}
+
+  const renames: { readonly from: string; readonly to: string }[] = []
+
+  const maybeRename = (
+    backend: string,
+    canonicalName: string,
+    domain: 'personal' | 'work',
+  ) => {
+    if (targets[canonicalName]) return
+    const candidates = Object.entries(targets).filter(
+      ([name, entry]) =>
+        entry?.backend === backend &&
+        !name.startsWith('work-') &&
+        name !== canonicalName,
+    )
+    if (candidates.length === 1) {
+      const [oldName, entry] = candidates[0]!
+      delete targets[oldName]
+      targets[canonicalName] = { ...entry, domain: entry.domain ?? domain }
+      renames.push({ from: oldName, to: canonicalName })
+    }
+  }
+
+  maybeRename('claude', 'personal-claude', 'personal')
+  maybeRename('google', 'personal-gemini', 'personal')
+  maybeRename('codex', 'personal-astra', 'personal')
+
+  const aliases =
+    typeof parsed.aliases === 'object' &&
+    parsed.aliases !== null &&
+    !Array.isArray(parsed.aliases)
+      ? ({ ...(parsed.aliases as Record<string, unknown>) } as Record<
+          string,
+          Record<string, unknown>
+        >)
+      : {}
+
+  const defaultAliases: Record<string, { work: string; personal: string }> = {
+    astra: { work: 'work-astra', personal: 'personal-astra' },
+    neon: { work: 'work-neon', personal: 'personal-gemini' },
+    fable: { work: 'work-fable', personal: 'personal-claude' },
+    claude: { work: 'work-fable', personal: 'personal-claude' },
+  }
+
+  const addedAliases: string[] = []
+  for (const [alias, mapping] of Object.entries(defaultAliases)) {
+    if (!aliases[alias]) {
+      aliases[alias] = mapping
+      addedAliases.push(alias)
+    }
+  }
+
+  const changed = renames.length > 0 || addedAliases.length > 0
+  if (changed) {
+    parsed.targets = targets
+    parsed.aliases = aliases
+    await writeAtomic(path, `${stringifyToml(parsed)}\n`)
+  }
+  return { changed, renames, addedAliases }
+}
+
 export async function addProjectPolicy(opts: {
   readonly configPath?: string | undefined
   readonly pattern: string

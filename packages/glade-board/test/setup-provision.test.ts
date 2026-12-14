@@ -5,7 +5,11 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { parseSha256Sums, platformReleaseAsset } from '../src/provision.ts'
 import { buildMacLaunchdPlist } from '../src/service.ts'
-import { initTargetsToml, setBoardConnection } from '../src/setup.ts'
+import {
+  alignTargetsToml,
+  initTargetsToml,
+  setBoardConnection,
+} from '../src/setup.ts'
 import { parseTargetsConfig } from '../src/targets.ts'
 
 describe('one-command setup primitives', () => {
@@ -66,5 +70,38 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *agent-delegati
     })
     assert.match(plist, /<string>--remote<\/string>/)
     assert.match(plist, /<string>com\.gladeai\.glade-board<\/string>/)
+  })
+
+  it('automatically aligns legacy personal target names and adds canonical aliases', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-align-'))
+    const configPath = join(dir, 'targets.toml')
+    try {
+      const { writeFile } = await import('node:fs/promises')
+      await writeFile(
+        configPath,
+        `[targets.legacy-claude]
+backend = "claude"
+model = "claude-opus-4-6"
+
+[targets.personal-old]
+backend = "google"
+model = "gemini-2.5-pro"
+`,
+      )
+      const res = await alignTargetsToml({ configPath })
+      assert.equal(res.changed, true)
+      assert.deepEqual(res.renames, [
+        { from: 'legacy-claude', to: 'personal-claude' },
+        { from: 'personal-old', to: 'personal-gemini' },
+      ])
+      const parsed = parseTargetsConfig(await readFile(configPath, 'utf8'))
+      assert.deepEqual(parsed.targets.map((t) => t.name).sort(), [
+        'personal-claude',
+        'personal-gemini',
+      ])
+      assert.ok(parsed.aliases.some((a) => a.alias === 'claude'))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
