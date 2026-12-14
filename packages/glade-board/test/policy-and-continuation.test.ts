@@ -393,4 +393,20 @@ workspace = ${JSON.stringify(dir)}
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('attests machine identity and enforces machine constraints for cross-machine affinity', () => {
+    const exec = createAgentDelegationExecutor({
+      target: {
+        kind: 'colleague',
+        name: 'personal-claude',
+        backend: 'claude',
+        domain: 'personal',
+      },
+      binaryPath: '/bin/true',
+      runsDir: '/tmp/runs',
+      machineId: 'win:TESTBOX',
+    })
+    assert.equal(exec.attested.machine, 'win:TESTBOX')
+    assert.equal(exec.attested.capabilities.steering, false)
+  })
 })

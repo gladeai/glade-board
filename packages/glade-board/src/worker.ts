@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   BoardClaim,
@@ -29,6 +29,7 @@ export interface PersistedClaim {
 export interface ClaimStore {
   save(claim: PersistedClaim): Promise<void>
   load(taskId: string, profile: string): Promise<PersistedClaim | null>
+  list?(): Promise<readonly PersistedClaim[]>
   remove(taskId: string, profile: string): Promise<void>
 }
 
@@ -56,10 +57,82 @@ export function createFileClaimStore(dir: string): ClaimStore {
         return null
       }
     },
+    async list(): Promise<readonly PersistedClaim[]> {
+      try {
+        const entries = await readdir(dir)
+        const claims: PersistedClaim[] = []
+        for (const name of entries) {
+          if (!name.endsWith('.json')) continue
+          try {
+            const raw = await readFile(join(dir, name), 'utf8')
+            claims.push(JSON.parse(raw) as PersistedClaim)
+          } catch {
+            // ignore malformed claim file
+          }
+        }
+        return claims
+      } catch {
+        return []
+      }
+    },
     async remove(taskId: string, profile: string): Promise<void> {
       await rm(fileFor(taskId, profile), { force: true })
     },
   }
+}
+
+/**
+ * Reconcile any persisted claims left on disk after a previous worker crash.
+ * If the previous lease is still valid on the Board, repairs missing holds
+ * (`awaiting_review` when a verdict already exists, `needs_reconciliation`
+ * when delivery was left uncertain) and cleans up the claim file.
+ */
+export async function sweepPersistedClaims(opts: {
+  readonly board: BoardHandle
+  readonly claimStore: ClaimStore
+}): Promise<number> {
+  if (!opts.claimStore.list) return 0
+  const claims = await opts.claimStore.list()
+  let swept = 0
+  for (const claim of claims) {
+    const workerHandle =
+      opts.board.profile === claim.profile
+        ? opts.board
+        : opts.board.as(claim.profile)
+    const held = workerHandle.tasks.held(claim.taskId, {
+      epoch: claim.epoch,
+      token: claim.token,
+    })
+    try {
+      const thread = await workerHandle.readThread(claim.taskId)
+      const view = readCollaborationThread(thread)
+      const readiness = canDispatchAssignment(view, claim.assignmentId)
+      if (!readiness.allowed && readiness.reason === 'already_settled') {
+        await held
+          .block('Recovered verdict after worker restart; ready for review.', {
+            kind: 'awaiting_review',
+          })
+          .catch(() => undefined)
+      } else if (
+        !readiness.allowed &&
+        readiness.reason === 'uncertain_delivery'
+      ) {
+        await held
+          .block(
+            'Worker restarted with uncertain delivery; requires explicit reconciliation.',
+            { kind: 'needs_reconciliation' },
+          )
+          .catch(() => undefined)
+      } else {
+        await held.release().catch(() => undefined)
+      }
+    } catch {
+      // ignore unreachable thread or expired lease
+    }
+    await opts.claimStore.remove(claim.taskId, claim.profile)
+    swept += 1
+  }
+  return swept
 }
 
 export interface TurnExecutionResult {
@@ -112,6 +185,7 @@ export interface RunWorkerTaskOutcome {
     | 'project_denied'
     | 'skipped_uncertain'
     | 'skipped_settled'
+    | 'skipped_wrong_machine'
     | 'lease_lost'
   readonly verdictMessageId?: string | undefined
 }
@@ -223,6 +297,24 @@ export async function runWorkerTask(
         readiness.reason === 'uncertain_delivery'
           ? 'skipped_uncertain'
           : 'skipped_settled',
+    }
+  }
+
+  // If the assignment explicitly pins another machine (e.g. Round 2 continuation
+  // affinity or explicit cross-machine targeting), release the claim cleanly
+  // without failing the task so the intended machine can claim it.
+  if (
+    latestAssignment.target.constraints.machine !== undefined &&
+    executor.attested.machine !== undefined &&
+    latestAssignment.target.constraints.machine !== executor.attested.machine
+  ) {
+    await held!.release()
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId,
+      status: 'skipped_wrong_machine',
     }
   }
 

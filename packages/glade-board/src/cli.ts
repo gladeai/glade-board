@@ -140,7 +140,11 @@ import {
   type BillingDomain,
   type DelegationTarget,
 } from './targets.ts'
-import { createFileClaimStore, runWorkerTask } from './worker.ts'
+import {
+  createFileClaimStore,
+  runWorkerTask,
+  sweepPersistedClaims,
+} from './worker.ts'
 
 function printHelp(): void {
   console.log(`glade-board — manage the singleton local Board, workers, and delegation MCP
@@ -177,6 +181,9 @@ async function runSupervisedWorkers(opts: {
   readonly configPath: string
   readonly binaryPath: string
   readonly channel: string
+  readonly targetFilter?: string | undefined
+  readonly once?: boolean | undefined
+  readonly skipDoctor?: boolean | undefined
   readonly signal: AbortSignal
 }): Promise<void> {
   const { raw } = connectBoardAtUrl(opts.boardUrl)
@@ -192,6 +199,7 @@ async function runSupervisedWorkers(opts: {
   }
   const activeWorkers = new Map<string, ActiveWorker>()
   let doctorTargets: DoctorTargetHealth[] = []
+  let localProjects: readonly string[] = []
   let reconcileInFlight = false
 
   const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
@@ -201,6 +209,7 @@ async function runSupervisedWorkers(opts: {
       platform: process.platform,
       updatedAt: new Date().toISOString(),
       ttlMs: DEFAULT_PRESENCE_TTL_MS,
+      ...(localProjects.length > 0 ? { projects: localProjects } : {}),
       targets,
     }).catch(() => undefined)
   }
@@ -281,6 +290,7 @@ async function runSupervisedWorkers(opts: {
               )
             if (!next) {
               backoffMs = 1000
+              if (opts.once) break
               continue
             }
             backoffMs = 1000
@@ -308,6 +318,11 @@ async function runSupervisedWorkers(opts: {
             console.log(
               `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
             )
+            if (outcome.status === 'skipped_wrong_machine') {
+              // Back off briefly so the intended machine wins the next claim.
+              await new Promise((r) => setTimeout(r, 2000))
+            }
+            if (opts.once) break
           } catch (err) {
             if (opts.signal.aborted || draining) break
             // Isolate per-worker failures so one claim_lost or transient network
@@ -339,6 +354,19 @@ async function runSupervisedWorkers(opts: {
         console.error(
           `[glade-board] failed to load targets.toml during reconcile: ${err instanceof Error ? err.message : String(err)}`,
         )
+        return
+      }
+      localProjects = config.projects
+        .filter((p) => Boolean(p.workspace))
+        .map((p) => p.pattern)
+      const selectedTargets = opts.targetFilter
+        ? config.targets.filter((t) => t.name === opts.targetFilter)
+        : config.targets
+
+      if (opts.skipDoctor) {
+        for (const target of selectedTargets) {
+          startWorkerLoop(target)
+        }
         return
       }
 
@@ -393,7 +421,7 @@ async function runSupervisedWorkers(opts: {
       const healthByName = new Map(doctorTargets.map((t) => [t.name, t]))
       const readyNames = new Set<string>()
 
-      for (const target of config.targets) {
+      for (const target of selectedTargets) {
         const h = healthByName.get(target.name)
         if (h?.ready) {
           readyNames.add(target.name)
@@ -421,7 +449,22 @@ async function runSupervisedWorkers(opts: {
     }
   }
 
+  const swept = await sweepPersistedClaims({ board: handle, claimStore })
+  if (swept > 0) {
+    console.log(
+      `[glade-board] reconciled ${String(swept)} persisted claim(s) from previous run`,
+    )
+  }
+
   await reconcile(true)
+
+  if (opts.once) {
+    // Wait until all single-shot worker loops finish their first turn.
+    while (activeWorkers.size > 0 && !opts.signal.aborted) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    return
+  }
 
   // Stay alive and periodically re-probe doctor + refresh presence heartbeats
   // so targets (e.g. VS Code AHP) come online automatically if opened after login,
@@ -844,82 +887,25 @@ async function main(): Promise<void> {
       const binaryPath = await resolveAgentDelegationBinary(
         flagValue(args, '--binary'),
       )
-
-      // Gate on preflight doctor check BEFORE claiming any task (fail-closed).
-      if (!args.includes('--skip-doctor')) {
-        const report = await runAgentDelegationDoctor({
-          binaryPath,
-          configPath,
-          targetName,
-        })
-        if (report.configError) {
-          console.error(
-            `[glade-board worker] doctor configError for "${targetName}": ${report.configError}`,
-          )
-          process.exit(1)
-        }
-        const health = report.targets.find((t) => t.name === targetName)
-        if (!health || !health.ready) {
-          console.error(
-            `[glade-board worker] preflight failed for "${targetName}" (${health?.reason ?? 'missing_doctor_record'}): ${health?.remediation ?? 'fix configuration before starting worker'}`,
-          )
-          process.exit(1)
-        }
-      }
-
+      const skipDoctor = args.includes('--skip-doctor')
       const boardUrl = await requireBoardUrl({ rootDir })
-      const { raw } = connectBoardAtUrl(boardUrl)
-      const handle = createVercelBoardHandle(raw)
-      const paths = resolveLocalBoardPaths(rootDir)
-      const claimStore = createFileClaimStore(join(paths.rootDir, 'claims'))
-      const executor = createAgentDelegationExecutor({
-        target,
-        binaryPath,
-        runsDir: join(paths.rootDir, 'runs'),
-        configPath,
-      })
 
       const controller = new AbortController()
       const stop = () => controller.abort(new Error('Worker shutting down'))
       process.on('SIGINT', stop)
       process.on('SIGTERM', stop)
 
-      console.log(
-        `[glade-board worker] watching "${channel}" as "${executor.profile}" on ${boardUrl}`,
-      )
-
-      while (!controller.signal.aborted) {
-        const next = await raw
-          .as(executor.profile)
-          .tasks.claim({ channel, wait: 30 }, { signal: controller.signal })
-        if (!next) {
-          if (once) break
-          continue
-        }
-        const taskId = next.task.id
-        const existingClaim = {
-          taskId,
-          epoch: next.epoch,
-          token: next.token,
-          expiresAt: next.until,
-          held: handle
-            .as(executor.profile)
-            .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
-        }
-        console.log(`[glade-board worker] claimed task #${taskId}`)
-        const outcome = await runWorkerTask({
-          board: handle,
-          taskId,
-          executor,
-          existingClaim,
-          claimStore,
-          signal: controller.signal,
-        })
-        console.log(
-          `[glade-board worker] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
-        )
-        if (once) break
-      }
+      await runSupervisedWorkers({
+        boardUrl,
+        rootDir,
+        configPath,
+        binaryPath,
+        channel,
+        targetFilter: targetName,
+        once,
+        skipDoctor,
+        signal: controller.signal,
+      })
       break
     }
     case 'mcp': {

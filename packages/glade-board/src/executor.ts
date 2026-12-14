@@ -3,6 +3,7 @@ import { access, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/agent-plugins/collaboration'
+import { defaultMachineId } from './presence.ts'
 import { managedAgentDelegationPath } from './provision.ts'
 import {
   loadTargetsConfig,
@@ -16,6 +17,7 @@ export interface AgentDelegationExecutorOptions {
   readonly binaryPath: string
   readonly runsDir: string
   readonly configPath?: string | undefined
+  readonly machineId?: string | undefined
   readonly accountPrincipal?: string | undefined
   readonly defaultWorkspace?: string | undefined
   readonly onProviderDegraded?: (reason: string, remediation: string) => void
@@ -261,10 +263,12 @@ function isProviderSetupGateError(message: string): boolean {
 function buildAttestedWorker(
   target: DelegationTarget,
   accountPrincipal: string,
+  machine: string,
 ): AttestedWorker {
   if (target.backend === 'claude') {
     return {
       host: 'claude',
+      machine,
       accountPrincipal,
       model:
         target.kind === 'colleague' ? (target.model ?? 'claude') : 'claude',
@@ -272,7 +276,7 @@ function buildAttestedWorker(
       reasoning: target.kind === 'colleague' ? target.reasoning : undefined,
       capabilities: {
         streaming: true,
-        steering: true,
+        steering: false,
         liveSkillServing: false,
       },
     }
@@ -280,6 +284,7 @@ function buildAttestedWorker(
   if (target.backend === 'google') {
     return {
       host: 'google',
+      machine,
       accountPrincipal,
       model:
         target.kind === 'colleague' ? (target.model ?? 'google') : 'google',
@@ -295,6 +300,7 @@ function buildAttestedWorker(
   if (target.backend === 'codex') {
     return {
       host: 'codex',
+      machine,
       accountPrincipal,
       model: target.kind === 'colleague' ? (target.model ?? 'codex') : 'codex',
       modelAttestation: 'catalog',
@@ -308,13 +314,14 @@ function buildAttestedWorker(
   }
   return {
     host: 'ahp',
+    machine,
     accountPrincipal,
     model: target.kind === 'colleague' ? (target.model ?? 'ahp') : target.name,
     modelAttestation: 'catalog',
     reasoning: target.kind === 'colleague' ? target.reasoning : undefined,
     capabilities: {
       streaming: true,
-      steering: true,
+      steering: false,
       liveSkillServing: true,
     },
   }
@@ -422,7 +429,8 @@ export function createAgentDelegationExecutor(
       : (process.env.USER ?? process.env.USERNAME ?? 'local'))
   const profile =
     target.kind === 'colleague' && target.profile ? target.profile : target.name
-  const attested = buildAttestedWorker(target, accountPrincipal)
+  const machine = options.machineId ?? defaultMachineId()
+  const attested = buildAttestedWorker(target, accountPrincipal, machine)
 
   return {
     profile,
@@ -890,10 +898,24 @@ export function createAgentDelegationExecutor(
           }
         }
         const subRunDir = join(runDir, 'runner')
+        const opaqueRunRef = `glade-run-v1:${safeAssignment}/${safeAttempt}`
+        const resolveResumeDir = (ref: string | undefined): string | null => {
+          if (!ref) return null
+          if (ref.startsWith('glade-run-v1:')) {
+            const rel = ref.slice('glade-run-v1:'.length)
+            const [prevAssign, prevAttempt] = rel.split('/')
+            if (!prevAssign || !prevAttempt) return null
+            return join(runsDir, prevAssign, prevAttempt, 'runner')
+          }
+          // Backwards compatibility for legacy local-path refs on the same machine.
+          return ref
+        }
         const cliArgs: string[] = [target.backend, 'run']
-        const resumeFrom = assignment.predecessor?.conversationRef
-        if (resumeFrom && target.backend !== 'codex') {
-          cliArgs.push('--resume-from', resumeFrom)
+        const resumeDir = resolveResumeDir(
+          assignment.predecessor?.conversationRef,
+        )
+        if (resumeDir && target.backend !== 'codex') {
+          cliArgs.push('--resume-from', resumeDir)
         } else {
           if (target.kind === 'colleague' && target.model) {
             cliArgs.push('--model', target.model)
@@ -925,7 +947,7 @@ export function createAgentDelegationExecutor(
             outcome: 'interrupted',
             hasWrittenReply: Boolean(finalText && finalText.length > 0),
             summary: finalText ?? 'Turn interrupted.',
-            conversationRef: subRunDir,
+            conversationRef: opaqueRunRef,
             error: res.stderr.trim() || 'Interrupted',
           }
         }
@@ -936,7 +958,7 @@ export function createAgentDelegationExecutor(
             summary:
               finalText ??
               `agent-delegation ${target.backend} exited with code ${String(res.code)}.`,
-            conversationRef: subRunDir,
+            conversationRef: opaqueRunRef,
             error: res.stderr.trim() || res.stdout.trim(),
           }
         }
@@ -947,7 +969,7 @@ export function createAgentDelegationExecutor(
             finalText ||
             res.stdout.trim() ||
             'Turn completed with empty final.txt.',
-          conversationRef: subRunDir,
+          conversationRef: opaqueRunRef,
         }
       }
 

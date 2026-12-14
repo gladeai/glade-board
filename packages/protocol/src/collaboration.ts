@@ -22,6 +22,7 @@ export const GLADE_STEER_SCHEMA = 'glade.steer@1' as const
 
 export interface TargetConstraints {
   readonly host?: string | undefined
+  readonly machine?: string | undefined
   readonly model?: string | undefined
   readonly reasoning?: string | undefined
   readonly account?: string | undefined
@@ -67,6 +68,7 @@ export type ModelAttestation = 'per_turn' | 'catalog' | 'host_selected'
 
 export interface AttestedWorker {
   readonly host: string
+  readonly machine?: string | undefined
   readonly accountPrincipal: string
   readonly model: string
   readonly modelAttestation: ModelAttestation
@@ -300,6 +302,7 @@ const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
           type: 'object',
           properties: {
             host: anyString,
+            machine: anyString,
             model: anyString,
             reasoning: anyString,
             account: anyString,
@@ -368,6 +371,7 @@ const deliveryBuilt = createBlockSchema<GladeDeliveryV1>({
       ],
       properties: {
         host: nonEmptyString,
+        machine: anyString,
         accountPrincipal: nonEmptyString,
         model: nonEmptyString,
         modelAttestation: {
@@ -563,6 +567,16 @@ export function checkTargetConstraints(
       field: 'host',
       expected: constraints.host,
       actual: attested.host,
+    })
+  }
+  if (
+    constraints.machine !== undefined &&
+    attested.machine !== constraints.machine
+  ) {
+    violations.push({
+      field: 'machine',
+      expected: constraints.machine,
+      actual: attested.machine,
     })
   }
   if (constraints.model !== undefined && attested.model !== constraints.model) {

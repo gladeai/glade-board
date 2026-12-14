@@ -76,6 +76,11 @@ const TOOL_DEFINITIONS = [
           description: 'Optional repo-relative file paths or URLs to inspect',
         },
         host: { type: 'string' },
+        machine: {
+          type: 'string',
+          description:
+            'Optional target machine ID (e.g. mac:Yehudas-MacBook-Pro or win:YEHUDAKATZ4182) to pin execution to a specific machine',
+        },
         model: { type: 'string' },
         account: { type: 'string' },
       },
@@ -248,6 +253,8 @@ export async function handleBoardMcpToolCall(
           profile: resolvedColleague,
           constraints: {
             host: typeof args.host === 'string' ? args.host : undefined,
+            machine:
+              typeof args.machine === 'string' ? args.machine : undefined,
             model: typeof args.model === 'string' ? args.model : undefined,
             account:
               typeof args.account === 'string' ? args.account : undefined,
@@ -264,7 +271,15 @@ export async function handleBoardMcpToolCall(
         reviewPolicy: 'independent_review',
       }
       const channel = `delegation/${project.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`
-      const msg = await createAssignment(handle, channel, assignment)
+      const createOpts = assignment.target.constraints.machine
+        ? { labels: { 'glade.machine': assignment.target.constraints.machine } }
+        : undefined
+      const msg = await createAssignment(
+        handle,
+        channel,
+        assignment,
+        createOpts,
+      )
       return {
         threadId: msg.id,
         assignmentId,
@@ -331,6 +346,9 @@ export async function handleBoardMcpToolCall(
               d.data.attemptId === verdict.data.attemptId &&
               d.data.conversationRef !== undefined,
           )?.data
+        const pinnedMachine =
+          reviewedDelivery?.attested.machine ??
+          reviewedAssignment.target.constraints.machine
         const result = await continueOnThread(
           handle,
           threadId,
@@ -344,6 +362,13 @@ export async function handleBoardMcpToolCall(
           {
             ...reviewedAssignment,
             assignmentId: nextId,
+            target: {
+              ...reviewedAssignment.target,
+              constraints: {
+                ...reviewedAssignment.target.constraints,
+                ...(pinnedMachine ? { machine: pinnedMachine } : {}),
+              },
+            },
             brief: { promptHash: nextPromptHash, summary: followUpSummary },
             predecessor: {
               threadId,
