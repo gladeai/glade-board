@@ -237,6 +237,7 @@ async function runSupervisedWorkers(opts: {
   )
 
   const degradedRuntime = new Set<string>()
+  const quarantinedTasks = new Set<string>()
 
   await Promise.all(
     readyTargets.map(async (target) => {
@@ -273,39 +274,67 @@ async function runSupervisedWorkers(opts: {
         },
       })
 
+      let backoffMs = 1000
       while (!opts.signal.aborted && !degradedRuntime.has(target.name)) {
-        const next = await raw
-          .as(executor.profile)
-          .tasks.claim(
-            { channel: opts.channel, wait: 30 },
-            { signal: opts.signal },
-          )
-          .catch(() => null)
-        if (!next) continue
-        const taskId = next.task.id
-        const existingClaim = {
-          taskId,
-          epoch: next.epoch,
-          token: next.token,
-          expiresAt: next.until,
-          held: handle
+        try {
+          const next = await raw
             .as(executor.profile)
-            .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
+            .tasks.claim(
+              { channel: opts.channel, wait: 30 },
+              { signal: opts.signal },
+            )
+          if (!next) {
+            backoffMs = 1000
+            continue
+          }
+          backoffMs = 1000
+          const taskId = next.task.id
+          const existingClaim = {
+            taskId,
+            epoch: next.epoch,
+            token: next.token,
+            expiresAt: next.until,
+            held: handle
+              .as(executor.profile)
+              .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
+          }
+          if (quarantinedTasks.has(taskId)) {
+            // Hold the poison/uncertain task so it cannot livelock the claim loop.
+            await existingClaim.held
+              .block(
+                'Previous attempt left uncertain delivery; requires explicit reconciliation.',
+                { kind: 'needs_reconciliation' },
+              )
+              .catch(() => undefined)
+            continue
+          }
+          console.log(
+            `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
+          )
+          const outcome = await runWorkerTask({
+            board: handle,
+            taskId,
+            executor,
+            existingClaim,
+            claimStore,
+            signal: opts.signal,
+          })
+          if (outcome.status === 'skipped_uncertain') {
+            quarantinedTasks.add(taskId)
+          }
+          console.log(
+            `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
+          )
+        } catch (err) {
+          if (opts.signal.aborted) break
+          // Isolate per-worker failures so one claim_lost or transient network
+          // error never crashes sibling workers in Promise.all.
+          console.error(
+            `[glade-board worker:${executor.profile}] error (backing off ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
+          )
+          await new Promise((r) => setTimeout(r, backoffMs))
+          backoffMs = Math.min(backoffMs * 2, 30_000)
         }
-        console.log(
-          `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
-        )
-        const outcome = await runWorkerTask({
-          board: handle,
-          taskId,
-          executor,
-          existingClaim,
-          claimStore,
-          signal: opts.signal,
-        })
-        console.log(
-          `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
-        )
       }
     }),
   )
@@ -374,7 +403,10 @@ async function main(): Promise<void> {
       )
 
       const initRes = await initTargetsToml({ configPath })
-      const aligned = await alignTargetsToml({ configPath })
+      const shouldAlign = args.includes('--align')
+      const aligned = shouldAlign
+        ? await alignTargetsToml({ configPath })
+        : { changed: false, renames: [], addedAliases: [] }
       const alignNotes = [
         ...aligned.renames.map((r) => `${r.from} → ${r.to}`),
         ...(aligned.addedAliases.length > 0

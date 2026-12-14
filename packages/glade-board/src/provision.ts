@@ -83,8 +83,18 @@ export async function ensureAgentDelegationBinary(
   } = {},
 ): Promise<{ readonly path: string; readonly downloaded: boolean }> {
   const dest = managedAgentDelegationPath(opts.rootDir)
+  const version = opts.version ?? DEFAULT_AGENT_DELEGATION_VERSION
   if (!opts.force && (await fileExists(dest))) {
-    return { path: dest, downloaded: false }
+    // Re-provision automatically if the installed managed binary lags behind the pinned version.
+    try {
+      const { stdout } = await execFileAsync(dest, ['--version'])
+      const expectedNum = version.replace(/^v/, '')
+      if (stdout.includes(expectedNum)) {
+        return { path: dest, downloaded: false }
+      }
+    } catch {
+      // Fall through to re-download
+    }
   }
 
   const asset = platformReleaseAsset()
@@ -95,7 +105,6 @@ export async function ensureAgentDelegationBinary(
   }
 
   const repo = opts.repo ?? DEFAULT_AGENT_DELEGATION_REPO
-  const version = opts.version ?? DEFAULT_AGENT_DELEGATION_VERSION
   const baseUrl = `https://github.com/${repo}/releases/download/${version}`
 
   const sumsRes = await fetch(`${baseUrl}/SHA256SUMS`)

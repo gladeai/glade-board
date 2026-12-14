@@ -745,10 +745,19 @@ export async function postVerdictAndHold(
   } else {
     const budget = BOARD_MESSAGE_MAX_CHARS - block.length - 4
     const suffix = '\n\n*(truncated to fit Board 10,000-char message limit)*'
-    const bodyText =
-      fullBody.length <= budget
-        ? fullBody
-        : `${fullBody.slice(0, Math.max(0, budget - suffix.length)).trimEnd()}${suffix}`
+    const fenceClose = '\n```'
+    let bodyText: string
+    if (fullBody.length <= budget) {
+      bodyText = fullBody
+    } else {
+      const sliced = fullBody
+        .slice(0, Math.max(0, budget - suffix.length - fenceClose.length))
+        .trimEnd()
+      // Close any unclosed triple-backtick fence before appending the JSON block,
+      // otherwise Board's Markdown block parser treats glade.verdict@1 as prose.
+      const fenceCount = (sliced.match(/^```/gm) ?? []).length
+      bodyText = `${sliced}${fenceCount % 2 === 1 ? fenceClose : ''}${suffix}`
+    }
     text = `${bodyText}\n\n${block}`
   }
 
