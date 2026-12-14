@@ -351,28 +351,57 @@ function formatTargetUsageBadge(t: DoctorTargetHealth): string {
   return ` (${win.label} ${String(win.usedPercent)}%${reset})`
 }
 
-function printWorkerPresenceTable(
+function humanDegradedReason(
+  reason: string | undefined,
+  verbose: boolean,
+): string {
+  if (!reason) return 'unavailable'
+  if (verbose) return reason
+  if (reason.startsWith('auth_method_mismatch')) return 'needs claude.ai login'
+  if (reason.startsWith('unsupported_auth_method'))
+    return 'needs claude.ai login'
+  if (reason === 'claude_not_logged_in') return 'needs claude login'
+  if (reason === 'no_live_editor') return 'open VS Code'
+  if (reason.startsWith('provider_unconfigured')) return 'needs provider setup'
+  if (reason.startsWith('missing_env_key')) return 'missing API credential'
+  if (reason.startsWith('model_metadata_missing')) return 'model not in cache'
+  if (reason.startsWith('invalid_model_slug')) return 'invalid model slug'
+  return reason
+}
+
+function printMachineSummary(
   workers: readonly {
     readonly machineId: string
     readonly targets: readonly DoctorTargetHealth[]
   }[],
+  verbose = false,
 ): void {
   if (workers.length === 0) {
-    console.log('  Workers:   (none connected yet)')
+    console.log('  (no machines connected yet)')
     return
   }
-  console.log(`  Workers (${String(workers.length)} machine(s)):`)
+  const pad = Math.max(...workers.map((w) => w.machineId.length))
   for (const w of workers) {
     const ready = w.targets
       .filter((t) => t.ready)
       .map((t) => `${t.name}${formatTargetUsageBadge(t)}`)
-    const degraded = w.targets
-      .filter((t) => !t.ready)
-      .map((t) => `${t.name} (${t.reason ?? t.status})`)
-    console.log(`    • ${w.machineId}`)
-    console.log(`      ready:    ${ready.join(', ') || '(none)'}`)
-    if (degraded.length > 0) {
-      console.log(`      degraded: ${degraded.join(', ')}`)
+    const degraded = w.targets.filter((t) => !t.ready)
+    const idCol = w.machineId.padEnd(pad)
+    const readyStr = ready.join(', ') || '(none)'
+    if (degraded.length === 0) {
+      console.log(`  • ${idCol}  ${readyStr}`)
+    } else if (!verbose) {
+      const notes = degraded
+        .map((t) => `${t.name}: ${humanDegradedReason(t.reason, false)}`)
+        .join('; ')
+      console.log(`  • ${idCol}  ${readyStr}  [${notes}]`)
+    } else {
+      console.log(`  • ${idCol}  ${readyStr}`)
+      for (const t of degraded) {
+        console.log(
+          `      degraded: ${t.name} (${humanDegradedReason(t.reason, true)})`,
+        )
+      }
     }
   }
 }
@@ -393,29 +422,15 @@ async function main(): Promise<void> {
       const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
       const useLocal = args.includes('--local')
       const skipService = args.includes('--no-service')
+      const verbose = args.includes('--verbose')
       const explicitTeam = flagValue(args, '--team')
 
-      console.log('\nglade-board setup\n')
-
       const provisioned = await ensureAgentDelegationBinary({ rootDir })
-      console.log(
-        `  ✓ Binary:  agent-delegation (${provisioned.downloaded ? 'downloaded' : 'ready'})`,
-      )
-
       const initRes = await initTargetsToml({ configPath })
       const shouldAlign = args.includes('--align')
       const aligned = shouldAlign
         ? await alignTargetsToml({ configPath })
         : { changed: false, renames: [], addedAliases: [] }
-      const alignNotes = [
-        ...aligned.renames.map((r) => `${r.from} → ${r.to}`),
-        ...(aligned.addedAliases.length > 0
-          ? [`+${String(aligned.addedAliases.length)} aliases`]
-          : []),
-      ]
-      console.log(
-        `  ✓ Config:  ${initRes.created ? 'created' : 'preserved'} targets.toml${alignNotes.length > 0 ? ` (aligned: ${alignNotes.join(', ')})` : ''}`,
-      )
 
       let existingTeam: string | undefined
       try {
@@ -457,47 +472,44 @@ async function main(): Promise<void> {
           throw err
         }
       }
-      console.log(
-        `  ✓ Board:   ${team ? `hosted (${team})` : 'local'} · ${conn.inspectorUrl}`,
-      )
 
-      if (!skipService) {
-        const svc = await installBoardService({
-          remote: Boolean(team),
-          rootDir,
-        })
-        console.log(
-          svc.installed
-            ? `  ✓ Service: running at login`
-            : `  • Service: ${svc.note ?? svc.location}`,
-        )
-      } else {
-        console.log('  • Service: skipped (--no-service)')
-      }
+      const svc = skipService
+        ? { installed: false, location: 'skipped' }
+        : await installBoardService({ remote: Boolean(team), rootDir })
 
       const doc = await runAgentDelegationDoctor({
         binaryPath: provisioned.path,
         configPath,
       })
-      const ready = doc.targets
-        .filter((t) => t.ready)
-        .map((t) => `${t.name}${formatTargetUsageBadge(t)}`)
-      const degraded = doc.targets
-        .filter((t) => !t.ready)
-        .map((t) => `${t.name} (${t.reason ?? t.status})`)
+      const myMachineId = defaultMachineId()
+      const remoteWorkers = (
+        await readWorkerPresence(conn.raw).catch(() => [])
+      ).filter((w) => w.machineId !== myMachineId)
+      const combinedWorkers = [
+        ...remoteWorkers,
+        { machineId: myMachineId, targets: doc.targets },
+      ].sort((a, b) => a.machineId.localeCompare(b.machineId))
 
-      console.log('\nLocal targets')
-      console.log(`  ready:     ${ready.join(', ') || '(none)'}`)
-      if (degraded.length > 0) {
-        console.log(`  degraded:  ${degraded.join(', ')}`)
+      const modeLabel = team ? `hosted (${team})` : 'local'
+      const svcLabel = skipService
+        ? 'service skipped'
+        : svc.installed
+          ? 'running at login'
+          : 'manual service'
+      console.log(
+        `✓ glade-board ready · ${modeLabel} · ${svcLabel}\n  ${conn.inspectorUrl}`,
+      )
+      const changes: string[] = []
+      if (provisioned.downloaded) changes.push('downloaded agent-delegation')
+      if (initRes.created) changes.push('created targets.toml')
+      for (const r of aligned.renames) changes.push(`${r.from} → ${r.to}`)
+      if (aligned.addedAliases.length > 0) {
+        changes.push(`+${String(aligned.addedAliases.length)} aliases`)
       }
-
-      const workers = await readWorkerPresence(conn.raw).catch(() => [])
-      if (workers.length > 0) {
-        console.log('\nConnected Board machines')
-        printWorkerPresenceTable(workers)
+      if (changes.length > 0) {
+        console.log(`  updated: ${changes.join(', ')}`)
       }
-      console.log('')
+      printMachineSummary(combinedWorkers, verbose)
       break
     }
     case 'up': {
@@ -542,17 +554,17 @@ async function main(): Promise<void> {
       break
     }
     case 'status': {
+      const verbose = args.includes('--verbose')
       const status = await localBoardStatus({ rootDir })
       if (status.running) {
-        console.log(`running (${status.source})`)
-        console.log(`  BOARD_URL: ${status.url}`)
-        console.log(`  Inspector: ${status.inspectorUrl}`)
-        if (status.pid) console.log(`  PID:       ${status.pid}`)
-        if (status.logFile) console.log(`  Log file:  ${status.logFile}`)
+        const label = status.team ? `hosted (${status.team})` : status.source
+        console.log(`✓ running · ${label} · ${status.inspectorUrl}`)
+        if (verbose && status.pid) console.log(`  pid: ${String(status.pid)}`)
+        if (verbose && status.logFile) console.log(`  log: ${status.logFile}`)
         try {
           const { raw } = connectBoardAtUrl(status.url)
           const workers = await readWorkerPresence(raw)
-          printWorkerPresenceTable(workers)
+          printMachineSummary(workers, verbose)
         } catch {
           // ignore
         }
