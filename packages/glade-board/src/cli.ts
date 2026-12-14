@@ -46,12 +46,14 @@ async function discoverActiveVercelTeam(): Promise<string | null> {
       ),
     )
   } else if (process.platform === 'win32') {
+    const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming')
+    const localAppData =
+      process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local')
     candidates.push(
-      join(
-        process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'),
-        'com.vercel.cli',
-        'config.json',
-      ),
+      join(appData, 'com.vercel.cli', 'Data', 'config.json'),
+      join(localAppData, 'com.vercel.cli', 'Data', 'config.json'),
+      join(appData, 'com.vercel.cli', 'config.json'),
+      join(localAppData, 'com.vercel.cli', 'config.json'),
     )
   }
   candidates.push(

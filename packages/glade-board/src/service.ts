@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -129,23 +129,26 @@ export async function installBoardService(opts: {
 
   if (process.platform === 'win32') {
     const modeFlag = opts.remote ? '--remote' : '--with-workers'
-    const taskCmd = `"${process.execPath}" "${cliPath}" up ${modeFlag}`
-    await execFileAsync('schtasks.exe', [
-      '/Create',
-      '/TN',
-      WIN_TASK_NAME,
-      '/TR',
-      taskCmd,
-      '/SC',
-      'ONLOGON',
-      '/RL',
-      'LIMITED',
-      '/F',
-    ])
-    await execFileAsync('schtasks.exe', ['/Run', '/TN', WIN_TASK_NAME]).catch(
-      () => undefined,
+    const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming')
+    const startupDir = join(
+      appData,
+      'Microsoft',
+      'Windows',
+      'Start Menu',
+      'Programs',
+      'Startup',
     )
-    return { installed: true, location: `Scheduled Task: ${WIN_TASK_NAME}` }
+    await mkdir(startupDir, { recursive: true })
+    const vbsPath = join(startupDir, 'glade-board.vbs')
+    const vbs = `Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run "cmd.exe /c npx -y @gladeai/agent-plugins-board up ${modeFlag}", 0, False\r\n`
+    await writeFile(vbsPath, vbs, 'utf8')
+    const child = spawn('wscript.exe', [vbsPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    child.unref()
+    return { installed: true, location: vbsPath }
   }
 
   return {
