@@ -121,10 +121,13 @@ function runSubprocess(
   },
 ): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
+    const isWinCmd =
+      process.platform === 'win32' && /\.(cmd|bat)$/i.test(command)
     const child = spawn(command, [...args], {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      ...(isWinCmd ? { shell: true } : {}),
     })
     let stdout = ''
     let stderr = ''

@@ -207,7 +207,12 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
       else process.env.BOARD_URL = prevBoardUrl
       if (prevTeam === undefined) delete process.env.GLADE_BOARD_TEAM
       else process.env.GLADE_BOARD_TEAM = prevTeam
-      await rm(tmpHome, { recursive: true, force: true })
+      await rm(tmpHome, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      })
     }
   })
 })

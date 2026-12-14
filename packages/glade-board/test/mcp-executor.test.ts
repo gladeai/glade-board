@@ -19,9 +19,9 @@ describe('MCP caller + agent-delegation executor end-to-end on live vb serve', (
 
     try {
       // Create a tiny executable mock of `agent-delegation claude run ...`
-      const fakeBin = join(tmpHome, 'fake-agent-delegation.mjs')
+      const fakeScript = join(tmpHome, 'fake-agent-delegation.mjs')
       await writeFile(
-        fakeBin,
+        fakeScript,
         `#!/usr/bin/env node
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -36,7 +36,15 @@ process.stdout.write('ok\\n');
 `,
         { mode: 0o755 },
       )
-      await chmod(fakeBin, 0o755)
+      await chmod(fakeScript, 0o755)
+      let fakeBin = fakeScript
+      if (process.platform === 'win32') {
+        fakeBin = join(tmpHome, 'fake-agent-delegation.cmd')
+        await writeFile(
+          fakeBin,
+          `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`,
+        )
+      }
 
       const configPath = join(tmpHome, 'targets.toml')
       await writeFile(
@@ -147,7 +155,12 @@ projects = ["agent-plugins"]
       await stopLocalBoard({ rootDir: tmpHome })
       if (prevBoardUrl === undefined) delete process.env.BOARD_URL
       else process.env.BOARD_URL = prevBoardUrl
-      await rm(tmpHome, { recursive: true, force: true })
+      await rm(tmpHome, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      })
     }
   })
 })

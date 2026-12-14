@@ -389,4 +389,44 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
       await close()
     }
   })
+
+  it('succeeds idempotently when an older glade.assignment@1 schema is already registered on the Board', async () => {
+    const serverBoard = createVercelBoard({
+      backend: local({ memory: true }),
+    })
+    // Simulate a hosted Board that registered an earlier @1 schema before
+    // additive optional fields like `machine` existed.
+    await serverBoard.createSchema({
+      name: 'glade.assignment',
+      version: 1,
+      description: 'Legacy glade.assignment@1 without machine field',
+      schema: {
+        type: 'object',
+        required: [
+          'assignmentId',
+          'project',
+          'target',
+          'guidance',
+          'brief',
+          'reviewPolicy',
+        ],
+        properties: {
+          assignmentId: { type: 'string' },
+          project: { type: 'object' },
+          target: { type: 'object' },
+          guidance: { type: 'object' },
+          brief: { type: 'object' },
+          reviewPolicy: { type: 'string' },
+        },
+      },
+    })
+
+    // Upgrading glade-board setup must not fail on the pre-existing @1 schema.
+    await ensureCollaborationSchemas(serverBoard)
+    const schemas = await serverBoard.schemas()
+    const names = schemas.map((s) => `${s.name}@${String(s.version)}`)
+    assert.ok(names.includes('glade.assignment@1'))
+    assert.ok(names.includes('glade.delivery@1'))
+    assert.ok(names.includes('glade.verdict@1'))
+  })
 })

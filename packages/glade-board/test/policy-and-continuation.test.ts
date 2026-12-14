@@ -139,20 +139,22 @@ describe('AHP executor per-thread continuation, opaque refs, and interrupted com
   it('reuses per-thread store via opaque threadKey, addresses journal by assignmentId, and fails closed on missing predecessor ref', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'glade-board-ahp-cont-'))
     const logFile = join(dir, 'invocations.jsonl')
-    const fakeCode = join(dir, 'fake-code.mjs')
-    const fakeBin = join(dir, 'fake-agent-delegation.mjs')
+    const fakeCodeScript = join(dir, 'fake-code.mjs')
+    const fakeBinScript = join(dir, 'fake-agent-delegation.mjs')
+    let fakeCode = fakeCodeScript
+    let fakeBin = fakeBinScript
     try {
       await writeFile(
-        fakeCode,
+        fakeCodeScript,
         `#!/usr/bin/env node
 process.stdout.write(JSON.stringify([{ host: { instanceId: "inst-test-1" } }]));
 `,
         { mode: 0o755 },
       )
-      await chmod(fakeCode, 0o755)
+      await chmod(fakeCodeScript, 0o755)
 
       await writeFile(
-        fakeBin,
+        fakeBinScript,
         `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from 'node:fs';
 const [cmd, sub, store, reqPath] = process.argv.slice(2);
@@ -175,7 +177,19 @@ if (sub === 'prepare') {
 `,
         { mode: 0o755 },
       )
-      await chmod(fakeBin, 0o755)
+      await chmod(fakeBinScript, 0o755)
+      if (process.platform === 'win32') {
+        fakeCode = join(dir, 'fake-code.cmd')
+        await writeFile(
+          fakeCode,
+          `@echo off\r\n"${process.execPath}" "${fakeCodeScript}" %*\r\n`,
+        )
+        fakeBin = join(dir, 'fake-agent-delegation.cmd')
+        await writeFile(
+          fakeBin,
+          `@echo off\r\n"${process.execPath}" "${fakeBinScript}" %*\r\n`,
+        )
+      }
 
       const executor = createAgentDelegationExecutor({
         target: {
