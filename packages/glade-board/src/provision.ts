@@ -39,7 +39,7 @@ export function platformReleaseAsset(
   if (platform === 'linux' && arch === 'x64') {
     return 'agent-delegation-linux-x64.tar.gz'
   }
-  if (platform === 'win32' && arch === 'x64') {
+  if (platform === 'win32' && (arch === 'x64' || arch === 'arm64')) {
     return 'agent-delegation-windows-x64.zip'
   }
   return null

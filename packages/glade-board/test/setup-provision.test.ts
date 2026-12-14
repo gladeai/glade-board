@@ -19,6 +19,10 @@ describe('one-command setup primitives', () => {
       'agent-delegation-windows-x64.zip',
     )
     assert.equal(
+      platformReleaseAsset('win32', 'arm64'),
+      'agent-delegation-windows-x64.zip',
+    )
+    assert.equal(
       platformReleaseAsset('linux', 'x64'),
       'agent-delegation-linux-x64.tar.gz',
     )
