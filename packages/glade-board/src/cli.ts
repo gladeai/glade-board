@@ -22,9 +22,12 @@ import {
 } from './local.ts'
 import { runBoardMcpServer } from './mcp.ts'
 import {
+  DEFAULT_PRESENCE_TTL_MS,
   defaultMachineId,
+  isWorkerPresenceFresh,
   publishWorkerPresence,
   readWorkerPresence,
+  type WorkerPresenceRecord,
 } from './presence.ts'
 import { ensureAgentDelegationBinary } from './provision.ts'
 import { installBoardService } from './service.ts'
@@ -165,6 +168,8 @@ function flagValue(args: readonly string[], name: string): string | undefined {
   return args[idx + 1]
 }
 
+const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
+
 async function runSupervisedWorkers(opts: {
   readonly boardUrl: string
   readonly rootDir?: string | undefined
@@ -177,167 +182,229 @@ async function runSupervisedWorkers(opts: {
   const handle = createVercelBoardHandle(raw)
   const paths = resolveLocalBoardPaths(opts.rootDir)
   const claimStore = createFileClaimStore(join(paths.rootDir, 'claims'))
-  const config = await loadTargetsConfig(opts.configPath)
   const machineId = defaultMachineId()
 
-  let doctorTargets: DoctorTargetHealth[] = []
-  let doctorOk = false
-  try {
-    const report = await runAgentDelegationDoctor({
-      binaryPath: opts.binaryPath,
-      configPath: opts.configPath,
-      signal: opts.signal,
-    })
-    if (report.configError) {
-      console.error(
-        `[glade-board] doctor reported configError (fail-closed): ${report.configError}`,
-      )
-    } else {
-      doctorTargets = [...report.targets]
-      doctorOk = true
-    }
-  } catch (err) {
-    console.error(
-      `[glade-board] doctor check failed (fail-closed, admitting 0 workers): ${err instanceof Error ? err.message : String(err)}`,
-    )
-  }
-
-  const healthByName = new Map(doctorTargets.map((t) => [t.name, t]))
-
-  await publishWorkerPresence(raw, {
-    schemaVersion: 1,
-    machineId,
-    platform: process.platform,
-    updatedAt: new Date().toISOString(),
-    targets: doctorTargets,
-  })
-
-  // Fail-closed preflight admission: require an affirmative, error-free doctor
-  // report with an explicit `ready: true` record for every admitted target.
-  const readyTargets: DelegationTarget[] = doctorOk
-    ? config.targets.filter((t) => {
-        const h = healthByName.get(t.name)
-        if (!h || !h.ready) {
-          console.log(
-            `[glade-board] skipping unready target "${t.name}": ${h?.reason ?? 'missing_doctor_record'} (${h?.remediation ?? ''})`,
-          )
-          return false
-        }
-        return true
-      })
-    : []
-
-  if (readyTargets.length === 0) {
-    console.log('[glade-board] no ready local targets to supervise.')
-    return
-  }
-
-  console.log(
-    `[glade-board] supervising ${readyTargets.length} ready worker(s) on ${opts.boardUrl} as ${machineId}: ${readyTargets.map((t) => t.name).join(', ')}`,
-  )
-
-  const degradedRuntime = new Set<string>()
+  const activeWorkers = new Map<string, AbortController>()
   const quarantinedTasks = new Set<string>()
+  let doctorTargets: DoctorTargetHealth[] = []
 
-  await Promise.all(
-    readyTargets.map(async (target) => {
-      const executor = createAgentDelegationExecutor({
-        target,
-        binaryPath: opts.binaryPath,
-        runsDir: join(paths.rootDir, 'runs'),
-        configPath: opts.configPath,
-        defaultWorkspace: process.cwd(),
-        onProviderDegraded(reason, remediation) {
-          degradedRuntime.add(target.name)
-          console.error(
-            `[glade-board] target "${target.name}" marked degraded (${reason}): ${remediation}`,
-          )
-          const updated = doctorTargets.map((d) =>
-            d.name === target.name
-              ? {
-                  ...d,
-                  ready: false,
-                  status: 'degraded' as const,
-                  reason,
-                  remediation,
-                }
-              : d,
-          )
-          doctorTargets = updated
-          void publishWorkerPresence(raw, {
-            schemaVersion: 1,
-            machineId,
-            platform: process.platform,
-            updatedAt: new Date().toISOString(),
-            targets: updated,
-          }).catch(() => undefined)
-        },
-      })
+  const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
+    await publishWorkerPresence(raw, {
+      schemaVersion: 1,
+      machineId,
+      platform: process.platform,
+      updatedAt: new Date().toISOString(),
+      ttlMs: DEFAULT_PRESENCE_TTL_MS,
+      targets,
+    }).catch(() => undefined)
+  }
 
+  const startWorkerLoop = (target: DelegationTarget) => {
+    if (activeWorkers.has(target.name)) return
+    const workerCtrl = new AbortController()
+    activeWorkers.set(target.name, workerCtrl)
+
+    const onParentAbort = () => workerCtrl.abort()
+    if (opts.signal.aborted) {
+      workerCtrl.abort()
+    } else {
+      opts.signal.addEventListener('abort', onParentAbort, { once: true })
+    }
+
+    const executor = createAgentDelegationExecutor({
+      target,
+      binaryPath: opts.binaryPath,
+      runsDir: join(paths.rootDir, 'runs'),
+      configPath: opts.configPath,
+      defaultWorkspace: process.cwd(),
+      onProviderDegraded(reason, remediation) {
+        console.error(
+          `[glade-board] target "${target.name}" marked degraded (${reason}): ${remediation}`,
+        )
+        workerCtrl.abort()
+        doctorTargets = doctorTargets.map((d) =>
+          d.name === target.name
+            ? {
+                ...d,
+                ready: false,
+                status: 'degraded' as const,
+                reason,
+                remediation,
+              }
+            : d,
+        )
+        void publishPresence(doctorTargets)
+      },
+    })
+
+    console.log(
+      `[glade-board] started worker "${target.name}" on ${opts.boardUrl} as ${machineId}`,
+    )
+
+    void (async () => {
       let backoffMs = 1000
-      while (!opts.signal.aborted && !degradedRuntime.has(target.name)) {
-        try {
-          const next = await raw
-            .as(executor.profile)
-            .tasks.claim(
-              { channel: opts.channel, wait: 30 },
-              { signal: opts.signal },
-            )
-          if (!next) {
-            backoffMs = 1000
-            continue
-          }
-          backoffMs = 1000
-          const taskId = next.task.id
-          const existingClaim = {
-            taskId,
-            epoch: next.epoch,
-            token: next.token,
-            expiresAt: next.until,
-            held: handle
+      try {
+        while (!opts.signal.aborted && !workerCtrl.signal.aborted) {
+          try {
+            const next = await raw
               .as(executor.profile)
-              .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
-          }
-          if (quarantinedTasks.has(taskId)) {
-            // Hold the poison/uncertain task so it cannot livelock the claim loop.
-            await existingClaim.held
-              .block(
-                'Previous attempt left uncertain delivery; requires explicit reconciliation.',
-                { kind: 'needs_reconciliation' },
+              .tasks.claim(
+                { channel: opts.channel, wait: 30 },
+                { signal: workerCtrl.signal },
               )
-              .catch(() => undefined)
-            continue
+            if (!next) {
+              backoffMs = 1000
+              continue
+            }
+            backoffMs = 1000
+            const taskId = next.task.id
+            const existingClaim = {
+              taskId,
+              epoch: next.epoch,
+              token: next.token,
+              expiresAt: next.until,
+              held: handle
+                .as(executor.profile)
+                .tasks.held(taskId, { epoch: next.epoch, token: next.token }),
+            }
+            if (quarantinedTasks.has(taskId)) {
+              // Hold the poison/uncertain task so it cannot livelock the claim loop.
+              await existingClaim.held
+                .block(
+                  'Previous attempt left uncertain delivery; requires explicit reconciliation.',
+                  { kind: 'needs_reconciliation' },
+                )
+                .catch(() => undefined)
+              continue
+            }
+            console.log(
+              `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
+            )
+            const outcome = await runWorkerTask({
+              board: handle,
+              taskId,
+              executor,
+              existingClaim,
+              claimStore,
+              signal: workerCtrl.signal,
+            })
+            if (outcome.status === 'skipped_uncertain') {
+              quarantinedTasks.add(taskId)
+            }
+            console.log(
+              `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
+            )
+          } catch (err) {
+            if (opts.signal.aborted || workerCtrl.signal.aborted) break
+            // Isolate per-worker failures so one claim_lost or transient network
+            // error never crashes sibling workers.
+            console.error(
+              `[glade-board worker:${executor.profile}] error (backing off ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
+            )
+            await new Promise((r) => setTimeout(r, backoffMs))
+            backoffMs = Math.min(backoffMs * 2, 30_000)
           }
-          console.log(
-            `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
-          )
-          const outcome = await runWorkerTask({
-            board: handle,
-            taskId,
-            executor,
-            existingClaim,
-            claimStore,
-            signal: opts.signal,
-          })
-          if (outcome.status === 'skipped_uncertain') {
-            quarantinedTasks.add(taskId)
-          }
-          console.log(
-            `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
-          )
-        } catch (err) {
-          if (opts.signal.aborted) break
-          // Isolate per-worker failures so one claim_lost or transient network
-          // error never crashes sibling workers in Promise.all.
-          console.error(
-            `[glade-board worker:${executor.profile}] error (backing off ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
-          )
-          await new Promise((r) => setTimeout(r, backoffMs))
-          backoffMs = Math.min(backoffMs * 2, 30_000)
+        }
+      } finally {
+        opts.signal.removeEventListener('abort', onParentAbort)
+        if (activeWorkers.get(target.name) === workerCtrl) {
+          activeWorkers.delete(target.name)
         }
       }
-    }),
-  )
+    })()
+  }
+
+  const reconcile = async (initial: boolean) => {
+    let config: Awaited<ReturnType<typeof loadTargetsConfig>>
+    try {
+      config = await loadTargetsConfig(opts.configPath)
+    } catch (err) {
+      console.error(
+        `[glade-board] failed to load targets.toml during reconcile: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return
+    }
+
+    let nextDoctorTargets: DoctorTargetHealth[] = []
+    let doctorOk = false
+    try {
+      const report = await runAgentDelegationDoctor({
+        binaryPath: opts.binaryPath,
+        configPath: opts.configPath,
+        signal: opts.signal,
+      })
+      if (report.configError) {
+        console.error(
+          `[glade-board] doctor reported configError (fail-closed): ${report.configError}`,
+        )
+      } else {
+        nextDoctorTargets = [...report.targets]
+        doctorOk = true
+      }
+    } catch (err) {
+      console.error(
+        `[glade-board] doctor check failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+
+    doctorTargets = nextDoctorTargets
+    await publishPresence(doctorTargets)
+
+    const healthByName = new Map(doctorTargets.map((t) => [t.name, t]))
+    const readyNames = new Set<string>()
+
+    if (doctorOk) {
+      for (const target of config.targets) {
+        const h = healthByName.get(target.name)
+        if (h?.ready) {
+          readyNames.add(target.name)
+          startWorkerLoop(target)
+        } else if (initial) {
+          console.log(
+            `[glade-board] skipping unready target "${target.name}": ${h?.reason ?? 'missing_doctor_record'} (${h?.remediation ?? ''})`,
+          )
+        }
+      }
+    }
+
+    // Stop workers whose target became degraded or was removed from targets.toml.
+    for (const [name, ctrl] of activeWorkers.entries()) {
+      if (!readyNames.has(name)) {
+        console.log(
+          `[glade-board] stopping worker "${name}" (no longer ready in doctor)`,
+        )
+        ctrl.abort()
+        activeWorkers.delete(name)
+      }
+    }
+  }
+
+  await reconcile(true)
+
+  // Stay alive and periodically re-probe doctor + refresh presence heartbeats
+  // so targets (e.g. VS Code AHP) come online automatically if opened after login,
+  // and live machines remain fresh within DEFAULT_PRESENCE_TTL_MS.
+  await new Promise<void>((resolve) => {
+    if (opts.signal.aborted) {
+      resolve()
+      return
+    }
+    const timer = setInterval(() => {
+      if (!opts.signal.aborted) {
+        void reconcile(false)
+      }
+    }, SUPERVISOR_REPROBE_INTERVAL_MS)
+    opts.signal.addEventListener(
+      'abort',
+      () => {
+        clearInterval(timer)
+        for (const ctrl of activeWorkers.values()) ctrl.abort()
+        activeWorkers.clear()
+        resolve()
+      },
+      { once: true },
+    )
+  })
 }
 
 function formatTargetUsageBadge(t: DoctorTargetHealth): string {
@@ -372,6 +439,8 @@ function humanDegradedReason(
 function printMachineSummary(
   workers: readonly {
     readonly machineId: string
+    readonly updatedAt?: string | undefined
+    readonly ttlMs?: number | undefined
     readonly targets: readonly DoctorTargetHealth[]
   }[],
   verbose = false,
@@ -382,11 +451,22 @@ function printMachineSummary(
   }
   const pad = Math.max(...workers.map((w) => w.machineId.length))
   for (const w of workers) {
+    const stale =
+      w.updatedAt !== undefined &&
+      !isWorkerPresenceFresh(w as WorkerPresenceRecord)
+    const idCol = w.machineId.padEnd(pad)
+    if (stale) {
+      const ageMin = Math.max(
+        1,
+        Math.round((Date.now() - Date.parse(w.updatedAt!)) / 60_000),
+      )
+      console.log(`  • ${idCol}  (offline · last seen ${String(ageMin)}m ago)`)
+      continue
+    }
     const ready = w.targets
       .filter((t) => t.ready)
       .map((t) => `${t.name}${formatTargetUsageBadge(t)}`)
     const degraded = w.targets.filter((t) => !t.ready)
-    const idCol = w.machineId.padEnd(pad)
     const readyStr = ready.join(', ') || '(none)'
     if (degraded.length === 0) {
       console.log(`  • ${idCol}  ${readyStr}`)
@@ -563,7 +643,9 @@ async function main(): Promise<void> {
         if (verbose && status.logFile) console.log(`  log: ${status.logFile}`)
         try {
           const { raw } = connectBoardAtUrl(status.url)
-          const workers = await readWorkerPresence(raw)
+          const workers = await readWorkerPresence(raw, {
+            includeStale: verbose,
+          })
           printMachineSummary(workers, verbose)
         } catch {
           // ignore

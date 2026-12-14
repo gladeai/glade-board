@@ -4,13 +4,36 @@ import type { DoctorTargetHealth } from './executor.ts'
 
 export const WORKER_PRESENCE_CHANNEL = 'delegation/workers'
 export const WORKER_PRESENCE_PREFIX = 'GLADE_WORKER_PRESENCE_V1 '
+/** Default freshness window for machine presence heartbeats (5 minutes). */
+export const DEFAULT_PRESENCE_TTL_MS = 5 * 60_000
 
 export interface WorkerPresenceRecord {
   readonly schemaVersion: 1
   readonly machineId: string
   readonly platform: string
   readonly updatedAt: string
+  readonly ttlMs?: number | undefined
   readonly targets: readonly DoctorTargetHealth[]
+}
+
+export interface ReadWorkerPresenceOptions {
+  readonly includeStale?: boolean | undefined
+  readonly ttlMs?: number | undefined
+  readonly nowMs?: number | undefined
+}
+
+export function isWorkerPresenceFresh(
+  record: WorkerPresenceRecord,
+  opts: {
+    readonly ttlMs?: number | undefined
+    readonly nowMs?: number | undefined
+  } = {},
+): boolean {
+  const updatedMs = Date.parse(record.updatedAt)
+  if (!Number.isFinite(updatedMs)) return false
+  const nowMs = opts.nowMs ?? Date.now()
+  const ttlMs = opts.ttlMs ?? record.ttlMs ?? DEFAULT_PRESENCE_TTL_MS
+  return nowMs - updatedMs <= ttlMs
 }
 
 export function defaultMachineId(): string {
@@ -59,9 +82,12 @@ export async function publishWorkerPresence(
 
 /**
  * Read the latest worker presence record per machine from `delegation/workers`.
+ * By default filters out stale machines whose heartbeat is older than their TTL
+ * so sleeping/offline machines are not advertised as live workers.
  */
 export async function readWorkerPresence(
   board: VercelBoard,
+  opts: ReadWorkerPresenceOptions = {},
 ): Promise<readonly WorkerPresenceRecord[]> {
   try {
     const page = await board.channel(WORKER_PRESENCE_CHANNEL).messages({
@@ -89,7 +115,11 @@ export async function readWorkerPresence(
         // ignore malformed presence line
       }
     }
-    return [...latestByMachine.values()]
+    const records = [...latestByMachine.values()]
+    if (opts.includeStale) return records
+    return records.filter((r) =>
+      isWorkerPresenceFresh(r, { ttlMs: opts.ttlMs, nowMs: opts.nowMs }),
+    )
   } catch {
     return []
   }

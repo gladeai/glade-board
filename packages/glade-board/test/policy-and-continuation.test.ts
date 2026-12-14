@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { createAgentDelegationExecutor } from '../src/executor.ts'
+import {
+  createAgentDelegationExecutor,
+  resolveWorkerWorkspace,
+} from '../src/executor.ts'
+import {
+  isWorkerPresenceFresh,
+  type WorkerPresenceRecord,
+} from '../src/presence.ts'
 import { addProjectPolicy, initTargetsToml } from '../src/setup.ts'
 import {
   parseTargetsConfig,
@@ -271,5 +285,68 @@ if (sub === 'prepare') {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('resolves worker-side [projects.*].workspace before assignment path and refuses nonexistent cross-machine paths', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-ws-'))
+    const localCheckout = join(dir, 'agent-plugins')
+    const configPath = join(dir, 'targets.toml')
+    try {
+      await mkdir(localCheckout, { recursive: true })
+      await writeFile(
+        configPath,
+        `[projects."gladeai/agent-plugins"]
+allowed_domains = ["personal", "work"]
+prefer_domain = "personal"
+workspace = ${JSON.stringify(localCheckout)}
+`,
+      )
+
+      // Worker's local [projects.*].workspace wins over caller's foreign path.
+      const bound = await resolveWorkerWorkspace({
+        projectName: 'gladeai/agent-plugins',
+        assignmentWorkspace: '/nonexistent/caller/path/agent-plugins',
+        configPath,
+        defaultWorkspace: dir,
+      })
+      assert.equal(bound.ok, true)
+      if (bound.ok) {
+        assert.equal(bound.workspace, localCheckout)
+        assert.equal(bound.source, 'project_policy')
+      }
+
+      // Unmapped project with a foreign caller path fails closed instead of falling back to defaultWorkspace.
+      const missing = await resolveWorkerWorkspace({
+        projectName: 'other/repo',
+        assignmentWorkspace: '/nonexistent/caller/path/repo',
+        configPath,
+        defaultWorkspace: dir,
+      })
+      assert.equal(missing.ok, false)
+      if (!missing.ok) {
+        assert.match(missing.reason, /refusing to fall back/i)
+        assert.match(missing.remediation, /glade-board project add/)
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('evaluates worker presence freshness against record TTL', () => {
+    const now = Date.parse('2026-12-14T20:00:00Z')
+    const fresh: WorkerPresenceRecord = {
+      schemaVersion: 1,
+      machineId: 'win:test',
+      platform: 'win32',
+      updatedAt: '2026-12-14T19:57:00Z',
+      ttlMs: 300_000,
+      targets: [],
+    }
+    const stale: WorkerPresenceRecord = {
+      ...fresh,
+      updatedAt: '2026-12-14T19:50:00Z',
+    }
+    assert.equal(isWorkerPresenceFresh(fresh, { nowMs: now }), true)
+    assert.equal(isWorkerPresenceFresh(stale, { nowMs: now }), false)
   })
 })

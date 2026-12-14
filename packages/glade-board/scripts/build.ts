@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -31,3 +31,4 @@ for (const entry of await readdir(dist, {
   }
   relativeTs.lastIndex = 0
 }
+await chmod(join(dist, 'cli.js'), 0o755).catch(() => undefined)

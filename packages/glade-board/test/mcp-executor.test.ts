@@ -93,6 +93,7 @@ projects = ["agent-plugins"]
         binaryPath: fakeBin,
         runsDir: join(tmpHome, 'runs'),
         configPath,
+        defaultWorkspace: tmpHome,
       })
 
       const outcome = await runWorkerTask({

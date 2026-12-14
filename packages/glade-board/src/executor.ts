@@ -1,10 +1,14 @@
 import { spawn } from 'node:child_process'
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/agent-plugins/collaboration'
 import { managedAgentDelegationPath } from './provision.ts'
-import type { DelegationTarget } from './targets.ts'
+import {
+  loadTargetsConfig,
+  resolveProjectPolicy,
+  type DelegationTarget,
+} from './targets.ts'
 import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
 
 export interface AgentDelegationExecutorOptions {
@@ -317,6 +321,93 @@ function buildAttestedWorker(
   }
 }
 
+async function isExistingDirectory(dirPath: string): Promise<boolean> {
+  try {
+    return (await stat(dirPath)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+export type WorkspaceResolution =
+  | {
+      readonly ok: true
+      readonly workspace: string
+      readonly source: 'project_policy' | 'assignment' | 'default'
+    }
+  | {
+      readonly ok: false
+      readonly reason: string
+      readonly remediation: string
+    }
+
+/**
+ * Resolve the worker-side execution workspace for an assignment fail-closed:
+ * 1. Prefer the worker machine's own `[projects.*].workspace` mapping for
+ *    `projectName` (so cross-machine Mac <-> Windows runs bind to each machine's
+ *    real local checkout).
+ * 2. Otherwise, if the assignment supplied an explicit `assignmentWorkspace`,
+ *    require that it exists on this machine — never silently fall back to `$HOME`.
+ * 3. Otherwise use `defaultWorkspace` if it exists on disk.
+ */
+export async function resolveWorkerWorkspace(opts: {
+  readonly projectName: string
+  readonly assignmentWorkspace?: string | undefined
+  readonly configPath?: string | undefined
+  readonly defaultWorkspace?: string | undefined
+}): Promise<WorkspaceResolution> {
+  if (opts.configPath) {
+    try {
+      const cfg = await loadTargetsConfig(opts.configPath)
+      const policy = resolveProjectPolicy(cfg, opts.projectName)
+      if (policy?.workspace) {
+        if (await isExistingDirectory(policy.workspace)) {
+          return {
+            ok: true,
+            workspace: policy.workspace,
+            source: 'project_policy',
+          }
+        }
+        return {
+          ok: false,
+          reason: `Configured local workspace "${policy.workspace}" for project "${opts.projectName}" does not exist on this machine.`,
+          remediation: `Check out "${opts.projectName}" at "${policy.workspace}" or update [projects."${policy.pattern}"].workspace in targets.toml.`,
+        }
+      }
+    } catch {
+      // ignore missing/unreadable targets.toml here and fall through
+    }
+  }
+
+  if (opts.assignmentWorkspace) {
+    if (await isExistingDirectory(opts.assignmentWorkspace)) {
+      return {
+        ok: true,
+        workspace: opts.assignmentWorkspace,
+        source: 'assignment',
+      }
+    }
+    return {
+      ok: false,
+      reason: `Workspace "${opts.assignmentWorkspace}" for project "${opts.projectName}" does not exist on this worker machine (refusing to fall back to home directory).`,
+      remediation: `Configure a local checkout path on this worker with: glade-board project add "${opts.projectName}" --allowed personal,work --prefer personal --workspace <local-path>`,
+    }
+  }
+
+  if (
+    opts.defaultWorkspace &&
+    (await isExistingDirectory(opts.defaultWorkspace))
+  ) {
+    return { ok: true, workspace: opts.defaultWorkspace, source: 'default' }
+  }
+
+  return {
+    ok: false,
+    reason: `No valid local workspace is configured for project "${opts.projectName}" on this worker machine.`,
+    remediation: `Configure a local checkout path on this worker with: glade-board project add "${opts.projectName}" --allowed personal,work --prefer personal --workspace <local-path>`,
+  }
+}
+
 /**
  * Create a fail-closed `DelegationExecutor` backed by the cross-platform
  * `agent-delegation` executable (`claude`, `google`, `codex`, or `ahp` targets).
@@ -364,7 +455,21 @@ export function createAgentDelegationExecutor(
       )
 
       const env = sanitizedEnv()
-      const workspace = assignment.project.workspace ?? defaultWorkspace
+      const resolvedWs = await resolveWorkerWorkspace({
+        projectName: assignment.project.name,
+        assignmentWorkspace: assignment.project.workspace,
+        configPath,
+        defaultWorkspace,
+      })
+      if (!resolvedWs.ok) {
+        return {
+          outcome: 'failed',
+          hasWrittenReply: false,
+          summary: `${resolvedWs.reason} ${resolvedWs.remediation}`,
+          error: 'workspace_not_found',
+        }
+      }
+      const workspace = resolvedWs.workspace
 
       if (target.backend === 'ahp' && target.kind === 'colleague') {
         const hasPredecessor = assignment.predecessor !== undefined
