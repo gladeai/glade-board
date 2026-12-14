@@ -153,6 +153,7 @@ interface GladeAssignmentV1 {
     profile: string
     constraints: {
       host?: string
+      machine?: string
       model?: string
       reasoning?: string
       account?: string
@@ -183,9 +184,11 @@ interface GladeDeliveryV1 {
   transportState: 'started' | 'not_sent' | 'sent_unanswered' | 'answered'
   attested: {
     host: string
+    machine?: string
     accountPrincipal: string
     model: string
     modelAttestation: 'per_turn' | 'catalog' | 'host_selected'
+    reasoning?: string
     capabilities: {
       streaming: boolean
       steering: boolean
@@ -228,15 +231,17 @@ interface GladeSteerV1 {
 
 #### Behavioral invariants
 
-Before running a harness, a runner must verify first-party sign-in, strip conflicting API-key or endpoint overrides from the child environment, and check every pinned field in `target.constraints`. If any pinned constraint fails, the runner posts `glade.verdict@1` with `outcome: 'constraint_mismatch'` and fails the task.
+Before running a harness, a runner must verify first-party sign-in, strip conflicting API-key or endpoint overrides from the child environment, enforce machine-local `[projects.*]` domain and workspace policies, and check every pinned field in `target.constraints`. If `constraints.machine` names a different machine, the worker releases the claim cleanly so the intended machine can claim it. If any other pinned constraint or project domain policy fails, the runner posts `glade.verdict@1` with `outcome: 'constraint_mismatch'` and fails the task.
 
-On a continuation (`predecessor` present), the runner must verify that the pinned `guidance.artifactDigest` is still available as an immutable snapshot rather than serving an updated guidance directory.
+Workspaces are bound **on the worker** via its machine-local `[projects.*].workspace` mapping rather than stamping the caller's filesystem path onto the Board. If no valid local checkout exists for the logical project, the worker fails closed instead of falling back to `$HOME`. Conversation references (`conversationRef`) are opaque per-machine tokens (`glade-run-v1:<assignmentId>/<attemptId>` or AHP `threadKey`), and Round 2 continuations automatically pin `constraints.machine` to the machine that attested Round 1.
 
-If a runner loses contact after dispatching a turn, `transportState` remains `'sent_unanswered'`. Recovery must inspect actual harness state before settling; a caller never generates a new `assignmentId` to blindly resend an uncertain turn.
+**`replay: 'never'` and lease fencing:** Absence of a verdict is not evidence that a turn was never dispatched. Any prior attempt for the same `assignmentId` whose latest `glade.delivery@1` state is `started`, `sent_unanswered`, or `answered` without a terminal verdict is treated as uncertain and must be reconciled (`needs_reconciliation`) rather than blindly re-dispatched; only `not_sent` or no prior attempt permits a fresh dispatch. Workers schedule non-overlapping lease renewals from the granted `expiresAt` (hosted Boards cap leases at 5 minutes), re-verify lease ownership before writing `answered` or `glade.verdict@1`, and abort without posting an obsolete verdict if renewal fails (`claim_lost`).
 
-Repeating a `glade.steer@1` with the same `steerId` and `payloadHash` is idempotent, while reusing `steerId` with a different payload is refused. Runners whose attested `capabilities.steering` is `false` reply with an explicit `unsupported_capability` refusal rather than faking steering.
+**Worker presence and liveness:** Supervised workers periodically re-probe `doctor` (default every 2 minutes) and publish a non-synced presence record (`delegation/workers`) carrying `machineId`, ready/degraded target health, optional usage windows, local project patterns, and a freshness `ttlMs` (default 5 minutes). Readers filter out stale heartbeats by default so sleeping or offline machines are not advertised as live workers, while newly ready targets (such as an editor opened after login) come online automatically without restarting the service.
 
-Recording a `glade.review@1` on a failed or interrupted verdict records the coordinator's assessment of the failure without completing the task as accepted.
+**Specified, not yet wired in the reference executor:** Immutable guidance-digest pinning (currently `'local'` in `glade-board mcp`) and live mid-turn `glade.steer@1` delivery (currently attested as `capabilities.steering: false`) remain part of the protocol contract and are enforced at schema/reducer level, pending native harness wiring.
+
+Recording a `glade.review@1` on a failed or interrupted verdict records the coordinator's assessment of the failure without completing the task as accepted. Settling reviews (`accepted` or `rejected`) must reference a verdict from the latest assignment round on the thread.
 
 ### Projection onto `@vercel/board@0.77.0`
 
@@ -284,7 +289,7 @@ All three Stage 1 design questions are now settled (verified against a live loca
 
 - **Multi-turn continuation:** Active multi-round reviews stay on one thread via `glade.review@1` (`needs_followup`), a new `glade.assignment@1` reply, and `tasks.unblock(id)` back to the assigned worker. A linked follow-up task is used only when continuing a task that has already been accepted and completed (until `vercel/board#928` lands).
 - **Package layout:** The pure, zero-dependency contracts live as subpaths of `@gladeai/agent-plugins` (`./board` and `./collaboration`), mirroring `./kit` and `./work` and preserving the browser-safe `node=[]` core. The concrete `@vercel/board` backend projection lives in a sibling package (`@gladeai/agent-plugins-board`).
-- **Local Board lifecycle:** When `BOARD_URL` is not explicitly set to a managed or hosted board, local tooling auto-starts `vb serve` lazily on demand (with a lock/PID check) so macOS and Windows setups get a single SQLite writer, live inspector, and real SSE wakes without manual daemon installation.
+- **Board lifecycle:** Hosted Vercel Team Boards (`[board] team` via `glade-board setup`) are the default for cross-machine setups (macOS ↔ Windows without Tailscale). For local-only use (`glade-board up`), callers fail fast with an actionable start hint rather than lazily spawning `vb serve` inside an MCP tool call, keeping a single explicit SQLite writer and predictable login-service supervision.
 
 Exact TypeScript types for `Board.channel(...)` and lazy schema registration can be settled during Stage 2 implementation. Real-world cross-machine use of `vb serve --tailscale` and whether daily use surfaces additional upstream feedback for `vercel/board#928`, `#929`, or `#1059` belong to Stage 3 observation.
 

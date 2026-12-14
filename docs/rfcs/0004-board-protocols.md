@@ -239,7 +239,7 @@ Because reduction operates strictly on author-immutable blocks (never mutable la
 
 Declaring a protocol adds a schema-design step up front. For one-off exploratory chats, plain threads and RFC 0003's generic delegation envelope remain the right default until a workflow's structured messages stabilize.
 
-Because Board's schema versions are immutable (`name@version`), evolving a frame mid-thread requires either a new frame name or an explicit upcaster in a future version of `reduceProtocolThread`. Keeping `unsupported_version` as a loud diagnostic ensures version skew is never hidden.
+Because Board's schema versions are immutable (`name@version`), breaking changes require bumping the version (`@2`) or introducing a new frame name. **Additive optional fields** (such as adding optional `machine` to `glade.assignment@1` and `glade.delivery@1`) remain backwards-compatible within `@1` as long as older payloads still validate and reducers treat the field as optional. Keeping `unsupported_version` as a loud diagnostic ensures incompatible version skew is never hidden.
 
 Finally, `reduceProtocolThread` is strictly an *interpretation* layer, not a server-side gatekeeper: if an application needs hard enforcement that a worker cannot spoof an approver's frame, it must still pair role checks with distinct Board principals or channel grants.
 
@@ -260,6 +260,7 @@ Inside `@gladeai/agent-plugins`, `defineOperation` and `defineWork` establish th
 ## Unresolved Questions
 
 - **Mid-thread schema upgrades (`@1` → `@2`):** Should a future revision support optional per-frame `upcast` hooks so a `@2` reducer can fold historical `@1` frames on long-lived PR threads without splitting thread history?
+- **Channel-scoped latest-per-key reduction:** `reduceProtocolThread` folds a single thread; non-thread status channels such as `delegation/workers` presence want a matching latest-per-key channel reducer (`reduceProtocolChannel`) with TTL freshness.
 - **Role-binding anchors:** For team boards where role membership changes over time, should `roleBindings` eventually be anchorable in a pinned thread-root block so historical replay stays deterministic?
 
 ## Future Possibilities
