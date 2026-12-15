@@ -41,6 +41,14 @@ export function runSubprocess(
     readonly signal?: AbortSignal | undefined
   },
 ): Promise<ExecResult> {
+  if (opts.signal?.aborted) {
+    return Promise.resolve({
+      code: null,
+      signal: 'SIGTERM',
+      stdout: '',
+      stderr: 'Aborted before spawning subprocess.',
+    })
+  }
   return new Promise((resolve, reject) => {
     const isWinCmd =
       process.platform === 'win32' && /\.(cmd|bat)$/i.test(command)

@@ -42,16 +42,47 @@ function isProviderSetupGateError(message: string): boolean {
 }
 
 /**
- * Errors where VS Code's AHP host explicitly confirms no prompt was sent
- * (e.g. concurrent session-creation load on startup / org settings timeout).
- * Retrying these is safe under `replay: 'never'`.
+ * Transient pre-prompt setup failures where VS Code's AHP host explicitly
+ * closed before sending any prompt (confirmed by `status === 'not-dispatched'`).
+ * Permanent refusals (HostRefused, ApprovalPolicyUnavailable, etc.) are NOT matched.
  */
-export function isSafePrePromptAhpError(message: string): boolean {
+export function isSafePrePromptAhpError(
+  message: string,
+  status?: string,
+): boolean {
+  if (status !== undefined && status !== 'not-dispatched') return false
   return (
     message.includes('No prompt was sent') &&
     (message.includes('organization settings did not load in time') ||
-      message.includes('Session creation failed'))
+      message.includes('timed out waiting for the editor') ||
+      message.includes('disconnect cleanup did not finish in time'))
   )
+}
+
+function defaultVsCodeProfileDir(): string {
+  return process.platform === 'darwin'
+    ? join(homedir(), 'Library', 'Application Support', 'Code')
+    : process.platform === 'win32'
+      ? join(
+          process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'),
+          'Code',
+        )
+      : join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'Code')
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 // Per-host-profile promise chain so concurrent `work-*` workers never stampede
@@ -60,8 +91,9 @@ const ahpLaunchQueues = new Map<string, Promise<void>>()
 
 async function withAhpLaunchLock<T>(
   key: string,
+  signal: AbortSignal,
   fn: () => Promise<T>,
-): Promise<T> {
+): Promise<T | null> {
   const prev = ahpLaunchQueues.get(key) ?? Promise.resolve()
   let release!: () => void
   const gate = new Promise<void>((r) => {
@@ -71,6 +103,7 @@ async function withAhpLaunchLock<T>(
   ahpLaunchQueues.set(key, next)
   await prev
   try {
+    if (signal.aborted) return null
     return await fn()
   } finally {
     release()
@@ -193,18 +226,7 @@ export async function runAhpColleagueTurn(opts: {
       }
     }
 
-    const defaultProfileDir =
-      process.platform === 'darwin'
-        ? join(homedir(), 'Library', 'Application Support', 'Code')
-        : process.platform === 'win32'
-          ? join(
-              process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'),
-              'Code',
-            )
-          : join(
-              process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'),
-              'Code',
-            )
+    const defaultProfileDir = defaultVsCodeProfileDir()
     const modelId = target.model
     if (!modelId) {
       return {
@@ -271,21 +293,27 @@ export async function runAhpColleagueTurn(opts: {
       error: prepRes.stderr.trim() || prepRes.stdout.trim(),
     }
   }
-  const launchLockKey =
-    target.userDataDir ?? target.code ?? 'default-vscode-ahp'
+  const launchLockKey = target.userDataDir ?? defaultVsCodeProfileDir()
   const maxPrePromptAttempts = 3
-  let launchRes!: Awaited<ReturnType<typeof runSubprocess>>
+  let launchRes: Awaited<ReturnType<typeof runSubprocess>> | null = null
   for (let attempt = 1; attempt <= maxPrePromptAttempts; attempt += 1) {
-    // Use a fresh action address on proven-unsent retries because `not-dispatched`
-    // permanently closes the prior action journal address.
-    const attemptAddress =
-      attempt === 1 ? safeAssignment : `${safeAssignment}-r${String(attempt)}`
+    if (signal.aborted) {
+      return {
+        outcome: 'interrupted',
+        hasWrittenReply: false,
+        summary: 'AHP launch aborted before dispatch.',
+      }
+    }
+    // Use a distinct retry stepId (never colliding with caller assignmentIds)
+    // on proven-unsent retries because `not-dispatched` permanently closes the
+    // prior action journal address.
     if (attempt > 1) {
+      const retryStepId = `${safeAssignment}#preprompt-retry-${String(attempt)}`
       const retryOriginal = {
         ...original,
-        reference: { runId: attemptAddress, stepId: attemptAddress },
-        submissionId: attemptAddress,
-        callId: attemptAddress,
+        reference: { runId: safeAssignment, stepId: retryStepId },
+        submissionId: `${safeAssignment}#${String(attempt)}`,
+        callId: `${safeAssignment}#${String(attempt)}`,
       }
       const retryPreparePath = join(runDir, `prepare-r${String(attempt)}.json`)
       const retryLaunchPath = join(runDir, `launch-r${String(attempt)}.json`)
@@ -312,7 +340,7 @@ export async function runAhpColleagueTurn(opts: {
           error: retryPrep.stderr.trim() || retryPrep.stdout.trim(),
         }
       }
-      launchRes = await withAhpLaunchLock(launchLockKey, () =>
+      launchRes = await withAhpLaunchLock(launchLockKey, signal, () =>
         runSubprocess(
           binaryPath,
           ['action', 'launch', actionStore, retryLaunchPath],
@@ -320,7 +348,7 @@ export async function runAhpColleagueTurn(opts: {
         ),
       )
     } else {
-      launchRes = await withAhpLaunchLock(launchLockKey, () =>
+      launchRes = await withAhpLaunchLock(launchLockKey, signal, () =>
         runSubprocess(
           binaryPath,
           ['action', 'launch', actionStore, launchPath],
@@ -328,7 +356,14 @@ export async function runAhpColleagueTurn(opts: {
         ),
       )
     }
-    const errText = launchRes.stderr.trim() || launchRes.stdout.trim()
+    if (!launchRes || signal.aborted) {
+      return {
+        outcome: 'interrupted',
+        hasWrittenReply: false,
+        summary: 'AHP launch aborted while queued or in flight.',
+      }
+    }
+    let parsedStatus: string | undefined
     let parsedReason = ''
     if (launchRes.code === 0 && launchRes.stdout.trim()) {
       try {
@@ -336,25 +371,31 @@ export async function runAhpColleagueTurn(opts: {
           readonly status?: string
           readonly reason?: string
         }
-        if (parsed.status !== 'accepted' && parsed.reason) {
-          parsedReason = parsed.reason
-        }
+        parsedStatus = parsed.status
+        if (parsed.reason) parsedReason = parsed.reason
       } catch {
         // handled below
       }
     }
-    const candidateErr = parsedReason || (launchRes.code !== 0 ? errText : '')
     if (
-      candidateErr &&
-      isSafePrePromptAhpError(candidateErr) &&
+      launchRes.code === 0 &&
+      parsedStatus === 'not-dispatched' &&
+      isSafePrePromptAhpError(parsedReason, parsedStatus) &&
       attempt < maxPrePromptAttempts &&
       !signal.aborted
     ) {
       const delayMs = attempt * 3_000 + Math.floor(Math.random() * 500)
-      await new Promise((r) => setTimeout(r, delayMs))
+      await sleepWithAbort(delayMs, signal)
       continue
     }
     break
+  }
+  if (!launchRes) {
+    return {
+      outcome: 'interrupted',
+      hasWrittenReply: false,
+      summary: 'AHP launch aborted.',
+    }
   }
   if (launchRes.code !== 0) {
     const errText = launchRes.stderr.trim() || launchRes.stdout.trim()
@@ -378,10 +419,16 @@ export async function runAhpColleagueTurn(opts: {
   try {
     const launched = JSON.parse(launchRes.stdout) as {
       readonly status?: string
+      readonly action?: Record<string, unknown>
       readonly assignment?: Record<string, unknown>
       readonly reason?: string
     }
-    if (launched.status !== 'accepted' || !launched.assignment) {
+    // `uncertain` means the detached owner is still running setup and may
+    // still dispatch the prompt. NEVER turn this into a terminal `failed`
+    // verdict; poll `action result` using the returned action reference.
+    if (launched.status === 'uncertain' && launched.action) {
+      assignmentRef = launched.action
+    } else if (launched.status !== 'accepted' || !launched.assignment) {
       const reason =
         launched.reason ??
         `AHP action launch returned status "${String(launched.status)}".`
@@ -397,8 +444,9 @@ export async function runAhpColleagueTurn(opts: {
         summary: reason,
         error: launched.reason,
       }
+    } else {
+      assignmentRef = launched.assignment
     }
-    assignmentRef = launched.assignment
   } catch {
     return {
       outcome: 'failed',

@@ -425,10 +425,9 @@ export async function runWorkerTask(
           .filter(
             (d) =>
               d.data.assignmentId === assignmentId &&
-              d.data.transportState === 'not_sent' &&
-              d.data.attested.machine !== undefined,
+              d.data.transportState === 'not_sent',
           )
-          .map((d) => d.data.attested.machine!),
+          .map((d) => d.data.attested.machine ?? d.by.profile ?? d.by.actor),
       )
       const myMachine = executor.attested.machine ?? executor.profile
       const isPinnedToMe =
@@ -446,11 +445,10 @@ export async function runWorkerTask(
         })
       }
       if (isPinnedToMe || alreadyMissedHere || priorMissMachines.size >= 2) {
-        await held!
-          .block(`${wsCheck.reason} ${wsCheck.remediation}`, {
-            kind: 'missing_workspace',
-          })
-          .catch(() => held!.release().catch(() => undefined))
+        const rawReason = `${wsCheck.reason} ${wsCheck.remediation}`.trim()
+        const boundedReason =
+          rawReason.length > 980 ? `${rawReason.slice(0, 977)}...` : rawReason
+        await held!.block(boundedReason, { kind: 'missing_workspace' })
         await claimStore?.remove(taskId, executor.profile)
         return {
           taskId,
@@ -467,6 +465,38 @@ export async function runWorkerTask(
         attemptId,
         status: 'skipped_missing_workspace',
       }
+    }
+  }
+
+  // Re-verify lease ownership and replay: 'never' readiness right at the
+  // dispatch boundary (after async policy/workspace preflight) so a worker
+  // whose lease expired during preflight can never double-dispatch after
+  // another worker already claimed or completed the assignment.
+  try {
+    await held!.renew(options.leaseSeconds)
+  } catch {
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId,
+      status: 'lease_lost',
+    }
+  }
+  const freshView = readCollaborationThread(
+    await workerHandle.readThread(taskId),
+  )
+  const freshReadiness = canDispatchAssignment(freshView, assignmentId)
+  if (!freshReadiness.allowed) {
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId: freshReadiness.attemptId,
+      status:
+        freshReadiness.reason === 'uncertain_delivery'
+          ? 'skipped_uncertain'
+          : 'skipped_settled',
     }
   }
 

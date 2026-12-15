@@ -208,11 +208,12 @@ Commands:
                                                                   Add or update a [projects."..."] policy in targets.toml (and sync org policy to Board)
   targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
   worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
-  delegate --project <p> --colleague <c> --summary <text|--summary-file path> [--workspace-mode required|none|worktree] [--machine <id>] [--json]
+  delegate --project <p> --colleague <c> --summary <text|--summary-file path> [--assignment-id <id>] [--workspace-mode required|none|worktree] [--machine <id>] [--json]
                                                                   Create a delegated assignment on the Board without needing MCP tools
   inspect <threadId> [--json]                                     Inspect a Board delegation thread, live progress, and full verdict bodies
-  review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--json]
+  review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]
                                                                   Record an independent coordinator review on a Board verdict
+  unblock <threadId> [--dir <home>] [--config <path>]             Unblock a held Board delegation task (e.g. after resolving a missing_workspace hold)
   fetch <threadId> [--round <n>] [--ref <name>] [--repo <path>]   Download and import a Board worktree checkpoint into refs/glade/<thread>/r<n>
   publish <threadId> [--branch <name>] [--pr] [--repo <path>]     Explicitly push a fetched Board checkpoint to origin (and optionally open a PR)
   mcp [--dir <home>] [--config <path>]                            Run the stdio MCP server for Board delegation callers
@@ -221,8 +222,12 @@ Commands:
 
 function flagValue(args: readonly string[], name: string): string | undefined {
   const idx = args.indexOf(name)
-  if (idx === -1 || idx + 1 >= args.length) return undefined
-  return args[idx + 1]
+  if (idx === -1) return undefined
+  const next = args[idx + 1]
+  if (next === undefined || next.startsWith('--')) {
+    throw new Error(`Flag "${name}" requires a value.`)
+  }
+  return next
 }
 
 interface CliMachineContext {
@@ -763,6 +768,7 @@ async function main(): Promise<void> {
         host: flagValue(args, '--host'),
         model: flagValue(args, '--model'),
         account: flagValue(args, '--account'),
+        assignmentId: flagValue(args, '--assignment-id'),
       })
       if (args.includes('--json')) {
         console.log(JSON.stringify(res, null, 2))
@@ -818,17 +824,18 @@ async function main(): Promise<void> {
       const threadId = args[1]
       const verdictMessageId = flagValue(args, '--verdict')
       const decisionRaw = flagValue(args, '--decision')
-      const notes = flagValue(args, '--notes') ?? ''
+      const notes = flagValue(args, '--notes')
       if (
         !threadId ||
         threadId.startsWith('--') ||
         !verdictMessageId ||
+        notes === undefined ||
         (decisionRaw !== 'accepted' &&
           decisionRaw !== 'rejected' &&
           decisionRaw !== 'needs_followup')
       ) {
         console.error(
-          'Usage: glade-board review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--json]',
+          'Usage: glade-board review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]',
         )
         process.exit(1)
       }
@@ -839,12 +846,28 @@ async function main(): Promise<void> {
         decision: decisionRaw,
         notes,
         followUpSummary: flagValue(args, '--followup'),
+        nextAssignmentId: flagValue(args, '--next-assignment-id'),
       })
       if (args.includes('--json')) {
         console.log(JSON.stringify(res, null, 2))
       } else {
         console.log(`Review recorded: ${res.status} (${res.reviewMessageId})`)
       }
+      break
+    }
+    case 'unblock': {
+      const threadId = args[1]
+      if (!threadId || threadId.startsWith('--')) {
+        console.error(
+          'Usage: glade-board unblock <threadId> [--dir <home>] [--config <path>]',
+        )
+        process.exit(1)
+      }
+      const boardUrl = await requireBoardUrl({ rootDir, configPath })
+      const { raw } = connectBoardAtUrl(boardUrl)
+      const handle = createVercelBoardHandle(raw)
+      await handle.tasks.unblock(threadId)
+      console.log(`Unblocked task ${threadId}.`)
       break
     }
     case 'fetch': {

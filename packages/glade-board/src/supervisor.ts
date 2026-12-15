@@ -241,12 +241,13 @@ export async function runSupervisedWorkers(
             console.log(
               `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
             )
-            if (
-              outcome.status === 'skipped_wrong_machine' ||
-              outcome.status === 'skipped_missing_workspace'
-            ) {
-              // Back off briefly so a machine with the intended affinity/checkout wins the next claim.
+            if (outcome.status === 'skipped_wrong_machine') {
+              // Back off briefly so the intended machine wins the next claim.
               await new Promise((r) => setTimeout(r, 2000))
+            } else if (outcome.status === 'skipped_missing_workspace') {
+              // Wait longer before re-claiming so an eligible peer machine
+              // (even one finishing a turn or reconnecting long-poll) can claim first.
+              await new Promise((r) => setTimeout(r, 15_000))
             }
             if (opts.once) break
           } catch (err) {

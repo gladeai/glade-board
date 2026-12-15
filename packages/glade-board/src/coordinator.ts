@@ -276,15 +276,17 @@ export function createBoardCoordinator(
             .find((d) => d.data.assignmentId === latestAssignment.assignmentId)
             ?.data
         : view.deliveries.at(-1)?.data
-      const startedDelivery = latestAssignment
-        ? [...view.deliveries]
-            .reverse()
-            .find(
-              (d) =>
-                d.data.assignmentId === latestAssignment.assignmentId &&
-                d.data.transportState === 'started',
-            )?.data
-        : undefined
+      const startedDelivery =
+        latestAssignment && latestDelivery
+          ? [...view.deliveries]
+              .reverse()
+              .find(
+                (d) =>
+                  d.data.assignmentId === latestAssignment.assignmentId &&
+                  d.data.attemptId === latestDelivery.attemptId &&
+                  d.data.transportState === 'started',
+              )?.data
+          : undefined
       const startedMs = startedDelivery
         ? Date.parse(startedDelivery.observedAt)
         : Number.NaN
@@ -495,9 +497,32 @@ export function createBoardCoordinator(
             `Assignment "${verdict.data.assignmentId}" for verdict "${verdictMessageId}" not found on thread "${threadId}".`,
           )
         }
-        const nextId =
-          input.nextAssignmentId?.trim() || `assign-${randomUUID()}`
         const nextPromptHash = `sha256:${createHash('sha256').update(followUpSummary).digest('hex')}`
+        // Derive a stable successor assignmentId from the reviewed verdict +
+        // follow-up prompt so retrying `needs_followup` after a lost response
+        // deduplicates cleanly instead of creating duplicate rounds.
+        const stableSuffix = createHash('sha256')
+          .update(`${verdictMessageId}:${nextPromptHash}`)
+          .digest('hex')
+          .slice(0, 16)
+        const nextId =
+          input.nextAssignmentId?.trim() || `assign-followup-${stableSuffix}`
+        const existingSuccessor = view.assignments.find(
+          (a) => a.data.assignmentId === nextId,
+        )
+        const existingReview = view.reviews.find(
+          (r) =>
+            r.data.verdictMessageId === verdictMessageId &&
+            r.data.decision === 'needs_followup',
+        )
+        if (existingSuccessor && existingReview) {
+          return {
+            status: 'continued',
+            reviewMessageId: existingReview.messageId,
+            nextAssignmentId: nextId,
+            assignmentMessageId: existingSuccessor.messageId,
+          }
+        }
         const reviewedDelivery = [...view.deliveries]
           .reverse()
           .find(

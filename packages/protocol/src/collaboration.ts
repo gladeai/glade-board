@@ -777,6 +777,39 @@ const BOARD_MESSAGE_MAX_CHARS = 10_000
  * Reads `reviewPolicy` from the thread's `glade.assignment@1` block rather than
  * trusting a caller-supplied flag.
  */
+/**
+ * Inspect Markdown text for an unclosed fenced code block (``` or ````+,
+ * or ~~~+) and return the exact matching closing fence needed before appending
+ * a top-level Board protocol block, or `''` when all fences are balanced.
+ */
+function closingFenceForUnclosedBlock(markdown: string): string {
+  let openChar: '`' | '~' | null = null
+  let openLen = 0
+  for (const line of markdown.split(/\r?\n/)) {
+    const trimmed = line.trimStart()
+    if (openChar === null) {
+      const m = trimmed.match(/^(`{3,}|~{3,})/)
+      if (m) {
+        openChar = m[1]![0] as '`' | '~'
+        openLen = m[1]!.length
+      }
+    } else {
+      const re = new RegExp(`^${openChar}{${String(openLen)},}\\s*$`)
+      if (re.test(trimmed)) {
+        openChar = null
+        openLen = 0
+      }
+    }
+  }
+  return openChar ? `\n${openChar.repeat(openLen)}` : ''
+}
+
+function truncateBoardReason(text: string, max = 980): string {
+  const trimmed = text.trim()
+  if (trimmed.length <= max) return trimmed
+  return `${trimmed.slice(0, max - 3)}...`
+}
+
 export async function postVerdictAndHold(
   board: BoardHandle,
   held: HeldBoardTask,
@@ -809,18 +842,23 @@ export async function postVerdictAndHold(
   } else {
     const budget = BOARD_MESSAGE_MAX_CHARS - block.length - 4
     const suffix = '\n\n*(truncated to fit Board 10,000-char message limit)*'
-    const fenceClose = '\n```'
     let bodyText: string
-    if (fullBody.length <= budget) {
-      bodyText = fullBody
+    const fullCloser = closingFenceForUnclosedBlock(fullBody)
+    if (fullBody.length + fullCloser.length <= budget) {
+      bodyText = `${fullBody}${fullCloser}`
     } else {
-      const sliced = fullBody
-        .slice(0, Math.max(0, budget - suffix.length - fenceClose.length))
-        .trimEnd()
-      // Close any unclosed triple-backtick fence before appending the JSON block,
-      // otherwise Board's Markdown block parser treats glade.verdict@1 as prose.
-      const fenceCount = (sliced.match(/^```/gm) ?? []).length
-      bodyText = `${sliced}${fenceCount % 2 === 1 ? fenceClose : ''}${suffix}`
+      let sliceLen = Math.max(0, budget - suffix.length - 16)
+      let sliced = fullBody.slice(0, sliceLen).trimEnd()
+      let closer = closingFenceForUnclosedBlock(sliced)
+      while (
+        sliced.length + closer.length + suffix.length > budget &&
+        sliceLen > 0
+      ) {
+        sliceLen = Math.max(0, sliceLen - 16)
+        sliced = fullBody.slice(0, sliceLen).trimEnd()
+        closer = closingFenceForUnclosedBlock(sliced)
+      }
+      bodyText = `${sliced}${closer}${suffix}`
     }
     text = `${bodyText}\n\n${block}`
   }
@@ -833,20 +871,35 @@ export async function postVerdictAndHold(
       : {}),
   })
 
+  // Verify the Board actually parsed the top-level glade.verdict@1 block
+  // before placing awaiting_review, so a coordinator is never left with zero verdicts.
+  const hasParsedVerdict = message.blocks.some(
+    (b) => b.schema === 'glade.verdict' && b.version === 1,
+  )
+  if (!hasParsedVerdict) {
+    throw new Error(
+      `Posted verdict message "${message.id}" did not contain a parsed glade.verdict@1 block; refusing to place awaiting_review hold.`,
+    )
+  }
+
   if (valid.outcome === 'constraint_mismatch') {
     await held.fail(
-      valid.error ?? `Constraint mismatch: ${compactBlockSummary}`,
+      truncateBoardReason(
+        valid.error ?? `Constraint mismatch: ${compactBlockSummary}`,
+      ),
     )
     return message
   }
 
   if (reviewPolicy === 'auto_complete' && valid.outcome === 'completed_turn') {
-    await held.complete(compactBlockSummary)
+    await held.complete(truncateBoardReason(compactBlockSummary))
     return message
   }
 
   await held.block(
-    opts?.holdReason ?? 'Verdict posted; ready for independent review',
+    truncateBoardReason(
+      opts?.holdReason ?? 'Verdict posted; ready for independent review',
+    ),
     { kind: 'awaiting_review' },
   )
   return message
@@ -896,6 +949,15 @@ export async function recordReviewAndSettle(
     )
   }
 
+  const existingReview = view.reviews.find(
+    (r) => r.data.verdictMessageId === valid.verdictMessageId,
+  )
+  if (existingReview && existingReview.data.decision !== valid.decision) {
+    throw new Error(
+      `Verdict "${valid.verdictMessageId}" was already reviewed with decision "${existingReview.data.decision}"; refusing conflicting decision "${valid.decision}".`,
+    )
+  }
+
   const block = board.block(GLADE_REVIEW_SCHEMA, valid)
   const message = await board.reply(threadId, {
     text: block,
@@ -928,9 +990,13 @@ export async function recordReviewAndSettle(
 
   const claim = await claimHandle.tasks.claim(threadId)
   if (valid.decision === 'accepted') {
-    await claim.held.complete(valid.notes || 'Reviewed and accepted')
+    await claim.held.complete(
+      truncateBoardReason(valid.notes || 'Reviewed and accepted'),
+    )
   } else {
-    await claim.held.fail(valid.notes || 'Rejected in review')
+    await claim.held.fail(
+      truncateBoardReason(valid.notes || 'Rejected in review'),
+    )
   }
   return message
 }
@@ -1010,16 +1076,57 @@ export interface CollaborationThreadView {
 }
 
 /**
- * Strip fenced `glade.*@<version>` protocol JSON blocks from a Board message
- * text so callers receive the clean human-readable Markdown prose body.
+ * Strip top-level fenced `json#glade.<frame>@<version>` protocol JSON blocks
+ * from a Board message while preserving nested or quoted Markdown examples
+ * (e.g. inside 4-backtick fences) and ordinary non-protocol code blocks.
  */
 export function stripProtocolBlocks(text: string): string {
-  return text
-    .replace(
-      /```(?:[a-z0-9-]+#)?[a-z][a-z0-9.-]*@\d+\s*\r?\n[\s\S]*?\r?\n```/g,
-      '',
+  const lines = text.split(/\r?\n/)
+  const out: string[] = []
+  let outerFenceChar: '`' | '~' | null = null
+  let outerFenceLen = 0
+  let skippingProtocolBlock = false
+  let protocolFenceLen = 0
+
+  for (const line of lines) {
+    const trimmed = line.trimStart()
+    if (skippingProtocolBlock) {
+      if (new RegExp(`^\`{${String(protocolFenceLen)},}\\s*$`).test(trimmed)) {
+        skippingProtocolBlock = false
+        protocolFenceLen = 0
+      }
+      continue
+    }
+    if (outerFenceChar !== null) {
+      out.push(line)
+      if (
+        new RegExp(`^${outerFenceChar}{${String(outerFenceLen)},}\\s*$`).test(
+          trimmed,
+        )
+      ) {
+        outerFenceChar = null
+        outerFenceLen = 0
+      }
+      continue
+    }
+    const protoOpen = trimmed.match(
+      /^(`{3,})json#glade\.[a-z][a-z0-9-]*@\d+\s*$/,
     )
-    .trim()
+    if (protoOpen) {
+      skippingProtocolBlock = true
+      protocolFenceLen = protoOpen[1]!.length
+      continue
+    }
+    const anyOpen = trimmed.match(/^(`{3,}|~{3,})/)
+    if (anyOpen) {
+      outerFenceChar = anyOpen[1]![0] as '`' | '~'
+      outerFenceLen = anyOpen[1]!.length
+      out.push(line)
+      continue
+    }
+    out.push(line)
+  }
+  return out.join('\n').trim()
 }
 
 /**
@@ -1058,10 +1165,10 @@ export function readCollaborationThread(
     })
 
   const assignments = attachBody(reduced.state.assignments)
-  const deliveries = reduced.state.deliveries
+  const deliveries = attachBody(reduced.state.deliveries)
   const verdicts = attachBody(reduced.state.verdicts)
   const reviews = attachBody(reduced.state.reviews)
-  const steers = reduced.state.steers
+  const steers = attachBody(reduced.state.steers)
   const verdictById = new Map(verdicts.map((v) => [v.messageId, v]))
   for (const rev of reviews) {
     const targetVerdict = verdictById.get(rev.data.verdictMessageId)

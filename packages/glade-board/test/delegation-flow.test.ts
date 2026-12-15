@@ -175,15 +175,147 @@ test('runWorkerTask releases claim on missing workspace and parks on missing_wor
   }
 })
 
-test('isSafePrePromptAhpError only matches proven-unsent session creation errors', () => {
+test('isSafePrePromptAhpError only matches proven-unsent transient session creation errors', () => {
   assert.equal(
     isSafePrePromptAhpError(
       'Session creation failed: the editor reported that its organization settings did not load in time. No prompt was sent.',
+      'not-dispatched',
     ),
     true,
+  )
+  // Permanent session creation refusal must NOT be retried.
+  assert.equal(
+    isSafePrePromptAhpError(
+      'Session creation failed: the editor refused the request. No prompt was sent.',
+      'not-dispatched',
+    ),
+    false,
+  )
+  // Uncertain status must NOT be treated as proven-unsent.
+  assert.equal(
+    isSafePrePromptAhpError(
+      'Session creation failed: the editor reported that its organization settings did not load in time. No prompt was sent.',
+      'uncertain',
+    ),
+    false,
   )
   assert.equal(
     isSafePrePromptAhpError('Turn timed out after sending prompt.'),
     false,
   )
+})
+
+test('postVerdictAndHold repairs unclosed triple and quadruple fences and stripProtocolBlocks preserves quoted examples', async () => {
+  const srv = await makeUserHttpBoard()
+  try {
+    const { handle } = srv
+    const msg = await createAssignment(handle, 'delegation/sample', {
+      assignmentId: 'assign-fence-1',
+      project: { name: 'example-org/sample', workspaceMode: 'none' },
+      target: { profile: 'worker-fence', constraints: { host: 'claude' } },
+      guidance: { artifactDigest: 'local', revision: 'v1' },
+      brief: { promptHash: 'sha256:fence', summary: 'Fence test' },
+      reviewPolicy: 'independent_review',
+    })
+
+    // Reply containing an ordinary ```node@22 fence, a quoted 4-backtick
+    // example of json#glade.verdict@1, and ending inside an unclosed ``` fence.
+    const trickyReply = [
+      'Example non-protocol block:',
+      '```node@22',
+      'console.log(1)',
+      '```',
+      '',
+      'Quoted protocol example:',
+      '````markdown',
+      '```json#glade.verdict@1',
+      '{"example":true}',
+      '```',
+      '````',
+      '',
+      'Unclosed trailing fence:',
+      '```ts',
+      'const x = 1',
+    ].join('\n')
+
+    const workerHandle = handle.as('worker-fence')
+    const claim = await workerHandle.tasks.claim(msg.id)
+    await postVerdictAndHold(workerHandle, claim.held, msg.id, {
+      assignmentId: 'assign-fence-1',
+      attemptId: 'att-fence-1',
+      contributionId: 'contrib-fence-1',
+      outcome: 'completed_turn',
+      hasWrittenReply: true,
+      summary: trickyReply,
+    })
+
+    const view = readCollaborationThread(await handle.readThread(msg.id))
+    assert.equal(view.verdicts.length, 1)
+    const body = view.verdicts[0]!.body ?? ''
+    assert.ok(body.includes('```node@22'))
+    assert.ok(body.includes('{"example":true}'))
+    assert.ok(body.includes('const x = 1'))
+  } finally {
+    await srv.close()
+  }
+})
+
+test('runWorkerTask aborts before dispatch if lease expired during preflight', async () => {
+  const srv = await makeUserHttpBoard()
+  try {
+    const { handle } = srv
+    const msg = await createAssignment(handle, 'delegation/sample', {
+      assignmentId: 'assign-preflight-lease-1',
+      project: { name: 'example-org/sample' },
+      target: { profile: 'worker-race', constraints: { host: 'claude' } },
+      guidance: { artifactDigest: 'local', revision: 'v1' },
+      brief: { promptHash: 'sha256:race', summary: 'Race test' },
+      reviewPolicy: 'independent_review',
+    })
+
+    let executeCalled = false
+    const workerHandle = handle.as('worker-race')
+    const claim = await workerHandle.tasks.claim(msg.id)
+    const executor: DelegationExecutor = {
+      profile: 'worker-race',
+      attested: {
+        host: 'claude',
+        machine: 'mac:a',
+        accountPrincipal: 'test-user',
+        model: 'claude-test',
+        modelAttestation: 'per_turn',
+        capabilities: {
+          streaming: false,
+          steering: false,
+          liveSkillServing: false,
+        },
+      },
+      async checkWorkspaceAvailability() {
+        // Simulate losing the claim during preflight.
+        await claim.held.release()
+        return { ok: true as const }
+      },
+      async executeTurn() {
+        executeCalled = true
+        return {
+          outcome: 'completed_turn',
+          hasWrittenReply: true,
+          summary: 'should not run',
+        }
+      },
+    }
+
+    const outcome = await runWorkerTask({
+      board: handle,
+      taskId: msg.id,
+      executor,
+      existingClaim: claim,
+    })
+    assert.equal(outcome.status, 'lease_lost')
+    assert.equal(executeCalled, false)
+    const view = readCollaborationThread(await handle.readThread(msg.id))
+    assert.equal(view.deliveries.length, 0)
+  } finally {
+    await srv.close()
+  }
 })
