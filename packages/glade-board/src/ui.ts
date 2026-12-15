@@ -74,7 +74,7 @@ function formatUsageCompact(t: DoctorTargetHealth): string | undefined {
     : win.resetsIn
       ? ` · resets in ${win.resetsIn}`
       : ''
-  return `${String(win.usedPercent)}% ${win.label}${reset}`
+  return `${String(win.usedPercent)}% ${win.label} used${reset}`
 }
 
 function splitTargetDomain(t: DoctorTargetHealth): {
