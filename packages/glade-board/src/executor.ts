@@ -17,6 +17,7 @@ import { defaultMachineId } from './presence.ts'
 import { mergeProjectPolicies } from './policies.ts'
 import { managedAgentDelegationPath } from './provision.ts'
 import {
+  classifyTargetDomain,
   loadTargetsConfig,
   resolveProjectPolicy,
   type DelegationTarget,
@@ -615,6 +616,7 @@ export function createAgentDelegationExecutor(
       )
       const effectiveCfg = { ...cfg, projects: effectiveProjects }
 
+      const targetDomain = classifyTargetDomain(target)
       if (effectiveProjects.length === 0) {
         // Explicit per-target `projects = [...]` allowlist still works when
         // no [projects.*] domain policies exist; otherwise fail closed when
@@ -623,13 +625,6 @@ export function createAgentDelegationExecutor(
         const hasTargetAllowlist =
           target.kind === 'colleague' &&
           Boolean(target.projects && target.projects.length > 0)
-        const targetDomain =
-          target.domain ??
-          (target.name.startsWith('personal-')
-            ? 'personal'
-            : target.name.startsWith('work-')
-              ? 'work'
-              : undefined)
         if (hasTargetAllowlist || !targetDomain) {
           return { allowed: true as const }
         }
@@ -646,13 +641,6 @@ export function createAgentDelegationExecutor(
           reason: `Project "${projectName}" is not listed in worker targets.toml [projects.*] policy (fail-closed).`,
         }
       }
-      const targetDomain =
-        target.domain ??
-        (target.name.startsWith('personal-')
-          ? 'personal'
-          : target.name.startsWith('work-')
-            ? 'work'
-            : undefined)
       if (targetDomain && !policy.allowedDomains.includes(targetDomain)) {
         return {
           allowed: false as const,

@@ -222,6 +222,20 @@ function flagValue(args: readonly string[], name: string): string | undefined {
   return args[idx + 1]
 }
 
+interface CliMachineContext {
+  readonly rootDir?: string | undefined
+  readonly configPath: string
+  readonly binaryFlag?: string | undefined
+}
+
+function resolveCliMachineContext(args: readonly string[]): CliMachineContext {
+  return {
+    rootDir: flagValue(args, '--dir'),
+    configPath: resolveTargetsTomlPath(flagValue(args, '--config')),
+    binaryFlag: flagValue(args, '--binary'),
+  }
+}
+
 const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
 const DOCTOR_PROBE_TIMEOUT_MS = 20_000
 
@@ -557,7 +571,8 @@ async function main(): Promise<void> {
     process.exit(0)
   }
 
-  const rootDir = flagValue(args, '--dir')
+  const ctx = resolveCliMachineContext(args)
+  const { rootDir, configPath } = ctx
 
   switch (command) {
     case 'update': {
@@ -695,10 +710,9 @@ async function main(): Promise<void> {
     case 'up': {
       const remote = args.includes('--remote')
       const withWorkers = args.includes('--with-workers') || remote
-      const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
       let boardUrl: string
       if (remote) {
-        boardUrl = await requireBoardUrl({ rootDir })
+        boardUrl = await requireBoardUrl({ rootDir, configPath })
         console.log(`Connected to remote Board: ${boardUrl}`)
       } else {
         const portStr = flagValue(args, '--port')
@@ -714,7 +728,8 @@ async function main(): Promise<void> {
 
       if (withWorkers) {
         const binaryPath = await resolveAgentDelegationBinary(
-          flagValue(args, '--binary'),
+          ctx.binaryFlag,
+          rootDir,
         )
         const channel = flagValue(args, '--channel') ?? 'delegation/'
         const controller = new AbortController()
@@ -735,7 +750,7 @@ async function main(): Promise<void> {
     }
     case 'status': {
       const verbose = args.includes('--verbose')
-      const status = await localBoardStatus({ rootDir })
+      const status = await localBoardStatus({ rootDir, configPath })
       if (status.running) {
         const boardLabel = status.team
           ? `connected to ${status.team}`
@@ -935,7 +950,6 @@ async function main(): Promise<void> {
         process.exit(1)
       }
       const channel = flagValue(args, '--channel') ?? 'delegation/'
-      const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
       const once = args.includes('--once')
       const config = await loadTargetsConfig(configPath)
       const target = config.targets.find((t) => t.name === targetName)
@@ -946,10 +960,11 @@ async function main(): Promise<void> {
         process.exit(1)
       }
       const binaryPath = await resolveAgentDelegationBinary(
-        flagValue(args, '--binary'),
+        ctx.binaryFlag,
+        rootDir,
       )
       const skipDoctor = args.includes('--skip-doctor')
-      const boardUrl = await requireBoardUrl({ rootDir })
+      const boardUrl = await requireBoardUrl({ rootDir, configPath })
 
       const controller = new AbortController()
       const stop = () => controller.abort(new Error('Worker shutting down'))

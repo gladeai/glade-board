@@ -2,6 +2,7 @@ import { styleText } from 'node:util'
 import cliui from 'cliui'
 import type { DoctorTargetHealth } from './executor.ts'
 import { isWorkerPresenceFresh, type WorkerPresenceRecord } from './presence.ts'
+import { classifyTargetDomain } from './targets.ts'
 import type { BoardThreadSummary } from './threads.ts'
 
 export interface RenderMachineEntry {
@@ -98,13 +99,14 @@ function splitTargetDomain(t: DoctorTargetHealth): {
   readonly domain: 'work' | 'personal' | 'other'
   readonly shortName: string
 } {
-  if (t.domain === 'work' || t.name.startsWith('work-')) {
+  const domain = classifyTargetDomain(t)
+  if (domain === 'work') {
     return {
       domain: 'work',
       shortName: t.name.replace(/^work-/, ''),
     }
   }
-  if (t.domain === 'personal' || t.name.startsWith('personal-')) {
+  if (domain === 'personal') {
     return {
       domain: 'personal',
       shortName: t.name.replace(/^personal-/, ''),

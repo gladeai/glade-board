@@ -10,7 +10,7 @@ import {
   initTargetsToml,
   setBoardConnection,
 } from '../src/setup.ts'
-import { parseTargetsConfig } from '../src/targets.ts'
+import { classifyTargetDomain, parseTargetsConfig } from '../src/targets.ts'
 import { renderBoardSummary } from '../src/ui.ts'
 
 describe('one-command setup primitives', () => {
@@ -177,5 +177,44 @@ model = "gemini-2.5-pro"
     )
     assert.match(narrow, /reviewer\s+\(Mac\)/)
     assert.match(narrow, /claude\s+\(Windows\)/)
+  })
+
+  it('classifies explicit billing domain ahead of name prefix consistently across routing and UI', () => {
+    assert.equal(
+      classifyTargetDomain({ name: 'work-example', domain: 'personal' }),
+      'personal',
+    )
+    assert.equal(
+      classifyTargetDomain({ name: 'personal-example', domain: 'work' }),
+      'work',
+    )
+    assert.equal(classifyTargetDomain({ name: 'work-astra' }), 'work')
+    assert.equal(classifyTargetDomain({ name: 'personal-claude' }), 'personal')
+    assert.equal(classifyTargetDomain({ name: 'custom-bot' }), undefined)
+
+    const summary = renderBoardSummary({
+      mode: 'status',
+      boardLabel: 'connected to demo-team',
+      inspectorUrl: 'https://vercel.com/demo-team/~/board',
+      workers: [
+        {
+          machineId: 'mac:Studio',
+          platform: 'darwin',
+          targets: [
+            {
+              name: 'work-example',
+              backend: 'claude',
+              domain: 'personal',
+              ready: true,
+              status: 'ready',
+            },
+          ],
+        },
+      ],
+      columns: 80,
+      color: false,
+    })
+    assert.doesNotMatch(summary, /\bWork\b/)
+    assert.match(summary, /Personal\s+work-example\s+\(Mac\)/)
   })
 })

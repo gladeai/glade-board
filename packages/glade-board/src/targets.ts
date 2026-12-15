@@ -98,6 +98,25 @@ function parseDomain(v: unknown): BillingDomain | undefined {
   return v === 'work' || v === 'personal' ? v : undefined
 }
 
+/**
+ * Single authoritative billing-domain classification shared by coordinator
+ * routing, worker authorization, and CLI presentation.
+ *
+ * Explicit `domain` always takes precedence over `work-` / `personal-` name
+ * prefixes so an explicitly personal target named `work-example` is classified
+ * consistently everywhere.
+ */
+export function classifyTargetDomain(target: {
+  readonly name: string
+  readonly domain?: string | undefined
+}): BillingDomain | undefined {
+  const explicit = parseDomain(target.domain)
+  if (explicit) return explicit
+  if (target.name.startsWith('work-')) return 'work'
+  if (target.name.startsWith('personal-')) return 'personal'
+  return undefined
+}
+
 function parseBackend(v: unknown): TargetBackend | undefined {
   return v === 'ahp' || v === 'claude' || v === 'google' || v === 'codex'
     ? v
@@ -370,13 +389,10 @@ export function resolveColleagueForProject(
   }
 
   const direct = config.targets.find((t) => t.name === requestedColleague)
-  const inferredDomain: BillingDomain | undefined =
-    direct?.domain ??
-    (requestedColleague.startsWith('work-')
-      ? 'work'
-      : requestedColleague.startsWith('personal-')
-        ? 'personal'
-        : undefined)
+  const inferredDomain = classifyTargetDomain({
+    name: requestedColleague,
+    domain: direct?.domain,
+  })
 
   if (
     policy &&
