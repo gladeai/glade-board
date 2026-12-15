@@ -48,6 +48,10 @@
       "types": "./dist/presence.d.ts",
       "default": "./dist/presence.js"
     },
+    "./policies": {
+      "types": "./dist/policies.d.ts",
+      "default": "./dist/policies.js"
+    },
     "./setup": {
       "types": "./dist/setup.d.ts",
       "default": "./dist/setup.js"

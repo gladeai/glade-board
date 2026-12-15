@@ -4,11 +4,13 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/agent-plugins/collaboration'
 import { defaultMachineId } from './presence.ts'
+import { mergeProjectPolicies } from './policies.ts'
 import { managedAgentDelegationPath } from './provision.ts'
 import {
   loadTargetsConfig,
   resolveProjectPolicy,
   type DelegationTarget,
+  type ProjectPolicy,
 } from './targets.ts'
 import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
 
@@ -20,6 +22,9 @@ export interface AgentDelegationExecutorOptions {
   readonly machineId?: string | undefined
   readonly accountPrincipal?: string | undefined
   readonly defaultWorkspace?: string | undefined
+  readonly getBoardPolicies?:
+    | (() => Promise<readonly ProjectPolicy[]> | readonly ProjectPolicy[])
+    | undefined
   readonly onProviderDegraded?: (reason: string, remediation: string) => void
 }
 
@@ -458,7 +463,16 @@ export function createAgentDelegationExecutor(
         }
       }
 
-      if (cfg.projects.length === 0) {
+      const boardPolicies = options.getBoardPolicies
+        ? await options.getBoardPolicies()
+        : []
+      const effectiveProjects = mergeProjectPolicies(
+        cfg.projects,
+        boardPolicies,
+      )
+      const effectiveCfg = { ...cfg, projects: effectiveProjects }
+
+      if (effectiveProjects.length === 0) {
         // Explicit per-target `projects = [...]` allowlist still works when
         // no [projects.*] domain policies exist; otherwise fail closed when
         // the target has a billing domain (`work` / `personal`) so an
@@ -478,11 +492,11 @@ export function createAgentDelegationExecutor(
         }
         return {
           allowed: false as const,
-          reason: `No [projects.*] policy is configured in worker targets.toml for "${projectName}" (fail-closed). Run: glade-board project add "${projectName}" --allowed personal,work --prefer personal`,
+          reason: `No [projects.*] policy is configured in worker targets.toml or Board policies for "${projectName}" (fail-closed). Run: glade-board project add "${projectName}" --allowed personal,work --prefer personal`,
         }
       }
 
-      const policy = resolveProjectPolicy(cfg, projectName)
+      const policy = resolveProjectPolicy(effectiveCfg, projectName)
       if (!policy) {
         return {
           allowed: false as const,

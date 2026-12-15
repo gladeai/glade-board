@@ -15,6 +15,11 @@ import {
   resolveWorkerWorkspace,
 } from '../src/executor.ts'
 import {
+  mergeProjectPolicies,
+  publishBoardProjectPolicy,
+  readBoardProjectPolicies,
+} from '../src/policies.ts'
+import {
   isWorkerPresenceFresh,
   type WorkerPresenceRecord,
 } from '../src/presence.ts'
@@ -540,6 +545,84 @@ prefer_domain = "work"
       const unmatchedRes =
         await unmatchedExec.checkProjectPolicy?.('other/repo')
       assert.equal(unmatchedRes?.allowed, false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('publishes, reads, and merges Board-synced org billing policies without leaking local workspace paths', async () => {
+    const { board: createVercelBoard } = await import('@vercel/board')
+    const { local } = await import('@vercel/board/backend-local')
+    const memBoard = createVercelBoard({ backend: local({ memory: true }) })
+
+    await publishBoardProjectPolicy(memBoard, {
+      pattern: 'wycats/*',
+      allowedDomains: ['personal', 'work'],
+      preferDomain: 'personal',
+    })
+    await publishBoardProjectPolicy(memBoard, {
+      pattern: 'acme/*',
+      allowedDomains: ['work'],
+      preferDomain: 'work',
+    })
+
+    const boardPolicies = await readBoardProjectPolicies(memBoard)
+    assert.equal(boardPolicies.length, 2)
+    assert.equal(boardPolicies[0]?.pattern, 'acme/*')
+    assert.equal(boardPolicies[0]?.workspace, undefined)
+    assert.equal(boardPolicies[1]?.pattern, 'wycats/*')
+    assert.equal(boardPolicies[1]?.preferDomain, 'personal')
+
+    // Local [projects.*] entry overrides exact pattern and keeps machine-local workspace.
+    const merged = mergeProjectPolicies(
+      [
+        {
+          pattern: 'wycats/*',
+          allowedDomains: ['personal'],
+          preferDomain: 'personal',
+          workspace: 'C:\\Users\\dev\\wycats',
+        },
+      ],
+      boardPolicies,
+    )
+    const acme = merged.find((p) => p.pattern === 'acme/*')
+    const wycats = merged.find((p) => p.pattern === 'wycats/*')
+    assert.deepEqual(acme?.allowedDomains, ['work'])
+    assert.equal(acme?.workspace, undefined)
+    assert.deepEqual(wycats?.allowedDomains, ['personal'])
+    assert.equal(wycats?.workspace, 'C:\\Users\\dev\\wycats')
+
+    // Worker with empty local [projects.*] authorizes using Board-synced policies.
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-syncpol-'))
+    try {
+      const emptyPath = join(dir, 'targets.toml')
+      await writeFile(
+        emptyPath,
+        `[targets.personal-claude]
+backend = "claude"
+domain = "personal"
+`,
+      )
+      const exec = createAgentDelegationExecutor({
+        target: {
+          kind: 'colleague',
+          name: 'personal-claude',
+          backend: 'claude',
+          domain: 'personal',
+        },
+        binaryPath: '/bin/true',
+        runsDir: join(dir, 'runs'),
+        configPath: emptyPath,
+        getBoardPolicies: () => readBoardProjectPolicies(memBoard),
+      })
+      assert.equal(
+        (await exec.checkProjectPolicy?.('wycats/demo'))?.allowed,
+        true,
+      )
+      assert.equal(
+        (await exec.checkProjectPolicy?.('acme/secret'))?.allowed,
+        false,
+      )
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

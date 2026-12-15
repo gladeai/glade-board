@@ -22,6 +22,10 @@ import {
 } from './local.ts'
 import { runBoardMcpServer } from './mcp.ts'
 import {
+  publishBoardProjectPolicy,
+  readBoardProjectPolicies,
+} from './policies.ts'
+import {
   DEFAULT_PRESENCE_TTL_MS,
   defaultMachineId,
   publishWorkerPresence,
@@ -252,6 +256,7 @@ async function runSupervisedWorkers(opts: {
       binaryPath: opts.binaryPath,
       runsDir: join(paths.rootDir, 'runs'),
       configPath: opts.configPath,
+      getBoardPolicies: () => readBoardProjectPolicies(raw).catch(() => []),
       onProviderDegraded(reason, remediation) {
         console.error(
           `[glade-board] target "${target.name}" marked degraded (${reason}): ${remediation}`,
@@ -558,6 +563,27 @@ async function main(): Promise<void> {
         }
       }
 
+      // Best-effort seed: publish any local [projects.*] domain policies that
+      // are not yet on the Board (never publishing machine-local workspace paths).
+      try {
+        const localCfg = await loadTargetsConfig(configPath)
+        const existingBoardPolicies = await readBoardProjectPolicies(conn.raw)
+        const existingPatterns = new Set(
+          existingBoardPolicies.map((p) => p.pattern),
+        )
+        for (const p of localCfg.projects) {
+          if (!existingPatterns.has(p.pattern)) {
+            await publishBoardProjectPolicy(conn.raw, {
+              pattern: p.pattern,
+              allowedDomains: p.allowedDomains,
+              preferDomain: p.preferDomain,
+            })
+          }
+        }
+      } catch {
+        // ignore best-effort policy seed failures
+      }
+
       const svc = skipService
         ? { installed: false, location: 'skipped' }
         : await installBoardService({ remote: Boolean(team), rootDir })
@@ -762,6 +788,7 @@ async function main(): Promise<void> {
         )
         process.exit(1)
       }
+      const localOnly = args.includes('--local-only')
       const updatedPath = await addProjectPolicy({
         configPath: flagValue(args, '--config'),
         pattern,
@@ -769,8 +796,28 @@ async function main(): Promise<void> {
         preferDomain,
         workspace: flagValue(args, '--workspace'),
       })
+      let syncedToBoard = false
+      if (!localOnly) {
+        try {
+          const status = await localBoardStatus({
+            rootDir,
+            configPath: flagValue(args, '--config'),
+          })
+          if (status.running) {
+            const { raw } = connectBoardAtUrl(status.url)
+            await publishBoardProjectPolicy(raw, {
+              pattern,
+              allowedDomains,
+              preferDomain,
+            })
+            syncedToBoard = true
+          }
+        } catch {
+          // Best-effort sync; local targets.toml is already updated.
+        }
+      }
       console.log(
-        `Updated [projects."${pattern}"] in ${updatedPath} (allowed=${allowedDomains.join(',')}, prefer=${preferDomain})`,
+        `Updated [projects."${pattern}"] in ${updatedPath} (allowed=${allowedDomains.join(',')}, prefer=${preferDomain})${syncedToBoard ? ' · synced to Board' : ''}`,
       )
       break
     }

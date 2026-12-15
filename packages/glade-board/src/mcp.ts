@@ -15,6 +15,7 @@ import {
   requireBoardUrl,
   type LocalBoardOptions,
 } from './local.ts'
+import { mergeProjectPolicies, readBoardProjectPolicies } from './policies.ts'
 import { readWorkerPresence, type WorkerPresenceRecord } from './presence.ts'
 import {
   loadTargetsConfig,
@@ -162,21 +163,33 @@ export async function handleBoardMcpToolCall(
       }
 
       let workers: readonly WorkerPresenceRecord[] = []
+      let boardPolicies: Awaited<ReturnType<typeof readBoardProjectPolicies>> =
+        []
       if (boardStatus.running) {
         try {
           const { raw } = connectBoardAtUrl(boardStatus.url)
-          workers = await readWorkerPresence(raw)
+          ;[workers, boardPolicies] = await Promise.all([
+            readWorkerPresence(raw),
+            readBoardProjectPolicies(raw),
+          ])
         } catch {
           workers = []
+          boardPolicies = []
         }
       }
+
+      const mergedProjects = mergeProjectPolicies(
+        config.projects,
+        boardPolicies,
+      )
 
       return {
         boardStatus,
         configPath,
         targets: [...config.targets],
         aliases: [...config.aliases],
-        projects: [...config.projects],
+        projects: [...mergedProjects],
+        boardPolicies: [...boardPolicies],
         doctor,
         doctorError,
         workers,
@@ -199,29 +212,11 @@ export async function handleBoardMcpToolCall(
       }
 
       const configPath = resolveTargetsTomlPath(options.configPath)
-      let resolvedColleague = requestedColleague
-      let resolvedViaAlias = false
-      let resolvedDomain: string | undefined
+      let localConfig: TargetsConfig | null = null
       let missingLocalConfig = false
 
       try {
-        const config = await loadTargetsConfig(configPath)
-        const selection = resolveColleagueForProject(
-          config,
-          project,
-          requestedColleague,
-        )
-        if (!selection.ok) {
-          return {
-            status: 'refused',
-            code: selection.code,
-            message: selection.message,
-            remediation: selection.remediation,
-          }
-        }
-        resolvedColleague = selection.targetName
-        resolvedViaAlias = selection.resolvedViaAlias
-        resolvedDomain = selection.domain
+        localConfig = await loadTargetsConfig(configPath)
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | null)?.code
         if (code !== 'ENOENT') {
@@ -237,6 +232,36 @@ export async function handleBoardMcpToolCall(
       }
 
       const { handle, raw, inspectorUrl } = await connectBoard(options)
+
+      let resolvedColleague = requestedColleague
+      let resolvedViaAlias = false
+      let resolvedDomain: string | undefined
+
+      if (localConfig) {
+        const boardPolicies = await readBoardProjectPolicies(raw).catch(
+          () => [],
+        )
+        const effectiveConfig: TargetsConfig = {
+          ...localConfig,
+          projects: mergeProjectPolicies(localConfig.projects, boardPolicies),
+        }
+        const selection = resolveColleagueForProject(
+          effectiveConfig,
+          project,
+          requestedColleague,
+        )
+        if (!selection.ok) {
+          return {
+            status: 'refused',
+            code: selection.code,
+            message: selection.message,
+            remediation: selection.remediation,
+          }
+        }
+        resolvedColleague = selection.targetName
+        resolvedViaAlias = selection.resolvedViaAlias
+        resolvedDomain = selection.domain
+      }
 
       // When local targets.toml is absent (pure remote caller), preserve
       // explicit remote target names while refusing unresolved role aliases
