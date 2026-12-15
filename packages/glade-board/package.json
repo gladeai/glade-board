@@ -60,6 +60,10 @@
       "types": "./dist/threads.d.ts",
       "default": "./dist/threads.js"
     },
+    "./coordinator": {
+      "types": "./dist/coordinator.d.ts",
+      "default": "./dist/coordinator.js"
+    },
     "./setup": {
       "types": "./dist/setup.d.ts",
       "default": "./dist/setup.js"
