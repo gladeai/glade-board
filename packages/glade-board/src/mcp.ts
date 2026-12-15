@@ -75,9 +75,14 @@ const TOOL_DEFINITIONS = [
         },
         workspaceMode: {
           type: 'string',
-          enum: ['required', 'none'],
+          enum: ['required', 'none', 'worktree'],
           description:
-            'Set to "none" for self-contained questions, design reviews, or reasoning tasks that do not need a local repository checkout (worker runs in an isolated empty scratch dir while still enforcing project billing policy). Defaults to "required".',
+            'Workspace isolation mode: "required" (default) uses the worker\'s local checkout directly; "none" uses an empty scratch dir for workspace-independent reasoning; "worktree" materializes an isolated per-attempt Git worktree and exports changes as a thin Git bundle checkpoint attached to the Board verdict.',
+        },
+        revision: {
+          type: 'string',
+          description:
+            'Optional Git commit OID to pin when workspaceMode is "worktree" (defaults to the worker checkout\'s HEAD).',
         },
         colleague: {
           type: 'string',
@@ -178,7 +183,9 @@ export async function handleBoardMcpToolCall(
 
     case 'board_delegate': {
       const workspaceMode =
-        args.workspaceMode === 'none' || args.workspaceMode === 'required'
+        args.workspaceMode === 'none' ||
+        args.workspaceMode === 'required' ||
+        args.workspaceMode === 'worktree'
           ? args.workspaceMode
           : undefined
       return coordinator.delegate({
@@ -188,6 +195,7 @@ export async function handleBoardMcpToolCall(
         workspace:
           typeof args.workspace === 'string' ? args.workspace : undefined,
         workspaceMode,
+        revision: typeof args.revision === 'string' ? args.revision : undefined,
         artifactRefs: Array.isArray(args.artifactRefs)
           ? args.artifactRefs.map(String)
           : undefined,

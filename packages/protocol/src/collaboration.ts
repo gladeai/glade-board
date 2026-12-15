@@ -7,6 +7,7 @@ import {
   formatBoardBlock,
   protocolBoardSchemas,
   reduceProtocolThread,
+  type BoardAttachment,
   type BoardHandle,
   type BoardMessage,
   type BoardThread,
@@ -28,12 +29,24 @@ export interface TargetConstraints {
   readonly account?: string | undefined
 }
 
+export interface GladeCheckpointRef {
+  readonly attachmentId: string
+  readonly baseOid: string
+  readonly commitOid: string
+  readonly treeOid?: string | undefined
+  readonly sha256: string
+  readonly files: readonly string[]
+  readonly diffstat?: string | undefined
+}
+
 export interface GladeAssignmentV1 {
   readonly assignmentId: string
   readonly project: {
     readonly name: string
     readonly workspace?: string | undefined
-    readonly workspaceMode?: 'required' | 'none' | undefined
+    readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
+    readonly revision?: string | undefined
+    readonly inputCheckpoint?: GladeCheckpointRef | undefined
   }
   readonly target: {
     readonly profile: string
@@ -105,6 +118,7 @@ export interface GladeVerdictV1 {
   readonly hasWrittenReply: boolean
   readonly summary: string
   readonly artifactRefs?: readonly string[] | undefined
+  readonly checkpoint?: GladeCheckpointRef | undefined
   readonly error?: string | undefined
 }
 
@@ -277,6 +291,20 @@ function createBlockSchema<T>(
 const nonEmptyString: FieldSpec = { type: 'string', minLength: 1 }
 const anyString: FieldSpec = { type: 'string' }
 
+const checkpointRefSpec: FieldSpec = {
+  type: 'object',
+  required: ['attachmentId', 'baseOid', 'commitOid', 'sha256', 'files'],
+  properties: {
+    attachmentId: nonEmptyString,
+    baseOid: nonEmptyString,
+    commitOid: nonEmptyString,
+    treeOid: anyString,
+    sha256: nonEmptyString,
+    files: { type: 'stringArray' },
+    diffstat: anyString,
+  },
+}
+
 const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
   type: 'object',
   required: [
@@ -295,7 +323,12 @@ const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
       properties: {
         name: nonEmptyString,
         workspace: anyString,
-        workspaceMode: { type: 'enum', values: ['required', 'none'] },
+        workspaceMode: {
+          type: 'enum',
+          values: ['required', 'none', 'worktree'],
+        },
+        revision: anyString,
+        inputCheckpoint: checkpointRefSpec,
       },
     },
     target: {
@@ -427,6 +460,7 @@ const verdictBuilt = createBlockSchema<GladeVerdictV1>({
     hasWrittenReply: { type: 'boolean' },
     summary: anyString,
     artifactRefs: { type: 'stringArray' },
+    checkpoint: checkpointRefSpec,
     error: anyString,
   },
 })
@@ -699,6 +733,7 @@ export async function createAssignment(
     readonly headline?: string | undefined
     readonly labels?: Readonly<Record<string, string>> | undefined
     readonly needs?: readonly string[] | undefined
+    readonly attachments?: readonly BoardAttachment[] | undefined
   },
 ): Promise<BoardMessage> {
   const valid = await parseSchema(gladeAssignmentV1Schema, assignment)
@@ -710,6 +745,7 @@ export async function createAssignment(
     for: valid.target.profile,
     labels: opts?.labels,
     needs: opts?.needs,
+    attachments: opts?.attachments,
   })
 }
 
@@ -746,7 +782,10 @@ export async function postVerdictAndHold(
   held: HeldBoardTask,
   threadId: string,
   verdict: GladeVerdictV1,
-  opts?: { readonly holdReason?: string | undefined },
+  opts?: {
+    readonly holdReason?: string | undefined
+    readonly attachments?: readonly BoardAttachment[] | undefined
+  },
 ): Promise<BoardMessage> {
   const valid = await parseSchema(gladeVerdictV1Schema, verdict)
   const view = readCollaborationThread(await board.readThread(threadId))
@@ -789,6 +828,9 @@ export async function postVerdictAndHold(
   const message = await board.reply(threadId, {
     text,
     idempotencyKey: `${valid.assignmentId}:${valid.attemptId}:verdict:${valid.contributionId}`,
+    ...(opts?.attachments && opts.attachments.length > 0
+      ? { attachments: opts.attachments }
+      : {}),
   })
 
   if (valid.outcome === 'constraint_mismatch') {

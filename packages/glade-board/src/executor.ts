@@ -1,5 +1,5 @@
-import { access, mkdir, realpath, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { access, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/agent-plugins/collaboration'
 import { runAhpColleagueTurn, runAhpSavedAssignmentTurn } from './ahp-runner.ts'
 import {
@@ -20,11 +20,17 @@ import {
   type TargetsConfig,
 } from './targets.ts'
 import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
+import {
+  exportWorktreeCheckpoint,
+  materializeAttemptWorktree,
+  type MaterializedWorktree,
+} from './worktree.ts'
 
 export interface AgentDelegationExecutorOptions {
   readonly target: DelegationTarget
   readonly binaryPath: string
   readonly runsDir: string
+  readonly gladeRootDir?: string | undefined
   readonly configPath?: string | undefined
   readonly machineId?: string | undefined
   readonly accountPrincipal?: string | undefined
@@ -224,7 +230,7 @@ export type WorkspaceResolution =
 export async function resolveWorkerWorkspace(opts: {
   readonly projectName: string
   readonly assignmentWorkspace?: string | undefined
-  readonly workspaceMode?: 'required' | 'none' | undefined
+  readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
   readonly scratchDir?: string | undefined
   readonly configPath?: string | undefined
   readonly localConfig?: TargetsConfig | undefined
@@ -463,66 +469,145 @@ export function createAgentDelegationExecutor(
           error: 'workspace_not_found',
         }
       }
-      const workspace = resolvedWs.workspace
 
-      if (target.backend === 'ahp' && target.kind === 'colleague') {
-        return runAhpColleagueTurn({
-          target,
-          binaryPath,
-          runsDir,
-          runDir,
-          safeThread,
-          safeAssignment,
-          assignment,
-          artifactLines,
-          workspace,
-          env,
-          signal,
-          onProviderDegraded: options.onProviderDegraded,
-        })
+      let workspace = resolvedWs.workspace
+      let materialized: MaterializedWorktree | undefined
+      if (assignment.project.workspaceMode === 'worktree') {
+        try {
+          let inputBundleBytes: Uint8Array | undefined
+          if (assignment.project.inputCheckpoint) {
+            if (!request.downloadAttachment) {
+              throw new Error(
+                'BoardHandle does not support download(); cannot materialize inbound checkpoint.',
+              )
+            }
+            inputBundleBytes = await request.downloadAttachment(
+              assignment.project.inputCheckpoint.attachmentId,
+            )
+          }
+          materialized = await materializeAttemptWorktree({
+            gladeRootDir: options.gladeRootDir ?? dirname(runsDir),
+            projectName: assignment.project.name,
+            sourceRepoPath: resolvedWs.workspace,
+            attemptKey: `${safeAssignment}-${safeAttempt}`,
+            revision: assignment.project.revision,
+            inputBundleBytes,
+            inputSha256: assignment.project.inputCheckpoint?.sha256,
+            inputCommitOid: assignment.project.inputCheckpoint?.commitOid,
+            signal,
+          })
+          workspace = materialized.worktreeDir
+        } catch (err) {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: `Failed to materialize isolated worktree: ${err instanceof Error ? err.message : String(err)}`,
+            error: 'worktree_materialize_failed',
+          }
+        }
       }
 
-      if (target.backend === 'ahp' && target.kind === 'saved_assignment') {
-        return runAhpSavedAssignmentTurn({
-          target,
-          binaryPath,
-          configPath,
-          taskFile,
-          workspace,
-          env,
-          signal,
-        })
+      const executeInWorkspace = async (): Promise<TurnExecutionResult> => {
+        if (target.backend === 'ahp' && target.kind === 'colleague') {
+          return runAhpColleagueTurn({
+            target,
+            binaryPath,
+            runsDir,
+            runDir,
+            safeThread,
+            safeAssignment,
+            assignment,
+            artifactLines,
+            workspace,
+            env,
+            signal,
+            onProviderDegraded: options.onProviderDegraded,
+          })
+        }
+
+        if (target.backend === 'ahp' && target.kind === 'saved_assignment') {
+          return runAhpSavedAssignmentTurn({
+            target,
+            binaryPath,
+            configPath,
+            taskFile,
+            workspace,
+            env,
+            signal,
+          })
+        }
+
+        if (
+          target.backend === 'claude' ||
+          target.backend === 'google' ||
+          target.backend === 'codex'
+        ) {
+          return runNativeProviderTurn({
+            target: target as DelegationTarget & {
+              readonly backend: 'claude' | 'google' | 'codex'
+            },
+            binaryPath,
+            runsDir,
+            runDir,
+            safeAssignment,
+            safeAttempt,
+            taskFile,
+            assignment,
+            workspace,
+            workspaceSource: resolvedWs.source,
+            codexResume,
+            env,
+            signal,
+          })
+        }
+
+        return {
+          outcome: 'failed',
+          hasWrittenReply: false,
+          summary: `Unsupported target configuration for "${target.name}".`,
+          error: `Backend "${target.backend}" with kind "${target.kind}" is not executable by this adapter.`,
+        }
       }
 
-      if (
-        target.backend === 'claude' ||
-        target.backend === 'google' ||
-        target.backend === 'codex'
-      ) {
-        return runNativeProviderTurn({
-          target: target as DelegationTarget & {
-            readonly backend: 'claude' | 'google' | 'codex'
-          },
-          binaryPath,
-          runsDir,
-          runDir,
-          safeAssignment,
-          safeAttempt,
-          taskFile,
-          assignment,
-          workspace,
-          workspaceSource: resolvedWs.source,
-          codexResume,
-          env,
-          signal,
-        })
-      }
-
-      return {
-        outcome: 'failed',
-        hasWrittenReply: false,
-        summary: `Unsupported target configuration for "${target.name}".`,
-        error: `Backend "${target.backend}" with kind "${target.kind}" is not executable by this adapter.`,
+      try {
+        const turnResult = await executeInWorkspace()
+        if (
+          materialized &&
+          !signal.aborted &&
+          turnResult.outcome === 'completed_turn'
+        ) {
+          try {
+            const checkpointExport = await exportWorktreeCheckpoint({
+              bareDir: materialized.bareDir,
+              worktreeDir: materialized.worktreeDir,
+              baseOid: materialized.baseOid,
+              message: `glade-board checkpoint ${assignment.assignmentId} (${attemptId})`,
+              signal,
+            })
+            if (checkpointExport) {
+              return { ...turnResult, checkpointExport }
+            }
+          } catch (err) {
+            return {
+              outcome: 'failed',
+              hasWrittenReply: turnResult.hasWrittenReply,
+              summary: `Worker completed turn but checkpoint export was refused: ${err instanceof Error ? err.message : String(err)}`,
+              conversationRef: turnResult.conversationRef,
+              artifactRefs: turnResult.artifactRefs,
+              error: 'checkpoint_export_failed',
+            }
+          }
+        }
+        return turnResult
+      } finally {
+        if (materialized) {
+          await rm(materialized.worktreeDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          }).catch(() => undefined)
+        }
       }
     },
   }

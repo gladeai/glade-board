@@ -198,6 +198,7 @@ export async function runSupervisedWorkers(
           target,
           binaryPath: opts.binaryPath,
           runsDir: join(paths.rootDir, 'runs'),
+          gladeRootDir: paths.rootDir,
           configPath: opts.configPath,
           getBoardPolicies: () => readBoardProjectPolicies(raw).catch(() => []),
           onProviderDegraded,

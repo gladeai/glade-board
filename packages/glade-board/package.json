@@ -79,6 +79,10 @@
     "./projector": {
       "types": "./dist/projector.d.ts",
       "default": "./dist/projector.js"
+    },
+    "./worktree": {
+      "types": "./dist/worktree.d.ts",
+      "default": "./dist/worktree.js"
     }
   },
   "files": [

@@ -68,7 +68,8 @@ export interface DelegateInput {
   readonly colleague: string
   readonly summary: string
   readonly workspace?: string | undefined
-  readonly workspaceMode?: 'required' | 'none' | undefined
+  readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
+  readonly revision?: string | undefined
   readonly artifactRefs?: readonly string[] | undefined
   readonly host?: string | undefined
   readonly machine?: string | undefined
@@ -350,6 +351,9 @@ export function createBoardCoordinator(
           ...(input.workspaceMode
             ? { workspaceMode: input.workspaceMode }
             : {}),
+          ...(input.revision?.trim()
+            ? { revision: input.revision.trim() }
+            : {}),
         },
         target: {
           profile: resolvedColleague,
@@ -460,6 +464,13 @@ export function createBoardCoordinator(
           {
             ...reviewedAssignment,
             assignmentId: nextId,
+            project: {
+              ...reviewedAssignment.project,
+              ...(reviewedAssignment.project.workspaceMode === 'worktree' &&
+              verdict.data.checkpoint
+                ? { inputCheckpoint: verdict.data.checkpoint }
+                : {}),
+            },
             target: {
               ...reviewedAssignment.target,
               constraints: {

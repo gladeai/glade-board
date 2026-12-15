@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
+  BoardAttachment,
   BoardClaim,
   BoardClaimProof,
   BoardHandle,
@@ -14,8 +15,10 @@ import {
   type AttestedWorker,
   type CollaborationThreadView,
   type GladeAssignmentV1,
+  type GladeCheckpointRef,
   type GladeVerdictV1,
 } from '@gladeai/agent-plugins/collaboration'
+import type { ExportedCheckpoint } from './worktree.ts'
 
 export interface PersistedClaim {
   readonly taskId: string
@@ -142,6 +145,7 @@ export interface TurnExecutionResult {
   readonly summary: string
   readonly conversationRef?: string | undefined
   readonly artifactRefs?: readonly string[] | undefined
+  readonly checkpointExport?: ExportedCheckpoint | undefined
   readonly error?: string | undefined
 }
 
@@ -162,6 +166,9 @@ export interface DelegationExecutor {
     readonly threadId: string
     readonly assignment: GladeAssignmentV1
     readonly attemptId: string
+    readonly downloadAttachment?:
+      | ((attachmentId: string) => Promise<Uint8Array>)
+      | undefined
     readonly signal: AbortSignal
   }): Promise<TurnExecutionResult>
 }
@@ -426,6 +433,9 @@ export async function runWorkerTask(
       threadId: taskId,
       assignment: latestAssignment,
       attemptId,
+      downloadAttachment: workerHandle.download
+        ? (attachmentId: string) => workerHandle.download!(attachmentId)
+        : undefined,
       signal: controller.signal,
     })
   } catch (err) {
@@ -478,14 +488,53 @@ export async function runWorkerTask(
       lastChangedAt: new Date().toISOString(),
     })
 
+    let checkpoint: GladeCheckpointRef | undefined
+    let attachments: readonly BoardAttachment[] | undefined
+    let summary = result.summary
+    if (result.checkpointExport) {
+      if (!workerHandle.upload) {
+        throw new Error(
+          'BoardHandle does not support upload(); cannot publish worktree checkpoint attachment.',
+        )
+      }
+      const cp = result.checkpointExport
+      const uploaded = await workerHandle.upload({
+        name: `checkpoint-${attemptId}.bundle`,
+        data: cp.bundleBytes,
+        contentType: 'application/octet-stream',
+      })
+      attachments = [uploaded]
+      checkpoint = {
+        attachmentId: uploaded.id,
+        baseOid: cp.baseOid,
+        commitOid: cp.commitOid,
+        treeOid: cp.treeOid,
+        sha256: cp.sha256,
+        files: cp.files,
+        diffstat: cp.diffstat,
+      }
+      const manifestBlock = [
+        '',
+        '### Checkpoint',
+        `- Commit: \`${cp.commitOid}\` (base \`${cp.baseOid}\`)`,
+        `- Files (${String(cp.files.length)}): ${cp.files.slice(0, 20).join(', ')}${cp.files.length > 20 ? `, ... (+${String(cp.files.length - 20)} more)` : ''}`,
+        cp.diffstat ? `\n\`\`\`\n${cp.diffstat}\n\`\`\`` : '',
+        `- Fetch locally: \`glade-board fetch ${taskId}\``,
+      ]
+        .filter((line) => line.length > 0)
+        .join('\n')
+      summary = `${summary.trimEnd()}\n${manifestBlock}`
+    }
+
     const verdict: GladeVerdictV1 = {
       assignmentId,
       attemptId,
       contributionId: `contrib-${attemptId}`,
       outcome: result.outcome,
       hasWrittenReply: result.hasWrittenReply,
-      summary: result.summary,
+      summary,
       artifactRefs: result.artifactRefs,
+      ...(checkpoint ? { checkpoint } : {}),
       error: result.error,
     }
     const verdictMsg = await postVerdictAndHold(
@@ -493,6 +542,7 @@ export async function runWorkerTask(
       held!,
       taskId,
       verdict,
+      attachments ? { attachments } : undefined,
     )
     await claimStore?.remove(taskId, executor.profile)
 
