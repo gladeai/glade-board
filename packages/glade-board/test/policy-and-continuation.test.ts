@@ -423,4 +423,125 @@ workspace = ${JSON.stringify(dir)}
     assert.equal(exec.attested.machine, 'win:TESTBOX')
     assert.equal(exec.attested.capabilities.steering, false)
   })
+
+  it('fails closed on missing, empty, malformed, and unmatched project policy configurations', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-failclosed-'))
+    try {
+      // 1. Empty [projects.*] table: role alias must NOT silently default to work.
+      const emptyPoliciesConfig = parseTargetsConfig(`
+[targets.work-fable]
+backend = "ahp"
+domain = "work"
+
+[targets.personal-claude]
+backend = "claude"
+domain = "personal"
+
+[aliases.fable]
+work = "work-fable"
+personal = "personal-claude"
+`)
+      const aliasNoPolicy = resolveColleagueForProject(
+        emptyPoliciesConfig,
+        'wycats/personal-repo',
+        'fable',
+      )
+      assert.equal(aliasNoPolicy.ok, false)
+      if (!aliasNoPolicy.ok) {
+        assert.equal(aliasNoPolicy.code, 'unlisted_project')
+        assert.match(aliasNoPolicy.remediation, /glade-board project add/)
+      }
+
+      // Explicit target name still resolves when no [projects.*] table exists.
+      const explicitNoPolicy = resolveColleagueForProject(
+        emptyPoliciesConfig,
+        'wycats/personal-repo',
+        'personal-claude',
+      )
+      assert.equal(explicitNoPolicy.ok, true)
+
+      // 2. Worker-side checkProjectPolicy: missing targets.toml fails closed.
+      const missingPath = join(dir, 'missing-targets.toml')
+      const missingExec = createAgentDelegationExecutor({
+        target: {
+          kind: 'colleague',
+          name: 'personal-claude',
+          backend: 'claude',
+          domain: 'personal',
+        },
+        binaryPath: '/bin/true',
+        runsDir: join(dir, 'runs'),
+        configPath: missingPath,
+      })
+      const missingRes = await missingExec.checkProjectPolicy?.('wycats/app')
+      assert.equal(missingRes?.allowed, false)
+
+      // 3. Worker-side checkProjectPolicy: empty [projects.*] with domain-scoped target fails closed.
+      const emptyPath = join(dir, 'empty-targets.toml')
+      await writeFile(
+        emptyPath,
+        `[targets.personal-claude]
+backend = "claude"
+domain = "personal"
+`,
+      )
+      const emptyExec = createAgentDelegationExecutor({
+        target: {
+          kind: 'colleague',
+          name: 'personal-claude',
+          backend: 'claude',
+          domain: 'personal',
+        },
+        binaryPath: '/bin/true',
+        runsDir: join(dir, 'runs'),
+        configPath: emptyPath,
+      })
+      const emptyRes = await emptyExec.checkProjectPolicy?.('wycats/app')
+      assert.equal(emptyRes?.allowed, false)
+
+      // 4. Worker-side checkProjectPolicy: malformed targets.toml fails closed.
+      const malformedPath = join(dir, 'malformed-targets.toml')
+      await writeFile(malformedPath, '[[[ not valid toml')
+      const malformedExec = createAgentDelegationExecutor({
+        target: {
+          kind: 'colleague',
+          name: 'personal-claude',
+          backend: 'claude',
+          domain: 'personal',
+        },
+        binaryPath: '/bin/true',
+        runsDir: join(dir, 'runs'),
+        configPath: malformedPath,
+      })
+      const malformedRes =
+        await malformedExec.checkProjectPolicy?.('wycats/app')
+      assert.equal(malformedRes?.allowed, false)
+
+      // 5. Worker-side checkProjectPolicy: populated-but-unmatched project fails closed.
+      const populatedPath = join(dir, 'populated-targets.toml')
+      await writeFile(
+        populatedPath,
+        `[projects."acme/*"]
+allowed_domains = ["work"]
+prefer_domain = "work"
+`,
+      )
+      const unmatchedExec = createAgentDelegationExecutor({
+        target: {
+          kind: 'colleague',
+          name: 'work-fable',
+          backend: 'ahp',
+          domain: 'work',
+        },
+        binaryPath: '/bin/true',
+        runsDir: join(dir, 'runs'),
+        configPath: populatedPath,
+      })
+      const unmatchedRes =
+        await unmatchedExec.checkProjectPolicy?.('other/repo')
+      assert.equal(unmatchedRes?.allowed, false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

@@ -202,6 +202,7 @@ export async function handleBoardMcpToolCall(
       let resolvedColleague = requestedColleague
       let resolvedViaAlias = false
       let resolvedDomain: string | undefined
+      let missingLocalConfig = false
 
       try {
         const config = await loadTargetsConfig(configPath)
@@ -232,10 +233,28 @@ export async function handleBoardMcpToolCall(
               'Fix the syntax or policy error in targets.toml (or re-initialize with glade-board init --force) before delegating.',
           }
         }
-        // No local targets.toml (e.g. pure remote caller); proceed with explicit target name.
+        missingLocalConfig = true
       }
 
-      const { handle, inspectorUrl } = await connectBoard(options)
+      const { handle, raw, inspectorUrl } = await connectBoard(options)
+
+      // When local targets.toml is absent (pure remote caller), preserve
+      // explicit remote target names while refusing unresolved role aliases
+      // that no live worker advertises (fail-closed).
+      if (missingLocalConfig) {
+        const liveWorkers = await readWorkerPresence(raw).catch(() => [])
+        const knownTargets = new Set(
+          liveWorkers.flatMap((w) => w.targets.map((t) => t.name)),
+        )
+        if (knownTargets.size > 0 && !knownTargets.has(resolvedColleague)) {
+          return {
+            status: 'refused',
+            code: 'unknown_alias',
+            message: `No local targets.toml found and "${resolvedColleague}" does not match any live Board worker target (refusing to forward an unresolved alias).`,
+            remediation: `Pass an explicit live target name (${[...knownTargets].sort().join(', ')}) or initialize local config with: npx -y @gladeai/agent-plugins-board setup`,
+          }
+        }
+      }
       const assignmentId = `assign-${randomUUID()}`
       const promptHash = `sha256:${createHash('sha256').update(summary).digest('hex')}`
       const assignment: GladeAssignmentV1 = {

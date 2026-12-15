@@ -441,16 +441,31 @@ export function createAgentDelegationExecutor(
     allowedProjects: target.kind === 'colleague' ? target.projects : undefined,
     async checkProjectPolicy(projectName: string) {
       if (!configPath) return { allowed: true as const }
+      let cfg: Awaited<ReturnType<typeof loadTargetsConfig>>
       try {
-        const cfg = await loadTargetsConfig(configPath)
-        if (cfg.projects.length === 0) return { allowed: true as const }
-        const policy = resolveProjectPolicy(cfg, projectName)
-        if (!policy) {
+        cfg = await loadTargetsConfig(configPath)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code
+        if (code === 'ENOENT') {
           return {
             allowed: false as const,
-            reason: `Project "${projectName}" is not listed in worker targets.toml [projects.*] policy (fail-closed).`,
+            reason: `Worker targets.toml (${configPath}) is missing; refusing to authorize project "${projectName}" (fail-closed).`,
           }
         }
+        return {
+          allowed: false as const,
+          reason: `Failed to parse worker targets.toml (${configPath}): ${err instanceof Error ? err.message : String(err)} (fail-closed).`,
+        }
+      }
+
+      if (cfg.projects.length === 0) {
+        // Explicit per-target `projects = [...]` allowlist still works when
+        // no [projects.*] domain policies exist; otherwise fail closed when
+        // the target has a billing domain (`work` / `personal`) so an
+        // unconfigured worker cannot bypass billing isolation.
+        const hasTargetAllowlist =
+          target.kind === 'colleague' &&
+          Boolean(target.projects && target.projects.length > 0)
         const targetDomain =
           target.domain ??
           (target.name.startsWith('personal-')
@@ -458,16 +473,36 @@ export function createAgentDelegationExecutor(
             : target.name.startsWith('work-')
               ? 'work'
               : undefined)
-        if (targetDomain && !policy.allowedDomains.includes(targetDomain)) {
-          return {
-            allowed: false as const,
-            reason: `Worker target "${target.name}" (${targetDomain}) is not allowed for project "${projectName}" (allowed: ${policy.allowedDomains.join(', ')}).`,
-          }
+        if (hasTargetAllowlist || !targetDomain) {
+          return { allowed: true as const }
         }
-        return { allowed: true as const }
-      } catch {
-        return { allowed: true as const }
+        return {
+          allowed: false as const,
+          reason: `No [projects.*] policy is configured in worker targets.toml for "${projectName}" (fail-closed). Run: glade-board project add "${projectName}" --allowed personal,work --prefer personal`,
+        }
       }
+
+      const policy = resolveProjectPolicy(cfg, projectName)
+      if (!policy) {
+        return {
+          allowed: false as const,
+          reason: `Project "${projectName}" is not listed in worker targets.toml [projects.*] policy (fail-closed).`,
+        }
+      }
+      const targetDomain =
+        target.domain ??
+        (target.name.startsWith('personal-')
+          ? 'personal'
+          : target.name.startsWith('work-')
+            ? 'work'
+            : undefined)
+      if (targetDomain && !policy.allowedDomains.includes(targetDomain)) {
+        return {
+          allowed: false as const,
+          reason: `Worker target "${target.name}" (${targetDomain}) is not allowed for project "${projectName}" (allowed: ${policy.allowedDomains.join(', ')}).`,
+        }
+      }
+      return { allowed: true as const }
     },
     async executeTurn({
       threadId,

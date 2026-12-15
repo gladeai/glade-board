@@ -310,11 +310,11 @@ export function resolveColleagueForProject(
 ): ResolvedColleagueSelection {
   const hasProjectPolicies = config.projects.length > 0
   const policy = resolveProjectPolicy(config, projectName)
+  const suggestedOrg = projectName.includes('/')
+    ? `${projectName.split('/')[0]}/*`
+    : projectName
 
   if (hasProjectPolicies && !policy) {
-    const suggestedOrg = projectName.includes('/')
-      ? `${projectName.split('/')[0]}/*`
-      : projectName
     return {
       ok: false,
       code: 'unlisted_project',
@@ -325,24 +325,34 @@ export function resolveColleagueForProject(
 
   const aliasEntry = config.aliases.find((a) => a.alias === requestedColleague)
   if (aliasEntry) {
-    const preferred = policy?.preferDomain ?? 'work'
+    // Domain-aware aliases must NEVER silently guess "work" when no project
+    // policy exists (including when targets.toml has zero [projects.*] entries).
+    if (!policy) {
+      return {
+        ok: false,
+        code: 'unlisted_project',
+        message: `Cannot resolve domain-aware alias "${requestedColleague}" for unclassified project "${projectName}" because no [projects.*] policy matches (fail-closed).`,
+        remediation: `Classify "${projectName}" first with: glade-board project add "${suggestedOrg}" --allowed personal,work --prefer personal (or --allowed work --prefer work), or pass an explicit target name.`,
+      }
+    }
+    const preferred = policy.preferDomain
     const candidate =
       aliasEntry[preferred] ??
-      (policy?.allowedDomains.includes('work') ? aliasEntry.work : undefined) ??
-      (policy?.allowedDomains.includes('personal')
+      (policy.allowedDomains.includes('work') ? aliasEntry.work : undefined) ??
+      (policy.allowedDomains.includes('personal')
         ? aliasEntry.personal
         : undefined)
     if (!candidate) {
       return {
         ok: false,
         code: 'unknown_alias',
-        message: `Alias "${requestedColleague}" has no target mapped for allowed domains (${policy?.allowedDomains.join(', ') ?? 'work'}).`,
+        message: `Alias "${requestedColleague}" has no target mapped for allowed domains (${policy.allowedDomains.join(', ')}).`,
         remediation: `Add a mapping under [aliases.${requestedColleague}] in targets.toml or pass an explicit target name.`,
       }
     }
     const domain: BillingDomain =
       candidate === aliasEntry.personal ? 'personal' : 'work'
-    if (policy && !policy.allowedDomains.includes(domain)) {
+    if (!policy.allowedDomains.includes(domain)) {
       return {
         ok: false,
         code: 'domain_not_allowed',
@@ -355,7 +365,7 @@ export function resolveColleagueForProject(
       targetName: candidate,
       resolvedViaAlias: true,
       domain,
-      policy: policy ?? undefined,
+      policy,
     }
   }
 
