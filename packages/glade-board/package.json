@@ -1,6 +1,6 @@
 {
   "name": "@gladeai/agent-plugins-board",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "type": "module",
   "description": "Vercel Board (@vercel/board) adapter for @gladeai/agent-plugins/board and @gladeai/agent-plugins/collaboration",
   "license": "MIT",
