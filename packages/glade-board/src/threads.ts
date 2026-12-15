@@ -1,0 +1,241 @@
+import type { Board as VercelBoard } from '@vercel/board'
+
+export interface BoardThreadSummary {
+  readonly threadId: string
+  readonly channel: string
+  readonly project: string
+  readonly colleague?: string | undefined
+  readonly machine?: string | undefined
+  readonly workspaceMode?: 'required' | 'none' | undefined
+  readonly state: string
+  readonly blockKind?: string | undefined
+  readonly replies: number
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly headline: string
+}
+
+export interface ListBoardThreadsOptions {
+  /** Logical project name (e.g. `gladeai/agent-plugins`) or channel slug. */
+  readonly project?: string | undefined
+  /**
+   * Filter by lifecycle bucket:
+   * - `'active'`: only `claimed` and `ready` tasks currently running or queued
+   * - `'open'`: all non-settled tasks (`ready`, `claimed`, `blocked`, `waiting`)
+   * - `'recent'`: open tasks plus recent `completed` and `failed` tasks
+   * - `'completed'` | `'failed'` | `'all'`
+   */
+  readonly state?:
+    | 'active'
+    | 'open'
+    | 'recent'
+    | 'completed'
+    | 'failed'
+    | 'all'
+    | undefined
+  readonly limit?: number | undefined
+}
+
+export function projectChannelName(project: string): string {
+  const trimmed = project.trim()
+  if (trimmed.startsWith('delegation/')) return trimmed
+  return `delegation/${trimmed.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`
+}
+
+function extractAssignmentMeta(msg: {
+  readonly text?: unknown
+  readonly blocks?: unknown
+}): {
+  readonly projectName?: string | undefined
+  readonly machine?: string | undefined
+  readonly workspaceMode?: 'required' | 'none' | undefined
+} {
+  const blocks = Array.isArray(msg.blocks)
+    ? (msg.blocks as readonly {
+        readonly schema?: unknown
+        readonly data?: unknown
+      }[])
+    : []
+  for (const b of blocks) {
+    if (
+      b.schema === 'glade.assignment' &&
+      typeof b.data === 'object' &&
+      b.data !== null
+    ) {
+      const data = b.data as {
+        readonly project?: {
+          readonly name?: unknown
+          readonly workspaceMode?: unknown
+        }
+        readonly target?: {
+          readonly constraints?: { readonly machine?: unknown }
+        }
+      }
+      return {
+        projectName:
+          typeof data.project?.name === 'string'
+            ? data.project.name
+            : undefined,
+        machine:
+          typeof data.target?.constraints?.machine === 'string'
+            ? data.target.constraints.machine
+            : undefined,
+        workspaceMode:
+          data.project?.workspaceMode === 'none' ||
+          data.project?.workspaceMode === 'required'
+            ? data.project.workspaceMode
+            : undefined,
+      }
+    }
+  }
+  return {}
+}
+
+function extractLatestDeliveryMachine(
+  msg: {
+    readonly blocks?: unknown
+  } | null,
+): string | undefined {
+  if (!msg || !Array.isArray(msg.blocks)) return undefined
+  for (const b of msg.blocks as readonly {
+    readonly schema?: unknown
+    readonly data?: unknown
+  }[]) {
+    if (
+      b.schema === 'glade.delivery' &&
+      typeof b.data === 'object' &&
+      b.data !== null
+    ) {
+      const m = (
+        b.data as { readonly attested?: { readonly machine?: unknown } }
+      ).attested?.machine
+      if (typeof m === 'string' && m.length > 0) return m
+    }
+  }
+  return undefined
+}
+
+function extractHeadline(text: unknown, fallbackId: string): string {
+  if (typeof text !== 'string') return `Board #${fallbackId}`
+  const line = text
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l.length > 0 && !l.startsWith('```'))
+  if (!line) return `Board #${fallbackId}`
+  return line.length > 100 ? `${line.slice(0, 97)}...` : line
+}
+
+/**
+ * List delegation threads from a `@vercel/board` instance so any host (MCP
+ * caller, `glade-board status`, or another machine) can see active work and
+ * recent handoffs on a project without polling individual thread IDs.
+ */
+export async function listBoardThreads(
+  board: VercelBoard,
+  opts: ListBoardThreadsOptions = {},
+): Promise<readonly BoardThreadSummary[]> {
+  const channel = opts.project
+    ? projectChannelName(opts.project)
+    : 'delegation/'
+  const mode = opts.state ?? 'open'
+  const limit = Math.max(1, Math.min(opts.limit ?? 20, 50))
+
+  const queries: Promise<{
+    readonly tasks?: readonly {
+      readonly message: {
+        readonly id: string
+        readonly channel: string
+        readonly text?: string
+        readonly labels?: Readonly<Record<string, string>>
+        readonly blocks?: unknown
+        readonly createdAt: string
+        readonly editedAt?: string | null
+        readonly task?: {
+          readonly state?: string
+          readonly for?: string | null
+          readonly blocked?: { readonly kind?: string | null } | null
+        } | null
+      }
+      readonly replies: number
+      readonly last: {
+        readonly id: string
+        readonly blocks?: unknown
+        readonly createdAt: string
+        readonly editedAt?: string | null
+      } | null
+    }[]
+  }>[] = []
+
+  if (mode === 'recent') {
+    queries.push(
+      board.tasks.list({ channel, state: 'open', limit }),
+      board.tasks.list({
+        channel,
+        state: 'completed',
+        limit: Math.min(limit, 15),
+      }),
+      board.tasks.list({
+        channel,
+        state: 'failed',
+        limit: Math.min(limit, 10),
+      }),
+    )
+  } else if (mode === 'active') {
+    queries.push(
+      board.tasks.list({ channel, state: 'claimed', limit }),
+      board.tasks.list({ channel, state: 'ready', limit }),
+    )
+  } else {
+    queries.push(board.tasks.list({ channel, state: mode, limit }))
+  }
+
+  const pages = await Promise.all(queries)
+  const seen = new Set<string>()
+  const out: BoardThreadSummary[] = []
+
+  for (const page of pages) {
+    for (const entry of page.tasks ?? []) {
+      const msg = entry.message
+      if (
+        !msg.channel.startsWith('delegation/') ||
+        msg.channel === 'delegation/workers' ||
+        msg.channel === 'delegation/policies'
+      ) {
+        continue
+      }
+      if (seen.has(msg.id)) continue
+      seen.add(msg.id)
+
+      const task = msg.task
+      if (!task?.state) continue
+      const meta = extractAssignmentMeta(msg)
+      const latest = entry.last ?? msg
+      const machine =
+        extractLatestDeliveryMachine(entry.last) ??
+        meta.machine ??
+        msg.labels?.['glade.machine']
+      const colleague =
+        typeof task.for === 'string' ? task.for.split('+').at(-1) : undefined
+      const updatedAt = latest.editedAt ?? latest.createdAt ?? msg.createdAt
+
+      out.push({
+        threadId: msg.id,
+        channel: msg.channel,
+        project: meta.projectName ?? msg.channel.replace(/^delegation\//, ''),
+        ...(colleague ? { colleague } : {}),
+        ...(machine ? { machine } : {}),
+        ...(meta.workspaceMode ? { workspaceMode: meta.workspaceMode } : {}),
+        state: task.state,
+        ...(task.blocked?.kind ? { blockKind: task.blocked.kind } : {}),
+        replies: entry.replies,
+        createdAt: msg.createdAt,
+        updatedAt,
+        headline: extractHeadline(msg.text, msg.id),
+      })
+    }
+  }
+
+  return out
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, limit)
+}

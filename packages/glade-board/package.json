@@ -52,6 +52,10 @@
       "types": "./dist/policies.d.ts",
       "default": "./dist/policies.js"
     },
+    "./threads": {
+      "types": "./dist/threads.d.ts",
+      "default": "./dist/threads.js"
+    },
     "./setup": {
       "types": "./dist/setup.d.ts",
       "default": "./dist/setup.js"

@@ -32,6 +32,7 @@ import {
   publishWorkerPresence,
   readWorkerPresence,
 } from './presence.ts'
+import { listBoardThreads } from './threads.ts'
 import { ensureAgentDelegationBinary } from './provision.ts'
 import { installBoardService } from './service.ts'
 import {
@@ -755,15 +756,22 @@ async function main(): Promise<void> {
           ? `connected to ${status.team}`
           : `local (${status.source})`
         let workers: Awaited<ReturnType<typeof readWorkerPresence>> = []
+        let activeThreads: Awaited<ReturnType<typeof listBoardThreads>> = []
         const [ownVersion, latestNpm] = await Promise.all([
           readOwnPackageVersion(),
           fetchLatestNpmVersion(),
         ])
         try {
           const { raw } = connectBoardAtUrl(status.url)
-          workers = await readWorkerPresence(raw, { includeStale: verbose })
+          ;[workers, activeThreads] = await Promise.all([
+            readWorkerPresence(raw, { includeStale: verbose }),
+            listBoardThreads(raw, { state: 'active', limit: 5 }).catch(
+              () => [],
+            ),
+          ])
         } catch {
           workers = []
+          activeThreads = []
         }
         const updateHint =
           ownVersion && latestNpm && compareSemver(latestNpm, ownVersion) > 0
@@ -775,6 +783,7 @@ async function main(): Promise<void> {
             boardLabel,
             inspectorUrl: status.inspectorUrl,
             workers,
+            activeThreads,
             updateHint,
             verbose,
           }),

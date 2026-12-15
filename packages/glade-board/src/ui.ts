@@ -2,6 +2,7 @@ import { styleText } from 'node:util'
 import cliui from 'cliui'
 import type { DoctorTargetHealth } from './executor.ts'
 import { isWorkerPresenceFresh, type WorkerPresenceRecord } from './presence.ts'
+import type { BoardThreadSummary } from './threads.ts'
 
 export interface RenderMachineEntry {
   readonly machineId: string
@@ -16,6 +17,7 @@ export interface RenderSummaryOptions {
   readonly boardLabel: string
   readonly inspectorUrl: string
   readonly workers: readonly RenderMachineEntry[]
+  readonly activeThreads?: readonly BoardThreadSummary[] | undefined
   readonly thisMachineId?: string | undefined
   readonly serviceLabel?: string | undefined
   readonly updates?: readonly string[] | undefined
@@ -308,6 +310,21 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
           )
         }
       }
+    }
+    ui.div({ text: '', padding: [0, 0, 0, 0] })
+  }
+
+  // Active in-flight delegations (only shown when something is currently claimed or ready)
+  if (opts.activeThreads && opts.activeThreads.length > 0) {
+    ui.div({ text: s.bold('Active'), padding: [0, 0, 0, 2] })
+    for (const t of opts.activeThreads.slice(0, 5)) {
+      const stateWord = t.state === 'claimed' ? 'running' : t.state
+      const where = t.machine ? ` (${friendlyMachineLabel(t.machine)})` : ''
+      const who = t.colleague ? `${t.colleague} ` : ''
+      ui.div({
+        text: `${s.cyan(t.project)}  ${who}${s.dim(`${stateWord}${where}`)}`,
+        padding: [0, 0, 0, 4],
+      })
     }
     ui.div({ text: '', padding: [0, 0, 0, 0] })
   }

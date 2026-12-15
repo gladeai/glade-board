@@ -86,6 +86,38 @@ projects = ["agent-plugins"]
       )) as { threadId: string; assignmentId: string }
       assert.ok(delegated.threadId)
 
+      // 2b. board_list_threads surfaces the active delegation on that project
+      const listedThreads = (await handleBoardMcpToolCall(
+        'board_list_threads',
+        { project: 'agent-plugins', state: 'active' },
+        { rootDir: tmpHome, configPath },
+      )) as {
+        count: number
+        threads: { threadId: string; project: string; state: string }[]
+      }
+      assert.equal(listedThreads.count, 1)
+      assert.equal(listedThreads.threads[0]?.threadId, delegated.threadId)
+      assert.equal(listedThreads.threads[0]?.state, 'ready')
+
+      // 2c. A second delegation on the same project gets ambient activeOnProject notice
+      const overlap = (await handleBoardMcpToolCall(
+        'board_delegate',
+        {
+          project: 'agent-plugins',
+          colleague: 'claude-reviewer',
+          summary: 'Second concurrent check',
+          host: 'claude',
+          model: 'claude-opus-4-6',
+        },
+        { rootDir: tmpHome, configPath },
+      )) as {
+        threadId: string
+        activeOnProject?: { threadId: string }[]
+      }
+      assert.ok(overlap.threadId)
+      assert.equal(overlap.activeOnProject?.length, 1)
+      assert.equal(overlap.activeOnProject?.[0]?.threadId, delegated.threadId)
+
       // 3. Worker claims and executes via createAgentDelegationExecutor
       process.env.BOARD_URL = state.url
       const handle = createVercelBoardHandle(createVercelBoard())

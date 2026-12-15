@@ -18,6 +18,11 @@ import {
 import { mergeProjectPolicies, readBoardProjectPolicies } from './policies.ts'
 import { readWorkerPresence, type WorkerPresenceRecord } from './presence.ts'
 import {
+  listBoardThreads,
+  projectChannelName,
+  type BoardThreadSummary,
+} from './threads.ts'
+import {
   loadTargetsConfig,
   resolveColleagueForProject,
   resolveTargetsTomlPath,
@@ -41,10 +46,42 @@ const TOOL_DEFINITIONS = [
   {
     name: 'board_list_colleagues',
     description:
-      'List configured delegation targets, role aliases, project policies, local doctor readiness, and live Board worker presence across machines (Mac + Windows).',
+      'List configured delegation targets, role aliases, project policies, local doctor readiness, and live Board worker presence across machines (Mac + Windows). Optionally pass `project` to also see active delegations currently touching that project.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        project: {
+          type: 'string',
+          description:
+            'Optional logical project name (e.g. gladeai/agent-plugins) to surface active/open delegations on that project',
+        },
+      },
+    },
+  },
+  {
+    name: 'board_list_threads',
+    description:
+      'List active, open, or recent Board delegation threads across machines (optionally filtered to one project) so any agent can see what other agents or machines are working on before editing or delegating.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: {
+          type: 'string',
+          description:
+            'Optional logical project name (e.g. gladeai/agent-plugins) to filter threads for one repository',
+        },
+        state: {
+          type: 'string',
+          enum: ['active', 'open', 'recent', 'completed', 'failed', 'all'],
+          description:
+            'Lifecycle filter: "active" (claimed/ready), "open" (default: active + awaiting_review), "recent" (open + recent completed/failed), "completed", "failed", or "all"',
+        },
+        limit: {
+          type: 'number',
+          description:
+            'Maximum number of threads to return (default 20, max 50)',
+        },
+      },
     },
   },
   {
@@ -171,16 +208,29 @@ export async function handleBoardMcpToolCall(
       let workers: readonly WorkerPresenceRecord[] = []
       let boardPolicies: Awaited<ReturnType<typeof readBoardProjectPolicies>> =
         []
+      let activeOnProject: readonly BoardThreadSummary[] = []
+      const projectFilter =
+        typeof args.project === 'string' && args.project.trim().length > 0
+          ? args.project.trim()
+          : undefined
       if (boardStatus.running) {
         try {
           const { raw } = connectBoardAtUrl(boardStatus.url)
-          ;[workers, boardPolicies] = await Promise.all([
+          ;[workers, boardPolicies, activeOnProject] = await Promise.all([
             readWorkerPresence(raw),
             readBoardProjectPolicies(raw),
+            projectFilter
+              ? listBoardThreads(raw, {
+                  project: projectFilter,
+                  state: 'open',
+                  limit: 10,
+                }).catch(() => [])
+              : Promise.resolve([]),
           ])
         } catch {
           workers = []
           boardPolicies = []
+          activeOnProject = []
         }
       }
 
@@ -199,6 +249,7 @@ export async function handleBoardMcpToolCall(
         doctor,
         doctorError,
         workers,
+        ...(projectFilter ? { activeOnProject } : {}),
         configError,
         ...(configError
           ? {
@@ -206,6 +257,37 @@ export async function handleBoardMcpToolCall(
                 'Initialize glade-board in one command: npx -y @gladeai/agent-plugins-board setup',
             }
           : {}),
+      }
+    }
+
+    case 'board_list_threads': {
+      const project =
+        typeof args.project === 'string' && args.project.trim().length > 0
+          ? args.project.trim()
+          : undefined
+      const stateArg =
+        typeof args.state === 'string' ? args.state.trim() : undefined
+      const state =
+        stateArg === 'active' ||
+        stateArg === 'open' ||
+        stateArg === 'recent' ||
+        stateArg === 'completed' ||
+        stateArg === 'failed' ||
+        stateArg === 'all'
+          ? stateArg
+          : 'open'
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? args.limit
+          : 20
+      const { raw, inspectorUrl } = await connectBoard(options)
+      const threads = await listBoardThreads(raw, { project, state, limit })
+      return {
+        project: project ?? null,
+        state,
+        count: threads.length,
+        threads,
+        inspectorUrl,
       }
     }
 
@@ -325,7 +407,14 @@ export async function handleBoardMcpToolCall(
         },
         reviewPolicy: 'independent_review',
       }
-      const channel = `delegation/${project.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`
+      const channel = projectChannelName(project)
+      // Surface other active threads on the same project so callers immediately
+      // notice concurrent work from another agent or machine.
+      const priorActive = await listBoardThreads(raw, {
+        project,
+        state: 'active',
+        limit: 10,
+      }).catch(() => [])
       const createOpts = assignment.target.constraints.machine
         ? { labels: { 'glade.machine': assignment.target.constraints.machine } }
         : undefined
@@ -335,6 +424,7 @@ export async function handleBoardMcpToolCall(
         assignment,
         createOpts,
       )
+      const activeOnProject = priorActive.filter((t) => t.threadId !== msg.id)
       return {
         threadId: msg.id,
         assignmentId,
@@ -343,6 +433,7 @@ export async function handleBoardMcpToolCall(
         resolvedViaAlias,
         domain: resolvedDomain,
         inspectorUrl,
+        ...(activeOnProject.length > 0 ? { activeOnProject } : {}),
       }
     }
 
