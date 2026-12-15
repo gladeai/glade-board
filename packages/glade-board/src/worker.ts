@@ -161,6 +161,24 @@ export interface DelegationExecutor {
         | { readonly allowed: false; readonly reason: string }
       >)
     | undefined
+  /**
+   * Optional pre-dispatch workspace check run after policy and machine
+   * constraints pass, before `glade.delivery@1` (`started`). When a machine
+   * does not have a local checkout for the assignment's project (and
+   * `workspaceMode !== 'none'`), returning `{ ok: false }` lets `runWorkerTask`
+   * release the claim cleanly or park on a `missing_workspace` hold instead of
+   * killing the task with a terminal failure verdict.
+   */
+  readonly checkWorkspaceAvailability?:
+    | ((assignment: GladeAssignmentV1) => Promise<
+        | { readonly ok: true }
+        | {
+            readonly ok: false
+            readonly reason: string
+            readonly remediation: string
+          }
+      >)
+    | undefined
   executeTurn(request: {
     readonly thread?: CollaborationThreadView | undefined
     readonly threadId: string
@@ -195,6 +213,8 @@ export interface RunWorkerTaskOutcome {
     | 'skipped_uncertain'
     | 'skipped_settled'
     | 'skipped_wrong_machine'
+    | 'skipped_missing_workspace'
+    | 'held_missing_workspace'
     | 'lease_lost'
   readonly verdictMessageId?: string | undefined
 }
@@ -384,6 +404,69 @@ export async function runWorkerTask(
       attemptId,
       status: 'constraint_mismatch',
       verdictMessageId: verdictMsg.id,
+    }
+  }
+
+  // Check local workspace availability before posting delivery=started.
+  // If this machine lacks the project checkout:
+  // - Park immediately on a `missing_workspace` hold when this machine was
+  //   explicitly pinned OR when this machine already recorded a miss (or 3+
+  //   distinct machines recorded misses), preventing an infinite claim/release spin.
+  // - Otherwise record a noSync `not_sent` delivery for this machine and release
+  //   the claim so another machine with the checkout can pick it up.
+  if (
+    latestAssignment.project.workspaceMode !== 'none' &&
+    executor.checkWorkspaceAvailability
+  ) {
+    const wsCheck = await executor.checkWorkspaceAvailability(latestAssignment)
+    if (!wsCheck.ok) {
+      const priorMissMachines = new Set(
+        view.deliveries
+          .filter(
+            (d) =>
+              d.data.assignmentId === assignmentId &&
+              d.data.transportState === 'not_sent' &&
+              d.data.attested.machine !== undefined,
+          )
+          .map((d) => d.data.attested.machine!),
+      )
+      const myMachine = executor.attested.machine ?? executor.profile
+      const isPinnedToMe =
+        latestAssignment.target.constraints.machine !== undefined &&
+        latestAssignment.target.constraints.machine ===
+          executor.attested.machine
+      const alreadyMissedHere = priorMissMachines.has(myMachine)
+      if (!alreadyMissedHere) {
+        await postDelivery(workerHandle, taskId, {
+          assignmentId,
+          attemptId,
+          transportState: 'not_sent',
+          attested: executor.attested,
+          observedAt: new Date().toISOString(),
+        })
+      }
+      if (isPinnedToMe || alreadyMissedHere || priorMissMachines.size >= 2) {
+        await held!
+          .block(`${wsCheck.reason} ${wsCheck.remediation}`, {
+            kind: 'missing_workspace',
+          })
+          .catch(() => held!.release().catch(() => undefined))
+        await claimStore?.remove(taskId, executor.profile)
+        return {
+          taskId,
+          assignmentId,
+          attemptId,
+          status: 'held_missing_workspace',
+        }
+      }
+      await held!.release()
+      await claimStore?.remove(taskId, executor.profile)
+      return {
+        taskId,
+        assignmentId,
+        attemptId,
+        status: 'skipped_missing_workspace',
+      }
     }
   }
 

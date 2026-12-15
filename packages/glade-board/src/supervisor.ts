@@ -241,8 +241,11 @@ export async function runSupervisedWorkers(
             console.log(
               `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
             )
-            if (outcome.status === 'skipped_wrong_machine') {
-              // Back off briefly so the intended machine wins the next claim.
+            if (
+              outcome.status === 'skipped_wrong_machine' ||
+              outcome.status === 'skipped_missing_workspace'
+            ) {
+              // Back off briefly so a machine with the intended affinity/checkout wins the next claim.
               await new Promise((r) => setTimeout(r, 2000))
             }
             if (opts.once) break

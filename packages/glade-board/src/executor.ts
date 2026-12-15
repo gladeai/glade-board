@@ -396,6 +396,25 @@ export function createAgentDelegationExecutor(
       lastAuthorizedConfig = cfg
       return { allowed: true as const }
     },
+    async checkWorkspaceAvailability(assignment) {
+      if (assignment.project.workspaceMode === 'none') {
+        return { ok: true as const }
+      }
+      const res = await resolveWorkerWorkspace({
+        projectName: assignment.project.name,
+        assignmentWorkspace: assignment.project.workspace,
+        workspaceMode: assignment.project.workspaceMode,
+        configPath,
+        localConfig: lastAuthorizedConfig,
+        defaultWorkspace,
+      })
+      if (res.ok) return { ok: true as const }
+      return {
+        ok: false as const,
+        reason: res.reason,
+        remediation: res.remediation,
+      }
+    },
     async executeTurn(request): Promise<TurnExecutionResult> {
       const { threadId, assignment, attemptId, signal } = request
       const safeThread = threadId.replace(/[^a-zA-Z0-9_-]/g, '_')

@@ -979,6 +979,13 @@ export interface RecordedBlock<T> {
   readonly by: BoardMessage['by']
   readonly noSync: boolean
   readonly data: T
+  /**
+   * Full Markdown prose body of the Board message (stripped of trailing
+   * `glade.*@1` protocol blocks) when present. Especially important on
+   * `verdicts`, where `data.summary` is capped at 400 characters while the
+   * message body carries up to 10,000 characters of the colleague's reply.
+   */
+  readonly body?: string | undefined
 }
 
 export interface CollaborationDiagnostic {
@@ -1003,6 +1010,19 @@ export interface CollaborationThreadView {
 }
 
 /**
+ * Strip fenced `glade.*@<version>` protocol JSON blocks from a Board message
+ * text so callers receive the clean human-readable Markdown prose body.
+ */
+export function stripProtocolBlocks(text: string): string {
+  return text
+    .replace(
+      /```(?:[a-z0-9-]+#)?[a-z][a-z0-9.-]*@\d+\s*\r?\n[\s\S]*?\r?\n```/g,
+      '',
+    )
+    .trim()
+}
+
+/**
  * Reconstruct the collaboration timeline of a thread strictly from
  * author-immutable typed blocks via `reduceProtocolThread`, surfacing
  * schema/version/epistemic anomalies as explicit diagnostics.
@@ -1022,7 +1042,26 @@ export function readCollaborationThread(
     }),
   )
 
-  const { assignments, deliveries, verdicts, reviews, steers } = reduced.state
+  const bodyByMessageId = new Map<string, string>()
+  for (const msg of [thread.root, ...thread.replies]) {
+    const prose = stripProtocolBlocks(msg.text)
+    if (prose.length > 0) {
+      bodyByMessageId.set(msg.id, prose)
+    }
+  }
+  const attachBody = <T>(
+    blocks: readonly RecordedBlock<T>[],
+  ): readonly RecordedBlock<T>[] =>
+    blocks.map((entry) => {
+      const body = bodyByMessageId.get(entry.messageId)
+      return body !== undefined ? { ...entry, body } : entry
+    })
+
+  const assignments = attachBody(reduced.state.assignments)
+  const deliveries = reduced.state.deliveries
+  const verdicts = attachBody(reduced.state.verdicts)
+  const reviews = attachBody(reduced.state.reviews)
+  const steers = reduced.state.steers
   const verdictById = new Map(verdicts.map((v) => [v.messageId, v]))
   for (const rev of reviews) {
     const targetVerdict = verdictById.get(rev.data.verdictMessageId)

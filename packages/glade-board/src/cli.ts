@@ -9,6 +9,7 @@ import {
   fetchThreadCheckpoint,
   publishThreadCheckpoint,
 } from './checkpoint-cli.ts'
+import { createBoardCoordinator } from './coordinator.ts'
 import {
   resolveAgentDelegationBinary,
   runAgentDelegationDoctor,
@@ -207,6 +208,11 @@ Commands:
                                                                   Add or update a [projects."..."] policy in targets.toml (and sync org policy to Board)
   targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
   worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
+  delegate --project <p> --colleague <c> --summary <text|--summary-file path> [--workspace-mode required|none|worktree] [--machine <id>] [--json]
+                                                                  Create a delegated assignment on the Board without needing MCP tools
+  inspect <threadId> [--json]                                     Inspect a Board delegation thread, live progress, and full verdict bodies
+  review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--json]
+                                                                  Record an independent coordinator review on a Board verdict
   fetch <threadId> [--round <n>] [--ref <name>] [--repo <path>]   Download and import a Board worktree checkpoint into refs/glade/<thread>/r<n>
   publish <threadId> [--branch <name>] [--pr] [--repo <path>]     Explicitly push a fetched Board checkpoint to origin (and optionally open a PR)
   mcp [--dir <home>] [--config <path>]                            Run the stdio MCP server for Board delegation callers
@@ -719,6 +725,126 @@ async function main(): Promise<void> {
         drainSignal: drainController.signal,
         signal: abortController.signal,
       })
+      break
+    }
+    case 'delegate': {
+      const project = flagValue(args, '--project')
+      const colleague = flagValue(args, '--colleague')
+      const summaryFile = flagValue(args, '--summary-file')
+      const summary = summaryFile
+        ? await readFile(summaryFile, 'utf8')
+        : flagValue(args, '--summary')
+      if (!project || !colleague || !summary) {
+        console.error(
+          'Usage: glade-board delegate --project <org/repo> --colleague <name> (--summary <text> | --summary-file <path>) [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--machine <id>] [--json]',
+        )
+        process.exit(1)
+      }
+      const modeRaw = flagValue(args, '--workspace-mode')
+      const workspaceMode =
+        modeRaw === 'required' || modeRaw === 'none' || modeRaw === 'worktree'
+          ? modeRaw
+          : undefined
+      if (modeRaw && !workspaceMode) {
+        console.error(
+          '--workspace-mode must be "required", "none", or "worktree".',
+        )
+        process.exit(1)
+      }
+      const coord = createBoardCoordinator({ rootDir, configPath })
+      const res = await coord.delegate({
+        project,
+        colleague,
+        summary,
+        workspace: flagValue(args, '--workspace'),
+        workspaceMode,
+        revision: flagValue(args, '--revision'),
+        machine: flagValue(args, '--machine'),
+        host: flagValue(args, '--host'),
+        model: flagValue(args, '--model'),
+        account: flagValue(args, '--account'),
+      })
+      if (args.includes('--json')) {
+        console.log(JSON.stringify(res, null, 2))
+        if ('status' in res) process.exit(1)
+      } else if ('status' in res) {
+        console.error(`Refused (${res.code}): ${res.message}`)
+        console.error(`  ${res.remediation}`)
+        process.exit(1)
+      } else {
+        console.log(`Delegated thread ${res.threadId} -> ${res.colleague}`)
+        console.log(`  Assignment: ${res.assignmentId}`)
+        console.log(`  Channel:    ${res.channel}`)
+      }
+      break
+    }
+    case 'inspect': {
+      const threadId = args[1]
+      if (!threadId || threadId.startsWith('--')) {
+        console.error(
+          'Usage: glade-board inspect <threadId> [--json] [--dir <home>] [--config <path>]',
+        )
+        process.exit(1)
+      }
+      const coord = createBoardCoordinator({ rootDir, configPath })
+      const view = await coord.inspect(threadId)
+      if (args.includes('--json')) {
+        console.log(JSON.stringify(view, null, 2))
+      } else {
+        const elapsed =
+          view.progress.elapsedSeconds !== undefined
+            ? ` · running ${String(view.progress.elapsedSeconds)}s`
+            : ''
+        const machine = view.progress.machine
+          ? ` (${view.progress.machine})`
+          : ''
+        console.log(
+          `Thread ${view.threadId} · state=${view.progress.state}${machine}${elapsed}`,
+        )
+        console.log(
+          `  Assignments: ${String(view.assignments.length)} · Deliveries: ${String(view.deliveries.length)} · Verdicts: ${String(view.verdicts.length)} · Reviews: ${String(view.reviews.length)}`,
+        )
+        const latestVerdict = view.verdicts.at(-1)
+        if (latestVerdict) {
+          console.log(
+            `\nLatest verdict (${latestVerdict.messageId}) · outcome=${latestVerdict.data.outcome}`,
+          )
+          console.log(latestVerdict.body ?? latestVerdict.data.summary)
+        }
+      }
+      break
+    }
+    case 'review': {
+      const threadId = args[1]
+      const verdictMessageId = flagValue(args, '--verdict')
+      const decisionRaw = flagValue(args, '--decision')
+      const notes = flagValue(args, '--notes') ?? ''
+      if (
+        !threadId ||
+        threadId.startsWith('--') ||
+        !verdictMessageId ||
+        (decisionRaw !== 'accepted' &&
+          decisionRaw !== 'rejected' &&
+          decisionRaw !== 'needs_followup')
+      ) {
+        console.error(
+          'Usage: glade-board review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--json]',
+        )
+        process.exit(1)
+      }
+      const coord = createBoardCoordinator({ rootDir, configPath })
+      const res = await coord.review({
+        threadId,
+        verdictMessageId,
+        decision: decisionRaw,
+        notes,
+        followUpSummary: flagValue(args, '--followup'),
+      })
+      if (args.includes('--json')) {
+        console.log(JSON.stringify(res, null, 2))
+      } else {
+        console.log(`Review recorded: ${res.status} (${res.reviewMessageId})`)
+      }
       break
     }
     case 'fetch': {

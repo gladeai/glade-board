@@ -124,12 +124,26 @@ export type ReviewResult =
       readonly reviewMessageId: string
     }
 
+export interface ThreadProgressSnapshot {
+  readonly state: string
+  readonly assignmentId?: string | undefined
+  readonly attemptId?: string | undefined
+  readonly machine?: string | undefined
+  readonly transportState?: string | undefined
+  readonly startedAt?: string | undefined
+  readonly elapsedSeconds?: number | undefined
+}
+
+export interface InspectedThreadView extends CollaborationThreadView {
+  readonly progress: ThreadProgressSnapshot
+}
+
 export interface BoardCoordinator {
   discover(opts?: {
     readonly project?: string | undefined
   }): Promise<ColleagueDirectory>
   listThreads(query?: ListBoardThreadsOptions): Promise<ThreadDirectory>
-  inspect(threadId: string): Promise<CollaborationThreadView>
+  inspect(threadId: string): Promise<InspectedThreadView>
   delegate(input: DelegateInput): Promise<DelegateResult>
   review(input: ReviewInput): Promise<ReviewResult>
 }
@@ -249,12 +263,56 @@ export function createBoardCoordinator(
       }
     },
 
-    async inspect(threadIdRaw: string): Promise<CollaborationThreadView> {
+    async inspect(threadIdRaw: string): Promise<InspectedThreadView> {
       const threadId = threadIdRaw.trim()
       if (!threadId) throw new Error('threadId is required.')
       const { handle } = await connectBoard(options)
       const thread = await handle.readThread(threadId)
-      return readCollaborationThread(thread)
+      const view = readCollaborationThread(thread)
+      const latestAssignment = view.assignments.at(-1)?.data
+      const latestDelivery = latestAssignment
+        ? [...view.deliveries]
+            .reverse()
+            .find((d) => d.data.assignmentId === latestAssignment.assignmentId)
+            ?.data
+        : view.deliveries.at(-1)?.data
+      const startedDelivery = latestAssignment
+        ? [...view.deliveries]
+            .reverse()
+            .find(
+              (d) =>
+                d.data.assignmentId === latestAssignment.assignmentId &&
+                d.data.transportState === 'started',
+            )?.data
+        : undefined
+      const startedMs = startedDelivery
+        ? Date.parse(startedDelivery.observedAt)
+        : Number.NaN
+      const isRunning =
+        view.taskState?.state === 'claimed' &&
+        latestDelivery?.transportState === 'started'
+      const elapsedSeconds =
+        isRunning && Number.isFinite(startedMs)
+          ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000))
+          : undefined
+      return {
+        ...view,
+        progress: {
+          state: view.taskState?.state ?? 'unknown',
+          ...(latestAssignment
+            ? { assignmentId: latestAssignment.assignmentId }
+            : {}),
+          ...(latestDelivery
+            ? {
+                attemptId: latestDelivery.attemptId,
+                machine: latestDelivery.attested.machine,
+                transportState: latestDelivery.transportState,
+              }
+            : {}),
+          ...(startedDelivery ? { startedAt: startedDelivery.observedAt } : {}),
+          ...(elapsedSeconds !== undefined ? { elapsedSeconds } : {}),
+        },
+      }
     },
 
     async delegate(input: DelegateInput): Promise<DelegateResult> {

@@ -41,6 +41,45 @@ function isProviderSetupGateError(message: string): boolean {
   )
 }
 
+/**
+ * Errors where VS Code's AHP host explicitly confirms no prompt was sent
+ * (e.g. concurrent session-creation load on startup / org settings timeout).
+ * Retrying these is safe under `replay: 'never'`.
+ */
+export function isSafePrePromptAhpError(message: string): boolean {
+  return (
+    message.includes('No prompt was sent') &&
+    (message.includes('organization settings did not load in time') ||
+      message.includes('Session creation failed'))
+  )
+}
+
+// Per-host-profile promise chain so concurrent `work-*` workers never stampede
+// a single VS Code AHP editor instance with simultaneous `action launch` calls.
+const ahpLaunchQueues = new Map<string, Promise<void>>()
+
+async function withAhpLaunchLock<T>(
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = ahpLaunchQueues.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((r) => {
+    release = r
+  })
+  const next = prev.then(() => gate)
+  ahpLaunchQueues.set(key, next)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (ahpLaunchQueues.get(key) === next) {
+      ahpLaunchQueues.delete(key)
+    }
+  }
+}
+
 export async function runAhpColleagueTurn(opts: {
   readonly target: ColleagueTarget
   readonly binaryPath: string
@@ -232,11 +271,91 @@ export async function runAhpColleagueTurn(opts: {
       error: prepRes.stderr.trim() || prepRes.stdout.trim(),
     }
   }
-  const launchRes = await runSubprocess(
-    binaryPath,
-    ['action', 'launch', actionStore, launchPath],
-    { cwd: workspace, env, signal },
-  )
+  const launchLockKey =
+    target.userDataDir ?? target.code ?? 'default-vscode-ahp'
+  const maxPrePromptAttempts = 3
+  let launchRes!: Awaited<ReturnType<typeof runSubprocess>>
+  for (let attempt = 1; attempt <= maxPrePromptAttempts; attempt += 1) {
+    // Use a fresh action address on proven-unsent retries because `not-dispatched`
+    // permanently closes the prior action journal address.
+    const attemptAddress =
+      attempt === 1 ? safeAssignment : `${safeAssignment}-r${String(attempt)}`
+    if (attempt > 1) {
+      const retryOriginal = {
+        ...original,
+        reference: { runId: attemptAddress, stepId: attemptAddress },
+        submissionId: attemptAddress,
+        callId: attemptAddress,
+      }
+      const retryPreparePath = join(runDir, `prepare-r${String(attempt)}.json`)
+      const retryLaunchPath = join(runDir, `launch-r${String(attempt)}.json`)
+      await writeFile(
+        retryPreparePath,
+        JSON.stringify({ original: retryOriginal, keys: [target.name] }) + '\n',
+        { mode: 0o600 },
+      )
+      await writeFile(
+        retryLaunchPath,
+        JSON.stringify({ ...launchPayload, original: retryOriginal }) + '\n',
+        { mode: 0o600 },
+      )
+      const retryPrep = await runSubprocess(
+        binaryPath,
+        ['action', 'prepare', actionStore, retryPreparePath],
+        { cwd: workspace, env, signal },
+      )
+      if (retryPrep.code !== 0) {
+        return {
+          outcome: 'failed',
+          hasWrittenReply: false,
+          summary: 'AHP action prepare failed on retry.',
+          error: retryPrep.stderr.trim() || retryPrep.stdout.trim(),
+        }
+      }
+      launchRes = await withAhpLaunchLock(launchLockKey, () =>
+        runSubprocess(
+          binaryPath,
+          ['action', 'launch', actionStore, retryLaunchPath],
+          { cwd: workspace, env, signal },
+        ),
+      )
+    } else {
+      launchRes = await withAhpLaunchLock(launchLockKey, () =>
+        runSubprocess(
+          binaryPath,
+          ['action', 'launch', actionStore, launchPath],
+          { cwd: workspace, env, signal },
+        ),
+      )
+    }
+    const errText = launchRes.stderr.trim() || launchRes.stdout.trim()
+    let parsedReason = ''
+    if (launchRes.code === 0 && launchRes.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(launchRes.stdout) as {
+          readonly status?: string
+          readonly reason?: string
+        }
+        if (parsed.status !== 'accepted' && parsed.reason) {
+          parsedReason = parsed.reason
+        }
+      } catch {
+        // handled below
+      }
+    }
+    const candidateErr = parsedReason || (launchRes.code !== 0 ? errText : '')
+    if (
+      candidateErr &&
+      isSafePrePromptAhpError(candidateErr) &&
+      attempt < maxPrePromptAttempts &&
+      !signal.aborted
+    ) {
+      const delayMs = attempt * 3_000 + Math.floor(Math.random() * 500)
+      await new Promise((r) => setTimeout(r, delayMs))
+      continue
+    }
+    break
+  }
   if (launchRes.code !== 0) {
     const errText = launchRes.stderr.trim() || launchRes.stdout.trim()
     if (isProviderSetupGateError(errText)) {
