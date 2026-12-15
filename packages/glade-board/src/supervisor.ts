@@ -1,0 +1,399 @@
+import { join } from 'node:path'
+import {
+  createAgentDelegationExecutor,
+  runAgentDelegationDoctor,
+  type DoctorReport,
+  type DoctorTargetHealth,
+} from './executor.ts'
+import { createVercelBoardHandle, toBoardClaim } from './index.ts'
+import { connectBoardAtUrl, resolveLocalBoardPaths } from './local.ts'
+import { readBoardProjectPolicies } from './policies.ts'
+import {
+  DEFAULT_PRESENCE_TTL_MS,
+  defaultMachineId,
+  publishWorkerPresence,
+} from './presence.ts'
+import {
+  loadTargetsConfig,
+  type DelegationTarget,
+  type TargetsConfig,
+} from './targets.ts'
+import {
+  createFileClaimStore,
+  runWorkerTask,
+  sweepPersistedClaims,
+  type DelegationExecutor,
+} from './worker.ts'
+
+export const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
+export const DOCTOR_PROBE_TIMEOUT_MS = 20_000
+
+export interface ActiveWorkerHandle {
+  readonly configHash: string
+  readonly drain: () => void
+  readonly abort: () => void
+}
+
+export interface ReconcileSupervisorState {
+  doctorTargets: DoctorTargetHealth[]
+  doctorVersion: string | undefined
+  localProjects: readonly string[]
+  reconcileInFlight: boolean
+}
+
+export interface RunSupervisedWorkersOptions {
+  readonly boardUrl: string
+  readonly rootDir?: string | undefined
+  readonly configPath: string
+  readonly binaryPath: string
+  readonly channel: string
+  readonly boardVersion?: string | undefined
+  readonly targetFilter?: string | undefined
+  readonly once?: boolean | undefined
+  readonly skipDoctor?: boolean | undefined
+  readonly reprobeIntervalMs?: number | undefined
+  readonly doctorTimeoutMs?: number | undefined
+  readonly signal: AbortSignal
+  /** Optional dependency hooks for deterministic testing. */
+  readonly loadConfig?: (configPath: string) => Promise<TargetsConfig>
+  readonly runDoctor?: (opts: {
+    readonly binaryPath: string
+    readonly configPath: string
+    readonly signal: AbortSignal
+  }) => Promise<DoctorReport>
+  readonly createExecutor?: (opts: {
+    readonly target: DelegationTarget
+    readonly onProviderDegraded: (reason: string, remediation: string) => void
+  }) => DelegationExecutor
+}
+
+/**
+ * Supervise all ready local delegation workers against a local or hosted Board:
+ * - Reconciles persisted claims from prior crashes on startup.
+ * - Periodically re-probes `agent-delegation doctor` and refreshes TTL-bounded
+ *   presence heartbeats.
+ * - Starts newly ready targets, drains degraded/removed/changed targets without
+ *   aborting in-flight turns, and isolates per-worker claim/network errors.
+ */
+export async function runSupervisedWorkers(
+  opts: RunSupervisedWorkersOptions,
+): Promise<void> {
+  const { raw } = connectBoardAtUrl(opts.boardUrl)
+  const handle = createVercelBoardHandle(raw)
+  const paths = resolveLocalBoardPaths(opts.rootDir)
+  const claimStore = createFileClaimStore(join(paths.rootDir, 'claims'))
+  const machineId = defaultMachineId()
+  const loadConfig = opts.loadConfig ?? loadTargetsConfig
+  const runDoctor =
+    opts.runDoctor ??
+    ((d) =>
+      runAgentDelegationDoctor({
+        binaryPath: d.binaryPath,
+        configPath: d.configPath,
+        signal: d.signal,
+      }))
+  const reprobeIntervalMs =
+    opts.reprobeIntervalMs ?? SUPERVISOR_REPROBE_INTERVAL_MS
+  const doctorTimeoutMs = opts.doctorTimeoutMs ?? DOCTOR_PROBE_TIMEOUT_MS
+
+  const activeWorkers = new Map<string, ActiveWorkerHandle>()
+  const state: ReconcileSupervisorState = {
+    doctorTargets: [],
+    doctorVersion: undefined,
+    localProjects: [],
+    reconcileInFlight: false,
+  }
+
+  const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
+    await publishWorkerPresence(raw, {
+      schemaVersion: 1,
+      machineId,
+      platform: process.platform,
+      updatedAt: new Date().toISOString(),
+      ttlMs: DEFAULT_PRESENCE_TTL_MS,
+      ...(opts.boardVersion ? { boardVersion: opts.boardVersion } : {}),
+      ...(state.doctorVersion
+        ? { delegationVersion: state.doctorVersion }
+        : {}),
+      ...(state.localProjects.length > 0
+        ? { projects: state.localProjects }
+        : {}),
+      targets,
+    }).catch(() => undefined)
+  }
+
+  const startWorkerLoop = (target: DelegationTarget) => {
+    const configHash = JSON.stringify(target)
+    const existing = activeWorkers.get(target.name)
+    if (existing) {
+      if (existing.configHash === configHash) return
+      // Configuration for this target changed; drain old loop and start fresh.
+      existing.drain()
+      activeWorkers.delete(target.name)
+    }
+
+    let draining = false
+    const claimCtrl = new AbortController()
+    const runCtrl = new AbortController()
+    const entry: ActiveWorkerHandle = {
+      configHash,
+      drain: () => {
+        draining = true
+        claimCtrl.abort()
+      },
+      abort: () => {
+        draining = true
+        claimCtrl.abort()
+        runCtrl.abort()
+      },
+    }
+    activeWorkers.set(target.name, entry)
+
+    const onParentAbort = () => entry.abort()
+    if (opts.signal.aborted) {
+      entry.abort()
+    } else {
+      opts.signal.addEventListener('abort', onParentAbort, { once: true })
+    }
+
+    const onProviderDegraded = (reason: string, remediation: string) => {
+      console.error(
+        `[glade-board] target "${target.name}" marked degraded (${reason}): ${remediation}`,
+      )
+      entry.drain()
+      state.doctorTargets = state.doctorTargets.map((d) =>
+        d.name === target.name
+          ? {
+              ...d,
+              ready: false,
+              status: 'degraded' as const,
+              reason,
+              remediation,
+            }
+          : d,
+      )
+      void publishPresence(state.doctorTargets)
+    }
+
+    const executor = opts.createExecutor
+      ? opts.createExecutor({ target, onProviderDegraded })
+      : createAgentDelegationExecutor({
+          target,
+          binaryPath: opts.binaryPath,
+          runsDir: join(paths.rootDir, 'runs'),
+          configPath: opts.configPath,
+          getBoardPolicies: () => readBoardProjectPolicies(raw).catch(() => []),
+          onProviderDegraded,
+        })
+
+    console.log(
+      `[glade-board] started worker "${target.name}" on ${opts.boardUrl} as ${machineId}`,
+    )
+
+    void (async () => {
+      let backoffMs = 1000
+      try {
+        while (!opts.signal.aborted && !draining) {
+          try {
+            const next = await raw
+              .as(executor.profile)
+              .tasks.claim(
+                { channel: opts.channel, wait: 30 },
+                { signal: claimCtrl.signal },
+              )
+            if (!next) {
+              backoffMs = 1000
+              if (opts.once) break
+              continue
+            }
+            backoffMs = 1000
+            const existingClaim = toBoardClaim(next)
+            const taskId = existingClaim.taskId
+            console.log(
+              `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
+            )
+            const outcome = await runWorkerTask({
+              board: handle,
+              taskId,
+              executor,
+              existingClaim,
+              claimStore,
+              signal: runCtrl.signal,
+            })
+            console.log(
+              `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
+            )
+            if (outcome.status === 'skipped_wrong_machine') {
+              // Back off briefly so the intended machine wins the next claim.
+              await new Promise((r) => setTimeout(r, 2000))
+            }
+            if (opts.once) break
+          } catch (err) {
+            if (opts.signal.aborted || draining) break
+            // Isolate per-worker failures so one claim_lost or transient network
+            // error never crashes sibling workers.
+            console.error(
+              `[glade-board worker:${executor.profile}] error (backing off ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
+            )
+            await new Promise((r) => setTimeout(r, backoffMs))
+            backoffMs = Math.min(backoffMs * 2, 30_000)
+          }
+        }
+      } finally {
+        opts.signal.removeEventListener('abort', onParentAbort)
+        if (activeWorkers.get(target.name) === entry) {
+          activeWorkers.delete(target.name)
+        }
+      }
+    })()
+  }
+
+  const reconcile = async (initial: boolean) => {
+    if (state.reconcileInFlight) return
+    state.reconcileInFlight = true
+    try {
+      let config: TargetsConfig
+      try {
+        config = await loadConfig(opts.configPath)
+      } catch (err) {
+        console.error(
+          `[glade-board] failed to load targets.toml during reconcile: ${err instanceof Error ? err.message : String(err)}`,
+        )
+        return
+      }
+      state.localProjects = config.projects
+        .filter((p) => Boolean(p.workspace))
+        .map((p) => p.pattern)
+      const selectedTargets = opts.targetFilter
+        ? config.targets.filter((t) => t.name === opts.targetFilter)
+        : config.targets
+
+      if (opts.skipDoctor) {
+        for (const target of selectedTargets) {
+          startWorkerLoop(target)
+        }
+        return
+      }
+
+      const doctorCtrl = new AbortController()
+      const onParentAbort = () => doctorCtrl.abort()
+      opts.signal.addEventListener('abort', onParentAbort, { once: true })
+      const doctorTimeout = setTimeout(
+        () => doctorCtrl.abort(new Error('doctor timed out')),
+        doctorTimeoutMs,
+      )
+
+      let nextDoctorTargets: DoctorTargetHealth[] = []
+      let doctorOk = false
+      try {
+        const report = await runDoctor({
+          binaryPath: opts.binaryPath,
+          configPath: opts.configPath,
+          signal: doctorCtrl.signal,
+        })
+        if (report.configError) {
+          console.error(
+            `[glade-board] doctor reported configError (fail-closed): ${report.configError}`,
+          )
+        } else {
+          nextDoctorTargets = [...report.targets]
+          state.doctorVersion = report.version
+          doctorOk = true
+        }
+      } catch (err) {
+        console.error(
+          `[glade-board] doctor check failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      } finally {
+        clearTimeout(doctorTimeout)
+        opts.signal.removeEventListener('abort', onParentAbort)
+      }
+
+      if (!doctorOk) {
+        // On transient doctor failure after initial startup, keep existing
+        // in-flight turns alive and refresh heartbeat with last known targets.
+        if (initial) {
+          state.doctorTargets = []
+          await publishPresence(state.doctorTargets)
+        } else {
+          await publishPresence(state.doctorTargets)
+        }
+        return
+      }
+
+      state.doctorTargets = nextDoctorTargets
+      await publishPresence(state.doctorTargets)
+
+      const healthByName = new Map(state.doctorTargets.map((t) => [t.name, t]))
+      const readyNames = new Set<string>()
+
+      for (const target of selectedTargets) {
+        const h = healthByName.get(target.name)
+        if (h?.ready) {
+          readyNames.add(target.name)
+          startWorkerLoop(target)
+        } else if (initial) {
+          console.log(
+            `[glade-board] skipping unready target "${target.name}": ${h?.reason ?? 'missing_doctor_record'} (${h?.remediation ?? ''})`,
+          )
+        }
+      }
+
+      // Drain workers whose target became degraded or was removed from targets.toml
+      // without aborting an in-flight turn mid-execution.
+      for (const [name, entry] of activeWorkers.entries()) {
+        if (!readyNames.has(name)) {
+          console.log(
+            `[glade-board] draining worker "${name}" (no longer ready in doctor)`,
+          )
+          entry.drain()
+          activeWorkers.delete(name)
+        }
+      }
+    } finally {
+      state.reconcileInFlight = false
+    }
+  }
+
+  const swept = await sweepPersistedClaims({ board: handle, claimStore })
+  if (swept > 0) {
+    console.log(
+      `[glade-board] reconciled ${String(swept)} persisted claim(s) from previous run`,
+    )
+  }
+
+  await reconcile(true)
+
+  if (opts.once) {
+    // Wait until all single-shot worker loops finish their first turn.
+    while (activeWorkers.size > 0 && !opts.signal.aborted) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    return
+  }
+
+  // Stay alive and periodically re-probe doctor + refresh presence heartbeats
+  // so targets (e.g. VS Code AHP) come online automatically if opened after login,
+  // and live machines remain fresh within DEFAULT_PRESENCE_TTL_MS.
+  await new Promise<void>((resolve) => {
+    if (opts.signal.aborted) {
+      resolve()
+      return
+    }
+    const timer = setInterval(() => {
+      if (!opts.signal.aborted) {
+        void reconcile(false)
+      }
+    }, reprobeIntervalMs)
+    opts.signal.addEventListener(
+      'abort',
+      () => {
+        clearInterval(timer)
+        for (const entry of activeWorkers.values()) entry.abort()
+        activeWorkers.clear()
+        resolve()
+      },
+      { once: true },
+    )
+  })
+}

@@ -130,7 +130,7 @@ function wrapHeldTask(taskId: string, nativeHeld: HeldTask): HeldBoardTask {
   }
 }
 
-function toBoardClaim(claimed: ClaimedTask): BoardClaim {
+export function toBoardClaim(claimed: ClaimedTask): BoardClaim {
   const taskId = claimed.task.id
   return {
     taskId,

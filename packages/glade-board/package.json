@@ -32,6 +32,10 @@
       "types": "./dist/worker.d.ts",
       "default": "./dist/worker.js"
     },
+    "./supervisor": {
+      "types": "./dist/supervisor.d.ts",
+      "default": "./dist/supervisor.js"
+    },
     "./targets": {
       "types": "./dist/targets.d.ts",
       "default": "./dist/targets.js"
