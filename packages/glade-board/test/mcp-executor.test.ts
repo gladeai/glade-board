@@ -93,11 +93,19 @@ projects = ["agent-plugins"]
         { rootDir: tmpHome, configPath },
       )) as {
         count: number
-        threads: { threadId: string; project: string; state: string }[]
+        threads: {
+          threadId: string
+          project: string
+          state: string
+          reviewer?: string
+          origin?: { kind: string }
+        }[]
       }
       assert.equal(listedThreads.count, 1)
       assert.equal(listedThreads.threads[0]?.threadId, delegated.threadId)
       assert.equal(listedThreads.threads[0]?.state, 'ready')
+      assert.equal(listedThreads.threads[0]?.reviewer, 'coordinator')
+      assert.equal(listedThreads.threads[0]?.origin?.kind, 'agent')
 
       // 2c. A second delegation on the same project gets ambient activeOnProject notice
       const overlap = (await handleBoardMcpToolCall(

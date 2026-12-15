@@ -1,4 +1,8 @@
 import type { Board as VercelBoard } from '@vercel/board'
+import type {
+  AssignmentOrigin,
+  AssignmentReviewer,
+} from '@gladeai/agent-plugins/collaboration'
 
 export interface BoardThreadSummary {
   readonly threadId: string
@@ -6,7 +10,9 @@ export interface BoardThreadSummary {
   readonly project: string
   readonly colleague?: string | undefined
   readonly machine?: string | undefined
-  readonly workspaceMode?: 'required' | 'none' | undefined
+  readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
+  readonly origin?: AssignmentOrigin | undefined
+  readonly reviewer?: AssignmentReviewer | undefined
   readonly state: string
   readonly blockKind?: string | undefined
   readonly replies: number
@@ -48,7 +54,9 @@ function extractAssignmentMeta(msg: {
 }): {
   readonly projectName?: string | undefined
   readonly machine?: string | undefined
-  readonly workspaceMode?: 'required' | 'none' | undefined
+  readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
+  readonly origin?: AssignmentOrigin | undefined
+  readonly reviewer?: AssignmentReviewer | undefined
 } {
   const blocks = Array.isArray(msg.blocks)
     ? (msg.blocks as readonly {
@@ -63,6 +71,13 @@ function extractAssignmentMeta(msg: {
       b.data !== null
     ) {
       const data = b.data as {
+        readonly origin?: {
+          readonly kind?: unknown
+          readonly host?: unknown
+          readonly sessionId?: unknown
+          readonly label?: unknown
+        }
+        readonly reviewer?: unknown
         readonly project?: {
           readonly name?: unknown
           readonly workspaceMode?: unknown
@@ -71,6 +86,27 @@ function extractAssignmentMeta(msg: {
           readonly constraints?: { readonly machine?: unknown }
         }
       }
+      const origin: AssignmentOrigin | undefined =
+        data.origin &&
+        (data.origin.kind === 'human' || data.origin.kind === 'agent')
+          ? {
+              kind: data.origin.kind,
+              ...(typeof data.origin.host === 'string' && data.origin.host
+                ? { host: data.origin.host }
+                : {}),
+              ...(typeof data.origin.sessionId === 'string' &&
+              data.origin.sessionId
+                ? { sessionId: data.origin.sessionId }
+                : {}),
+              ...(typeof data.origin.label === 'string' && data.origin.label
+                ? { label: data.origin.label }
+                : {}),
+            }
+          : undefined
+      const reviewer: AssignmentReviewer | undefined =
+        data.reviewer === 'human' || data.reviewer === 'coordinator'
+          ? data.reviewer
+          : undefined
       return {
         projectName:
           typeof data.project?.name === 'string'
@@ -82,9 +118,12 @@ function extractAssignmentMeta(msg: {
             : undefined,
         workspaceMode:
           data.project?.workspaceMode === 'none' ||
-          data.project?.workspaceMode === 'required'
+          data.project?.workspaceMode === 'required' ||
+          data.project?.workspaceMode === 'worktree'
             ? data.project.workspaceMode
             : undefined,
+        ...(origin ? { origin } : {}),
+        ...(reviewer ? { reviewer } : {}),
       }
     }
   }
@@ -225,6 +264,8 @@ export async function listBoardThreads(
         ...(colleague ? { colleague } : {}),
         ...(machine ? { machine } : {}),
         ...(meta.workspaceMode ? { workspaceMode: meta.workspaceMode } : {}),
+        ...(meta.origin ? { origin: meta.origin } : {}),
+        ...(meta.reviewer ? { reviewer: meta.reviewer } : {}),
         state: task.state,
         ...(task.blocked?.kind ? { blockKind: task.blocked.kind } : {}),
         replies: entry.replies,

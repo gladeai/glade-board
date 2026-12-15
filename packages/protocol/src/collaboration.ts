@@ -39,8 +39,19 @@ export interface GladeCheckpointRef {
   readonly diffstat?: string | undefined
 }
 
+export interface AssignmentOrigin {
+  readonly kind: 'human' | 'agent'
+  readonly host?: string | undefined
+  readonly sessionId?: string | undefined
+  readonly label?: string | undefined
+}
+
+export type AssignmentReviewer = 'human' | 'coordinator'
+
 export interface GladeAssignmentV1 {
   readonly assignmentId: string
+  readonly origin?: AssignmentOrigin | undefined
+  readonly reviewer?: AssignmentReviewer | undefined
   readonly project: {
     readonly name: string
     readonly workspace?: string | undefined
@@ -317,6 +328,20 @@ const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
   ],
   properties: {
     assignmentId: nonEmptyString,
+    origin: {
+      type: 'object',
+      required: ['kind'],
+      properties: {
+        kind: { type: 'enum', values: ['human', 'agent'] },
+        host: anyString,
+        sessionId: anyString,
+        label: anyString,
+      },
+    },
+    reviewer: {
+      type: 'enum',
+      values: ['human', 'coordinator'],
+    },
     project: {
       type: 'object',
       required: ['name'],

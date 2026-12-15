@@ -103,6 +103,26 @@ const TOOL_DEFINITIONS = [
         },
         model: { type: 'string' },
         account: { type: 'string' },
+        reviewer: {
+          type: 'string',
+          enum: ['coordinator', 'human'],
+          description:
+            'Who is expected to judge the verdict. Defaults to "coordinator" for MCP agent callers (the spawning agent reads and settles via board_review); pass "human" when commissioning work specifically for the user to review in Workbench Inbox.',
+        },
+        originHost: {
+          type: 'string',
+          description:
+            'Optional calling host label for provenance (e.g. "antigravity", "codex", "claude", "workbench").',
+        },
+        originSessionId: {
+          type: 'string',
+          description:
+            'Optional calling conversation or lead-chat ID for provenance.',
+        },
+        originLabel: {
+          type: 'string',
+          description: 'Optional human-readable label for the calling session.',
+        },
       },
     },
   },
@@ -121,7 +141,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'board_review',
     description:
-      'Record an independent coordinator review bound to a specific verdict message (accepted, rejected, or needs_followup with a Round 2 brief).',
+      'Record an independent coordinator review bound to a specific verdict message (accepted, rejected, or needs_followup with a Round 2 brief). Coordinator agents MUST call board_review(decision: "accepted" | "rejected") once they have read and incorporated a sub-delegation verdict so the task does not remain dangling in awaiting_review.',
     inputSchema: {
       type: 'object',
       required: ['threadId', 'verdictMessageId', 'decision', 'notes'],
@@ -188,10 +208,48 @@ export async function handleBoardMcpToolCall(
         args.workspaceMode === 'worktree'
           ? args.workspaceMode
           : undefined
+      const reviewer =
+        args.reviewer === 'human' || args.reviewer === 'coordinator'
+          ? args.reviewer
+          : 'coordinator'
+      const rawOrigin =
+        typeof args.origin === 'object' && args.origin !== null
+          ? (args.origin as Record<string, unknown>)
+          : null
+      const originKind =
+        rawOrigin?.kind === 'human' || rawOrigin?.kind === 'agent'
+          ? rawOrigin.kind
+          : 'agent'
+      const originHost =
+        typeof rawOrigin?.host === 'string' && rawOrigin.host.trim()
+          ? rawOrigin.host.trim()
+          : typeof args.originHost === 'string' && args.originHost.trim()
+            ? args.originHost.trim()
+            : undefined
+      const originSessionId =
+        typeof rawOrigin?.sessionId === 'string' && rawOrigin.sessionId.trim()
+          ? rawOrigin.sessionId.trim()
+          : typeof args.originSessionId === 'string' &&
+              args.originSessionId.trim()
+            ? args.originSessionId.trim()
+            : undefined
+      const originLabel =
+        typeof rawOrigin?.label === 'string' && rawOrigin.label.trim()
+          ? rawOrigin.label.trim()
+          : typeof args.originLabel === 'string' && args.originLabel.trim()
+            ? args.originLabel.trim()
+            : undefined
       return coordinator.delegate({
         project: String(args.project ?? ''),
         colleague: String(args.colleague ?? ''),
         summary: String(args.summary ?? ''),
+        origin: {
+          kind: originKind,
+          ...(originHost ? { host: originHost } : {}),
+          ...(originSessionId ? { sessionId: originSessionId } : {}),
+          ...(originLabel ? { label: originLabel } : {}),
+        },
+        reviewer,
         workspace:
           typeof args.workspace === 'string' ? args.workspace : undefined,
         workspaceMode,

@@ -4,6 +4,8 @@ import {
   createAssignment,
   readCollaborationThread,
   recordReviewAndSettle,
+  type AssignmentOrigin,
+  type AssignmentReviewer,
   type CollaborationThreadView,
   type GladeAssignmentV1,
 } from '@gladeai/agent-plugins/collaboration'
@@ -75,6 +77,15 @@ export interface DelegateInput {
   readonly machine?: string | undefined
   readonly model?: string | undefined
   readonly account?: string | undefined
+  /**
+   * Who initiated this delegation (provenance: human vs. coordinator agent).
+   */
+  readonly origin?: AssignmentOrigin | undefined
+  /**
+   * Who is expected to judge the verdict (`'human'` surfaces in the user's
+   * Needs-you Inbox; `'coordinator'` stays owned by the spawning agent).
+   */
+  readonly reviewer?: AssignmentReviewer | undefined
   /**
    * Optional caller-stable idempotency ID (e.g. `assign-...` or a UI request ID).
    * Re-submitting with the same `assignmentId` is idempotent on the Board.
@@ -400,6 +411,8 @@ export function createBoardCoordinator(
       const promptHash = `sha256:${createHash('sha256').update(summary).digest('hex')}`
       const assignment: GladeAssignmentV1 = {
         assignmentId,
+        ...(input.origin ? { origin: input.origin } : {}),
+        ...(input.reviewer ? { reviewer: input.reviewer } : {}),
         project: {
           name: project,
           // Never stamp the caller's machine-local [projects.*].workspace onto
