@@ -585,11 +585,13 @@ async function main(): Promise<void> {
       const serviceLabel = skipService
         ? 'Login service skipped'
         : svc.installed
-          ? 'Login service running'
+          ? 'Login service running locally'
           : 'Manual service mode'
       const changes: string[] = []
-      if (provisioned.downloaded) changes.push('downloaded agent-delegation')
-      if (initRes.created) changes.push('created targets.toml')
+      if (provisioned.downloaded) {
+        changes.push(`Downloaded agent-delegation ${provisioned.version}`)
+      }
+      if (initRes.created) changes.push('Created targets.toml')
       for (const r of aligned.renames) changes.push(`${r.from} → ${r.to}`)
       if (aligned.addedAliases.length > 0) {
         changes.push(`+${String(aligned.addedAliases.length)} aliases`)

@@ -150,24 +150,31 @@ model = "gemini-2.5-pro"
       inspectorUrl: 'https://vercel.com/demo-team/~/board',
       workers,
       thisMachineId: 'win:Laptop',
-      serviceLabel: 'Login service running',
+      serviceLabel: 'Login service running locally',
+      updates: ['Downloaded agent-delegation v0.4.3'],
       columns: 80,
       color: false,
     })
     assert.match(wide, /Work\s+reviewer\s+\(Mac\)/)
     assert.match(wide, /Personal\s+claude\s+\(Windows\)/)
     assert.doesNotMatch(wide, /Needs attention/)
-    assert.match(wide, /this machine: Windows/)
+    assert.match(wide, /Login service running locally \(Windows\)/)
+    assert.match(wide, /Downloaded agent-delegation v0\.4\.3/)
+    assert.ok(wide.endsWith('\n\n'))
 
     const narrow = renderBoardSummary({
       mode: 'status',
-      boardLabel: 'connected to demo-team',
+      boardLabel: 'connected to demo-team-with-long-name',
       inspectorUrl: 'https://vercel.com/demo-team/~/board',
       workers,
-      columns: 48,
+      columns: 44,
       color: false,
     })
-    assert.match(narrow, /https:\/\/vercel\.com\/demo-team\/~\/board/)
+    // Wrapped header must complete before the intact URL appears.
+    assert.ok(
+      narrow.indexOf('demo-team-with-long-name') <
+        narrow.indexOf('https://vercel.com/demo-team/~/board'),
+    )
     assert.match(narrow, /reviewer\s+\(Mac\)/)
     assert.match(narrow, /claude\s+\(Windows\)/)
   })

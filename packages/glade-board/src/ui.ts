@@ -66,7 +66,15 @@ export function humanDegradedReason(
   return reason
 }
 
-function formatUsageCompact(t: DoctorTargetHealth): string | undefined {
+interface FormattedUsage {
+  readonly plain: string
+  readonly styled: string
+}
+
+function formatUsageCompact(
+  t: DoctorTargetHealth,
+  s: ReturnType<typeof makeStyler>,
+): FormattedUsage | undefined {
   const win = t.usage?.windows?.[0]
   if (!win || win.usedPercent === undefined) return undefined
   const reset = win.resetsAt
@@ -74,7 +82,13 @@ function formatUsageCompact(t: DoctorTargetHealth): string | undefined {
     : win.resetsIn
       ? ` · resets in ${win.resetsIn}`
       : ''
-  return `${String(win.usedPercent)}% ${win.label} used${reset}`
+  const pct = `${String(win.usedPercent)}%`
+  const tail = ` used · ${win.label}${reset}`
+  const styledPct = win.usedPercent >= 80 ? s.yellow(pct) : pct
+  return {
+    plain: `${pct}${tail}`,
+    styled: `${styledPct}${s.dim(tail)}`,
+  }
 }
 
 function splitTargetDomain(t: DoctorTargetHealth): {
@@ -101,7 +115,7 @@ interface ColleagueRow {
   readonly name: string
   readonly fullName: string
   readonly machines: string[]
-  readonly usage?: string | undefined
+  readonly usage?: FormattedUsage | undefined
 }
 
 /**
@@ -110,20 +124,22 @@ interface ColleagueRow {
  */
 export function renderBoardSummary(opts: RenderSummaryOptions): string {
   const rawCols = opts.columns ?? process.stdout.columns ?? 80
-  const width = Math.max(40, Math.min(rawCols, 72))
+  const width = Math.max(30, Math.min(rawCols, 72))
   const narrow = width < 60
   const useColor =
     opts.color ?? Boolean(process.stdout.isTTY && !process.env.NO_COLOR)
   const s = makeStyler(useColor)
-  const ui = cliui({ width, wrap: true })
 
-  // Header
-  ui.div({
+  // Render header independently so wrapping on narrow terminals never splices
+  // the intact URL into the middle of the connection message.
+  const headerUi = cliui({ width, wrap: true })
+  headerUi.div({
     text: `${s.green('✓')} ${s.bold('glade-board')} ${s.dim('·')} ${opts.boardLabel}`,
     padding: [1, 0, 0, 2],
   })
-  // Never wrap URLs mid-link (breaks terminal clickability on narrow panes)
-  const urlLine = `    ${s.dim(opts.inspectorUrl)}\n`
+  const headerBlock = `${headerUi.toString()}\n    ${s.dim(opts.inspectorUrl)}\n\n`
+
+  const ui = cliui({ width, wrap: true })
 
   // Partition fresh vs offline machines
   const freshWorkers: RenderMachineEntry[] = []
@@ -163,7 +179,7 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
       if (t.ready) {
         const key = `${domain}:${shortName}`
         const existing = readyMap.get(key)
-        const usage = formatUsageCompact(t)
+        const usage = formatUsageCompact(t, s)
         if (existing) {
           if (!existing.machines.includes(mLabel)) {
             existing.machines.push(mLabel)
@@ -207,6 +223,15 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
       { key: 'personal', label: 'Personal' },
       { key: 'other', label: 'Other' },
     ]
+    const domainGroups: {
+      readonly label: string
+      readonly grouped: {
+        readonly names: string[]
+        readonly machines: string
+        readonly usage?: FormattedUsage | undefined
+      }[]
+    }[] = []
+
     for (const d of domains) {
       const rows = [...readyMap.values()]
         .filter((r) => r.domain === d.key)
@@ -217,7 +242,7 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
       const grouped: {
         readonly names: string[]
         readonly machines: string
-        readonly usage?: string | undefined
+        readonly usage?: FormattedUsage | undefined
       }[] = []
       for (const r of rows) {
         const mStr = r.machines.join(', ')
@@ -228,31 +253,56 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
           grouped.push({ names: [r.name], machines: mStr, usage: r.usage })
         }
       }
+      domainGroups.push({ label: d.label, grouped })
+    }
 
+    // Content-size the middle column so machine tags stay close & left-aligned.
+    const labelColWidth = 14
+    const maxMiddlePlain = domainGroups.reduce((max, dg) => {
+      for (const g of dg.grouped) {
+        const plain = g.usage
+          ? `${g.names.join(', ')}  ${g.usage.plain}`
+          : g.names.join(', ')
+        if (plain.length > max) max = plain.length
+      }
+      return max
+    }, 0)
+    const maxMachinePlain = domainGroups.reduce((max, dg) => {
+      for (const g of dg.grouped) {
+        const len = g.machines.length + 2
+        if (len > max) max = len
+      }
+      return max
+    }, 0)
+    const availableMiddle = Math.max(
+      16,
+      width - labelColWidth - maxMachinePlain - 2,
+    )
+    const middleColWidth = Math.min(maxMiddlePlain + 4, availableMiddle)
+
+    for (const dg of domainGroups) {
       if (narrow) {
-        ui.div({ text: s.cyan(d.label), padding: [0, 0, 0, 4] })
-        for (const g of grouped) {
-          const usagePart = g.usage ? ` ${s.dim(g.usage)}` : ''
+        ui.div({ text: s.cyan(dg.label), padding: [0, 0, 0, 4] })
+        for (const g of dg.grouped) {
+          const usagePart = g.usage ? `  ${g.usage.styled}` : ''
           ui.div({
             text: `${g.names.join(', ')}${usagePart}  ${s.dim(`(${g.machines})`)}`,
             padding: [0, 0, 0, 6],
           })
         }
       } else {
-        for (let i = 0; i < grouped.length; i += 1) {
-          const g = grouped[i]!
-          const labelCol = i === 0 ? s.cyan(d.label) : ''
+        for (let i = 0; i < dg.grouped.length; i += 1) {
+          const g = dg.grouped[i]!
+          const labelCol = i === 0 ? s.cyan(dg.label) : ''
           const nameText = g.usage
-            ? `${g.names.join(', ')}  ${s.dim(g.usage)}`
+            ? `${g.names.join(', ')}  ${g.usage.styled}`
             : g.names.join(', ')
           ui.div(
-            { text: labelCol, width: 14, padding: [0, 2, 0, 4] },
-            { text: nameText, padding: [0, 2, 0, 0] },
+            { text: labelCol, width: labelColWidth, padding: [0, 2, 0, 4] },
+            { text: nameText, width: middleColWidth, padding: [0, 4, 0, 0] },
             {
               text: s.dim(`(${g.machines})`),
-              align: 'right',
-              width: Math.min(22, Math.max(12, g.machines.length + 4)),
-              padding: [0, 2, 0, 0],
+              padding: [0, 0, 0, 0],
             },
           )
         }
@@ -300,25 +350,23 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
     const thisLabel = opts.thisMachineId
       ? friendlyMachineLabel(opts.thisMachineId)
       : undefined
-    const machineSuffix = thisLabel
-      ? s.dim(` (this machine: ${thisLabel})`)
-      : ''
+    const machineSuffix = thisLabel ? s.dim(` (${thisLabel})`) : ''
     ui.div({
       text: `${s.green('✓')} ${opts.serviceLabel}${machineSuffix}`,
       padding: [0, 0, 0, 2],
     })
   }
   if (opts.updates && opts.updates.length > 0) {
+    const summary =
+      opts.updates.length === 1
+        ? opts.updates[0]!
+        : `Changes: ${opts.updates.join(', ')}`
     ui.div({
-      text: s.dim(`Updated: ${opts.updates.join(', ')}`),
+      text: s.dim(summary),
       padding: [0, 0, 0, 4],
     })
   }
 
-  const rendered = ui.toString()
-  const firstNl = rendered.indexOf('\n', 1)
-  if (firstNl !== -1) {
-    return `${rendered.slice(0, firstNl + 1)}${urlLine}\n${rendered.slice(firstNl + 1)}\n`
-  }
-  return `${rendered}\n${urlLine}\n`
+  // Normalize to one trailing blank line before returning to the shell prompt.
+  return `${headerBlock}${ui.toString().trimEnd()}\n\n`
 }

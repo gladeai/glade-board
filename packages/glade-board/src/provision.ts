@@ -81,7 +81,11 @@ export async function ensureAgentDelegationBinary(
     readonly repo?: string | undefined
     readonly force?: boolean | undefined
   } = {},
-): Promise<{ readonly path: string; readonly downloaded: boolean }> {
+): Promise<{
+  readonly path: string
+  readonly downloaded: boolean
+  readonly version: string
+}> {
   const dest = managedAgentDelegationPath(opts.rootDir)
   const version = opts.version ?? DEFAULT_AGENT_DELEGATION_VERSION
   if (!opts.force && (await fileExists(dest))) {
@@ -90,7 +94,7 @@ export async function ensureAgentDelegationBinary(
       const { stdout } = await execFileAsync(dest, ['--version'])
       const expectedNum = version.replace(/^v/, '')
       if (stdout.includes(expectedNum)) {
-        return { path: dest, downloaded: false }
+        return { path: dest, downloaded: false, version }
       }
     } catch {
       // Fall through to re-download
@@ -157,7 +161,7 @@ export async function ensureAgentDelegationBinary(
     if (process.platform !== 'win32') {
       await chmod(dest, 0o755)
     }
-    return { path: dest, downloaded: true }
+    return { path: dest, downloaded: true, version }
   } finally {
     await rm(stageDir, { recursive: true, force: true })
   }
