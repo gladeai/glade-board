@@ -64,6 +64,8 @@ export function buildMacLaunchdPlist(opts: {
   </dict>
   <key>ThrottleInterval</key>
   <integer>10</integer>
+  <key>ExitTimeOut</key>
+  <integer>300</integer>
   <key>StandardOutPath</key>
   <string>${xmlEscape(opts.stdoutLog)}</string>
   <key>StandardErrorPath</key>

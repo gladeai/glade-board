@@ -444,11 +444,17 @@ async function main(): Promise<void> {
           rootDir,
         )
         const channel = flagValue(args, '--channel') ?? 'delegation/'
-        const controller = new AbortController()
-        const stop = () =>
-          controller.abort(new Error('Supervisor shutting down'))
-        process.on('SIGINT', stop)
-        process.on('SIGTERM', stop)
+        const drainController = new AbortController()
+        const abortController = new AbortController()
+        const handleShutdownSignal = () => {
+          if (!drainController.signal.aborted) {
+            drainController.abort(new Error('Supervisor draining'))
+          } else {
+            abortController.abort(new Error('Supervisor force shutting down'))
+          }
+        }
+        process.on('SIGINT', handleShutdownSignal)
+        process.on('SIGTERM', handleShutdownSignal)
         const boardVersion = await readOwnPackageVersion()
         await runSupervisedWorkers({
           boardUrl,
@@ -457,7 +463,8 @@ async function main(): Promise<void> {
           binaryPath,
           channel,
           boardVersion,
-          signal: controller.signal,
+          drainSignal: drainController.signal,
+          signal: abortController.signal,
         })
       }
       break
@@ -680,10 +687,17 @@ async function main(): Promise<void> {
       const skipDoctor = args.includes('--skip-doctor')
       const boardUrl = await requireBoardUrl({ rootDir, configPath })
 
-      const controller = new AbortController()
-      const stop = () => controller.abort(new Error('Worker shutting down'))
-      process.on('SIGINT', stop)
-      process.on('SIGTERM', stop)
+      const drainController = new AbortController()
+      const abortController = new AbortController()
+      const handleShutdownSignal = () => {
+        if (!drainController.signal.aborted) {
+          drainController.abort(new Error('Worker draining'))
+        } else {
+          abortController.abort(new Error('Worker force shutting down'))
+        }
+      }
+      process.on('SIGINT', handleShutdownSignal)
+      process.on('SIGTERM', handleShutdownSignal)
 
       const boardVersion = await readOwnPackageVersion()
       await runSupervisedWorkers({
@@ -696,7 +710,8 @@ async function main(): Promise<void> {
         targetFilter: targetName,
         once,
         skipDoctor,
-        signal: controller.signal,
+        drainSignal: drainController.signal,
+        signal: abortController.signal,
       })
       break
     }

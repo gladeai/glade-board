@@ -32,6 +32,7 @@ export interface ActiveWorkerHandle {
   readonly configHash: string
   readonly drain: () => void
   readonly abort: () => void
+  readonly done: Promise<void>
 }
 
 export interface ReconcileSupervisorState {
@@ -54,6 +55,12 @@ export interface RunSupervisedWorkersOptions {
   readonly skipDoctor?: boolean | undefined
   readonly reprobeIntervalMs?: number | undefined
   readonly doctorTimeoutMs?: number | undefined
+  /**
+   * Optional graceful drain signal: when aborted, stops claiming new tasks
+   * immediately and waits for any in-flight provider turns to finish posting
+   * verdicts before returning cleanly. `signal` remains the hard-abort signal.
+   */
+  readonly drainSignal?: AbortSignal | undefined
   readonly signal: AbortSignal
   /** Optional dependency hooks for deterministic testing. */
   readonly loadConfig?: (configPath: string) => Promise<TargetsConfig>
@@ -137,6 +144,10 @@ export async function runSupervisedWorkers(
     let draining = false
     const claimCtrl = new AbortController()
     const runCtrl = new AbortController()
+    let resolveDone: (() => void) | undefined
+    const done = new Promise<void>((r) => {
+      resolveDone = r
+    })
     const entry: ActiveWorkerHandle = {
       configHash,
       drain: () => {
@@ -148,6 +159,7 @@ export async function runSupervisedWorkers(
         claimCtrl.abort()
         runCtrl.abort()
       },
+      done,
     }
     activeWorkers.set(target.name, entry)
 
@@ -156,6 +168,9 @@ export async function runSupervisedWorkers(
       entry.abort()
     } else {
       opts.signal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    if (opts.drainSignal?.aborted) {
+      entry.drain()
     }
 
     const onProviderDegraded = (reason: string, remediation: string) => {
@@ -246,6 +261,7 @@ export async function runSupervisedWorkers(
         if (activeWorkers.get(target.name) === entry) {
           activeWorkers.delete(target.name)
         }
+        resolveDone?.()
       }
     })()
   }
@@ -378,25 +394,51 @@ export async function runSupervisedWorkers(
   // Stay alive and periodically re-probe doctor + refresh presence heartbeats
   // so targets (e.g. VS Code AHP) come online automatically if opened after login,
   // and live machines remain fresh within DEFAULT_PRESENCE_TTL_MS.
+  // On `drainSignal`, stop claiming new tasks and wait for any in-flight turns
+  // to finish cleanly instead of interrupting active colleagues.
   await new Promise<void>((resolve) => {
-    if (opts.signal.aborted) {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearInterval(timer)
       resolve()
-      return
     }
+
     const timer = setInterval(() => {
-      if (!opts.signal.aborted) {
+      if (!opts.signal.aborted && !opts.drainSignal?.aborted) {
         void reconcile(false)
       }
     }, reprobeIntervalMs)
-    opts.signal.addEventListener(
-      'abort',
-      () => {
-        clearInterval(timer)
-        for (const entry of activeWorkers.values()) entry.abort()
-        activeWorkers.clear()
-        resolve()
-      },
-      { once: true },
-    )
+
+    const beginDrain = () => {
+      clearInterval(timer)
+      const pending = [...activeWorkers.values()]
+      if (pending.length > 0) {
+        console.log(
+          `[glade-board] draining ${String(pending.length)} worker(s) cleanly before exit...`,
+        )
+      }
+      for (const entry of pending) entry.drain()
+      void Promise.all(pending.map((e) => e.done)).then(finish)
+    }
+
+    const forceAbort = () => {
+      clearInterval(timer)
+      for (const entry of activeWorkers.values()) entry.abort()
+      activeWorkers.clear()
+      finish()
+    }
+
+    if (opts.signal.aborted) {
+      forceAbort()
+      return
+    }
+    if (opts.drainSignal?.aborted) {
+      beginDrain()
+      return
+    }
+    opts.drainSignal?.addEventListener('abort', beginDrain, { once: true })
+    opts.signal.addEventListener('abort', forceAbort, { once: true })
   })
 }
