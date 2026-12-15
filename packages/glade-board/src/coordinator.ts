@@ -529,6 +529,16 @@ export function createBoardCoordinator(
             r.data.decision === 'needs_followup',
         )
         if (existingSuccessor && existingReview) {
+          // Ensure any interrupted assign/unblock transition completes on retry
+          // before reporting `continued`.
+          await handle.tasks.assign(
+            threadId,
+            existingSuccessor.data.target.profile,
+          )
+          const latest = await handle.readThread(threadId)
+          if (latest.task?.state === 'blocked') {
+            await handle.tasks.unblock(threadId)
+          }
           return {
             status: 'continued',
             reviewMessageId: existingReview.messageId,

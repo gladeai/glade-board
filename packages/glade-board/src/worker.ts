@@ -146,6 +146,13 @@ export interface TurnExecutionResult {
   readonly conversationRef?: string | undefined
   readonly artifactRefs?: readonly string[] | undefined
   readonly checkpointExport?: ExportedCheckpoint | undefined
+  /**
+   * When true, the underlying host action outcome is still unresolved (e.g.
+   * an AHP detached owner did not reach a terminal result before polling
+   * expired). `runWorkerTask` must record `sent_unanswered` and park on
+   * `needs_reconciliation` rather than posting a terminal `answered` + verdict.
+   */
+  readonly requiresReconciliation?: boolean | undefined
   readonly error?: string | undefined
 }
 
@@ -208,6 +215,7 @@ export interface RunWorkerTaskOutcome {
   readonly attemptId: string
   readonly status:
     | 'verdict_posted'
+    | 'needs_reconciliation'
     | 'constraint_mismatch'
     | 'project_denied'
     | 'skipped_uncertain'
@@ -500,7 +508,9 @@ export async function runWorkerTask(
     }
   }
 
-  // Record delivery start before invoking harness.
+  // Record delivery start before invoking harness, then re-verify lease
+  // ownership immediately after the write so a lease that expired during
+  // `readThread` or `postDelivery` never invokes the harness.
   await postDelivery(workerHandle, taskId, {
     assignmentId,
     attemptId,
@@ -508,6 +518,17 @@ export async function runWorkerTask(
     attested: executor.attested,
     observedAt: new Date().toISOString(),
   })
+  try {
+    await held!.renew(options.leaseSeconds)
+  } catch {
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId,
+      status: 'lease_lost',
+    }
+  }
 
   // Renew lease periodically using the actual granted expiry (hosted Board caps
   // leases at 5 minutes even when a longer leaseSeconds is requested). Track
@@ -591,6 +612,29 @@ export async function runWorkerTask(
   }
 
   try {
+    if (result.requiresReconciliation) {
+      await postDelivery(workerHandle, taskId, {
+        assignmentId,
+        attemptId,
+        transportState: 'sent_unanswered',
+        attested: executor.attested,
+        conversationRef: result.conversationRef,
+        observedAt: new Date().toISOString(),
+        lastChangedAt: new Date().toISOString(),
+      })
+      const reason =
+        result.summary.trim().slice(0, 977) ||
+        'Host action outcome remains uncertain; requires explicit reconciliation.'
+      await held!.block(reason, { kind: 'needs_reconciliation' })
+      await claimStore?.remove(taskId, executor.profile)
+      return {
+        taskId,
+        assignmentId,
+        attemptId,
+        status: 'needs_reconciliation',
+      }
+    }
+
     await postDelivery(workerHandle, taskId, {
       assignmentId,
       attemptId,

@@ -803,24 +803,32 @@ const BOARD_MESSAGE_MAX_CHARS = 10_000
  * trusting a caller-supplied flag.
  */
 /**
- * Inspect Markdown text for an unclosed fenced code block (``` or ````+,
- * or ~~~+) and return the exact matching closing fence needed before appending
- * a top-level Board protocol block, or `''` when all fences are balanced.
+ * Inspect Markdown text for an unclosed top-level fenced code block
+ * (CommonMark: at most 0–3 leading spaces before ``` or ~~~; 4+ spaces is an
+ * indented code block, not a fence) and return the exact matching closing
+ * fence needed before appending a top-level Board protocol block, or `''`
+ * when all top-level fences are balanced.
  */
 function closingFenceForUnclosedBlock(markdown: string): string {
   let openChar: '`' | '~' | null = null
   let openLen = 0
   for (const line of markdown.split(/\r?\n/)) {
-    const trimmed = line.trimStart()
+    // CommonMark fenced code blocks allow at most 3 leading spaces.
+    const indentMatch = line.match(/^ {0,3}(.*)$/)
+    if (!indentMatch) continue
+    const content = indentMatch[1]!
     if (openChar === null) {
-      const m = trimmed.match(/^(`{3,}|~{3,})/)
+      const m = content.match(/^(`{3,}|~{3,})/)
       if (m) {
-        openChar = m[1]![0] as '`' | '~'
+        const ch = m[1]![0] as '`' | '~'
+        // Backtick info strings may not contain backticks (CommonMark §4.5).
+        if (ch === '`' && content.slice(m[1]!.length).includes('`')) continue
+        openChar = ch
         openLen = m[1]!.length
       }
     } else {
       const re = new RegExp(`^${openChar}{${String(openLen)},}\\s*$`)
-      if (re.test(trimmed)) {
+      if (re.test(content)) {
         openChar = null
         openLen = 0
       }
@@ -983,11 +991,21 @@ export async function recordReviewAndSettle(
     )
   }
 
+  // Use one idempotency key per verdict so concurrent conflicting reviews
+  // (e.g. accepted vs rejected) cannot both persist on the same verdict.
   const block = board.block(GLADE_REVIEW_SCHEMA, valid)
   const message = await board.reply(threadId, {
     text: block,
-    idempotencyKey: `${valid.assignmentId}:${valid.verdictMessageId}:review:${valid.decision}`,
+    idempotencyKey: `${valid.assignmentId}:${valid.verdictMessageId}:review`,
   })
+  const persistedReview = readCollaborationThread(
+    await board.readThread(threadId),
+  ).reviews.find((r) => r.data.verdictMessageId === valid.verdictMessageId)
+  if (persistedReview && persistedReview.data.decision !== valid.decision) {
+    throw new Error(
+      `Verdict "${valid.verdictMessageId}" was already reviewed with decision "${persistedReview.data.decision}"; refusing conflicting decision "${valid.decision}".`,
+    )
+  }
 
   if (valid.decision === 'needs_followup') {
     return message
@@ -1045,9 +1063,20 @@ export async function continueOnThread(
     throw new Error('Continuation assignment must include predecessor.')
   }
 
+  const latestBefore = await board.readThread(threadId)
+  const existingView = readCollaborationThread(latestBefore)
+  const existingReview = existingView.reviews.find(
+    (r) => r.data.verdictMessageId === validReview.verdictMessageId,
+  )
+  if (existingReview && existingReview.data.decision !== 'needs_followup') {
+    throw new Error(
+      `Verdict "${validReview.verdictMessageId}" was already reviewed with decision "${existingReview.data.decision}"; refusing conflicting "needs_followup".`,
+    )
+  }
+
   const reviewMessage = await board.reply(threadId, {
     text: board.block(GLADE_REVIEW_SCHEMA, validReview),
-    idempotencyKey: `${validReview.assignmentId}:${validReview.verdictMessageId}:review:needs_followup`,
+    idempotencyKey: `${validReview.assignmentId}:${validReview.verdictMessageId}:review`,
   })
   const headline = opts?.headline ?? validNext.brief.summary
   const assignmentMessage = await board.reply(threadId, {
@@ -1102,8 +1131,9 @@ export interface CollaborationThreadView {
 
 /**
  * Strip top-level fenced `json#glade.<frame>@<version>` protocol JSON blocks
- * from a Board message while preserving nested or quoted Markdown examples
- * (e.g. inside 4-backtick fences) and ordinary non-protocol code blocks.
+ * (CommonMark 0–3 leading spaces) from a Board message while preserving
+ * indented code blocks (4+ spaces), list-item examples, nested/quoted fences,
+ * and ordinary non-protocol code blocks.
  */
 export function stripProtocolBlocks(text: string): string {
   const lines = text.split(/\r?\n/)
@@ -1114,9 +1144,13 @@ export function stripProtocolBlocks(text: string): string {
   let protocolFenceLen = 0
 
   for (const line of lines) {
-    const trimmed = line.trimStart()
+    const indentMatch = line.match(/^ {0,3}(.*)$/)
+    const topContent = indentMatch ? indentMatch[1]! : null
     if (skippingProtocolBlock) {
-      if (new RegExp(`^\`{${String(protocolFenceLen)},}\\s*$`).test(trimmed)) {
+      if (
+        topContent !== null &&
+        new RegExp(`^\`{${String(protocolFenceLen)},}\\s*$`).test(topContent)
+      ) {
         skippingProtocolBlock = false
         protocolFenceLen = 0
       }
@@ -1125,8 +1159,9 @@ export function stripProtocolBlocks(text: string): string {
     if (outerFenceChar !== null) {
       out.push(line)
       if (
+        topContent !== null &&
         new RegExp(`^${outerFenceChar}{${String(outerFenceLen)},}\\s*$`).test(
-          trimmed,
+          topContent,
         )
       ) {
         outerFenceChar = null
@@ -1134,20 +1169,27 @@ export function stripProtocolBlocks(text: string): string {
       }
       continue
     }
-    const protoOpen = trimmed.match(
-      /^(`{3,})json#glade\.[a-z][a-z0-9-]*@\d+\s*$/,
-    )
-    if (protoOpen) {
-      skippingProtocolBlock = true
-      protocolFenceLen = protoOpen[1]!.length
-      continue
-    }
-    const anyOpen = trimmed.match(/^(`{3,}|~{3,})/)
-    if (anyOpen) {
-      outerFenceChar = anyOpen[1]![0] as '`' | '~'
-      outerFenceLen = anyOpen[1]!.length
-      out.push(line)
-      continue
+    if (topContent !== null) {
+      const protoOpen = topContent.match(
+        /^(`{3,})json#glade\.[a-z][a-z0-9-]*@\d+\s*$/,
+      )
+      if (protoOpen) {
+        skippingProtocolBlock = true
+        protocolFenceLen = protoOpen[1]!.length
+        continue
+      }
+      const anyOpen = topContent.match(/^(`{3,}|~{3,})/)
+      if (anyOpen) {
+        const ch = anyOpen[1]![0] as '`' | '~'
+        if (
+          !(ch === '`' && topContent.slice(anyOpen[1]!.length).includes('`'))
+        ) {
+          outerFenceChar = ch
+          outerFenceLen = anyOpen[1]!.length
+          out.push(line)
+          continue
+        }
+      }
     }
     out.push(line)
   }

@@ -226,6 +226,10 @@ test('postVerdictAndHold repairs unclosed triple and quadruple fences and stripP
       'console.log(1)',
       '```',
       '',
+      'Indented 4-space literal fence example:',
+      '    ```ts',
+      '    const literal = true',
+      '',
       'Quoted protocol example:',
       '````markdown',
       '```json#glade.verdict@1',
@@ -253,8 +257,63 @@ test('postVerdictAndHold repairs unclosed triple and quadruple fences and stripP
     assert.equal(view.verdicts.length, 1)
     const body = view.verdicts[0]!.body ?? ''
     assert.ok(body.includes('```node@22'))
+    assert.ok(body.includes('    ```ts'))
     assert.ok(body.includes('{"example":true}'))
     assert.ok(body.includes('const x = 1'))
+  } finally {
+    await srv.close()
+  }
+})
+
+test('runWorkerTask parks requiresReconciliation outcomes on needs_reconciliation without posting a terminal verdict', async () => {
+  const srv = await makeUserHttpBoard()
+  try {
+    const { handle } = srv
+    const msg = await createAssignment(handle, 'delegation/sample', {
+      assignmentId: 'assign-recon-1',
+      project: { name: 'example-org/sample', workspaceMode: 'none' },
+      target: { profile: 'worker-recon', constraints: { host: 'ahp' } },
+      guidance: { artifactDigest: 'local', revision: 'v1' },
+      brief: { promptHash: 'sha256:recon', summary: 'Uncertain AHP turn' },
+      reviewPolicy: 'independent_review',
+    })
+
+    const executor: DelegationExecutor = {
+      profile: 'worker-recon',
+      attested: {
+        host: 'ahp',
+        machine: 'mac:a',
+        accountPrincipal: 'test-user',
+        model: 'ahp-test',
+        modelAttestation: 'catalog',
+        capabilities: {
+          streaming: false,
+          steering: false,
+          liveSkillServing: true,
+        },
+      },
+      async executeTurn() {
+        return {
+          outcome: 'interrupted',
+          hasWrittenReply: false,
+          requiresReconciliation: true,
+          summary: 'Detached AHP owner still running after poll deadline.',
+          conversationRef: '{"threadKey":"t1","assignmentRef":{"id":"a1"}}',
+        }
+      },
+    }
+
+    const outcome = await runWorkerTask({
+      board: handle,
+      taskId: msg.id,
+      executor,
+    })
+    assert.equal(outcome.status, 'needs_reconciliation')
+    const view = readCollaborationThread(await handle.readThread(msg.id))
+    assert.equal(view.taskState?.state, 'blocked')
+    assert.equal(view.taskState?.blockKind, 'needs_reconciliation')
+    assert.equal(view.verdicts.length, 0)
+    assert.equal(view.deliveries.at(-1)?.data.transportState, 'sent_unanswered')
   } finally {
     await srv.close()
   }

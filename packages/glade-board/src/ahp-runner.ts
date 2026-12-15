@@ -557,7 +557,9 @@ export async function runAhpColleagueTurn(opts: {
   return {
     outcome: 'interrupted',
     hasWrittenReply: false,
-    summary: 'AHP colleague turn interrupted or timed out waiting for result.',
+    requiresReconciliation: true,
+    summary:
+      'AHP colleague turn outcome remains uncertain after polling expired; detached owner may still finish (requires reconciliation).',
     conversationRef: serializedConversationRef,
   }
 }
