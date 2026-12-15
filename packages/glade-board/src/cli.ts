@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
+import { createInterface } from 'node:readline/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -21,7 +22,12 @@ import {
 } from './local.ts'
 import { runBoardMcpServer } from './mcp.ts'
 import { publishBoardProjectPolicy } from './policies.ts'
-import { defaultMachineId, readWorkerPresence } from './presence.ts'
+import {
+  defaultMachineId,
+  publishWorkerPresence,
+  readWorkerPresence,
+  type WorkerPresenceRecord,
+} from './presence.ts'
 import { listBoardThreads } from './threads.ts'
 import { ensureAgentDelegationBinary } from './provision.ts'
 import { installBoardService } from './service.ts'
@@ -33,7 +39,7 @@ import {
   setBoardConnection,
 } from './setup.ts'
 import { runSupervisedWorkers } from './supervisor.ts'
-import { renderBoardSummary } from './ui.ts'
+import { friendlyMachineLabel, renderBoardSummary } from './ui.ts'
 
 function isNotLoggedInError(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false
@@ -183,7 +189,7 @@ function printHelp(): void {
   console.log(`glade-board — manage the singleton local Board, workers, and delegation MCP
 
 Commands:
-  setup [--team <slug>] [--local] [--no-service] [--config <path>]
+  setup [--name <label>] [--team <slug>] [--local] [--no-service] [--config <path>]
                                                                   One-command machine setup: provision agent-delegation, save [board] team, register schemas, and install login service
   update [--team <slug>] [--local] [--no-service] [--config <path>]
                                                                   Upgrade @gladeai/agent-plugins-board to @latest, refresh agent-delegation, and restart the local login service
@@ -260,6 +266,13 @@ async function main(): Promise<void> {
       const skipService = args.includes('--no-service')
       const verbose = args.includes('--verbose')
       const explicitTeam = flagValue(args, '--team')
+      const explicitName = flagValue(args, '--name')?.trim()
+      if (
+        args.includes('--name') &&
+        (!explicitName || explicitName.startsWith('--'))
+      ) {
+        throw new Error('Expected a machine label after --name.')
+      }
 
       const provisioned = await ensureAgentDelegationBinary({ rootDir })
       const initRes = await initTargetsToml({ configPath })
@@ -268,24 +281,19 @@ async function main(): Promise<void> {
         ? await alignTargetsToml({ configPath })
         : { changed: false, renames: [], addedAliases: [] }
 
-      let existingTeam: string | undefined
-      try {
-        existingTeam = (await loadTargetsConfig(configPath)).board?.team
-      } catch {
-        existingTeam = undefined
-      }
+      const config = await loadTargetsConfig(configPath)
+      let machineName = explicitName ?? config.board?.name
 
       let team: string | null = null
       if (!useLocal) {
         team =
-          explicitTeam ?? existingTeam ?? (await discoverActiveVercelTeam())
+          explicitTeam ??
+          config.board?.team ??
+          (await discoverActiveVercelTeam())
         if (!team && process.stdin.isTTY) {
           if (runInteractiveVercelLogin()) {
             team = await discoverActiveVercelTeam()
           }
-        }
-        if (team) {
-          await setBoardConnection({ configPath, team })
         }
       }
 
@@ -309,35 +317,80 @@ async function main(): Promise<void> {
         }
       }
 
+      const myMachineId = defaultMachineId()
+      const remoteWorkers = (await readWorkerPresence(conn.raw)).filter(
+        (w) => w.machineId !== myMachineId,
+      )
+      const peer = remoteWorkers.find((w) => w.platform === process.platform)
+      if (!machineName && peer) {
+        if (process.stdin.isTTY && process.stderr.isTTY) {
+          const host = hostname().split('.')[0]!
+          const os = friendlyMachineLabel(myMachineId, process.platform)
+          const prompt = createInterface({
+            input: process.stdin,
+            output: process.stderr,
+          })
+          try {
+            machineName =
+              (
+                await prompt.question(
+                  `Another ${os} machine (${peer.machineId}) is already connected. Name this machine (e.g. Desktop, Laptop) [${host}]: `,
+                )
+              ).trim() || host
+          } finally {
+            prompt.close()
+          }
+        } else {
+          console.error(
+            'Tip: set a friendly name with glade-board setup --name <label>',
+          )
+        }
+      }
+      const newTeam = team && team !== config.board?.team ? team : undefined
+      if (newTeam || machineName !== config.board?.name) {
+        await setBoardConnection({
+          configPath,
+          team: newTeam,
+          name: machineName,
+        })
+      }
+
       // Best-effort seed: publish any local [projects.*] domain policies that
       // are not yet on the Board (never publishing machine-local workspace paths).
       try {
-        const localCfg = await loadTargetsConfig(configPath)
-        await seedBoardProjectPolicies(conn.raw, localCfg.projects)
+        await seedBoardProjectPolicies(conn.raw, config.projects)
       } catch {
         // ignore best-effort policy seed failures
       }
 
       const svc = skipService
         ? undefined
-        : await installBoardService({ remote: Boolean(team), rootDir })
+        : await installBoardService({
+            remote: Boolean(team),
+            rootDir,
+            configPath,
+          })
 
       const doc = await runAgentDelegationDoctor({
         binaryPath: provisioned.path,
         configPath,
       })
-      const myMachineId = defaultMachineId()
-      const remoteWorkers = (
-        await readWorkerPresence(conn.raw).catch(() => [])
-      ).filter((w) => w.machineId !== myMachineId)
-      const combinedWorkers = [
-        ...remoteWorkers,
-        {
-          machineId: myMachineId,
-          platform: process.platform,
-          targets: doc.targets,
-        },
-      ].sort((a, b) => a.machineId.localeCompare(b.machineId))
+      const localWorker: WorkerPresenceRecord = {
+        schemaVersion: 1,
+        machineId: myMachineId,
+        machineName,
+        platform: process.platform,
+        updatedAt: new Date().toISOString(),
+        delegationVersion: doc.version,
+        projects: config.projects
+          .filter((p) => p.workspace)
+          .map((p) => p.pattern),
+        targets: doc.targets,
+      }
+      await publishWorkerPresence(conn.raw, localWorker)
+      const combinedWorkers = [...remoteWorkers, localWorker].sort((a, b) =>
+        a.machineId.localeCompare(b.machineId),
+      )
 
       const boardLabel = team
         ? `connected to ${team}`

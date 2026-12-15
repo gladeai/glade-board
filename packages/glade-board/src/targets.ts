@@ -49,6 +49,7 @@ export interface AliasMapping {
 }
 
 export interface BoardConnectionConfig {
+  readonly name?: string | undefined
   readonly team?: string | undefined
   readonly url?: string | undefined
 }
@@ -135,8 +136,10 @@ export function parseTargetsConfig(source: string): TargetsConfig {
   const doc = asRecord(parseToml(source)) ?? {}
 
   const boardTable = asRecord(doc.board)
+  const name = asString(boardTable?.name)?.trim()
   const board: BoardConnectionConfig | undefined = boardTable
     ? {
+        ...(name ? { name } : {}),
         team: asString(boardTable.team),
         url: asString(boardTable.url),
       }
@@ -250,7 +253,7 @@ export function parseTargetsConfig(source: string): TargetsConfig {
   }
 
   return {
-    ...(board && (board.team || board.url) ? { board } : {}),
+    ...(board && (board.name || board.team || board.url) ? { board } : {}),
     targets,
     aliases,
     projects,

@@ -10,6 +10,7 @@ export const DEFAULT_PRESENCE_TTL_MS = 5 * 60_000
 export interface WorkerPresenceRecord {
   readonly schemaVersion: 1
   readonly machineId: string
+  readonly machineName?: string | undefined
   readonly platform: string
   readonly updatedAt: string
   readonly ttlMs?: number | undefined

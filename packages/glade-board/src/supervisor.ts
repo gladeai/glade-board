@@ -35,6 +35,7 @@ export interface ActiveWorkerHandle {
 }
 
 export interface ReconcileSupervisorState {
+  machineName?: string | undefined
   doctorTargets: DoctorTargetHealth[]
   doctorVersion: string | undefined
   localProjects: readonly string[]
@@ -108,6 +109,7 @@ export async function runSupervisedWorkers(
     await publishWorkerPresence(raw, {
       schemaVersion: 1,
       machineId,
+      machineName: state.machineName,
       platform: process.platform,
       updatedAt: new Date().toISOString(),
       ttlMs: DEFAULT_PRESENCE_TTL_MS,
@@ -261,6 +263,7 @@ export async function runSupervisedWorkers(
         )
         return
       }
+      state.machineName = config.board?.name
       state.localProjects = config.projects
         .filter((p) => Boolean(p.workspace))
         .map((p) => p.pattern)

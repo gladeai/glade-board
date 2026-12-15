@@ -3,6 +3,9 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { board as createBoard } from '@vercel/board'
+import { local } from '@vercel/board/backend-local'
+import { publishWorkerPresence, readWorkerPresence } from '../src/presence.ts'
 import { parseSha256Sums, platformReleaseAsset } from '../src/provision.ts'
 import { buildMacLaunchdPlist } from '../src/service.ts'
 import {
@@ -58,9 +61,58 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *agent-delegati
     }
   })
 
+  it('parses a name-only board and keeps the name and connection across setup updates', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-name-'))
+    const configPath = join(dir, 'targets.toml')
+    const readBoard = async () =>
+      parseTargetsConfig(await readFile(configPath, 'utf8')).board
+    try {
+      await setBoardConnection({ configPath, name: 'Office PC' })
+      assert.equal((await readBoard())?.name, 'Office PC')
+      await setBoardConnection({ configPath, url: 'http://localhost:4090' })
+      await setBoardConnection({ configPath, name: 'Desktop' })
+      assert.deepEqual(await readBoard(), {
+        name: 'Desktop',
+        url: 'http://localhost:4090',
+        team: undefined,
+      })
+      await setBoardConnection({ configPath, team: 'new-team' })
+      assert.deepEqual(await readBoard(), {
+        name: 'Desktop',
+        url: undefined,
+        team: 'new-team',
+      })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('round-trips named and legacy worker presence under their stable IDs', async () => {
+    const board = createBoard({ backend: local({ memory: true }) })
+    const worker = {
+      schemaVersion: 1 as const,
+      machineId: 'win:Office',
+      platform: 'win32',
+      updatedAt: new Date().toISOString(),
+      targets: [],
+    }
+    await publishWorkerPresence(board, worker)
+    await publishWorkerPresence(board, {
+      ...worker,
+      machineId: 'win:Mobile',
+      machineName: 'Laptop',
+    })
+    const workers = await readWorkerPresence(board)
+    assert.deepEqual(workers.map((w) => [w.machineId, w.machineName]).sort(), [
+      ['win:Mobile', 'Laptop'],
+      ['win:Office', undefined],
+    ])
+  })
+
   it('renders a valid macOS LaunchAgent plist for remote or local mode', () => {
     const plist = buildMacLaunchdPlist({
       nodePath: '/usr/local/bin/node',
+      configPath: '/tmp/work & home/targets.toml',
       cliPath: '/opt/glade-board/cli.js',
       remote: true,
       stdoutLog: '/tmp/out.log',
@@ -69,6 +121,7 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *agent-delegati
       homeDir: '/tmp/home',
       workingDir: '/tmp/home',
     })
+    assert.ok(plist.includes('work &amp; home/targets.toml'))
     assert.match(plist, /<string>--remote<\/string>/)
     assert.match(plist, /<string>com\.gladeai\.glade-board<\/string>/)
   })
@@ -177,6 +230,56 @@ model = "gemini-2.5-pro"
     )
     assert.match(narrow, /reviewer\s+\(Mac\)/)
     assert.match(narrow, /claude\s+\(Windows\)/)
+  })
+
+  it('fits a multi-Windows colleague row at 96 columns and preserves full IDs in verbose output', () => {
+    const targets = [
+      {
+        name: 'work-senior-application-architecture-reviewer',
+        backend: 'ahp',
+        ready: true,
+        status: 'ready' as const,
+      },
+    ]
+    const options = {
+      mode: 'setup' as const,
+      boardLabel: 'connected',
+      inspectorUrl: 'http://localhost',
+      workers: [
+        { machineId: 'win:Office.local', platform: 'win32', targets },
+        {
+          machineId: 'win:NB1234',
+          machineName: 'Travel Laptop',
+          platform: 'win32',
+          targets,
+        },
+      ],
+      thisMachineId: 'win:Office.local',
+      serviceLabel: 'Service installed',
+      columns: 96,
+      color: false,
+    }
+    const summary = renderBoardSummary(options)
+    assert.match(
+      summary,
+      /Work +senior-application-architecture-reviewer +\(Office, Travel Laptop\)/,
+    )
+    assert.match(summary, /Service installed \(Office\)/)
+    assert.doesNotMatch(summary, /win:/)
+    const verbose = renderBoardSummary({ ...options, verbose: true })
+    assert.match(verbose, /win:Office\.local/)
+    assert.match(verbose, /win:NB1234/)
+    const unnamed = renderBoardSummary({
+      ...options,
+      workers: options.workers.map((w) => ({ ...w, machineName: undefined })),
+    })
+    assert.match(unnamed, /\(Office, NB1234\)/)
+    const duplicates = renderBoardSummary({
+      ...options,
+      workers: options.workers.map((w) => ({ ...w, machineName: 'Desktop' })),
+    })
+    assert.match(duplicates, /win:Office\.local/)
+    assert.match(duplicates, /win:NB1234/)
   })
 
   it('classifies explicit billing domain ahead of name prefix consistently across routing and UI', () => {

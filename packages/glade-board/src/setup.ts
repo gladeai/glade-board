@@ -111,6 +111,7 @@ export async function initTargetsToml(opts: {
 
 export async function setBoardConnection(opts: {
   readonly configPath?: string | undefined
+  readonly name?: string | undefined
   readonly team?: string | undefined
   readonly url?: string | undefined
 }): Promise<string> {
@@ -122,9 +123,20 @@ export async function setBoardConnection(opts: {
     raw = starterTargetsToml()
   }
   const parsed = parseToml(raw) as Record<string, unknown>
-  const board: Record<string, unknown> = {}
-  if (opts.team) board.team = opts.team
-  if (opts.url) board.url = opts.url
+  const existing = parsed.board
+  const board: Record<string, unknown> =
+    existing && typeof existing === 'object' && !Array.isArray(existing)
+      ? { ...existing }
+      : {}
+  // A name-only update keeps the endpoint. Supplying a new connection
+  // replaces the old team/URL pair as before.
+  if (opts.team || opts.url || opts.name === undefined) {
+    delete board.team
+    delete board.url
+    if (opts.team) board.team = opts.team
+    if (opts.url) board.url = opts.url
+  }
+  if (opts.name !== undefined) board.name = opts.name
   if (Object.keys(board).length > 0) {
     parsed.board = board
   } else {

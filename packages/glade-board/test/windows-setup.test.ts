@@ -34,14 +34,19 @@ it('migrates the Startup launcher to a limited, interactive task and restarts th
   await mkdir(opts.startupDir)
   await writeFile(legacy, 'old')
   const scripts: string[] = []
-  const service = await installWindowsBoardService(opts, async (script) => {
-    scripts.push(script)
-    return scripts.length === 2 ? 'Running' : ''
-  })
+  const configPath = join(opts.rootDir, 'targets.toml')
+  const service = await installWindowsBoardService(
+    { ...opts, configPath },
+    async (script) => {
+      scripts.push(script)
+      return scripts.length === 2 ? 'Running' : ''
+    },
+  )
   assert.equal(service.label, 'Scheduled Task running')
   await assert.rejects(access(legacy), { code: 'ENOENT' })
   const launcher = join(opts.rootDir, 'supervisor.vbs')
   const vbs = await readFile(launcher, 'utf16le')
+  assert.ok(vbs.includes(`env("AGENT_DELEGATION_CONFIG") = "${configPath}"`))
   assert.ok(vbs.includes(`WshShell.CurrentDirectory = "${opts.rootDir}"`))
   assert.match(
     vbs,

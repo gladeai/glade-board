@@ -7,6 +7,7 @@ import type { BoardThreadSummary } from './threads.ts'
 
 export interface RenderMachineEntry {
   readonly machineId: string
+  readonly machineName?: string | undefined
   readonly platform?: string | undefined
   readonly updatedAt?: string | undefined
   readonly ttlMs?: number | undefined
@@ -129,7 +130,7 @@ interface ColleagueRow {
  */
 export function renderBoardSummary(opts: RenderSummaryOptions): string {
   const rawCols = opts.columns ?? process.stdout.columns ?? 80
-  const width = Math.max(30, Math.min(rawCols, 72))
+  const width = Math.max(30, Math.min(rawCols, 96))
   const narrow = width < 60
   const useColor =
     opts.color ?? Boolean(process.stdout.isTTY && !process.env.NO_COLOR)
@@ -163,10 +164,32 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
     const label = friendlyMachineLabel(w.machineId, w.platform)
     osCounts.set(label, (osCounts.get(label) ?? 0) + 1)
   }
-  const labelFor = (w: RenderMachineEntry): string => {
+  const compactLabel = (w: RenderMachineEntry): string => {
+    if (w.machineName) return w.machineName
     const base = friendlyMachineLabel(w.machineId, w.platform)
-    return (osCounts.get(base) ?? 0) > 1 ? w.machineId : base
+    if ((osCounts.get(base) ?? 0) <= 1) return base
+    const host = /^(?:win|mac|linux):([^.]+)/.exec(w.machineId)?.[1]
+    return host ?? w.machineId
   }
+  const labels = freshWorkers.map(compactLabel)
+  const machineLabels = new Map<string, string>()
+  for (const w of opts.workers) {
+    const compact = compactLabel(w)
+    // Names and short hostnames can collide. Keep each contributing
+    // machine distinguishable when grouping colleagues by machine.
+    const needsId =
+      opts.verbose || labels.indexOf(compact) !== labels.lastIndexOf(compact)
+    machineLabels.set(
+      w.machineId,
+      needsId
+        ? w.machineName
+          ? `${w.machineName} [${w.machineId}]`
+          : w.machineId
+        : compact,
+    )
+  }
+  const machineLabel = (id: string): string =>
+    machineLabels.get(id) ?? (opts.verbose ? id : friendlyMachineLabel(id))
 
   // Aggregate ready colleagues across all online machines
   const readyMap = new Map<string, ColleagueRow>()
@@ -178,7 +201,7 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
   }[] = []
 
   for (const w of freshWorkers) {
-    const mLabel = labelFor(w)
+    const mLabel = machineLabel(w.machineId)
     for (const t of w.targets) {
       const { domain, shortName } = splitTargetDomain(t)
       if (t.ready) {
@@ -321,7 +344,7 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
     ui.div({ text: s.bold('Active'), padding: [0, 0, 0, 2] })
     for (const t of opts.activeThreads.slice(0, 5)) {
       const stateWord = t.state === 'claimed' ? 'running' : t.state
-      const where = t.machine ? ` (${friendlyMachineLabel(t.machine)})` : ''
+      const where = t.machine ? ` (${machineLabel(t.machine)})` : ''
       const who = t.colleague ? `${t.colleague} ` : ''
       ui.div({
         text: `${s.cyan(t.project)}  ${who}${s.dim(`${stateWord}${where}`)}`,
@@ -358,7 +381,9 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
           )
         : 0
       ui.div({
-        text: s.dim(`• ${w.machineId}  (last seen ${String(ageMin)}m ago)`),
+        text: s.dim(
+          `• ${machineLabel(w.machineId)}  (last seen ${String(ageMin)}m ago)`,
+        ),
         padding: [0, 0, 0, 4],
       })
     }
@@ -368,7 +393,7 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
   // Footer (setup service status + any mutations performed)
   if (opts.mode === 'setup' && opts.serviceLabel) {
     const thisLabel = opts.thisMachineId
-      ? friendlyMachineLabel(opts.thisMachineId)
+      ? machineLabel(opts.thisMachineId)
       : undefined
     const machineSuffix = thisLabel ? s.dim(` (${thisLabel})`) : ''
     ui.div({

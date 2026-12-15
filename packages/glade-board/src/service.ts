@@ -23,6 +23,7 @@ function xmlEscape(s: string): string {
 export function buildMacLaunchdPlist(opts: {
   readonly nodePath: string
   readonly cliPath: string
+  readonly configPath?: string | undefined
   readonly remote: boolean
   readonly stdoutLog: string
   readonly stderrLog: string
@@ -48,6 +49,7 @@ export function buildMacLaunchdPlist(opts: {
   <dict>
     <key>PATH</key>
     <string>${xmlEscape(opts.pathEnv)}</string>
+    ${opts.configPath ? `<key>AGENT_DELEGATION_CONFIG</key><string>${xmlEscape(opts.configPath)}</string>` : ''}
     <key>HOME</key>
     <string>${xmlEscape(opts.homeDir)}</string>
   </dict>
@@ -100,6 +102,7 @@ export async function installWindowsBoardService(
   opts: {
     readonly rootDir: string
     readonly startupDir: string
+    readonly configPath?: string | undefined
     readonly remote: boolean
   },
   runPowerShell = runWindowsPowerShell,
@@ -117,6 +120,11 @@ export async function installWindowsBoardService(
       `WshShell.CurrentDirectory = "${root.replaceAll('"', '""')}"`,
       'Set env = WshShell.Environment("Process")',
       'env("GLADE_BOARD_HOME") = WshShell.CurrentDirectory',
+      ...(opts.configPath
+        ? [
+            `env("AGENT_DELEGATION_CONFIG") = "${opts.configPath.replaceAll('"', '""')}"`,
+          ]
+        : []),
       `WScript.Quit WshShell.Run("cmd.exe /d /c npx -y @gladeai/agent-plugins-board up ${modeFlag} >> ""supervisor.log"" 2>&1", 0, True)`,
       '',
     ].join('\r\n'),
@@ -174,6 +182,7 @@ $state.ToString()`)
  * - Windows: user Scheduled Task (`GladeBoardSupervisor`) triggered at logon
  */
 export async function installBoardService(opts: {
+  readonly configPath?: string | undefined
   readonly remote: boolean
   readonly rootDir?: string | undefined
   readonly cliPath?: string | undefined
@@ -183,6 +192,7 @@ export async function installBoardService(opts: {
   readonly label: string
   readonly note?: string
 }> {
+  const configPath = opts.configPath ? resolve(opts.configPath) : undefined
   const paths = resolveLocalBoardPaths(opts.rootDir)
   await mkdir(paths.rootDir, { recursive: true, mode: 0o700 })
   const cliPath =
@@ -200,6 +210,7 @@ export async function installBoardService(opts: {
       nodePath: process.execPath,
       cliPath,
       remote: opts.remote,
+      configPath,
       stdoutLog: join(paths.rootDir, 'supervisor.stdout.log'),
       stderrLog: join(paths.rootDir, 'supervisor.stderr.log'),
       pathEnv: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
@@ -242,6 +253,7 @@ export async function installBoardService(opts: {
         'Startup',
       ),
       remote: opts.remote,
+      configPath,
     })
   }
 
