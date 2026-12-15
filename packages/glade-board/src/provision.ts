@@ -69,6 +69,28 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
+export async function extractReleaseArchive(
+  archivePath: string,
+  stageDir: string,
+): Promise<void> {
+  // Windows ships bsdtar, which reads ZIP directly without importing modules
+  // from the invoking PowerShell installation.
+  const tar =
+    process.platform === 'win32'
+      ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+      : 'tar'
+  await execFileAsync(
+    tar,
+    [
+      archivePath.endsWith('.zip') ? '-xf' : '-xzf',
+      archivePath,
+      '-C',
+      stageDir,
+    ],
+    { windowsHide: true },
+  )
+}
+
 /**
  * Ensure the matching OS/arch `agent-delegation` native binary is installed in
  * glade-board's private bin directory, downloading and SHA-256 verifying it
@@ -143,16 +165,7 @@ export async function ensureAgentDelegationBinary(
   try {
     const archivePath = join(stageDir, asset)
     await writeFile(archivePath, bytes)
-    if (asset.endsWith('.zip')) {
-      await execFileAsync('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `Expand-Archive -Path '${archivePath.replaceAll("'", "''")}' -DestinationPath '${stageDir.replaceAll("'", "''")}' -Force`,
-      ])
-    } else {
-      await execFileAsync('tar', ['-xzf', archivePath, '-C', stageDir])
-    }
+    await extractReleaseArchive(archivePath, stageDir)
     const exeName =
       process.platform === 'win32' ? 'agent-delegation.exe' : 'agent-delegation'
     const extracted = await readFile(join(stageDir, exeName))

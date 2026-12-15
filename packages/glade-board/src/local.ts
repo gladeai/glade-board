@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process'
 import { openSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { board as createVercelBoard } from '@vercel/board'
 import { ensureCollaborationSchemas } from './index.ts'
 import { loadTargetsConfig } from './targets.ts'
@@ -365,13 +365,70 @@ export async function readLocalBoardLogs(
   paths: LocalBoardPaths,
   tailLines = 80,
 ): Promise<string> {
-  try {
-    const text = await readFile(paths.logFile, 'utf8')
-    const lines = text.split('\n')
-    return lines.slice(-tailLines).join('\n')
-  } catch {
-    return ''
+  return readLogTail(paths.logFile, tailLines)
+}
+
+async function readLogTail(path: string, count: number): Promise<string> {
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error('Log line count must be a non-negative integer.')
   }
+  if (!count) return ''
+  let file
+  try {
+    file = await open(path, 'r')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return ''
+    throw err
+  }
+
+  try {
+    let end = (await file.stat()).size
+    const chunks: Buffer[] = []
+    let newlines = 0
+    while (end > 0 && newlines <= count) {
+      const start = Math.max(0, end - 8192)
+      const buffer = Buffer.alloc(end - start)
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, start)
+      const chunk = buffer.subarray(0, bytesRead)
+      chunks.push(chunk)
+      for (const byte of chunk) if (byte === 10) newlines++
+      end = start
+    }
+    const text = Buffer.concat(chunks.reverse()).toString('utf8')
+    const lines = text.split('\n')
+    const terminated = text.endsWith('\n')
+    if (terminated) lines.pop()
+    return lines.slice(-count).join('\n') + (terminated ? '\n' : '')
+  } finally {
+    await file.close()
+  }
+}
+
+/** Include service logs even when the Board itself is hosted elsewhere. */
+export async function readBoardLogs(
+  paths: LocalBoardPaths,
+  tailLines = 80,
+): Promise<string> {
+  const files = [
+    paths.logFile,
+    ...['supervisor.log', 'supervisor.stdout.log', 'supervisor.stderr.log'].map(
+      (name) => join(paths.rootDir, name),
+    ),
+  ]
+  const logs = await Promise.all(
+    files.map(async (path) => ({
+      path,
+      text: await readLogTail(path, tailLines),
+    })),
+  )
+  const present = logs.filter((log) => log.text.length > 0)
+  if (present.length === 1) return present[0]!.text
+  return present
+    .map(
+      (log) =>
+        `==> ${basename(log.path)} <==\n${log.text}${log.text.endsWith('\n') ? '' : '\n'}`,
+    )
+    .join('\n')
 }
 
 /**

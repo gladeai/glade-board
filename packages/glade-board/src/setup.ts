@@ -1,14 +1,50 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import type { Board } from '@vercel/board'
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml'
-import { resolveTargetsTomlPath, type BillingDomain } from './targets.ts'
+import {
+  publishBoardProjectPolicy,
+  readBoardProjectPolicies,
+} from './policies.ts'
+import {
+  resolveTargetsTomlPath,
+  type BillingDomain,
+  type ProjectPolicy,
+} from './targets.ts'
 
 async function writeAtomic(path: string, content: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   const tmpPath = `${path}.tmp-${process.pid}-${randomUUID()}`
   await writeFile(tmpPath, content, { mode: 0o600 })
   await rename(tmpPath, path)
+}
+
+// Keep sample rules local: their presence enables fail-closed resolution for
+// unlisted projects, including explicit target names, on a fresh machine.
+const starterWorkPattern = 'example-work/*'
+const starterOssPattern = 'example-oss/*'
+
+export async function seedBoardProjectPolicies(
+  board: Board,
+  projects: readonly ProjectPolicy[],
+): Promise<void> {
+  const candidates = projects.filter(
+    (p) => p.pattern !== starterWorkPattern && p.pattern !== starterOssPattern,
+  )
+  if (!candidates.length) return
+  const existing = new Set(
+    (await readBoardProjectPolicies(board)).map((p) => p.pattern),
+  )
+  for (const { pattern, allowedDomains, preferDomain } of candidates) {
+    if (!existing.has(pattern)) {
+      await publishBoardProjectPolicy(board, {
+        pattern,
+        allowedDomains,
+        preferDomain,
+      })
+    }
+  }
 }
 
 export function starterTargetsToml(): string {
@@ -46,11 +82,11 @@ work = "work-reviewer"
 personal = "personal-claude"
 
 # --- Project domain policies (fail-closed for unlisted repos) ---
-[projects."example-work/*"]
+[projects."${starterWorkPattern}"]
 allowed_domains = ["work"]
 prefer_domain = "work"
 
-[projects."example-oss/*"]
+[projects."${starterOssPattern}"]
 allowed_domains = ["personal", "work"]
 prefer_domain = "personal"
 `

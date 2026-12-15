@@ -15,7 +15,7 @@ import {
   connectBoardAtUrl,
   DEFAULT_LOCAL_BOARD_PORT,
   localBoardStatus,
-  readLocalBoardLogs,
+  readBoardLogs,
   requireBoardUrl,
   resolveLocalBoardPaths,
   startLocalBoard,
@@ -39,6 +39,7 @@ import {
   addProjectPolicy,
   alignTargetsToml,
   initTargetsToml,
+  seedBoardProjectPolicies,
   setBoardConnection,
 } from './setup.ts'
 import { renderBoardSummary } from './ui.ts'
@@ -204,7 +205,7 @@ Commands:
   up [--port <port>] [--dir <home>] [--tailscale <host>] [--remote] [--with-workers] [--config <path>]
                                                                   Start local Board (or connect to BOARD_URL with --remote) and optionally supervise workers
   status [--dir <home>] [--config <path>]                         Show Board status, local doctor health, and live Board worker presence
-  logs [--dir <home>] [--lines <n>]                               Print recent local Board server logs
+  logs [--dir <home>] [--lines <n>]                               Print recent Board and supervisor logs
   stop [--dir <home>]                                             Stop the managed local Board cleanly
   init [--config <path>] [--force]                                Scaffold targets.toml with work/personal targets, aliases, and starter org policies
   project add <pattern> --allowed <domains> --prefer <domain> [--workspace <path>] [--config <path>]
@@ -638,25 +639,13 @@ async function main(): Promise<void> {
       // are not yet on the Board (never publishing machine-local workspace paths).
       try {
         const localCfg = await loadTargetsConfig(configPath)
-        const existingBoardPolicies = await readBoardProjectPolicies(conn.raw)
-        const existingPatterns = new Set(
-          existingBoardPolicies.map((p) => p.pattern),
-        )
-        for (const p of localCfg.projects) {
-          if (!existingPatterns.has(p.pattern)) {
-            await publishBoardProjectPolicy(conn.raw, {
-              pattern: p.pattern,
-              allowedDomains: p.allowedDomains,
-              preferDomain: p.preferDomain,
-            })
-          }
-        }
+        await seedBoardProjectPolicies(conn.raw, localCfg.projects)
       } catch {
         // ignore best-effort policy seed failures
       }
 
       const svc = skipService
-        ? { installed: false, location: 'skipped' }
+        ? undefined
         : await installBoardService({ remote: Boolean(team), rootDir })
 
       const doc = await runAgentDelegationDoctor({
@@ -679,11 +668,6 @@ async function main(): Promise<void> {
       const boardLabel = team
         ? `connected to ${team}`
         : 'connected to local board'
-      const serviceLabel = skipService
-        ? 'Login service skipped'
-        : svc.installed
-          ? 'Login service running locally'
-          : 'Manual service mode'
       const changes: string[] = []
       if (provisioned.downloaded) {
         changes.push(`Downloaded agent-delegation ${provisioned.version}`)
@@ -700,11 +684,12 @@ async function main(): Promise<void> {
           inspectorUrl: conn.inspectorUrl,
           workers: combinedWorkers,
           thisMachineId: myMachineId,
-          serviceLabel,
+          serviceLabel: svc?.label ?? 'Login service skipped',
           updates: changes,
           verbose,
         }),
       )
+      if (verbose && svc?.note) console.log(svc.note)
       break
     }
     case 'up': {
@@ -804,9 +789,9 @@ async function main(): Promise<void> {
       const linesStr = flagValue(args, '--lines')
       const lines = linesStr ? Number(linesStr) : 80
       const paths = resolveLocalBoardPaths(rootDir)
-      const output = await readLocalBoardLogs(paths, lines)
+      const output = await readBoardLogs(paths, lines)
       if (output) process.stdout.write(output)
-      else console.log(`(no logs yet at ${paths.logFile})`)
+      else console.log(`(no Board or supervisor logs yet in ${paths.rootDir})`)
       break
     }
     case 'stop': {
