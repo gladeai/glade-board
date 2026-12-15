@@ -17,7 +17,7 @@ import { resolveLocalBoardPaths } from './local.ts'
 const execFileAsync = promisify(execFile)
 
 export const DEFAULT_AGENT_DELEGATION_REPO = 'wycats/agent-delegation'
-export const DEFAULT_AGENT_DELEGATION_VERSION = 'v0.4.5'
+export const DEFAULT_AGENT_DELEGATION_VERSION = 'v0.4.6'
 
 export function managedAgentDelegationPath(rootDir?: string): string {
   const paths = resolveLocalBoardPaths(rootDir)
