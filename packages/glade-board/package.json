@@ -83,6 +83,10 @@
     "./worktree": {
       "types": "./dist/worktree.d.ts",
       "default": "./dist/worktree.js"
+    },
+    "./checkpoint-cli": {
+      "types": "./dist/checkpoint-cli.d.ts",
+      "default": "./dist/checkpoint-cli.js"
     }
   },
   "files": [

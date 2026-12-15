@@ -6,10 +6,14 @@ import { createInterface } from 'node:readline/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  fetchThreadCheckpoint,
+  publishThreadCheckpoint,
+} from './checkpoint-cli.ts'
+import {
   resolveAgentDelegationBinary,
   runAgentDelegationDoctor,
 } from './executor.ts'
-import { ensureCollaborationSchemas } from './index.ts'
+import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import {
   connectBoardAtUrl,
   DEFAULT_LOCAL_BOARD_PORT,
@@ -203,6 +207,8 @@ Commands:
                                                                   Add or update a [projects."..."] policy in targets.toml (and sync org policy to Board)
   targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
   worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
+  fetch <threadId> [--round <n>] [--ref <name>] [--repo <path>]   Download and import a Board worktree checkpoint into refs/glade/<thread>/r<n>
+  publish <threadId> [--branch <name>] [--pr] [--repo <path>]     Explicitly push a fetched Board checkpoint to origin (and optionally open a PR)
   mcp [--dir <home>] [--config <path>]                            Run the stdio MCP server for Board delegation callers
 `)
 }
@@ -713,6 +719,82 @@ async function main(): Promise<void> {
         drainSignal: drainController.signal,
         signal: abortController.signal,
       })
+      break
+    }
+    case 'fetch': {
+      const threadId = args[1]
+      if (!threadId || threadId.startsWith('--')) {
+        console.error(
+          'Usage: glade-board fetch <threadId> [--round <n>] [--ref <name>] [--repo <path>] [--config <path>]',
+        )
+        process.exit(1)
+      }
+      const roundRaw = flagValue(args, '--round')
+      const round = roundRaw ? Number(roundRaw) : undefined
+      if (roundRaw && (!Number.isInteger(round) || (round ?? 0) < 1)) {
+        console.error('--round must be a positive integer.')
+        process.exit(1)
+      }
+      const boardUrl = await requireBoardUrl({ rootDir, configPath })
+      const { raw } = connectBoardAtUrl(boardUrl)
+      const handle = createVercelBoardHandle(raw)
+      const res = await fetchThreadCheckpoint({
+        handle,
+        threadId,
+        round,
+        refName: flagValue(args, '--ref'),
+        repoPath: flagValue(args, '--repo'),
+        configPath,
+      })
+      console.log(
+        `Fetched checkpoint for thread ${res.threadId} (round ${String(res.round)}) into ${res.repoPath}`,
+      )
+      console.log(`  Ref:    ${res.refName}`)
+      console.log(`  Commit: ${res.checkpoint.commitOid}`)
+      console.log(`  Base:   ${res.checkpoint.baseOid}`)
+      console.log(`  Files:  ${res.checkpoint.files.join(', ') || '(none)'}`)
+      if (res.checkpoint.diffstat) {
+        console.log(`\n${res.checkpoint.diffstat}`)
+      }
+      console.log(
+        `\nInspect with: git -C "${res.repoPath}" show ${res.refName}`,
+      )
+      break
+    }
+    case 'publish': {
+      const threadId = args[1]
+      if (!threadId || threadId.startsWith('--')) {
+        console.error(
+          'Usage: glade-board publish <threadId> [--round <n>] [--branch <name>] [--pr] [--repo <path>] [--config <path>]',
+        )
+        process.exit(1)
+      }
+      const roundRaw = flagValue(args, '--round')
+      const round = roundRaw ? Number(roundRaw) : undefined
+      if (roundRaw && (!Number.isInteger(round) || (round ?? 0) < 1)) {
+        console.error('--round must be a positive integer.')
+        process.exit(1)
+      }
+      const boardUrl = await requireBoardUrl({ rootDir, configPath })
+      const { raw } = connectBoardAtUrl(boardUrl)
+      const handle = createVercelBoardHandle(raw)
+      const res = await publishThreadCheckpoint({
+        handle,
+        threadId,
+        round,
+        branch: flagValue(args, '--branch'),
+        createPr: args.includes('--pr'),
+        repoPath: flagValue(args, '--repo'),
+        configPath,
+      })
+      console.log(
+        `Published checkpoint for thread ${res.threadId} (round ${String(res.round)})`,
+      )
+      console.log(`  Branch: origin/${res.branch}`)
+      console.log(`  Commit: ${res.checkpoint.commitOid}`)
+      if (res.prUrl) {
+        console.log(`  PR:     ${res.prUrl}`)
+      }
       break
     }
     case 'mcp': {

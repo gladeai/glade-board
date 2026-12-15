@@ -14,6 +14,10 @@ import {
 import { board as createVercelBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import {
+  fetchThreadCheckpoint,
+  publishThreadCheckpoint,
+} from '../src/checkpoint-cli.ts'
+import {
   createVercelBoardHandle,
   ensureCollaborationSchemas,
 } from '../src/index.ts'
@@ -370,6 +374,172 @@ test('runWorkerTask uploads worktree checkpoint attachment onto Board verdict an
       `refs/glade/${msg.id}/r1:hello.txt`,
     )
     assert.equal(content, 'updated via board checkpoint')
+  } finally {
+    await srv.close()
+    await rm(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    })
+  }
+})
+
+test('fetchThreadCheckpoint and publishThreadCheckpoint honor publish policy and refuse overwriting existing remote branches', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'glade-wt-pub-'))
+  const srv = await makeUserHttpBoard()
+  try {
+    const bareOrigin = join(root, 'origin.git')
+    const sourceRepo = join(root, 'source-repo')
+    const coordRepo = join(root, 'coord-repo')
+    const gladeRoot = join(root, 'glade-root')
+
+    await execFile('git', ['init', '--bare', '-b', 'main', bareOrigin])
+    const baseOid = await createSampleRepo(sourceRepo)
+    await git(sourceRepo, 'remote', 'add', 'origin', bareOrigin)
+    await git(sourceRepo, 'push', '-u', 'origin', 'main')
+    await execFile('git', [
+      '-c',
+      'core.autocrlf=false',
+      'clone',
+      bareOrigin,
+      coordRepo,
+    ])
+
+    const { handle } = srv
+    const msg = await createAssignment(handle, 'delegation/sample', {
+      assignmentId: 'assign-wt-pub-1',
+      project: {
+        name: 'example-org/sample',
+        workspaceMode: 'worktree',
+        revision: baseOid,
+      },
+      target: {
+        profile: 'worker-wt',
+        constraints: { host: 'claude' },
+      },
+      guidance: { artifactDigest: 'local', revision: 'v1' },
+      brief: { promptHash: 'sha256:pub', summary: 'Publish test' },
+      reviewPolicy: 'independent_review',
+    })
+
+    const executor: DelegationExecutor = {
+      profile: 'worker-wt',
+      attested: {
+        host: 'claude',
+        machine: 'test-machine',
+        accountPrincipal: 'test-user',
+        model: 'claude-test',
+        modelAttestation: 'per_turn',
+        capabilities: {
+          streaming: false,
+          steering: false,
+          liveSkillServing: false,
+        },
+      },
+      async executeTurn({ assignment, attemptId, signal }) {
+        const mat = await materializeAttemptWorktree({
+          gladeRootDir: gladeRoot,
+          projectName: assignment.project.name,
+          sourceRepoPath: sourceRepo,
+          attemptKey: attemptId,
+          revision: assignment.project.revision,
+          signal,
+        })
+        await writeFile(
+          join(mat.worktreeDir, 'hello.txt'),
+          'promoted via publish\n',
+          'utf8',
+        )
+        const checkpointExport = await exportWorktreeCheckpoint({
+          bareDir: mat.bareDir,
+          worktreeDir: mat.worktreeDir,
+          baseOid: mat.baseOid,
+          message: `checkpoint ${attemptId}`,
+          signal,
+        })
+        assert.ok(checkpointExport)
+        return {
+          outcome: 'completed_turn',
+          hasWrittenReply: true,
+          summary: 'Ready to promote.',
+          checkpointExport,
+        }
+      },
+    }
+
+    const outcome = await runWorkerTask({
+      board: handle,
+      taskId: msg.id,
+      executor,
+    })
+    assert.equal(outcome.status, 'verdict_posted')
+
+    // Fetch imports without mutating coordRepo's working tree.
+    const fetched = await fetchThreadCheckpoint({
+      handle,
+      threadId: msg.id,
+      repoPath: coordRepo,
+    })
+    assert.equal(fetched.round, 1)
+    assert.equal(
+      await readFile(join(coordRepo, 'hello.txt'), 'utf8'),
+      'line 1\n',
+    )
+    assert.equal(
+      await git(coordRepo, 'show', `${fetched.refName}:hello.txt`),
+      'promoted via publish',
+    )
+
+    // publish = "never" refuses pushing to origin.
+    await assert.rejects(
+      () =>
+        publishThreadCheckpoint({
+          handle,
+          threadId: msg.id,
+          repoPath: coordRepo,
+          localConfig: {
+            targets: [],
+            aliases: [],
+            projects: [
+              {
+                pattern: 'example-org/*',
+                allowedDomains: ['personal'],
+                preferDomain: 'personal',
+                publish: 'never',
+              },
+            ],
+          },
+        }),
+      /publish = "never"/,
+    )
+
+    // Explicit publish pushes a fresh branch to origin.
+    const published = await publishThreadCheckpoint({
+      handle,
+      threadId: msg.id,
+      repoPath: coordRepo,
+      branch: 'glade/test-promote',
+    })
+    assert.equal(published.branch, 'glade/test-promote')
+    const remoteRef = await git(
+      bareOrigin,
+      'rev-parse',
+      'refs/heads/glade/test-promote',
+    )
+    assert.equal(remoteRef, published.checkpoint.commitOid)
+
+    // Re-publishing to the same branch refuses to overwrite.
+    await assert.rejects(
+      () =>
+        publishThreadCheckpoint({
+          handle,
+          threadId: msg.id,
+          repoPath: coordRepo,
+          branch: 'glade/test-promote',
+        }),
+      /already exists on origin/,
+    )
   } finally {
     await srv.close()
     await rm(root, {

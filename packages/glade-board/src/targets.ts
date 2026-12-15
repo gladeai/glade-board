@@ -35,11 +35,14 @@ export interface ColleagueTarget {
 
 export type DelegationTarget = SavedAssignmentTarget | ColleagueTarget
 
+export type PublishPolicy = 'never' | 'on-request'
+
 export interface ProjectPolicy {
   readonly pattern: string
   readonly allowedDomains: readonly BillingDomain[]
   readonly preferDomain: BillingDomain
   readonly workspace?: string | undefined
+  readonly publish?: PublishPolicy | undefined
 }
 
 export interface AliasMapping {
@@ -243,11 +246,22 @@ export function parseTargetsConfig(source: string): TargetsConfig {
           `Invalid [projects."${pattern}"]: prefer_domain "${preferDomain}" must be included in allowed_domains.`,
         )
       }
+      const rawPublish = asString(fields.publish)
+      let publish: PublishPolicy | undefined
+      if (rawPublish !== undefined) {
+        if (rawPublish !== 'never' && rawPublish !== 'on-request') {
+          throw new Error(
+            `Invalid [projects."${pattern}"]: publish must be "never" or "on-request".`,
+          )
+        }
+        publish = rawPublish
+      }
       projects.push({
         pattern,
         allowedDomains,
         preferDomain,
         workspace: asString(fields.workspace),
+        ...(publish ? { publish } : {}),
       })
     }
   }
