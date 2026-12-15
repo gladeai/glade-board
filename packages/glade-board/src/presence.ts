@@ -13,6 +13,8 @@ export interface WorkerPresenceRecord {
   readonly platform: string
   readonly updatedAt: string
   readonly ttlMs?: number | undefined
+  readonly boardVersion?: string | undefined
+  readonly delegationVersion?: string | undefined
   readonly projects?: readonly string[] | undefined
   readonly targets: readonly DoctorTargetHealth[]
 }

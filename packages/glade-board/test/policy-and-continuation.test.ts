@@ -346,6 +346,20 @@ workspace = ${JSON.stringify(localCheckout)}
         assert.match(missing.reason, /refusing to fall back/i)
         assert.match(missing.remediation, /glade-board project add/)
       }
+
+      // Explicitly workspace-independent task (`workspaceMode: "none"`) uses isolated scratch dir.
+      const scratchDir = join(dir, 'isolated-scratch')
+      const noneRes = await resolveWorkerWorkspace({
+        projectName: 'other/repo',
+        workspaceMode: 'none',
+        scratchDir,
+        configPath,
+      })
+      assert.equal(noneRes.ok, true)
+      if (noneRes.ok) {
+        assert.equal(noneRes.workspace, scratchDir)
+        assert.equal(noneRes.source, 'scratch')
+      }
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

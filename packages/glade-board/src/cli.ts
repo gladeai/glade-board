@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   createAgentDelegationExecutor,
   resolveAgentDelegationBinary,
@@ -149,12 +150,56 @@ import {
   sweepPersistedClaims,
 } from './worker.ts'
 
+async function readOwnPackageVersion(): Promise<string | undefined> {
+  try {
+    const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url))
+    const parsed = JSON.parse(await readFile(pkgPath, 'utf8')) as {
+      readonly version?: unknown
+    }
+    return typeof parsed.version === 'string' ? parsed.version : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function fetchLatestNpmVersion(
+  timeoutMs = 1500,
+): Promise<string | undefined> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const res = await fetch(
+      'https://registry.npmjs.org/@gladeai%2fagent-plugins-board/latest',
+      { signal: ctrl.signal },
+    )
+    if (!res.ok) return undefined
+    const data = (await res.json()) as { readonly version?: unknown }
+    return typeof data.version === 'string' ? data.version : undefined
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/, '').split('.').map(Number)
+  const pb = b.replace(/^v/, '').split('.').map(Number)
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return 0
+}
+
 function printHelp(): void {
   console.log(`glade-board — manage the singleton local Board, workers, and delegation MCP
 
 Commands:
   setup [--team <slug>] [--local] [--no-service] [--config <path>]
                                                                   One-command machine setup: provision agent-delegation, save [board] team, register schemas, and install login service
+  update [--team <slug>] [--local] [--no-service] [--config <path>]
+                                                                  Upgrade @gladeai/agent-plugins-board to @latest, refresh agent-delegation, and restart the local login service
   up [--port <port>] [--dir <home>] [--tailscale <host>] [--remote] [--with-workers] [--config <path>]
                                                                   Start local Board (or connect to BOARD_URL with --remote) and optionally supervise workers
   status [--dir <home>] [--config <path>]                         Show Board status, local doctor health, and live Board worker presence
@@ -162,7 +207,7 @@ Commands:
   stop [--dir <home>]                                             Stop the managed local Board cleanly
   init [--config <path>] [--force]                                Scaffold targets.toml with work/personal targets, aliases, and starter org policies
   project add <pattern> --allowed <domains> --prefer <domain> [--workspace <path>] [--config <path>]
-                                                                  Add or update a [projects."..."] policy in targets.toml
+                                                                  Add or update a [projects."..."] policy in targets.toml (and sync org policy to Board)
   targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
   worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
   mcp [--dir <home>] [--config <path>]                            Run the stdio MCP server for Board delegation callers
@@ -202,8 +247,10 @@ async function runSupervisedWorkers(opts: {
   }
   const activeWorkers = new Map<string, ActiveWorker>()
   let doctorTargets: DoctorTargetHealth[] = []
+  let doctorVersion: string | undefined
   let localProjects: readonly string[] = []
   let reconcileInFlight = false
+  const boardVersion = await readOwnPackageVersion()
 
   const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
     await publishWorkerPresence(raw, {
@@ -212,6 +259,8 @@ async function runSupervisedWorkers(opts: {
       platform: process.platform,
       updatedAt: new Date().toISOString(),
       ttlMs: DEFAULT_PRESENCE_TTL_MS,
+      ...(boardVersion ? { boardVersion } : {}),
+      ...(doctorVersion ? { delegationVersion: doctorVersion } : {}),
       ...(localProjects.length > 0 ? { projects: localProjects } : {}),
       targets,
     }).catch(() => undefined)
@@ -396,6 +445,7 @@ async function runSupervisedWorkers(opts: {
           )
         } else {
           nextDoctorTargets = [...report.targets]
+          doctorVersion = report.version
           doctorOk = true
         }
       } catch (err) {
@@ -508,6 +558,26 @@ async function main(): Promise<void> {
   const rootDir = flagValue(args, '--dir')
 
   switch (command) {
+    case 'update': {
+      const forwardArgs = args.slice(1)
+      const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx'
+      const res = spawnSync(
+        npxBin,
+        [
+          '-y',
+          '--prefer-online',
+          '@gladeai/agent-plugins-board@latest',
+          'setup',
+          ...forwardArgs,
+        ],
+        {
+          stdio: 'inherit',
+          shell: process.platform === 'win32',
+        },
+      )
+      process.exitCode = res.status ?? 1
+      break
+    }
     case 'setup': {
       const configPath = resolveTargetsTomlPath(flagValue(args, '--config'))
       const useLocal = args.includes('--local')
@@ -685,18 +755,27 @@ async function main(): Promise<void> {
           ? `connected to ${status.team}`
           : `local (${status.source})`
         let workers: Awaited<ReturnType<typeof readWorkerPresence>> = []
+        const [ownVersion, latestNpm] = await Promise.all([
+          readOwnPackageVersion(),
+          fetchLatestNpmVersion(),
+        ])
         try {
           const { raw } = connectBoardAtUrl(status.url)
           workers = await readWorkerPresence(raw, { includeStale: verbose })
         } catch {
           workers = []
         }
+        const updateHint =
+          ownVersion && latestNpm && compareSemver(latestNpm, ownVersion) > 0
+            ? `Update available: ${ownVersion} → ${latestNpm}  (run: glade-board update)`
+            : undefined
         process.stdout.write(
           renderBoardSummary({
             mode: 'status',
             boardLabel,
             inspectorUrl: status.inspectorUrl,
             workers,
+            updateHint,
             verbose,
           }),
         )

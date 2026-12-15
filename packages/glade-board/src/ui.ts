@@ -19,6 +19,7 @@ export interface RenderSummaryOptions {
   readonly thisMachineId?: string | undefined
   readonly serviceLabel?: string | undefined
   readonly updates?: readonly string[] | undefined
+  readonly updateHint?: string | undefined
   readonly verbose?: boolean | undefined
   readonly columns?: number | undefined
   readonly color?: boolean | undefined
@@ -364,6 +365,12 @@ export function renderBoardSummary(opts: RenderSummaryOptions): string {
     ui.div({
       text: s.dim(summary),
       padding: [0, 0, 0, 4],
+    })
+  }
+  if (opts.updateHint) {
+    ui.div({
+      text: s.dim(opts.updateHint),
+      padding: [0, 0, 0, 2],
     })
   }
 

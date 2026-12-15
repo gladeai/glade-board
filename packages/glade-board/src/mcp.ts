@@ -65,6 +65,12 @@ const TOOL_DEFINITIONS = [
           description:
             'Optional workspace path for same-machine runs (omit for cross-machine runs so each worker uses its local checkout)',
         },
+        workspaceMode: {
+          type: 'string',
+          enum: ['required', 'none'],
+          description:
+            'Set to "none" for self-contained questions, design reviews, or reasoning tasks that do not need a local repository checkout (worker runs in an isolated empty scratch dir while still enforcing project billing policy). Defaults to "required".',
+        },
         colleague: {
           type: 'string',
           description:
@@ -282,6 +288,10 @@ export async function handleBoardMcpToolCall(
       }
       const assignmentId = `assign-${randomUUID()}`
       const promptHash = `sha256:${createHash('sha256').update(summary).digest('hex')}`
+      const workspaceMode =
+        args.workspaceMode === 'none' || args.workspaceMode === 'required'
+          ? args.workspaceMode
+          : undefined
       const assignment: GladeAssignmentV1 = {
         assignmentId,
         project: {
@@ -292,6 +302,7 @@ export async function handleBoardMcpToolCall(
           ...(typeof args.workspace === 'string' && args.workspace.trim()
             ? { workspace: args.workspace.trim() }
             : {}),
+          ...(workspaceMode ? { workspaceMode } : {}),
         },
         target: {
           profile: resolvedColleague,

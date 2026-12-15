@@ -347,7 +347,7 @@ export type WorkspaceResolution =
   | {
       readonly ok: true
       readonly workspace: string
-      readonly source: 'project_policy' | 'assignment' | 'default'
+      readonly source: 'project_policy' | 'assignment' | 'default' | 'scratch'
     }
   | {
       readonly ok: false
@@ -357,6 +357,10 @@ export type WorkspaceResolution =
 
 /**
  * Resolve the worker-side execution workspace for an assignment fail-closed:
+ * 0. When `workspaceMode === 'none'`, bind to an isolated empty per-attempt
+ *    scratch directory (`scratchDir`) so workspace-independent reasoning,
+ *    questions, and design reviews run cleanly without requiring a local repo
+ *    checkout or exposing `$HOME`.
  * 1. Prefer the worker machine's own `[projects.*].workspace` mapping for
  *    `projectName` (so cross-machine Mac <-> Windows runs bind to each machine's
  *    real local checkout).
@@ -367,9 +371,28 @@ export type WorkspaceResolution =
 export async function resolveWorkerWorkspace(opts: {
   readonly projectName: string
   readonly assignmentWorkspace?: string | undefined
+  readonly workspaceMode?: 'required' | 'none' | undefined
+  readonly scratchDir?: string | undefined
   readonly configPath?: string | undefined
   readonly defaultWorkspace?: string | undefined
 }): Promise<WorkspaceResolution> {
+  if (opts.workspaceMode === 'none') {
+    if (!opts.scratchDir) {
+      return {
+        ok: false,
+        reason:
+          'Workspace-independent execution requested (workspaceMode="none") without a scratch directory.',
+        remediation:
+          'Provide a per-attempt scratchDir to resolveWorkerWorkspace.',
+      }
+    }
+    await mkdir(opts.scratchDir, { recursive: true, mode: 0o700 })
+    return {
+      ok: true,
+      workspace: opts.scratchDir,
+      source: 'scratch',
+    }
+  }
   if (opts.configPath) {
     try {
       const cfg = await loadTargetsConfig(opts.configPath)
@@ -547,6 +570,8 @@ export function createAgentDelegationExecutor(
       const resolvedWs = await resolveWorkerWorkspace({
         projectName: assignment.project.name,
         assignmentWorkspace: assignment.project.workspace,
+        workspaceMode: assignment.project.workspaceMode,
+        scratchDir: join(runDir, 'scratch'),
         configPath,
         defaultWorkspace,
       })

@@ -33,6 +33,7 @@ export interface GladeAssignmentV1 {
   readonly project: {
     readonly name: string
     readonly workspace?: string | undefined
+    readonly workspaceMode?: 'required' | 'none' | undefined
   }
   readonly target: {
     readonly profile: string
@@ -291,7 +292,11 @@ const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
     project: {
       type: 'object',
       required: ['name'],
-      properties: { name: nonEmptyString, workspace: anyString },
+      properties: {
+        name: nonEmptyString,
+        workspace: anyString,
+        workspaceMode: { type: 'enum', values: ['required', 'none'] },
+      },
     },
     target: {
       type: 'object',
