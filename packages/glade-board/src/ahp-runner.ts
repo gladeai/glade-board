@@ -1,0 +1,440 @@
+import { mkdir, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { GladeAssignmentV1 } from '@gladeai/agent-plugins/collaboration'
+import { resolveAbsoluteCliPath, runSubprocess } from './subprocess.ts'
+import type { ColleagueTarget, SavedAssignmentTarget } from './targets.ts'
+import type { TurnExecutionResult } from './worker.ts'
+
+interface StructuredAhpConversationRef {
+  readonly threadKey: string
+  readonly assignmentRef: Record<string, unknown>
+}
+
+function parseAhpConversationRef(
+  raw: string | undefined,
+): StructuredAhpConversationRef | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<StructuredAhpConversationRef>
+    if (
+      typeof parsed.threadKey === 'string' &&
+      parsed.threadKey.length > 0 &&
+      typeof parsed.assignmentRef === 'object' &&
+      parsed.assignmentRef !== null
+    ) {
+      return {
+        threadKey: parsed.threadKey,
+        assignmentRef: parsed.assignmentRef,
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function isProviderSetupGateError(message: string): boolean {
+  return (
+    message.includes('Configure, then return to this chat') ||
+    message.includes('Finish setting up')
+  )
+}
+
+export async function runAhpColleagueTurn(opts: {
+  readonly target: ColleagueTarget
+  readonly binaryPath: string
+  readonly runsDir: string
+  readonly runDir: string
+  readonly safeThread: string
+  readonly safeAssignment: string
+  readonly assignment: GladeAssignmentV1
+  readonly artifactLines: string
+  readonly workspace: string
+  readonly env: NodeJS.ProcessEnv
+  readonly signal: AbortSignal
+  readonly onProviderDegraded?:
+    | ((reason: string, remediation: string) => void)
+    | undefined
+}): Promise<TurnExecutionResult> {
+  const {
+    target,
+    binaryPath,
+    runsDir,
+    runDir,
+    safeThread,
+    safeAssignment,
+    assignment,
+    artifactLines,
+    workspace,
+    env,
+    signal,
+    onProviderDegraded,
+  } = opts
+
+  const hasPredecessor = assignment.predecessor !== undefined
+  const prevRef = parseAhpConversationRef(
+    assignment.predecessor?.conversationRef,
+  )
+  if (hasPredecessor && prevRef === null) {
+    return {
+      outcome: 'failed',
+      hasWrittenReply: false,
+      summary:
+        'Continuation requested with missing or malformed predecessor conversationRef (fail-closed).',
+      error: 'missing_or_malformed_predecessor_ref',
+    }
+  }
+  const isContinuation = prevRef !== null
+  // Per-thread action store keyed by opaque threadKey (never leaks host absolute paths).
+  const threadKey = prevRef?.threadKey ?? safeThread
+  const actionStore = join(runsDir, 'threads', threadKey, 'ahp-action-store')
+  await mkdir(actionStore, { recursive: true, mode: 0o700 })
+
+  // Address the native action journal by assignmentId alone (not attemptId)
+  // so crash recovery reconciles against the exact existing dispatch.
+  const original = {
+    reference: { runId: safeAssignment, stepId: safeAssignment },
+    submissionId: safeAssignment,
+    callId: safeAssignment,
+    recordedInput: { [target.name]: assignment.brief.summary },
+  }
+  const preparePath = join(runDir, 'prepare.json')
+  const launchPath = join(runDir, 'launch.json')
+  const resultReqPath = join(runDir, 'result-req.json')
+  const promptText = `${assignment.brief.summary}${artifactLines}\n`
+
+  let launchPayload: Record<string, unknown>
+
+  if (isContinuation) {
+    // action-wire.md: continuation uses kind: "continue", omits config,
+    // and passes predecessor structured assignmentRef in the same store.
+    launchPayload = {
+      original,
+      key: target.name,
+      kind: 'continue',
+      target: target.name,
+      predecessor: prevRef.assignmentRef,
+      prompt: promptText,
+    }
+  } else {
+    const codeBin = await resolveAbsoluteCliPath(target.code ?? 'code', env)
+    const psArgs = ['agent', 'ps', '--all', '--json']
+    if (target.userDataDir) {
+      psArgs.push('--user-data-dir', target.userDataDir)
+    }
+    const psRes = await runSubprocess(codeBin, psArgs, {
+      cwd: workspace,
+      env,
+      signal,
+    })
+    if (psRes.code !== 0) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: 'Failed to discover live VS Code AHP host.',
+        error: psRes.stderr.trim() || psRes.stdout.trim(),
+      }
+    }
+    let instanceId: string | undefined
+    try {
+      const hosts = JSON.parse(psRes.stdout) as {
+        readonly host?: { readonly instanceId?: string }
+      }[]
+      instanceId = hosts[0]?.host?.instanceId
+    } catch {
+      instanceId = undefined
+    }
+    if (!instanceId) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: 'No live VS Code AHP editor instance found.',
+        error: 'code agent ps returned no host instanceId.',
+      }
+    }
+
+    const defaultProfileDir =
+      process.platform === 'darwin'
+        ? join(homedir(), 'Library', 'Application Support', 'Code')
+        : process.platform === 'win32'
+          ? join(
+              process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'),
+              'Code',
+            )
+          : join(
+              process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'),
+              'Code',
+            )
+    const modelId = target.model
+    if (!modelId) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: `AHP colleague target "${target.name}" is missing an explicit model ID.`,
+        error: 'missing_explicit_model',
+      }
+    }
+    const routePath = join(runDir, 'route.json')
+    const route = {
+      cli: codeBin,
+      profile: target.userDataDir ?? defaultProfileDir,
+      instanceId,
+      workspace: workspace ?? process.cwd(),
+      provider: target.provider ?? 'copilotcli',
+      model: {
+        id: modelId,
+        ...(target.reasoning ? { thinkingLevel: target.reasoning } : {}),
+      },
+      sessionPolicy: {
+        isolation: 'folder',
+        mode: 'interactive',
+        autoApprove: target.autoApprove ?? 'default',
+      },
+    }
+    await writeFile(routePath, JSON.stringify(route, null, 2) + '\n', {
+      mode: 0o600,
+    })
+    launchPayload = {
+      original,
+      key: target.name,
+      kind: 'start',
+      target: target.name,
+      config: routePath,
+      prompt: promptText,
+    }
+  }
+
+  await writeFile(
+    preparePath,
+    JSON.stringify({ original, keys: [target.name] }) + '\n',
+    { mode: 0o600 },
+  )
+  await writeFile(launchPath, JSON.stringify(launchPayload) + '\n', {
+    mode: 0o600,
+  })
+  await writeFile(
+    resultReqPath,
+    JSON.stringify({ original, key: target.name }) + '\n',
+    { mode: 0o600 },
+  )
+
+  const prepRes = await runSubprocess(
+    binaryPath,
+    ['action', 'prepare', actionStore, preparePath],
+    { cwd: workspace, env, signal },
+  )
+  if (prepRes.code !== 0) {
+    return {
+      outcome: 'failed',
+      hasWrittenReply: false,
+      summary: 'AHP action prepare failed.',
+      error: prepRes.stderr.trim() || prepRes.stdout.trim(),
+    }
+  }
+  const launchRes = await runSubprocess(
+    binaryPath,
+    ['action', 'launch', actionStore, launchPath],
+    { cwd: workspace, env, signal },
+  )
+  if (launchRes.code !== 0) {
+    const errText = launchRes.stderr.trim() || launchRes.stdout.trim()
+    if (isProviderSetupGateError(errText)) {
+      onProviderDegraded?.(
+        'provider_unconfigured',
+        "Run 'Vercel: Configure' in VS Code, then retry.",
+      )
+    }
+    return {
+      outcome: 'failed',
+      hasWrittenReply: false,
+      summary: isProviderSetupGateError(errText)
+        ? "Provider unconfigured: run 'Vercel: Configure' in VS Code."
+        : 'AHP action launch failed.',
+      error: errText,
+    }
+  }
+
+  let assignmentRef: Record<string, unknown> | undefined
+  try {
+    const launched = JSON.parse(launchRes.stdout) as {
+      readonly status?: string
+      readonly assignment?: Record<string, unknown>
+      readonly reason?: string
+    }
+    if (launched.status !== 'accepted' || !launched.assignment) {
+      const reason =
+        launched.reason ??
+        `AHP action launch returned status "${String(launched.status)}".`
+      if (isProviderSetupGateError(reason)) {
+        onProviderDegraded?.(
+          'provider_unconfigured',
+          "Run 'Vercel: Configure' in VS Code, then retry.",
+        )
+      }
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: reason,
+        error: launched.reason,
+      }
+    }
+    assignmentRef = launched.assignment
+  } catch {
+    return {
+      outcome: 'failed',
+      hasWrittenReply: false,
+      summary: 'Failed to parse AHP action launch response.',
+      error: launchRes.stdout.trim(),
+    }
+  }
+
+  const serializedConversationRef = JSON.stringify({
+    threadKey,
+    assignmentRef,
+  } satisfies StructuredAhpConversationRef)
+
+  await writeFile(
+    resultReqPath,
+    JSON.stringify({ assignment: assignmentRef }) + '\n',
+    { mode: 0o600 },
+  )
+
+  // Wait for exact terminal result via `action result`
+  const deadline = Date.now() + 15 * 60_000
+  while (!signal.aborted && Date.now() < deadline) {
+    const checkRes = await runSubprocess(
+      binaryPath,
+      ['action', 'result', actionStore, resultReqPath],
+      { cwd: workspace, env, signal },
+    )
+    if (checkRes.code === 0 && checkRes.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(checkRes.stdout) as {
+          readonly status?: string
+          readonly completion?: {
+            readonly status?: string
+            readonly answerText?: string
+          }
+          readonly turn?: {
+            readonly state?: string
+            readonly responseParts?: readonly {
+              readonly kind?: string
+              readonly content?: string
+              readonly error?: { readonly message?: string }
+            }[]
+          }
+        }
+        if (parsed.status === 'terminal' && parsed.turn) {
+          const parts = parsed.turn.responseParts ?? []
+          const completionStatus = parsed.completion?.status
+          if (
+            completionStatus === 'interrupted' ||
+            completionStatus === 'error'
+          ) {
+            const errPart = parts.find((p) => p.kind === 'error')
+            const errMsg =
+              errPart?.error?.message ??
+              `AHP colleague turn ended with completion status "${completionStatus}".`
+            return {
+              outcome:
+                completionStatus === 'interrupted' ? 'interrupted' : 'failed',
+              hasWrittenReply: false,
+              summary: errMsg,
+              conversationRef: serializedConversationRef,
+              error: errMsg,
+            }
+          }
+          if (parsed.turn.state === 'complete') {
+            const reply =
+              parsed.completion?.answerText?.trim() ||
+              parts
+                .filter(
+                  (p) => p.kind === 'markdown' && typeof p.content === 'string',
+                )
+                .map((p) => p.content!)
+                .join('\n\n')
+                .trim()
+            return {
+              outcome: 'completed_turn',
+              hasWrittenReply: reply.length > 0,
+              summary: reply || 'AHP colleague turn completed.',
+              conversationRef: serializedConversationRef,
+            }
+          }
+          const errPart = parts.find((p) => p.kind === 'error')
+          const errMsg =
+            errPart?.error?.message ??
+            `AHP colleague turn ended in state "${String(parsed.turn.state)}".`
+          if (isProviderSetupGateError(errMsg)) {
+            onProviderDegraded?.(
+              'provider_unconfigured',
+              "Run 'Vercel: Configure' in VS Code, then retry.",
+            )
+          }
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: errMsg,
+            conversationRef: serializedConversationRef,
+            error: errMsg,
+          }
+        }
+      } catch {
+        // keep waiting
+      }
+    }
+    await new Promise((r) => setTimeout(r, 3000))
+  }
+
+  return {
+    outcome: 'interrupted',
+    hasWrittenReply: false,
+    summary: 'AHP colleague turn interrupted or timed out waiting for result.',
+    conversationRef: serializedConversationRef,
+  }
+}
+
+export async function runAhpSavedAssignmentTurn(opts: {
+  readonly target: SavedAssignmentTarget
+  readonly binaryPath: string
+  readonly configPath?: string | undefined
+  readonly taskFile: string
+  readonly workspace: string
+  readonly env: NodeJS.ProcessEnv
+  readonly signal: AbortSignal
+}): Promise<TurnExecutionResult> {
+  const { target, binaryPath, configPath, taskFile, workspace, env, signal } =
+    opts
+  const cliArgs: string[] = []
+  if (configPath) cliArgs.push('--config', configPath)
+  cliArgs.push('--target', target.name, 'submit', taskFile)
+  const res = await runSubprocess(binaryPath, cliArgs, {
+    cwd: workspace,
+    env,
+    signal,
+  })
+  if (signal.aborted) {
+    return {
+      outcome: 'interrupted',
+      hasWrittenReply: false,
+      summary: 'AHP turn interrupted.',
+      error: res.stderr.trim() || 'Interrupted',
+    }
+  }
+  if (res.code !== 0) {
+    return {
+      outcome: 'failed',
+      hasWrittenReply: false,
+      summary: `agent-delegation exited with code ${String(res.code)}.`,
+      error: res.stderr.trim() || res.stdout.trim(),
+    }
+  }
+  const reply = res.stdout.trim()
+  return {
+    outcome: 'completed_turn',
+    hasWrittenReply: reply.length > 0,
+    summary: reply || 'AHP turn completed without written stdout.',
+    conversationRef: target.receiptPath,
+  }
+}
