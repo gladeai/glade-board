@@ -45,6 +45,19 @@ export interface BoardAuthor {
   readonly profile?: string | undefined
 }
 
+export interface BoardAttachment {
+  readonly id: string
+  readonly name: string
+  readonly contentType: string
+  readonly size: number
+}
+
+export interface BoardAttachmentUpload {
+  readonly name: string
+  readonly contentType?: string | undefined
+  readonly data: Uint8Array
+}
+
 export interface BoardMessage {
   readonly id: string
   readonly channel: string
@@ -54,6 +67,7 @@ export interface BoardMessage {
   readonly noSync: boolean
   readonly labels: Readonly<Record<string, string>>
   readonly blocks: readonly BoardBlock[]
+  readonly attachments?: readonly BoardAttachment[] | undefined
   readonly createdAt: string
 }
 
@@ -88,6 +102,7 @@ export interface BoardMessageInput {
   readonly idempotencyKey?: string | undefined
   readonly noSync?: boolean | undefined
   readonly labels?: Readonly<Record<string, string>> | undefined
+  readonly attachments?: readonly BoardAttachment[] | undefined
 }
 
 export interface BoardTaskCreateInput extends BoardMessageInput {
@@ -162,6 +177,14 @@ export interface BoardHandle extends BoardReads {
   as(profile: string): BoardHandle
   post(channel: string, input: BoardMessageInput): Promise<BoardMessage>
   reply(threadId: string, input: BoardMessageInput): Promise<BoardMessage>
+  upload?(
+    input: BoardAttachmentUpload,
+    opts?: { readonly signal?: AbortSignal | undefined },
+  ): Promise<BoardAttachment>
+  download?(
+    id: string,
+    opts?: { readonly signal?: AbortSignal | undefined },
+  ): Promise<Uint8Array>
   block<T>(schema: `${string}@${number}`, data: T): string
   readonly tasks: BoardTasksHandle
 }

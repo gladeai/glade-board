@@ -1,4 +1,5 @@
 import type {
+  Attachment as VercelAttachment,
   Board as VercelBoard,
   ClaimedTask,
   HeldTask,
@@ -8,6 +9,8 @@ import type {
 } from '@vercel/board'
 import {
   formatBoardBlock,
+  type BoardAttachment,
+  type BoardAttachmentUpload,
   type BoardAuthor,
   type BoardBlock,
   type BoardClaim,
@@ -51,7 +54,32 @@ function toBlocks(message: MessageView): readonly BoardBlock[] {
   }))
 }
 
+function toAttachments(
+  raw: readonly VercelAttachment[] | undefined,
+): readonly BoardAttachment[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  return raw.map((a) => ({
+    id: a.id,
+    name: a.name,
+    contentType: a.type,
+    size: a.size,
+  }))
+}
+
+function toVercelAttachments(
+  attachments: readonly BoardAttachment[] | undefined,
+): VercelAttachment[] | undefined {
+  if (!attachments || attachments.length === 0) return undefined
+  return attachments.map((a) => ({
+    id: a.id,
+    name: a.name,
+    type: a.contentType,
+    size: a.size,
+  }))
+}
+
 function toMessage(message: MessageView): BoardMessage {
+  const attachments = toAttachments(message.attachments)
   return {
     id: message.id,
     channel: message.channel,
@@ -61,6 +89,7 @@ function toMessage(message: MessageView): BoardMessage {
     noSync: Boolean(message.noSync),
     labels: { ...message.labels },
     blocks: toBlocks(message),
+    ...(attachments ? { attachments } : {}),
     createdAt: message.createdAt,
   }
 }
@@ -224,6 +253,7 @@ export function createVercelBoardHandle(
       channel: string,
       input: BoardMessageInput,
     ): Promise<BoardMessage> {
+      const attachments = toVercelAttachments(input.attachments)
       const res = await board.post(channel, {
         text: input.text,
         ...(input.idempotencyKey !== undefined
@@ -231,6 +261,7 @@ export function createVercelBoardHandle(
           : {}),
         ...(input.noSync !== undefined ? { noSync: input.noSync } : {}),
         ...(input.labels !== undefined ? { labels: { ...input.labels } } : {}),
+        ...(attachments ? { attachments } : {}),
       })
       return toMessage(res)
     },
@@ -238,6 +269,7 @@ export function createVercelBoardHandle(
       threadId: string,
       input: BoardMessageInput,
     ): Promise<BoardMessage> {
+      const attachments = toVercelAttachments(input.attachments)
       const res = await board.reply(threadId, {
         text: input.text,
         ...(input.idempotencyKey !== undefined
@@ -245,8 +277,45 @@ export function createVercelBoardHandle(
           : {}),
         ...(input.noSync !== undefined ? { noSync: input.noSync } : {}),
         ...(input.labels !== undefined ? { labels: { ...input.labels } } : {}),
+        ...(attachments ? { attachments } : {}),
       })
       return toMessage(res)
+    },
+    async upload(
+      input: BoardAttachmentUpload,
+      opts?: { readonly signal?: AbortSignal | undefined },
+    ): Promise<BoardAttachment> {
+      const copy = new Uint8Array(input.data.byteLength)
+      copy.set(input.data)
+      const uploaded = await board.upload(
+        {
+          name: input.name,
+          data: copy,
+          ...(input.contentType ? { type: input.contentType } : {}),
+        },
+        opts?.signal ? { signal: opts.signal } : undefined,
+      )
+      return {
+        id: uploaded.id,
+        name: uploaded.name,
+        contentType: uploaded.type,
+        size: uploaded.size,
+      }
+    },
+    async download(
+      id: string,
+      opts?: { readonly signal?: AbortSignal | undefined },
+    ): Promise<Uint8Array> {
+      const res = await board.download(
+        id,
+        opts?.signal ? { signal: opts.signal } : undefined,
+      )
+      if (!res.ok) {
+        throw new Error(
+          `Failed to download Board attachment "${id}" (HTTP ${String(res.status)}).`,
+        )
+      }
+      return new Uint8Array(await res.arrayBuffer())
     },
     async readThread(threadId: string): Promise<BoardThread> {
       const view = await board.thread(threadId)
@@ -264,6 +333,7 @@ export function createVercelBoardHandle(
           input.for !== undefined
             ? await resolveProfileActor(board, input.for)
             : undefined
+        const attachments = toVercelAttachments(input.attachments)
         const res = await board.tasks.create(channel, {
           text: input.text,
           ...(input.idempotencyKey !== undefined
@@ -273,6 +343,7 @@ export function createVercelBoardHandle(
           ...(input.labels !== undefined
             ? { labels: { ...input.labels } }
             : {}),
+          ...(attachments ? { attachments } : {}),
           ...(assignee !== undefined ? { for: assignee } : {}),
           ...(input.needs !== undefined ? { needs: [...input.needs] } : {}),
         })

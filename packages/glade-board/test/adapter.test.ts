@@ -429,4 +429,43 @@ describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () =>
     assert.ok(names.includes('glade.delivery@1'))
     assert.ok(names.includes('glade.verdict@1'))
   })
+
+  it('uploads, attaches to tasks/replies, reads back, and downloads binary attachments', async () => {
+    const { handle, close } = await makeUserHttpBoard()
+    try {
+      const payload = new Uint8Array([0, 1, 2, 3, 255, 42, 99])
+      const uploaded = await handle.upload!({
+        name: 'checkpoint.bundle',
+        contentType: 'application/octet-stream',
+        data: payload,
+      })
+      assert.ok(uploaded.id)
+      assert.equal(uploaded.name, 'checkpoint.bundle')
+      assert.equal(uploaded.size, payload.byteLength)
+
+      const root = await handle.tasks.create('delegation/attach-test', {
+        text: 'Task with input checkpoint',
+        noSync: true,
+        attachments: [uploaded],
+      })
+      assert.equal(root.attachments?.length, 1)
+      assert.equal(root.attachments?.[0]?.id, uploaded.id)
+
+      const reply = await handle.reply(root.id, {
+        text: 'Verdict with output checkpoint',
+        noSync: true,
+        attachments: [uploaded],
+      })
+      assert.equal(reply.attachments?.[0]?.id, uploaded.id)
+
+      const thread = await handle.readThread(root.id)
+      assert.equal(thread.root.attachments?.[0]?.id, uploaded.id)
+      assert.equal(thread.replies[0]?.attachments?.[0]?.id, uploaded.id)
+
+      const downloaded = await handle.download!(uploaded.id)
+      assert.deepEqual(downloaded, payload)
+    } finally {
+      await close()
+    }
+  })
 })
