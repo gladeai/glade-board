@@ -12,6 +12,7 @@ import {
   postVerdictAndHold,
   readCollaborationThread,
   type AttestedWorker,
+  type CollaborationThreadView,
   type GladeAssignmentV1,
   type GladeVerdictV1,
 } from '@gladeai/agent-plugins/collaboration'
@@ -157,6 +158,7 @@ export interface DelegationExecutor {
       >)
     | undefined
   executeTurn(request: {
+    readonly thread?: CollaborationThreadView | undefined
     readonly threadId: string
     readonly assignment: GladeAssignmentV1
     readonly attemptId: string
@@ -420,6 +422,7 @@ export async function runWorkerTask(
   let result: TurnExecutionResult
   try {
     result = await executor.executeTurn({
+      thread: view,
       threadId: taskId,
       assignment: latestAssignment,
       attemptId,

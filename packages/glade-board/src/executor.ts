@@ -1,8 +1,18 @@
 import { spawn } from 'node:child_process'
-import { access, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import {
+  access,
+  mkdir,
+  readFile,
+  realpath,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import type { AttestedWorker } from '@gladeai/agent-plugins/collaboration'
+import {
+  checkTargetConstraints,
+  type AttestedWorker,
+} from '@gladeai/agent-plugins/collaboration'
 import { defaultMachineId } from './presence.ts'
 import { mergeProjectPolicies } from './policies.ts'
 import { managedAgentDelegationPath } from './provision.ts'
@@ -445,6 +455,116 @@ export async function resolveWorkerWorkspace(opts: {
   }
 }
 
+type TurnRequest = Parameters<DelegationExecutor['executeTurn']>[0]
+
+interface CodexResume {
+  readonly directory: string
+  readonly reviewedFailure: boolean
+}
+
+async function resolveCodexPredecessor(
+  request: TurnRequest,
+  runsRoot: string,
+  worker: AttestedWorker,
+): Promise<CodexResume> {
+  const { thread, threadId, assignment } = request
+  const previous = assignment.predecessor
+  const match = /^glade-run-v1:([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)$/.exec(
+    previous?.conversationRef ?? '',
+  )
+  if (!match || match[0] !== previous?.conversationRef) {
+    throw new Error(
+      'Expected an opaque glade-run-v1 assignment/attempt reference.',
+    )
+  }
+  const [, assignmentId, attemptId] = match
+  if (
+    !thread ||
+    thread.threadId !== threadId ||
+    previous.threadId !== threadId ||
+    assignmentId === assignment.assignmentId ||
+    !worker.machine ||
+    assignment.target.constraints.machine !== worker.machine
+  ) {
+    throw new Error(
+      'Codex continuation requires the original Board thread and pinned machine.',
+    )
+  }
+
+  const assignments = thread.assignments.filter(
+    (a) => a.data.assignmentId === assignmentId,
+  )
+  const verdicts = thread.verdicts.filter(
+    (v) =>
+      v.data.assignmentId === assignmentId && v.data.attemptId === attemptId,
+  )
+  const deliveries = thread.deliveries.filter(
+    (d) =>
+      d.data.assignmentId === assignmentId &&
+      d.data.attemptId === attemptId &&
+      d.data.transportState === 'answered',
+  )
+  if (
+    assignments.length !== 1 ||
+    verdicts.length !== 1 ||
+    deliveries.length !== 1
+  ) {
+    throw new Error(
+      'Missing or ambiguous Codex predecessor assignment, verdict, or delivery.',
+    )
+  }
+  const prior = assignments[0]!.data
+  const verdict = verdicts[0]!
+  const delivery = deliveries[0]!.data
+  if (
+    !verdict.data.hasWrittenReply ||
+    (verdict.data.outcome !== 'completed_turn' &&
+      verdict.data.outcome !== 'failed') ||
+    verdict.data.contributionId !== previous.contributionId ||
+    delivery.conversationRef !== previous.conversationRef ||
+    prior.project.name !== assignment.project.name ||
+    prior.project.workspaceMode !== assignment.project.workspaceMode ||
+    prior.project.workspace !== assignment.project.workspace ||
+    prior.target.profile !== assignment.target.profile
+  ) {
+    throw new Error(
+      'Codex predecessor does not match the completed Board contribution, project, and profile.',
+    )
+  }
+  const reviewedFailure = verdict.data.outcome === 'failed'
+  if (
+    reviewedFailure &&
+    !thread.reviews.some(
+      ({ data }) =>
+        data.decision === 'needs_followup' &&
+        data.verdictMessageId === verdict.messageId &&
+        data.assignmentId === assignmentId &&
+        data.contributionId === previous.contributionId,
+    )
+  ) {
+    throw new Error(
+      'Continuing a failed Codex contribution requires a needs_followup review of that verdict.',
+    )
+  }
+  const original = delivery.attested
+  if (
+    original.machine !== worker.machine ||
+    original.host !== worker.host ||
+    original.accountPrincipal !== worker.accountPrincipal ||
+    original.model !== worker.model ||
+    original.reasoning !== worker.reasoning ||
+    !checkTargetConstraints(assignment.target.constraints, worker).ok
+  ) {
+    throw new Error(
+      'Codex worker does not match predecessor attestation or target constraints.',
+    )
+  }
+  const dir = join(runsRoot, prior.assignmentId, delivery.attemptId, 'runner')
+  if ((await realpath(dir)) !== dir)
+    throw new Error('Codex predecessor directory contains a symlink.')
+  return { directory: dir, reviewedFailure }
+}
+
 /**
  * Create a fail-closed `DelegationExecutor` backed by the cross-platform
  * `agent-delegation` executable (`claude`, `google`, `codex`, or `ahp` targets).
@@ -541,20 +661,48 @@ export function createAgentDelegationExecutor(
       }
       return { allowed: true as const }
     },
-    async executeTurn({
-      threadId,
-      assignment,
-      attemptId,
-      signal,
-    }): Promise<TurnExecutionResult> {
+    async executeTurn(request): Promise<TurnExecutionResult> {
+      const { threadId, assignment, attemptId, signal } = request
       const safeThread = threadId.replace(/[^a-zA-Z0-9_-]/g, '_')
       const safeAssignment = assignment.assignmentId.replace(
         /[^a-zA-Z0-9_-]/g,
         '_',
       )
       const safeAttempt = attemptId.replace(/[^a-zA-Z0-9_-]/g, '_')
-      const runDir = join(runsDir, safeAssignment, safeAttempt)
-      await mkdir(runDir, { recursive: true, mode: 0o700 })
+      let runDir = join(runsDir, safeAssignment, safeAttempt)
+      let codexResume: CodexResume | undefined
+      if (target.backend === 'codex') {
+        try {
+          if (
+            safeAssignment !== assignment.assignmentId ||
+            !safeAssignment ||
+            safeAttempt !== attemptId ||
+            !safeAttempt
+          ) {
+            throw new Error('Unsafe Codex assignment or attempt ID.')
+          }
+          await mkdir(runsDir, { recursive: true, mode: 0o700 })
+          const root = await realpath(runsDir)
+          if (assignment.predecessor) {
+            codexResume = await resolveCodexPredecessor(request, root, attested)
+          }
+          const parent = join(root, safeAssignment)
+          await mkdir(parent, { recursive: true, mode: 0o700 })
+          if ((await realpath(parent)) !== parent)
+            throw new Error('Codex attempt parent contains a symlink.')
+          runDir = join(parent, safeAttempt)
+          await mkdir(runDir, { mode: 0o700 })
+        } catch (err) {
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: err instanceof Error ? err.message : String(err),
+            error: 'unsafe_codex_run',
+          }
+        }
+      } else {
+        await mkdir(runDir, { recursive: true, mode: 0o700 })
+      }
 
       const taskFile = join(runDir, 'task.txt')
       const artifactLines = assignment.brief.artifactRefs?.length
@@ -962,18 +1110,6 @@ export function createAgentDelegationExecutor(
         target.backend === 'google' ||
         target.backend === 'codex'
       ) {
-        if (
-          target.backend === 'codex' &&
-          assignment.predecessor !== undefined
-        ) {
-          return {
-            outcome: 'failed',
-            hasWrittenReply: false,
-            summary:
-              'Codex backend does not support multi-turn continuation yet (fail-closed).',
-            error: 'unsupported_continuation',
-          }
-        }
         const subRunDir = join(runDir, 'runner')
         const opaqueRunRef = `glade-run-v1:${safeAssignment}/${safeAttempt}`
         const resolveResumeDir = (ref: string | undefined): string | null => {
@@ -988,12 +1124,19 @@ export function createAgentDelegationExecutor(
           return ref
         }
         const cliArgs: string[] = [target.backend, 'run']
-        const resumeDir = resolveResumeDir(
-          assignment.predecessor?.conversationRef,
-        )
-        if (resumeDir && target.backend !== 'codex') {
+        const resumeDir =
+          target.backend === 'codex'
+            ? codexResume?.directory
+            : resolveResumeDir(assignment.predecessor?.conversationRef)
+        if (resumeDir) {
           cliArgs.push('--resume-from', resumeDir)
-        } else {
+          if (codexResume?.reviewedFailure)
+            cliArgs.push('--reviewed-tool-failure')
+          if (codexResume && resolvedWs.source === 'scratch') {
+            cliArgs.push('--fresh-scratch')
+          }
+        }
+        if (target.backend === 'codex' || !resumeDir) {
           if (target.kind === 'colleague' && target.model) {
             cliArgs.push('--model', target.model)
           }
@@ -1015,6 +1158,17 @@ export function createAgentDelegationExecutor(
           env,
           signal,
         })
+        if (codexResume && (signal.aborted || res.code !== 0)) {
+          const detail =
+            res.stderr.trim() ||
+            `agent-delegation exited with code ${String(res.code)}.`
+          return {
+            outcome: signal.aborted ? 'interrupted' : 'failed',
+            hasWrittenReply: false,
+            summary: `Codex continuation did not complete: ${detail}`,
+            error: detail,
+          }
+        }
         const finalText = (
           await readTextIfExists(join(subRunDir, 'final.txt'))
         )?.trim()
