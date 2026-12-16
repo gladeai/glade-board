@@ -15,6 +15,7 @@ import {
   runAgentDelegationDoctor,
 } from './executor.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
+import { startDelegationInspector } from './inspect.ts'
 import {
   connectBoardAtUrl,
   DEFAULT_LOCAL_BOARD_PORT,
@@ -210,7 +211,7 @@ Commands:
   worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
   delegate --project <p> --colleague <c> --summary <text|--summary-file path> [--assignment-id <id>] [--workspace-mode required|none|worktree] [--machine <id>] [--json]
                                                                   Create a delegated assignment on the Board without needing MCP tools
-  inspect <threadId> [--json]                                     Inspect a Board delegation thread, live progress, and full verdict bodies
+  inspect [<threadId>] [--json | --port <port> --host <host>]     Inspect a delegation thread in the terminal, or serve the projected web inspector UI when no threadId is given
   review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]
                                                                   Record an independent coordinator review on a Board verdict
   unblock <threadId> [--dir <home>] [--config <path>]             Unblock a held Board delegation task (e.g. after resolving a missing_workspace hold)
@@ -787,10 +788,44 @@ async function main(): Promise<void> {
     case 'inspect': {
       const threadId = args[1]
       if (!threadId || threadId.startsWith('--')) {
-        console.error(
-          'Usage: glade-board inspect <threadId> [--json] [--dir <home>] [--config <path>]',
+        const portRaw = flagValue(args, '--port') ?? process.env.PORT
+        const port =
+          portRaw !== undefined && portRaw.trim() !== ''
+            ? Number(portRaw)
+            : undefined
+        if (port !== undefined && (!Number.isInteger(port) || port <= 0)) {
+          console.error(`Invalid --port value: ${String(portRaw)}`)
+          process.exit(1)
+        }
+        const hosts: string[] = []
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] === '--host' && i + 1 < args.length) {
+            hosts.push(args[i + 1]!)
+          }
+        }
+        const boardUrl = await requireBoardUrl({ rootDir })
+        const connected = connectBoardAtUrl(boardUrl)
+        const running = await startDelegationInspector({
+          board: connected.raw,
+          ...(port !== undefined ? { port } : {}),
+          ...(hosts.length > 0 ? { hosts } : {}),
+        })
+        const displayUrl =
+          hosts.length > 0 ? `https://${hosts[0]}` : running.url
+        console.log(
+          `[glade-board] inspector ready at ${displayUrl} (upstream ${running.url}, board ${boardUrl})`,
         )
-        process.exit(1)
+        await new Promise<void>((resolve) => {
+          const stop = () => {
+            process.off('SIGINT', stop)
+            process.off('SIGTERM', stop)
+            resolve()
+          }
+          process.once('SIGINT', stop)
+          process.once('SIGTERM', stop)
+        })
+        await running.close()
+        break
       }
       const coord = createBoardCoordinator({ rootDir, configPath })
       const view = await coord.inspect(threadId)

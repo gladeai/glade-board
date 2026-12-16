@@ -1,13 +1,16 @@
 import { execFileSync } from 'node:child_process'
 import { chmod, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { join, relative } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { build as buildBundle } from 'tsdown'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const dist = fileURLToPath(new URL('../dist/', import.meta.url))
 await rm(dist, { recursive: true, force: true })
-const tsc = createRequire(import.meta.url).resolve('typescript/bin/tsc')
+
+const require = createRequire(import.meta.url)
+const tsc = require.resolve('typescript/bin/tsc')
 execFileSync(process.execPath, [tsc, '-p', 'tsconfig.build.json'], {
   cwd: root,
   stdio: 'inherit',
@@ -32,3 +35,32 @@ for (const entry of await readdir(dist, {
   relativeTs.lastIndex = 0
 }
 await chmod(join(dist, 'cli.js'), 0o755).catch(() => undefined)
+
+// Prebuild the browser inspector bundle (React + @vercel/board/inspector + delegationProjector)
+// into dist/inspector/app.js so runtime installs need zero UI dependencies.
+const boardPkgDir = dirname(require.resolve('@vercel/board/package.json'))
+const inspectorStyle = await readFile(
+  join(boardPkgDir, 'inspector/style.css'),
+  'utf8',
+)
+await buildBundle({
+  config: false,
+  cwd: root,
+  entry: { app: 'scripts/inspector-entry.tsx' },
+  outDir: 'dist/inspector',
+  format: 'esm',
+  platform: 'browser',
+  target: 'es2022',
+  minify: true,
+  dts: false,
+  clean: true,
+  hash: false,
+  fixedExtension: false,
+  outExtensions: () => ({ js: '.js' }),
+  deps: { alwaysBundle: [/.*/], onlyBundle: false },
+  define: {
+    'process.env.NODE_ENV': '"production"',
+    INSPECTOR_STYLE: JSON.stringify(inspectorStyle),
+  },
+  logLevel: 'warn',
+})

@@ -80,6 +80,10 @@
       "types": "./dist/projector.d.ts",
       "default": "./dist/projector.js"
     },
+    "./inspect": {
+      "types": "./dist/inspect.d.ts",
+      "default": "./dist/inspect.js"
+    },
     "./worktree": {
       "types": "./dist/worktree.d.ts",
       "default": "./dist/worktree.js"
@@ -104,14 +108,24 @@
   },
   "dependencies": {
     "@gladeai/agent-plugins": "workspace:*",
-    "@vercel/board": "^0.77.0",
+    "@vercel/board": "^0.86.1",
     "cliui": "^9.0.1",
     "smol-toml": "^1.9.1"
   },
   "devDependencies": {
     "@types/node": "24.10.4",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@ui-sdk/react": "0.1.0-beta.23",
+    "lucide-react": "^1.92.0",
     "oxfmt": "0.73.0",
     "oxlint": "1.88.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-breaks": "^4.0.0",
+    "remark-gfm": "^4.0.1",
+    "tsdown": "^0.23.10",
     "typescript": "5.9.3"
   }
 }
