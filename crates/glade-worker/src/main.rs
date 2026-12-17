@@ -12,6 +12,7 @@ mod google;
 mod invocation;
 mod lease;
 mod provider_io;
+mod worktree;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
 use ahp_types::state::PendingMessageKind;
 use invocation::{
@@ -563,6 +564,13 @@ async fn main() {
                 std::process::exit(1);
             }
         },
+        Invocation::Worktree { args } => match worktree::run(&args) {
+            Ok(output) => println!("{output}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
         Invocation::Version => println!("glade-worker {}", env!("CARGO_PKG_VERSION")),
         Invocation::Assignment {
             config,
@@ -595,7 +603,7 @@ async fn main() {
 fn print_help(topic: HelpTopic) {
     match topic {
         HelpTopic::General => println!(
-            "glade-worker --version\nglade-worker capabilities --json\nglade-worker [--config PATH] config <load|resolve|project-add|init|set-board|align> [options]\nglade-worker [--config PATH] doctor [--target NAME] [--json]\nglade-worker [--config PATH] targets\nglade-worker [--config PATH] --target NAME <command> [arguments]\nglade-worker <ahp|claude|google|codex> <command> [arguments]\nglade-worker action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nglade-worker claude --help\nglade-worker google --help\nglade-worker codex --help"
+            "glade-worker --version\nglade-worker capabilities --json\nglade-worker [--config PATH] config <load|resolve|project-add|init|set-board|align> [options]\nglade-worker worktree <ensure-cache|materialize|export|import|inspect-head> [options]\nglade-worker [--config PATH] doctor [--target NAME] [--json]\nglade-worker [--config PATH] targets\nglade-worker [--config PATH] --target NAME <command> [arguments]\nglade-worker <ahp|claude|google|codex> <command> [arguments]\nglade-worker action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nglade-worker claude --help\nglade-worker google --help\nglade-worker codex --help"
         ),
         HelpTopic::Ahp => println!("{USAGE}"),
         HelpTopic::NamedAhp { assignments } => {

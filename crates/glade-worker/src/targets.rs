@@ -437,6 +437,9 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
             config: None,
             args: rest.to_vec(),
         }),
+        "worktree" => Ok(Invocation::Worktree {
+            args: rest.to_vec(),
+        }),
         "ahp" => ahp(rest, None),
         "action" => {
             let [command, store, request] = rest else {

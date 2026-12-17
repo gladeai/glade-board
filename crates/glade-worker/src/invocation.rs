@@ -49,6 +49,9 @@ pub enum Invocation {
         config: Option<PathBuf>,
         args: Vec<String>,
     },
+    Worktree {
+        args: Vec<String>,
+    },
     Version,
 }
 
