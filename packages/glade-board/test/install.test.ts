@@ -30,7 +30,6 @@ import {
   parseNpmReleasePolicy,
   pruneManagedVersions,
   readManagedInstallState,
-  readPinnedDelegationVersion,
   ReleaseAgeBlockedError,
   renderLauncher,
   resolveManagedInstallPaths,
@@ -152,7 +151,7 @@ describe('managed install layout', () => {
           '1.2.3',
           'node_modules',
           '@gladeai',
-          'agent-plugins-board',
+          'glade-board',
           'dist',
           'cli.js',
         ),
@@ -223,7 +222,7 @@ describe('launcher rendering', () => {
     const script = renderLauncher({
       nodePath: "/opt/it's $HOME/bin/node",
       cliPath:
-        "/tmp/a b/it's here/node_modules/@gladeai/agent-plugins-board/dist/cli.js",
+        "/tmp/a b/it's here/node_modules/@gladeai/glade-board/dist/cli.js",
       platform: 'darwin',
     })
     assert.ok(script.startsWith('#!/bin/sh\n'))
@@ -238,7 +237,7 @@ describe('launcher rendering', () => {
     const script = renderLauncher({
       nodePath: 'C:\\Program Files\\100%node\\node.exe',
       cliPath:
-        'C:\\Users\\a%b\\glade\\node_modules\\@gladeai\\agent-plugins-board\\dist\\cli.js',
+        'C:\\Users\\a%b\\glade\\node_modules\\@gladeai\\glade-board\\dist\\cli.js',
       platform: 'win32',
     })
     assert.ok(script.startsWith('@echo off'))
@@ -368,7 +367,7 @@ describe('installManagedBoard', () => {
       }
       await assert.rejects(
         () => installManagedBoard({ paths, version: '1.2.3', npm }),
-        /expected "@gladeai\/agent-plugins-board"/,
+        /expected "@gladeai\/glade-board"/,
       )
     })
   })
@@ -755,18 +754,6 @@ describe('ensureManagedInstall offline behaviour', () => {
       assert.match(offline.warning ?? '', /Keeping existing managed install/)
     })
   })
-
-  it('reads DEFAULT_AGENT_DELEGATION_VERSION from the newly installed package', async () => {
-    await withPaths(async (paths) => {
-      const cli = cliPathForVersion(paths, '0.15.0')
-      await writeFakePackage(join(paths.versionsDir, '0.15.0'), '0.15.0')
-      await writeFile(
-        join(cli, '..', 'provision.js'),
-        "export const DEFAULT_AGENT_DELEGATION_VERSION = 'v0.4.9';\n",
-      )
-      assert.equal(await readPinnedDelegationVersion(cli), 'v0.4.9')
-    })
-  })
 })
 
 describe('managedInstallStatus is read-only', () => {
@@ -827,7 +814,7 @@ describe('classifyRuntimeOrigin', () => {
     await withPaths(async (paths) => {
       assert.equal(
         classifyRuntimeOrigin(
-          '/tmp/someone/.npm/_npx/abc123/node_modules/@gladeai/agent-plugins-board/dist/cli.js',
+          '/tmp/someone/.npm/_npx/abc123/node_modules/@gladeai/glade-board/dist/cli.js',
           paths,
         ),
         'npx',
@@ -839,7 +826,7 @@ describe('classifyRuntimeOrigin', () => {
     await withPaths(async (paths) => {
       assert.equal(
         classifyRuntimeOrigin(
-          '/tmp/someone/Code/agent-plugins/packages/agent-plugins-board/dist/cli.js',
+          '/tmp/someone/Code/glade-board/packages/glade-board/dist/cli.js',
           paths,
         ),
         'checkout',
@@ -851,7 +838,7 @@ describe('classifyRuntimeOrigin', () => {
     await withPaths(async (paths) => {
       assert.equal(
         classifyRuntimeOrigin(
-          '/repo/node_modules/@gladeai/agent-plugins-board/dist/cli.js',
+          '/repo/node_modules/@gladeai/glade-board/dist/cli.js',
           paths,
         ),
         'checkout',
@@ -897,15 +884,15 @@ describe('npm min-release-age policy handling', () => {
     assert.equal(beforePolicy.label, 'npm before=2026-12-15')
 
     assert.equal(
-      isExcludedFromReleaseAge('@gladeai/agent-plugins-board', ['@gladeai/']),
+      isExcludedFromReleaseAge('@gladeai/glade-board', ['@gladeai/']),
       true,
     )
     assert.equal(
-      isExcludedFromReleaseAge('@gladeai/agent-plugins-board', ['@gladeai/*']),
+      isExcludedFromReleaseAge('@gladeai/glade-board', ['@gladeai/*']),
       true,
     )
     assert.equal(
-      isExcludedFromReleaseAge('@gladeai/agent-plugins-board', ['@other/*']),
+      isExcludedFromReleaseAge('@gladeai/glade-board', ['@other/*']),
       false,
     )
   })
@@ -1004,14 +991,14 @@ describe('npm min-release-age policy handling', () => {
 
   it('translates npm ETARGET min-release-age failures into ReleaseAgeBlockedError', async () => {
     const parsed = parseNpmReleaseAgeError(
-      'npm error notarget No matching version found for @gladeai/agent-plugins-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
+      'npm error notarget No matching version found for @gladeai/glade-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
     )
     assert.deepEqual(parsed, { beforeDate: '12/14/2026, 5:50:47 PM' })
 
     await withPaths(async (paths) => {
       const blockedNpm: NpmRunner = async () => {
         throw new Error(
-          'npm error code ETARGET\nnpm error notarget No matching version found for @gladeai/agent-plugins-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
+          'npm error code ETARGET\nnpm error notarget No matching version found for @gladeai/glade-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
         )
       }
       await assert.rejects(

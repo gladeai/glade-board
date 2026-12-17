@@ -248,7 +248,7 @@ export function createBoardCoordinator(
         ...(configError
           ? {
               remediation:
-                'Initialize glade-board in one command: npx -y @gladeai/agent-plugins-board setup',
+                'Initialize glade-board in one command: npx -y @gladeai/glade-board setup',
             }
           : {}),
       }
@@ -401,7 +401,7 @@ export function createBoardCoordinator(
             status: 'refused',
             code: 'unknown_alias',
             message: `No local targets.toml found and "${resolvedColleague}" does not match any live Board worker target (refusing to forward an unresolved alias).`,
-            remediation: `Pass an explicit live target name (${[...knownTargets].sort().join(', ')}) or initialize local config with: npx -y @gladeai/agent-plugins-board setup`,
+            remediation: `Pass an explicit live target name (${[...knownTargets].sort().join(', ')}) or initialize local config with: npx -y @gladeai/glade-board setup`,
           }
         }
       }

@@ -382,7 +382,6 @@ describe('fleet update end-to-end on authenticated Board', () => {
         machineName: 'Mac',
         currentVersion: '0.14.0',
         npm: npm.run,
-        skipDelegationRefresh: true,
       })
       assert.equal(exec.ok, true)
       assert.equal(exec.version, '0.15.0')
@@ -439,7 +438,7 @@ describe('fleet update end-to-end on authenticated Board', () => {
 
       const blockedNpm: NpmRunner = async () => {
         throw new Error(
-          'npm error notarget No matching version found for @gladeai/agent-plugins-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
+          'npm error notarget No matching version found for @gladeai/glade-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
         )
       }
       const res = await executeFleetUpdate({
@@ -451,7 +450,6 @@ describe('fleet update end-to-end on authenticated Board', () => {
         machineName: 'Work Mac',
         currentVersion: '0.14.0',
         npm: blockedNpm,
-        skipDelegationRefresh: true,
       })
       assert.equal(res.ok, false)
 

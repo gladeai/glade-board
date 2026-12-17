@@ -6,7 +6,6 @@ import { describe, it } from 'node:test'
 import { board as createBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { publishWorkerPresence, readWorkerPresence } from '../src/presence.ts'
-import { parseSha256Sums, platformReleaseAsset } from '../src/provision.ts'
 import { buildMacLaunchdPlist } from '../src/service.ts'
 import {
   addProjectPolicy,
@@ -19,37 +18,34 @@ import {
 } from '../src/setup.ts'
 import { classifyTargetDomain, parseTargetsConfig } from '../src/targets.ts'
 import { renderBoardSummary } from '../src/ui.ts'
+import { platformPackageName, workerBinaryFilename } from '../src/worker-bin.ts'
 
 describe('one-command setup primitives', () => {
-  it('maps OS/arch to expected agent-delegation release assets and parses SHA256SUMS', () => {
+  it('maps OS/arch to expected lockstep npm platform packages and binary filenames', () => {
     assert.equal(
-      platformReleaseAsset('darwin', 'arm64'),
-      'agent-delegation-macos-arm64.tar.gz',
+      platformPackageName('darwin', 'arm64'),
+      '@gladeai/glade-board-darwin-arm64',
     )
     assert.equal(
-      platformReleaseAsset('win32', 'x64'),
-      'agent-delegation-windows-x64.zip',
+      platformPackageName('darwin', 'x64'),
+      '@gladeai/glade-board-darwin-x64',
     )
     assert.equal(
-      platformReleaseAsset('win32', 'arm64'),
-      'agent-delegation-windows-x64.zip',
+      platformPackageName('linux', 'x64'),
+      '@gladeai/glade-board-linux-x64',
     )
     assert.equal(
-      platformReleaseAsset('linux', 'x64'),
-      'agent-delegation-linux-x64.tar.gz',
-    )
-    const sums = `
-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  agent-delegation-windows-x64.zip
-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *agent-delegation-macos-arm64.tar.gz
-`
-    assert.equal(
-      parseSha256Sums(sums, 'agent-delegation-windows-x64.zip'),
-      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      platformPackageName('win32', 'x64'),
+      '@gladeai/glade-board-win32-x64',
     )
     assert.equal(
-      parseSha256Sums(sums, 'agent-delegation-macos-arm64.tar.gz'),
-      'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+      platformPackageName('win32', 'arm64'),
+      '@gladeai/glade-board-win32-arm64',
     )
+    assert.equal(platformPackageName('freebsd', 'x64'), null)
+    assert.equal(workerBinaryFilename('win32'), 'glade-worker.exe')
+    assert.equal(workerBinaryFilename('darwin'), 'glade-worker')
+    assert.equal(workerBinaryFilename('linux'), 'glade-worker')
   })
 
   it('persists [board] team in targets.toml cleanly and parses it back', async () => {
@@ -225,7 +221,7 @@ model = "gemini-2.5-pro"
       workers,
       thisMachineId: 'win:Laptop',
       serviceLabel: 'Login service running locally',
-      updates: ['Downloaded agent-delegation v0.4.3'],
+      updates: ['Installed @gladeai/glade-board 0.1.0'],
       columns: 80,
       color: false,
     })
@@ -233,7 +229,7 @@ model = "gemini-2.5-pro"
     assert.match(wide, /Personal\s+claude\s+\(Windows\)/)
     assert.doesNotMatch(wide, /Needs attention/)
     assert.match(wide, /Login service running locally \(Windows\)/)
-    assert.match(wide, /Downloaded agent-delegation v0\.4\.3/)
+    assert.match(wide, /Installed @gladeai\/glade-board 0\.1\.0/)
     assert.ok(wide.endsWith('\n\n'))
 
     const narrow = renderBoardSummary({

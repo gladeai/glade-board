@@ -328,7 +328,7 @@ export async function runBoardMcpServer(
             protocolVersion: '2024-11-05',
             capabilities: { tools: {} },
             serverInfo: {
-              name: '@gladeai/agent-plugins-board',
+              name: '@gladeai/glade-board',
               version: '0.1.0',
             },
           },

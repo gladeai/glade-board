@@ -96,7 +96,7 @@ const analystWorker: AttestedWorker = {
   },
 }
 
-describe('@gladeai/agent-plugins-board on real user-principal HTTP board', () => {
+describe('@gladeai/glade-board on real user-principal HTTP board', () => {
   it('enforces --for isolation, cross-process tasks.held, single-thread continuation, and race-free settlement', async () => {
     const { handle, close } = await makeUserHttpBoard()
     try {

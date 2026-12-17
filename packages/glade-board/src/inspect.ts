@@ -155,7 +155,7 @@ interface RawRequestBoard {
 
 /**
  * Load the prebuilt browser inspector bundle (`dist/inspector/app.js`) that
- * ships inside `@gladeai/agent-plugins-board` with `delegationProjector` wired
+ * ships inside `@gladeai/glade-board` with `delegationProjector` wired
  * into `@vercel/board/inspector`'s `<App projectors={[delegationProjector]} />`.
  */
 export async function loadPrebuiltInspectorBundle(): Promise<string> {
@@ -169,7 +169,7 @@ export async function loadPrebuiltInspectorBundle(): Promise<string> {
     } catch {}
   }
   throw new Error(
-    'Prebuilt inspector bundle (dist/inspector/app.js) not found; run `pnpm --filter @gladeai/agent-plugins-board build`.',
+    'Prebuilt inspector bundle (dist/inspector/app.js) not found; run `pnpm --filter @gladeai/glade-board build`.',
   )
 }
 

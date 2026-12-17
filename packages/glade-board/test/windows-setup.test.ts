@@ -14,7 +14,6 @@ import { it, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { Board } from '@vercel/board'
-import { extractReleaseArchive } from '../src/provision.ts'
 import {
   installWindowsBoardService,
   restartBoardService,
@@ -74,7 +73,7 @@ it('migrates the Startup launcher to a limited, interactive task and restarts th
     assert.ok(registration.includes(setting), setting)
   assert.match(
     restart,
-    /Stop-ScheduledTask.*Get-CimInstance.*node\.exe.*agent-plugins-board.*up.*Stop-Process.*Start-ScheduledTask.*Get-ScheduledTask/s,
+    /Stop-ScheduledTask.*Get-CimInstance.*node\.exe.*glade-board\|agent-plugins-board.*up.*Stop-Process.*Start-ScheduledTask.*Get-ScheduledTask/s,
   )
 })
 
@@ -92,7 +91,7 @@ it('writes a Windows launcher using GLADE_BOARD_LAUNCHER when launcherPath is pr
     join(opts.rootDir, 'supervisor.vbs'),
     'utf16le',
   )
-  assert.match(legacyVbs, /npx -y @gladeai\/agent-plugins-board up --remote/)
+  assert.match(legacyVbs, /npx -y @gladeai\/glade-board up --remote/)
 
   // 2. restartBoardService with launcherPath should migrate supervisor.vbs and restart.
   scripts.length = 0
@@ -191,11 +190,7 @@ it(
         .trimEnd()
         .split(/\r?\n/)
         .map((line) => line.trimEnd()),
-      [
-        'prior run',
-        '-y @gladeai/agent-plugins-board up --remote',
-        'supervisor failed',
-      ],
+      ['prior run', '-y @gladeai/glade-board up --remote', 'supervisor failed'],
     )
   },
 )
@@ -261,35 +256,6 @@ it('reports the observed task state and surfaces restart failures after registra
   await assert.rejects(access(join(opts.startupDir, 'glade-board.vbs')), {
     code: 'ENOENT',
   })
-})
-
-it(
-  'extracts the executable from a real Windows ZIP with system bsdtar',
-  { skip: !['win32', 'darwin'].includes(process.platform) },
-  async (t) => {
-    const { rootDir } = await fixture(t)
-    const archive = join(rootDir, 'release.zip')
-    // ZIP with one stored member, agent-delegation.exe.
-    await writeFile(
-      archive,
-      Buffer.from(
-        'UEsDBBQAAAAAADpBj10QyGcQEwAAABMAAAAUAAAAYWdlbnQtZGVsZWdhdGlvbi5leGVleGFtcGxlIGV4ZWN1dGFibGUKUEsBAhQDFAAAAAAAOkGPXRDIZxATAAAAEwAAABQAAAAAAAAAAAAAAIABAAAAAGFnZW50LWRlbGVnYXRpb24uZXhlUEsFBgAAAAABAAEAQgAAAEUAAAAAAA==',
-        'base64',
-      ),
-    )
-    await extractReleaseArchive(archive, rootDir)
-    assert.equal(
-      await readFile(join(rootDir, 'agent-delegation.exe'), 'utf8'),
-      'example executable\n',
-    )
-  },
-)
-
-it('fails at extraction on an invalid ZIP', async (t) => {
-  const { rootDir } = await fixture(t)
-  const archive = join(rootDir, 'bad.zip')
-  await writeFile(archive, 'corrupt')
-  await assert.rejects(extractReleaseArchive(archive, rootDir), /tar.*-xf/i)
 })
 
 it('keeps starter policies local on first setup and reruns, while seeding real policies', async (t) => {

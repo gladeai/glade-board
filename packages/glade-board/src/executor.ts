@@ -1,4 +1,4 @@
-import { access, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/glade-board-protocol/collaboration'
 import { runAhpColleagueTurn, runAhpSavedAssignmentTurn } from './ahp-runner.ts'
@@ -9,7 +9,6 @@ import {
 import { runNativeProviderTurn } from './native-runner.ts'
 import { mergeProjectPolicies } from './policies.ts'
 import { defaultMachineId } from './presence.ts'
-import { managedAgentDelegationPath } from './provision.ts'
 import { runSubprocess, sanitizedEnv } from './subprocess.ts'
 import {
   classifyTargetDomain,
@@ -20,6 +19,7 @@ import {
   type TargetsConfig,
 } from './targets.ts'
 import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
+import { resolveGladeWorkerBinary } from './worker-bin.ts'
 import {
   exportWorktreeCheckpoint,
   materializeAttemptWorktree,
@@ -78,29 +78,13 @@ export interface DoctorReport {
 
 export async function resolveAgentDelegationBinary(
   explicitPath?: string,
-  rootDir?: string,
+  _rootDir?: string,
 ): Promise<string> {
-  const candidates = [
-    explicitPath,
-    process.env.AGENT_DELEGATION_BIN,
-    managedAgentDelegationPath(rootDir),
-    'agent-delegation',
-  ].filter((v): v is string => typeof v === 'string' && v.length > 0)
-
-  for (const candidate of candidates) {
-    if (candidate === 'agent-delegation') return candidate
-    try {
-      await access(candidate)
-      return candidate
-    } catch {
-      // try next
-    }
-  }
-  return 'agent-delegation'
+  return resolveGladeWorkerBinary({ explicitPath })
 }
 
 /**
- * Run read-only `agent-delegation doctor --json` preflight checks before
+ * Run read-only `glade-worker doctor --json` preflight checks before
  * advertising or claiming tasks.
  */
 export async function runAgentDelegationDoctor(opts: {
@@ -109,7 +93,9 @@ export async function runAgentDelegationDoctor(opts: {
   readonly targetName?: string | undefined
   readonly signal?: AbortSignal | undefined
 }): Promise<DoctorReport> {
-  const binaryPath = await resolveAgentDelegationBinary(opts.binaryPath)
+  const binaryPath = await resolveGladeWorkerBinary({
+    explicitPath: opts.binaryPath,
+  })
   const args: string[] = []
   if (opts.configPath) args.push('--config', opts.configPath)
   args.push('doctor', '--json')
@@ -121,7 +107,7 @@ export async function runAgentDelegationDoctor(opts: {
   })
   if (res.code !== 0) {
     throw new Error(
-      `agent-delegation doctor failed (exit ${String(res.code)}): ${res.stderr.trim() || res.stdout.trim()}`,
+      `glade-worker doctor failed (exit ${String(res.code)}): ${res.stderr.trim() || res.stdout.trim()}`,
     )
   }
   return JSON.parse(res.stdout) as DoctorReport
@@ -312,7 +298,7 @@ export async function resolveWorkerWorkspace(opts: {
 
 /**
  * Create a fail-closed `DelegationExecutor` backed by the cross-platform
- * `agent-delegation` executable (`claude`, `google`, `codex`, or `ahp` targets).
+ * `glade-worker` executable (`claude`, `google`, `codex`, or `ahp` targets).
  */
 export function createAgentDelegationExecutor(
   options: AgentDelegationExecutorOptions,

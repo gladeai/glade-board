@@ -1,6 +1,7 @@
 packages:
   - packages/protocol
   - packages/glade-board
+  - packages/npm-platforms/*
 
 linkWorkspacePackages: true
 

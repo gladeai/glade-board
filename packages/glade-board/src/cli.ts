@@ -10,10 +10,7 @@ import {
   publishThreadCheckpoint,
 } from './checkpoint-cli.ts'
 import { createBoardCoordinator } from './coordinator.ts'
-import {
-  resolveAgentDelegationBinary,
-  runAgentDelegationDoctor,
-} from './executor.ts'
+import { runAgentDelegationDoctor } from './executor.ts'
 import {
   ensureFleetSchemas,
   FLEET_UPDATE_RESTART_EXIT_CODE,
@@ -31,7 +28,6 @@ import {
   formatEligibleAfter,
   formatStatusUpdateHint,
   managedInstallStatus,
-  readPinnedDelegationVersion,
   ReleaseAgeBlockedError,
   resolveManagedInstallPaths,
   upgradeManagedBoard,
@@ -58,7 +54,6 @@ import {
   type WorkerPresenceRecord,
 } from './presence.ts'
 import { listBoardThreads } from './threads.ts'
-import { ensureAgentDelegationBinary } from './provision.ts'
 import { installBoardService, restartBoardService } from './service.ts'
 import {
   addProjectPolicy,
@@ -72,6 +67,7 @@ import {
 } from './setup.ts'
 import { runSupervisedWorkers } from './supervisor.ts'
 import { friendlyMachineLabel, renderBoardSummary } from './ui.ts'
+import { resolveGladeWorkerBinary } from './worker-bin.ts'
 
 function isNotLoggedInError(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false
@@ -188,9 +184,9 @@ function printHelp(): void {
 
 Commands:
   setup [--name <label>] [--team <slug>] [--local] [--no-service] [--config <path>]
-                                                                  One-command machine setup: provision agent-delegation, save [board] team, register schemas, and install login service
+                                                                  One-command machine setup: install managed @gladeai/glade-board, save [board] team, register schemas, and install login service
   update [--version <x.y.z>] [--allow-downgrade] [--no-service] [--dir <home>]
-                                                                  Install the latest (or a specific) published version into the managed prefix, refresh agent-delegation, and restart the login service onto it
+                                                                  Install the latest (or a specific) published version into the managed prefix and restart the login service onto it
   fleet update [--version <x.y.z>] [--machine <id>...] [--wait] [--timeout <sec>] [--config <path>]
                                                                   Post an owner-authenticated fleet update directive on the Board and optionally watch per-machine rollout status
   fleet status <threadId> [--config <path>]                       Show per-machine rollout status for a fleet update thread
@@ -374,9 +370,9 @@ async function runFleetCommand(
 
 /**
  * `glade-board update` — install the requested (or latest) published version
- * into the managed prefix, activate it, refresh `agent-delegation` to the
- * newly installed version's pin, and restart/migrate the login service onto
- * the stable launcher.
+ * into the managed prefix (atomically bringing its lockstep
+ * `@gladeai/glade-board-<os>-<arch>` worker binary with it), activate it, and
+ * restart/migrate the login service onto the stable launcher.
  */
 async function runUpdateCommand(forwardArgs: readonly string[]): Promise<void> {
   const rootDir = flagValue(forwardArgs, '--dir')
@@ -460,19 +456,6 @@ async function runUpdateCommand(forwardArgs: readonly string[]): Promise<void> {
       `[glade-board] removed old versions: ${outcome.pruned.join(', ')}`,
     )
   }
-
-  // Refresh the pinned agent-delegation binary using the newly installed
-  // package's pin rather than this (possibly older) CLI's compiled constant.
-  const targetDelegationVersion = await readPinnedDelegationVersion(
-    outcome.cliPath,
-  )
-  const delegation = await ensureAgentDelegationBinary({
-    rootDir,
-    ...(targetDelegationVersion ? { version: targetDelegationVersion } : {}),
-  })
-  console.log(
-    `[glade-board] agent-delegation ${delegation.version} (${delegation.downloaded ? 'downloaded' : 'cached'})`,
-  )
 
   if (skipService) {
     console.log('[glade-board] login service restart skipped (--no-service)')
@@ -561,7 +544,9 @@ async function main(): Promise<void> {
       })
       if (managed.warning)
         console.warn(`[glade-board] warning: ${managed.warning}`)
-      const provisioned = await ensureAgentDelegationBinary({ rootDir })
+      const workerBinPath = await resolveGladeWorkerBinary({
+        explicitPath: ctx.binaryFlag,
+      })
       const initRes = await initTargetsToml({ configPath })
       const shouldAlign = args.includes('--align')
       const aligned = shouldAlign
@@ -662,7 +647,7 @@ async function main(): Promise<void> {
           })
 
       const doc = await runAgentDelegationDoctor({
-        binaryPath: provisioned.path,
+        binaryPath: workerBinPath,
         configPath,
       })
       const localWorker: WorkerPresenceRecord = {
@@ -686,8 +671,8 @@ async function main(): Promise<void> {
         ? `connected to ${team}`
         : 'connected to local board'
       const changes: string[] = []
-      if (provisioned.downloaded) {
-        changes.push(`Downloaded agent-delegation ${provisioned.version}`)
+      if (managed.installedNow && managed.version) {
+        changes.push(`Installed @gladeai/glade-board ${managed.version}`)
       }
       if (initRes.created) changes.push('Created targets.toml')
       for (const r of aligned.renames) changes.push(`${r.from} → ${r.to}`)
@@ -729,10 +714,9 @@ async function main(): Promise<void> {
       }
 
       if (withWorkers) {
-        const binaryPath = await resolveAgentDelegationBinary(
-          ctx.binaryFlag,
-          rootDir,
-        )
+        const binaryPath = await resolveGladeWorkerBinary({
+          explicitPath: ctx.binaryFlag,
+        })
         const channel = flagValue(args, '--channel') ?? 'delegation/'
         const drainController = new AbortController()
         const abortController = new AbortController()
@@ -1070,10 +1054,9 @@ async function main(): Promise<void> {
         )
         process.exit(1)
       }
-      const binaryPath = await resolveAgentDelegationBinary(
-        ctx.binaryFlag,
-        rootDir,
-      )
+      const binaryPath = await resolveGladeWorkerBinary({
+        explicitPath: ctx.binaryFlag,
+      })
       const skipDoctor = args.includes('--skip-doctor')
       const boardUrl = await requireBoardUrl({ rootDir, configPath })
 

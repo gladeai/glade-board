@@ -1,8 +1,10 @@
-# @gladeai/agent-plugins-board
+# @gladeai/glade-board
 
-`@vercel/board` adapter for `@gladeai/agent-plugins/board` and `@gladeai/agent-plugins/collaboration`.
+`@vercel/board` adapter, CLI, MCP server, and supervised multi-machine worker runtime for `@gladeai/glade-board-protocol`.
 
-Projects the runtime-portable `BoardHandle` contract onto hosted Vercel Board, local `vb serve`, or in-process `@vercel/board/backend-local` (`local({ memory: true })`), keeping `@gladeai/agent-plugins` browser-safe (`node=[]`) with zero `@vercel/board` dependency.
+Projects the runtime-portable `BoardHandle` contract onto hosted Vercel Board, local `vb serve`, or in-process `@vercel/board/backend-local` (`local({ memory: true })`), keeping `@gladeai/glade-board-protocol` browser-safe with zero `@vercel/board` dependency.
+
+Each release of `@gladeai/glade-board` ships its matching `glade-worker` native Rust binary via lockstep platform-specific `optionalDependencies` (`@gladeai/glade-board-darwin-arm64`, `@gladeai/glade-board-darwin-x64`, `@gladeai/glade-board-linux-x64`, `@gladeai/glade-board-win32-x64`, `@gladeai/glade-board-win32-arm64`) — no postinstall scripts and no runtime binary downloads.
 
 ## The managed install
 
@@ -48,8 +50,8 @@ glade-board update --no-service             # install only; leave the login serv
 glade-board update --dir <home>             # update a non-default Board home
 ```
 
-An update installs into the versioned prefix, activates it, refreshes the
-pinned `agent-delegation` binary to match the newly installed package, and
+An update installs into the versioned prefix (atomically bringing the matching
+`@gladeai/glade-board-<os>-<arch>` worker binary with it), activates it, and
 restarts the login service (migrating legacy direct-`cli.js` / `npx` services
 onto the stable launcher automatically).
 
@@ -75,7 +77,7 @@ Fleet updates fail closed on every security boundary:
 
 - **Owner-only principal:** Workers verify `msg.by.principal === (await board.me()).principal` against the Board server's verified identity (never payload text) and require an authenticated `person` principal.
 - **No agent-profile impersonation:** Control frames posted through `board.as(<profile>)` (`msg.by.profile !== null`), synced from external platforms (`msg.from !== null`), or edited after posting (`msg.editedAt !== null`) are rejected, so a compromised delegated worker cannot trigger fleet updates on sibling machines.
-- **Strict npm supply-chain bounds:** Only strict `major.minor.patch` versions of `@gladeai/agent-plugins-board` are accepted, installed with `--ignore-scripts` and `npm_config_ignore_scripts=true`, verified for package name/version and non-symlink CLI entrypoint before promotion, and never downgraded remotely.
+- **Strict npm supply-chain bounds:** Only strict `major.minor.patch` versions of `@gladeai/glade-board` are accepted, installed with `--ignore-scripts` and `npm_config_ignore_scripts=true`, verified for package name/version and non-symlink CLI entrypoint before promotion, and never downgraded remotely.
 - **Replay & freshness protection:** Directives outside the 24-hour freshness window or already recorded in `<rootDir>/fleet-updates.json` are ignored.
 
 `--dir` updates that home only. When it names a different home than the one the
