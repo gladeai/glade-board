@@ -92,8 +92,7 @@ export async function runNativeProviderTurn(opts: {
   })
   if (codexResume && (signal.aborted || res.code !== 0)) {
     const detail =
-      res.stderr.trim() ||
-      `agent-delegation exited with code ${String(res.code)}.`
+      res.stderr.trim() || `glade-worker exited with code ${String(res.code)}.`
     return {
       outcome: signal.aborted ? 'interrupted' : 'failed',
       hasWrittenReply: false,
@@ -121,7 +120,7 @@ export async function runNativeProviderTurn(opts: {
       hasWrittenReply: Boolean(finalText && finalText.length > 0),
       summary:
         finalText ??
-        `agent-delegation ${target.backend} exited with code ${String(res.code)}.`,
+        `glade-worker ${target.backend} exited with code ${String(res.code)}.`,
       conversationRef: opaqueRunRef,
       error: res.stderr.trim() || res.stdout.trim(),
     }

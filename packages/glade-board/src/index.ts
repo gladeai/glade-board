@@ -231,7 +231,7 @@ async function resolveProfileActor(
 
 /**
  * Project a `@vercel/board` handle (hosted Vercel API, local `vb serve`, or
- * authenticated HTTP test board) onto `@gladeai/agent-plugins/board`'s
+ * authenticated HTTP test board) onto `@gladeai/glade-board-protocol`'s
  * `BoardHandle` contract.
  *
  * Exposes native `@vercel/board` fencing proofs (`{ epoch, token }`) and

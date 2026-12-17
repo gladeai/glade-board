@@ -101,7 +101,7 @@ export interface RunSupervisedWorkersResult {
 /**
  * Supervise all ready local delegation workers against a local or hosted Board:
  * - Reconciles persisted claims from prior crashes on startup.
- * - Periodically re-probes `agent-delegation doctor` and refreshes TTL-bounded
+ * - Periodically re-probes `glade-worker doctor` and refreshes TTL-bounded
  *   presence heartbeats.
  * - Starts newly ready targets, drains degraded/removed/changed targets without
  *   aborting in-flight turns, and isolates per-worker claim/network errors.

@@ -595,7 +595,7 @@ export async function runAhpSavedAssignmentTurn(opts: {
     return {
       outcome: 'failed',
       hasWrittenReply: false,
-      summary: `agent-delegation exited with code ${String(res.code)}.`,
+      summary: `glade-worker exited with code ${String(res.code)}.`,
       error: res.stderr.trim() || res.stdout.trim(),
     }
   }

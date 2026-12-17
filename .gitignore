@@ -5,3 +5,4 @@ target/
 *.tgz
 .vercel/
 .env.local
+packages/npm-platforms/*/bin/

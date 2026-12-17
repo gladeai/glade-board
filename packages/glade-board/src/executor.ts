@@ -19,7 +19,7 @@ import {
   type TargetsConfig,
 } from './targets.ts'
 import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
-import { resolveWorkerBinary } from './worker-bin.ts'
+import { resolveGladeWorkerBinary } from './worker-bin.ts'
 import {
   exportWorktreeCheckpoint,
   materializeAttemptWorktree,
@@ -78,13 +78,13 @@ export interface DoctorReport {
 
 export async function resolveAgentDelegationBinary(
   explicitPath?: string,
-  rootDir?: string,
+  _rootDir?: string,
 ): Promise<string> {
-  return resolveWorkerBinary(explicitPath, rootDir)
+  return resolveGladeWorkerBinary({ explicitPath })
 }
 
 /**
- * Run read-only `agent-delegation doctor --json` preflight checks before
+ * Run read-only `glade-worker doctor --json` preflight checks before
  * advertising or claiming tasks.
  */
 export async function runAgentDelegationDoctor(opts: {
@@ -93,7 +93,9 @@ export async function runAgentDelegationDoctor(opts: {
   readonly targetName?: string | undefined
   readonly signal?: AbortSignal | undefined
 }): Promise<DoctorReport> {
-  const binaryPath = await resolveAgentDelegationBinary(opts.binaryPath)
+  const binaryPath = await resolveGladeWorkerBinary({
+    explicitPath: opts.binaryPath,
+  })
   const args: string[] = []
   if (opts.configPath) args.push('--config', opts.configPath)
   args.push('doctor', '--json')
@@ -105,7 +107,7 @@ export async function runAgentDelegationDoctor(opts: {
   })
   if (res.code !== 0) {
     throw new Error(
-      `agent-delegation doctor failed (exit ${String(res.code)}): ${res.stderr.trim() || res.stdout.trim()}`,
+      `glade-worker doctor failed (exit ${String(res.code)}): ${res.stderr.trim() || res.stdout.trim()}`,
     )
   }
   return JSON.parse(res.stdout) as DoctorReport
@@ -296,7 +298,7 @@ export async function resolveWorkerWorkspace(opts: {
 
 /**
  * Create a fail-closed `DelegationExecutor` backed by the cross-platform
- * `agent-delegation` executable (`claude`, `google`, `codex`, or `ahp` targets).
+ * `glade-worker` executable (`claude`, `google`, `codex`, or `ahp` targets).
  */
 export function createAgentDelegationExecutor(
   options: AgentDelegationExecutorOptions,

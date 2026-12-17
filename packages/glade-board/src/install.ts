@@ -19,7 +19,7 @@ import { resolveLocalBoardPaths } from './local.ts'
 
 const execFileAsync = promisify(execFile)
 
-export const MANAGED_BOARD_PACKAGE = '@gladeai/agent-plugins-board'
+export const MANAGED_BOARD_PACKAGE = '@gladeai/glade-board'
 export const MANAGED_STATE_SCHEMA_VERSION = 1
 
 /**
@@ -1124,8 +1124,8 @@ export function classifyRuntimeOrigin(
   // A checkout is either the package itself (`dist/cli.js`) or a dependency
   // symlink inside a consuming repo's node_modules.
   if (
-    normalized.includes('/agent-plugins-board/dist/cli.js') ||
-    normalized.includes('/node_modules/@gladeai/agent-plugins-board/')
+    normalized.includes('/glade-board/dist/cli.js') ||
+    normalized.includes('/node_modules/@gladeai/glade-board/')
   ) {
     return 'checkout'
   }
@@ -1193,7 +1193,7 @@ export async function ensureManagedInstall(
     /**
      * Version of the CLI running `setup`. When an existing managed install is
      * older than `minimumVersion` (for instance, the user ran
-     * `npx @gladeai/agent-plugins-board@0.15.0 setup` over a `0.14.0` install),
+     * `npx @gladeai/glade-board@0.2.0 setup` over a `0.1.0` install),
      * `ensureManagedInstall` upgrades the managed install to at least that
      * version instead of leaving the machine pinned to the older copy.
      */
@@ -1297,27 +1297,6 @@ export async function ensureManagedInstall(
         `could not create a managed install at ${displayPath(paths.rootDir)}: ${detail}. ` +
         'The login service will run the CLI through npx for now; re-run setup to fix it.',
     }
-  }
-}
-
-/**
- * Refresh the pinned `agent-delegation` binary using the newly installed
- * `glade-board` package's own `DEFAULT_AGENT_DELEGATION_VERSION`, rather than
- * whichever older CLI invoked `update`.
- */
-export async function readPinnedDelegationVersion(
-  cliPath: string,
-): Promise<string | undefined> {
-  try {
-    const provisionPath = join(dirname(cliPath), 'provision.js')
-    const raw = await readFile(provisionPath, 'utf8')
-    const match =
-      /DEFAULT_AGENT_DELEGATION_VERSION\s*=\s*['"](v?\d+\.\d+\.\d+)['"]/.exec(
-        raw,
-      )
-    return match?.[1]
-  } catch {
-    return undefined
   }
 }
 

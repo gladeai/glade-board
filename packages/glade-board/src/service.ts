@@ -124,7 +124,7 @@ function buildWindowsRestartScript(name: string): string {
   return `if ((Get-ScheduledTask -TaskName ${name}).State -in 'Running', 'Queued') {
   Stop-ScheduledTask -TaskName ${name}
 }
-Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -match 'agent-plugins-board' -and $_.CommandLine -match '(?:^|\\s)"?up"?(?:\\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -match 'glade-board|agent-plugins-board' -and $_.CommandLine -match '(?:^|\\s)"?up"?(?:\\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-ScheduledTask -TaskName ${name}
 foreach ($attempt in 1..10) {
   Start-Sleep -Milliseconds 200
@@ -160,7 +160,7 @@ export async function installWindowsBoardService(
   // safely through the process environment rather than inline cmd parsing.
   const command = opts.launcherPath
     ? `call ""%GLADE_BOARD_LAUNCHER%"" up ${modeFlag} >> ""supervisor.log"" 2>&1`
-    : `npx -y @gladeai/agent-plugins-board up ${modeFlag} >> ""supervisor.log"" 2>&1`
+    : `npx -y @gladeai/glade-board up ${modeFlag} >> ""supervisor.log"" 2>&1`
   const vbs = Buffer.from(
     [
       '\uFEFFSet WshShell = CreateObject("WScript.Shell")',

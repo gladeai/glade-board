@@ -7,14 +7,12 @@ import {
   compareVersions,
   isStrictSemver,
   MANAGED_BOARD_PACKAGE,
-  readPinnedDelegationVersion,
   ReleaseAgeBlockedError,
   resolveTargetVersion,
   upgradeManagedBoard,
   type NpmRunner,
 } from './install.ts'
 import { resolveLocalBoardPaths } from './local.ts'
-import { ensureAgentDelegationBinary } from './provision.ts'
 
 export const FLEET_CONTROL_CHANNEL = 'delegation/control'
 export const GLADE_FLEET_UPDATE_SCHEMA = 'glade.fleet-update@1' as const
@@ -746,9 +744,11 @@ export async function findPendingFleetUpdate(opts: {
  * 1. Persist `updateId` to the local ledger before installing so a crash or
  *    restart cannot cause an update loop.
  * 2. Run `upgradeManagedBoard` (strict semver, `--ignore-scripts`, staging +
- *    verification, no downgrades).
- * 3. Refresh `agent-delegation` to the newly installed package's pin.
- * 4. Post transparent `updating` -> `restarting` (or `failed`) status replies.
+ *    verification, no downgrades). Because the matching
+ *    `@gladeai/glade-board-<os>-<arch>` optionalDependency installs atomically
+ *    into `versions/<x.y.z>/`, the Rust `glade-worker` binary upgrades in
+ *    lockstep with the TypeScript CLI.
+ * 3. Post transparent `updating` -> `restarting` (or `failed`) status replies.
  */
 export async function executeFleetUpdate(opts: {
   readonly board: VercelBoard
@@ -759,7 +759,6 @@ export async function executeFleetUpdate(opts: {
   readonly machineName?: string | undefined
   readonly currentVersion?: string | undefined
   readonly npm?: NpmRunner | undefined
-  readonly skipDelegationRefresh?: boolean | undefined
 }): Promise<{
   readonly ok: boolean
   readonly version?: string
@@ -787,16 +786,6 @@ export async function executeFleetUpdate(opts: {
       allowDowngrade: false,
       ...(opts.npm !== undefined ? { npm: opts.npm } : {}),
     })
-
-    if (!opts.skipDelegationRefresh) {
-      const targetDelegation = await readPinnedDelegationVersion(
-        outcome.cliPath,
-      )
-      await ensureAgentDelegationBinary({
-        rootDir: opts.rootDir,
-        ...(targetDelegation ? { version: targetDelegation } : {}),
-      })
-    }
 
     await postFleetUpdateStatus(opts.board, directive.threadId, {
       updateId,

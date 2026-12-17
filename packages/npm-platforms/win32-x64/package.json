@@ -1,0 +1,22 @@
+{
+  "name": "@gladeai/glade-board-win32-x64",
+  "version": "0.1.0",
+  "description": "Windows (x64) glade-worker native binary for @gladeai/glade-board",
+  "license": "MIT",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gladeai/glade-board.git",
+    "directory": "packages/npm-platforms/win32-x64"
+  },
+  "exports": {
+    "./package.json": "./package.json",
+    "./bin/glade-worker.exe": "./bin/glade-worker.exe"
+  },
+  "files": ["bin/", "README.md", "LICENSE"]
+}
