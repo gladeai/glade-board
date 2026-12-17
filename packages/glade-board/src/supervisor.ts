@@ -33,7 +33,7 @@ import {
 } from './worker.ts'
 
 export const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
-export const DOCTOR_PROBE_TIMEOUT_MS = 20_000
+export const DOCTOR_PROBE_TIMEOUT_MS = 30_000
 
 export interface ActiveWorkerHandle {
   readonly configHash: string
