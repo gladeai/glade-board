@@ -826,6 +826,28 @@ fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
             json!({"status":"unknown","reason":reason,"completion":completion::describe(None)}),
         );
     };
+    // If setup closed or was rejected before any turn was dispatched, surface
+    // that terminal pre-prompt outcome immediately so callers polling after an
+    // `uncertain` launch do not spin waiting for a turn that will never exist.
+    match &a.progress {
+        Stage::Closed { reason } => {
+            return Ok(json!({
+                "status": "not-dispatched",
+                "action": reference,
+                "reason": reason,
+                "completion": completion::describe(None),
+            }));
+        }
+        Stage::Rejected { reason, .. } => {
+            return Ok(json!({
+                "status": "rejected",
+                "action": reference,
+                "reason": reason,
+                "completion": completion::describe(None),
+            }));
+        }
+        _ => {}
+    }
     // Saved identity evidence is validated against this exact action on
     // every use. Evidence that fails validation is simply not shown.
     let mapping = evidence::load(store, reference, a).ok().flatten();

@@ -367,7 +367,10 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
     }
     let bytes = serde_json::to_vec(&req).map_err(|_| "cannot encode owner handoff")?;
     let mut child = spawn_detached(store, root, &reference, "owner", &bytes).await?;
-    let deadline = Instant::now() + Duration::from_secs(40);
+    // Wait longer than `createSession`'s 45-second host timeout so pre-prompt
+    // setup refusals (such as VS Code's 45-second managed-settings timeout)
+    // settle cleanly into `not-dispatched` instead of returning `uncertain`.
+    let deadline = Instant::now() + Duration::from_secs(55);
     loop {
         let recovered = recover_expected(store, &req.original, Some(&expected(&req)))?;
         let outcome = recovered[&req.key].clone();

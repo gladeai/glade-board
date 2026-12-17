@@ -426,6 +426,12 @@ fn only_original_owner_can_close_before_turn_dispatch_and_permits_are_one_way() 
             .is_ok()
     );
     assert!(claim(&store, &req).unwrap().1.is_none());
+    let closed_result = result(&store, &req.reference().unwrap()).unwrap();
+    assert_eq!(closed_result["status"], "not-dispatched");
+    assert_eq!(
+        closed_result["reason"],
+        "session creation happened, but no prompt was sent"
+    );
 
     let (_root, store, req) = setup();
     let (owner, _) = claim(&store, &req).unwrap().1.unwrap();

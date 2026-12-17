@@ -97,11 +97,24 @@ impl RpcFailure {
         }
     }
     fn refusal(error: &Value) -> Self {
-        // This exact, known host message is classified, never copied. Unknown
-        // messages/data may contain paths, tokens or transcript excerpts.
-        const MANAGED_SETTINGS_TIMEOUT: &str = "Loading your organization's managed settings took longer than 30 seconds. Please try again.";
+        // These exact, known host messages are classified, never copied.
+        // Unknown messages/data may contain paths, tokens or transcript excerpts.
+        fn is_managed_settings_timeout(message: &str) -> bool {
+            const PREFIX: &str = "Loading your organization's managed settings took longer than ";
+            const SUFFIX: &str = " seconds. Please try again.";
+            let Some(rest) = message.strip_prefix(PREFIX) else {
+                return false;
+            };
+            let Some(seconds) = rest.strip_suffix(SUFFIX) else {
+                return false;
+            };
+            !seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit())
+        }
         Self {
-            code: if error["message"] == MANAGED_SETTINGS_TIMEOUT {
+            code: if error["message"]
+                .as_str()
+                .is_some_and(is_managed_settings_timeout)
+            {
                 SetupCode::ManagedSettingsTimeout
             } else {
                 SetupCode::HostRefused
@@ -1009,10 +1022,11 @@ impl Ahp {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         drop(admission);
-        // The editor reports a managed-settings refusal only after its own
-        // 30-second timer. Leave headroom to receive that exact setup outcome;
-        // the launcher's shorter wait bounds handoff, not owner setup.
-        let response_timeout = Duration::from_secs(if method == "createSession" { 45 } else { 30 });
+        // The editor reports a managed-settings refusal after up to 45 seconds.
+        // Leave headroom to receive that exact setup outcome before our client
+        // timeout fires; `action launch` waits 55 seconds so pre-prompt setup
+        // failures settle directly to `not-dispatched`.
+        let response_timeout = Duration::from_secs(if method == "createSession" { 50 } else { 30 });
         let deadline = Instant::now() + response_timeout;
         timeout_at(deadline, async {
             while Instant::now() < deadline {
@@ -1732,6 +1746,10 @@ mod tests {
         for (message, expected_code) in [
             (
                 "Loading your organization's managed settings took longer than 30 seconds. Please try again.",
+                "managed-settings-timeout",
+            ),
+            (
+                "Loading your organization's managed settings took longer than 45 seconds. Please try again.",
                 "managed-settings-timeout",
             ),
             (

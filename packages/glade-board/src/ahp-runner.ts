@@ -479,6 +479,7 @@ export async function runAhpColleagueTurn(opts: {
       try {
         const parsed = JSON.parse(checkRes.stdout) as {
           readonly status?: string
+          readonly reason?: string
           readonly completion?: {
             readonly status?: string
             readonly answerText?: string
@@ -490,6 +491,26 @@ export async function runAhpColleagueTurn(opts: {
               readonly content?: string
               readonly error?: { readonly message?: string }
             }[]
+          }
+        }
+        if (
+          parsed.status === 'not-dispatched' ||
+          parsed.status === 'rejected'
+        ) {
+          const reason =
+            parsed.reason ??
+            `AHP action ended before prompt dispatch with status "${parsed.status}".`
+          if (isProviderSetupGateError(reason)) {
+            onProviderDegraded?.(
+              'provider_unconfigured',
+              "Run 'Vercel: Configure' in VS Code, then retry.",
+            )
+          }
+          return {
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: reason,
+            error: reason,
           }
         }
         if (parsed.status === 'terminal' && parsed.turn) {
