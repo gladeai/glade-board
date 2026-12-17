@@ -143,7 +143,7 @@ describe('worker-bin lockstep platform resolution', () => {
         repoRoot: join(dir, 'empty-repo'),
         allowPathFallback: false,
       })
-      assert.equal(resolved, await realpath(binPath))
+      assert.equal(await realpath(resolved), await realpath(binPath))
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
