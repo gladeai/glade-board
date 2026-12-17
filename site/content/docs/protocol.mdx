@@ -3,7 +3,7 @@ title: Protocol Reference
 description: Wire schemas for glade.*@1 delegation and fleet frames, task states, and pure thread reduction.
 ---
 
-Delegation threads are defined in [RFC 0003](https://github.com/gladeai/agent-plugins/blob/main/docs/rfcs/0003-board-mediation-and-delegation.md), and the versioned framing and reduction model is defined in [RFC 0004](https://github.com/gladeai/agent-plugins/blob/main/docs/rfcs/0004-board-protocols.md). [▲ board](https://vercel.com/docs/board) owns the underlying task state machine; the protocol gives each message in the thread a typed, server-validated meaning.
+Delegation threads are defined in [RFC 0003](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0003-board-mediation-and-delegation.md), and the versioned framing and reduction model is defined in [RFC 0004](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0004-board-protocols.md). [▲ board](https://vercel.com/docs/board) owns the underlying task state machine; the protocol gives each message in the thread a typed, server-validated meaning.
 
 ## Framing and identifiers
 
@@ -69,7 +69,7 @@ Coordinator decision binding `assignmentId`, `contributionId`, `verdictMessageId
 
 ## `glade.steer@1`
 
-A `noSync` mid-turn steering frame (`{ steerId, payloadHash, message }`). The current `agent-delegation` executor does not wire live mid-turn steering; use a `needs_followup` review to start another round instead.
+A `noSync` mid-turn steering frame (`{ steerId, payloadHash, message }`). The current `glade-worker` executor does not wire live mid-turn steering; use a `needs_followup` review to start another round instead.
 
 ## `glade.fleet-update@1` & `glade.fleet-update-status@1`
 
@@ -92,6 +92,6 @@ Fleet self-update frames live on `delegation/control` (see [Architecture & Invar
 
 ## Pure thread reduction
 
-`@gladeai/agent-plugins/board` exports `defineProtocol`, `protocolBoardSchemas`, `formatProtocolFrame`, and `reduceProtocolThread`. Reduction performs no I/O: it walks the thread in log order, ignores unframed prose and unrelated protocols, and returns `{ threadId, taskState, state, frames, diagnostics }`. Bad or unrecognized blocks are surfaced explicitly as `unknown_frame`, `unsupported_version`, `invalid_frame`, or `unauthorized_role` diagnostics rather than dropped silently.
+`@gladeai/glade-board/protocol` (and `@gladeai/glade-board-protocol`) exports `defineProtocol`, `protocolBoardSchemas`, `formatProtocolFrame`, and `reduceProtocolThread`. Reduction performs no I/O: it walks the thread in log order, ignores unframed prose and unrelated protocols, and returns `{ threadId, taskState, state, frames, diagnostics }`. Bad or unrecognized blocks are surfaced explicitly as `unknown_frame`, `unsupported_version`, `invalid_frame`, or `unauthorized_role` diagnostics rather than dropped silently.
 
-See [`collaboration.ts`](https://github.com/gladeai/agent-plugins/blob/main/packages/agent-plugins/src/collaboration.ts) for the complete Standard Schema definitions and `readCollaborationThread`.
+See [`collaboration.ts`](https://github.com/gladeai/glade-board/blob/main/packages/protocol/src/collaboration.ts) for the complete Standard Schema definitions and `readCollaborationThread`.

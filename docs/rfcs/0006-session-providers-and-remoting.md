@@ -50,7 +50,7 @@ const { sessions, diagnostics } = await registry.listSessions({
   maxAgeMs: 3 * 86_400_000,
 })
 
-// Identical call whether the session lives on this Mac or on win:Yehuda
+// Identical call whether the session lives on this Mac or on win:STUDIO
 const res = await registry.readTranscript(session.ref, { limit: 40 })
 if (res.status === 'ok') {
   renderTurns(res.page.turns)
@@ -101,7 +101,7 @@ sequenceDiagram
 
 During idle operation, each opted-in supervisor runs its local providers periodically and posts a `noSync` `glade.sessions@1` snapshot to `sessions/presence` only when the summary digest changes or its TTL nears expiry. Remote registries read the newest fresh snapshot per remote `machineId`, ignore their own `machineId` to prevent self-echoes, and let sleeping machines age out naturally.
 
-When the operator opens a session owned by `win:Yehuda`, the local client posts a `noSync` `glade.session-transcript-request@1` frame to `sessions/rpc` and waits with a bounded timeout for a reply on that thread. The `win:Yehuda` supervisor validates the sender, confirms that local policy allows transcript sharing, calls its local `SessionProvider.readTranscript()`, runs defense-in-depth secret scrubbing, and replies with a `noSync` `glade.session-transcript-page@1` frame. Small pages travel inline; larger pages travel as a gzip-compressed Board attachment.
+When the operator opens a session owned by `win:STUDIO`, the local client posts a `noSync` `glade.session-transcript-request@1` frame to `sessions/rpc` and waits with a bounded timeout for a reply on that thread. The `win:STUDIO` supervisor validates the sender, confirms that local policy allows transcript sharing, calls its local `SessionProvider.readTranscript()`, runs defense-in-depth secret scrubbing, and replies with a `noSync` `glade.session-transcript-page@1` frame. Small pages travel inline; larger pages travel as a gzip-compressed Board attachment.
 
 ## Reference-Level Explanation
 
@@ -220,7 +220,7 @@ export type TranscriptResult<P = TranscriptPage> =
   | { readonly status: 'error'; readonly reason: string }
 
 export interface ProviderDiagnostic {
-  readonly source: string // e.g. 'local:antigravity' or 'remote:win:Yehuda'
+  readonly source: string // e.g. 'local:antigravity' or 'remote:win:STUDIO'
   readonly code: 'unavailable' | 'locked' | 'timeout' | 'error'
   readonly message: string
 }
@@ -385,7 +385,7 @@ The requesting bridge verifies that `reply.requestId` matches, `reply.machineId 
 
 ### Authorization, opt-in policy, and privacy boundaries
 
-Remote transcript serving fails closed on every check. A supervisor accepts a `glade.session-transcript-request@1` frame only when the Board server attests the exact four invariants enforced for `glade.fleet-update@1`: `msg.by.principal === (await board.me()).principal` with an authenticated `person` principal, `msg.by.profile === null` (rejecting all agent-profile callers), `msg.from === null` (rejecting externally synced messages), and `msg.editedAt === null`. Requests older than two minutes by server `createdAt`, or carrying an already-answered `requestId`, are ignored.
+Remote transcript serving rejects the request if any check fails. A supervisor accepts a `glade.session-transcript-request@1` frame only when the Board server attests the exact four invariants enforced for `glade.fleet-update@1`: `msg.by.principal === (await board.me()).principal` with an authenticated `person` principal, `msg.by.profile === null` (rejecting all agent-profile callers), `msg.from === null` (rejecting externally synced messages), and `msg.editedAt === null`. Requests older than two minutes by server `createdAt`, or carrying an already-answered `requestId`, are ignored.
 
 Session sharing is disabled by default on every machine and opted into explicitly in machine-local `targets.toml`:
 

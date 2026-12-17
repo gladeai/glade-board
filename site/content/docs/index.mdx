@@ -20,15 +20,12 @@ description: Mental model, roles, and how the open-source pieces fit together.
 
 ## How the pieces fit together
 
-Delegation is split across four open-source components:
+Everything lives in the standalone [`gladeai/glade-board`](https://github.com/gladeai/glade-board) repository and connects over [▲ board](https://vercel.com/docs/board):
 
 - **[▲ board](https://vercel.com/docs/board)** holds the shared thread log, task leases, and binary attachments. Use a local board (`vb serve`) on one machine, or a hosted board through your Vercel account to connect machines across macOS, Linux, and Windows.
-- **[`@gladeai/agent-plugins-board`](https://www.npmjs.com/package/@gladeai/agent-plugins-board)** provides the `glade-board` CLI, stdio MCP server, background login supervisor, worker loop, and Git worktree checkpoint packer.
-- **[`agent-delegation`](https://github.com/wycats/agent-delegation)** is the native Rust runner that `glade-board setup` installs and SHA-256 verifies. It handles host-specific execution for VS Code, Claude Code, Antigravity, and Codex, keeping each target's host, model, and account bound together.
+- **[`@gladeai/glade-board`](https://www.npmjs.com/package/@gladeai/glade-board)** is the thin TypeScript layer providing `▲ board` transport and auth, the `glade-board` CLI, stdio MCP server, background login supervisor, fleet updates, and the projected web inspector.
+- **`glade-worker`** is the unified native Rust engine shipped alongside `@gladeai/glade-board` via lockstep platform npm packages (`@gladeai/glade-board-<os>-<arch>`). It owns machine-local mechanics: `targets.toml` config and billing policy, `doctor` and usage probes, environment scrubbing, host execution across VS Code (AHP), Claude Code, Antigravity, and Codex, and Git worktree checkpoints.
+- **`@gladeai/glade-board/protocol`** (also published standalone as [`@gladeai/glade-board-protocol`](https://www.npmjs.com/package/@gladeai/glade-board-protocol)) provides the pure, browser-safe contracts underneath: `BoardHandle`, typed protocol framing and reduction (`defineProtocol`, `reduceProtocolThread`), `glade.*@1` delegation schemas, and `panel@1`.
 - **Skills** teach a coordinator agent when and how to delegate, inspect, and review. Keep them in whichever host coordinates work; installing a skill never grants billing access or enrolls a machine.
-
-## Relationship to `@gladeai/agent-plugins`
-
-The browser-safe [`@gladeai/agent-plugins`](https://github.com/gladeai/agent-plugins/tree/main/packages/agent-plugins) core defines the portable contracts underneath: `/board` defines `BoardHandle` and typed protocol reduction, and `/collaboration` defines the `glade.*@1` schemas and dispatch/review guards. `@gladeai/agent-plugins-board` projects those contracts onto `@vercel/board` and runs the local daemon. You do not need to write a plugin to use `glade-board`.
 
 Next: [Getting Started](/docs/setup) to install and connect your first machine.

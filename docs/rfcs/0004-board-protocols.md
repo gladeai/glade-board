@@ -179,7 +179,7 @@ Plain human replies—including inbound Slack or GitHub messages, which `@vercel
 
 ### Unifying with RFC 0003 (`collaboration.ts`)
 
-RFC 0003's five delegation blocks (`glade.assignment@1`, `glade.delivery@1`, `glade.verdict@1`, `glade.review@1`, `glade.steer@1`) are themselves an instance of `defineProtocol` (`name: 'glade'`, `version: 1`). Expressing them through `defineProtocol` eliminates hand-rolled block-dispatch loops and unifies schema registration and diagnostic reporting across delegation and domain protocols, while keeping RFC 0003's task-state mechanics (`awaiting_review` holds, fenced leases, fail-closed constraints) where they belong—on Board's native `board.task` state machine.
+RFC 0003's five delegation blocks (`glade.assignment@1`, `glade.delivery@1`, `glade.verdict@1`, `glade.review@1`, `glade.steer@1`) are themselves an instance of `defineProtocol` (`name: 'glade'`, `version: 1`). Expressing them through `defineProtocol` eliminates hand-rolled block-dispatch loops and unifies schema registration and diagnostic reporting across delegation and domain protocols, while keeping RFC 0003's task-state mechanics (`awaiting_review` holds, fenced leases, strict constraint checks) where they belong—on Board's native `board.task` state machine.
 
 ## Reference-Level Explanation
 

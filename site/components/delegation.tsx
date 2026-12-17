@@ -3,7 +3,7 @@
 import { ArrowRight, Check, Copy, Files, GitBranch, Laptop, Monitor, Terminal } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 
-const setup = 'npx -y @gladeai/agent-plugins-board@latest setup'
+const setup = 'npx -y @gladeai/glade-board@latest setup'
 
 function Code({ children }: { children: ReactNode }) {
   return <code className="inline-code">{children}</code>

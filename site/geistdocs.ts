@@ -17,7 +17,7 @@ export const config = defineConfig({
   ai: { enabled: false },
   github: {
     owner: 'gladeai',
-    repo: 'agent-plugins',
+    repo: 'glade-board',
     branch: 'main',
     editPath: 'site/content/docs/{path}',
   },
