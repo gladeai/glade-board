@@ -82,7 +82,10 @@ function parseCargoConfigTargetDir(
 
 function readCargoConfigTargetDirSync(configPath: string): string | null {
   try {
-    return parseCargoConfigTargetDir(readFileSync(configPath, 'utf8'), configPath)
+    return parseCargoConfigTargetDir(
+      readFileSync(configPath, 'utf8'),
+      configPath,
+    )
   } catch {
     return null
   }
@@ -179,8 +182,6 @@ export function findWorkerBinarySync(
   const platform = opts.platform ?? process.platform
   const arch = opts.arch ?? process.arch
   const filename = workerBinaryFilename(platform)
-  const legacyFilename =
-    platform === 'win32' ? 'agent-delegation.exe' : 'agent-delegation'
 
   const explicitOverride =
     opts.explicitPath?.trim() ||
@@ -218,11 +219,11 @@ export function findWorkerBinarySync(
   cargoTargetDirs.push(join(repoRoot, 'target'))
 
   const seenDirs = new Set<string>()
-  for (const targetDir of cargoTargetDirs) {
-    if (seenDirs.has(targetDir)) continue
-    seenDirs.add(targetDir)
-    for (const profile of ['release', 'debug'] as const) {
-      for (const binName of [filename, legacyFilename]) {
+  for (const binName of [filename]) {
+    for (const targetDir of cargoTargetDirs) {
+      if (seenDirs.has(`${binName}:${targetDir}`)) continue
+      seenDirs.add(`${binName}:${targetDir}`)
+      for (const profile of ['release', 'debug'] as const) {
         const candidate = join(targetDir, profile, binName)
         if (isExecutableFileSync(candidate, platform)) {
           return candidate
@@ -254,8 +255,6 @@ export async function resolveGladeWorkerBinary(
   const platform = options.platform ?? process.platform
   const arch = options.arch ?? process.arch
   const filename = workerBinaryFilename(platform)
-  const legacyFilename =
-    platform === 'win32' ? 'agent-delegation.exe' : 'agent-delegation'
   const checked: string[] = []
 
   // 1. Explicit override or env var
@@ -306,11 +305,11 @@ export async function resolveGladeWorkerBinary(
   cargoTargetDirs.push(join(repoRoot, 'target'))
 
   const seenDirs = new Set<string>()
-  for (const targetDir of cargoTargetDirs) {
-    if (seenDirs.has(targetDir)) continue
-    seenDirs.add(targetDir)
-    for (const profile of ['release', 'debug'] as const) {
-      for (const binName of [filename, legacyFilename]) {
+  for (const binName of [filename]) {
+    for (const targetDir of cargoTargetDirs) {
+      if (seenDirs.has(`${binName}:${targetDir}`)) continue
+      seenDirs.add(`${binName}:${targetDir}`)
+      for (const profile of ['release', 'debug'] as const) {
         const candidate = join(targetDir, profile, binName)
         checked.push(candidate)
         if (await isExecutableFile(candidate, platform)) {
