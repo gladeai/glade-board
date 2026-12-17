@@ -59,63 +59,67 @@ jobs:
           echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
 
   build-worker:
-    name: Build glade-worker (${{ matrix.platform }})
+    name: Build glade-worker (${{ matrix.os_group }})
     needs: prepare
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: darwin-arm64
+          - os_group: darwin
             runner: macos-latest
-            target: aarch64-apple-darwin
-            bin_name: glade-worker
-          - platform: darwin-x64
-            runner: macos-latest
-            target: x86_64-apple-darwin
-            bin_name: glade-worker
-          - platform: linux-x64
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            builds: |
+              darwin-arm64 aarch64-apple-darwin glade-worker
+              darwin-x64 x86_64-apple-darwin glade-worker
+          - os_group: linux
             runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            bin_name: glade-worker
-          - platform: win32-x64
+            targets: x86_64-unknown-linux-gnu
+            builds: |
+              linux-x64 x86_64-unknown-linux-gnu glade-worker
+          - os_group: win32
             runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin_name: glade-worker.exe
-          - platform: win32-arm64
-            runner: windows-latest
-            target: aarch64-pc-windows-msvc
-            bin_name: glade-worker.exe
+            targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+            builds: |
+              win32-x64 x86_64-pc-windows-msvc glade-worker.exe
+              win32-arm64 aarch64-pc-windows-msvc glade-worker.exe
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (${{ matrix.target }})
+      - name: Install Rust targets (${{ matrix.targets }})
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.platform }}
+          key: release-${{ matrix.os_group }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p glade-worker
-
-      - name: Verify staged binary path
+      - name: Build release binaries
         shell: bash
         run: |
-          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          test -f "$BIN"
-          ls -lh "$BIN"
+          mkdir -p artifacts
+          while read -r platform target bin_name; do
+            [ -z "$platform" ] && continue
+            echo "==> Building $platform ($target)"
+            cargo build --release --locked --target "$target" -p glade-worker
+            BIN="target/$target/release/$bin_name"
+            test -f "$BIN"
+            ls -lh "$BIN"
+            mkdir -p "artifacts/glade-worker-$platform"
+            cp "$BIN" "artifacts/glade-worker-$platform/$bin_name"
+          done <<'EOF'
+          ${{ matrix.builds }}
+          EOF
 
-      - name: Upload worker binary artifact
+      - name: Upload worker binary artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: glade-worker-${{ matrix.platform }}
-          path: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
+          name: glade-worker-${{ matrix.os_group }}
+          path: artifacts/glade-worker-*
           if-no-files-found: error
 
   publish:
@@ -153,6 +157,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: glade-worker-*
+          merge-multiple: true
           path: artifacts/workers
 
       - name: Stage lockstep platform packages
