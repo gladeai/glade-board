@@ -193,23 +193,22 @@ jobs:
       - name: Publish platform packages, protocol, and main CLI with provenance
         if: needs.prepare.outputs.dry_run != 'true'
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
         shell: bash
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            unset NODE_AUTH_TOKEN
-          fi
+          PACK_DIR="$(mktemp -d)"
           for platform in darwin-arm64 darwin-x64 linux-x64 win32-x64 win32-arm64; do
             echo "==> Publishing @gladeai/glade-board-$platform"
             (cd "packages/npm-platforms/$platform" && npm publish --provenance --access public)
           done
 
           echo "==> Publishing @gladeai/glade-board-protocol"
-          pnpm --filter @gladeai/glade-board-protocol publish --no-git-checks --provenance --access public
+          PROTOCOL_TGZ="$(pnpm --dir packages/protocol pack --pack-destination "$PACK_DIR" | tail -n 1)"
+          npm publish "$PROTOCOL_TGZ" --provenance --access public
 
           echo "==> Publishing @gladeai/glade-board"
-          pnpm --filter @gladeai/glade-board publish --no-git-checks --provenance --access public
+          BOARD_TGZ="$(pnpm --dir packages/glade-board pack --pack-destination "$PACK_DIR" | tail -n 1)"
+          npm publish "$BOARD_TGZ" --provenance --access public
 
       - name: Verify npm registry tarball propagation
         if: needs.prepare.outputs.dry_run != 'true'

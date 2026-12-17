@@ -72,10 +72,6 @@
       "types": "./dist/setup.d.ts",
       "default": "./dist/setup.js"
     },
-    "./worker-bin": {
-      "types": "./dist/worker-bin.d.ts",
-      "default": "./dist/worker-bin.js"
-    },
     "./service": {
       "types": "./dist/service.d.ts",
       "default": "./dist/service.js"
