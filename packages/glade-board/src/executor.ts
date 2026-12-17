@@ -106,9 +106,18 @@ export async function runAgentDelegationDoctor(opts: {
     signal: opts.signal,
   })
   if (res.code !== 0) {
-    throw new Error(
-      `glade-worker doctor failed (exit ${String(res.code)}): ${res.stderr.trim() || res.stdout.trim()}`,
-    )
+    const abortReason =
+      opts.signal?.aborted && opts.signal.reason instanceof Error
+        ? opts.signal.reason.message
+        : opts.signal?.aborted
+          ? 'aborted'
+          : undefined
+    const statusLabel = res.signal
+      ? `signal ${res.signal}`
+      : `exit ${String(res.code)}`
+    const detail =
+      res.stderr.trim() || res.stdout.trim() || abortReason || 'no output'
+    throw new Error(`glade-worker doctor failed (${statusLabel}): ${detail}`)
   }
   return JSON.parse(res.stdout) as DoctorReport
 }

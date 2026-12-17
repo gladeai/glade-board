@@ -3,8 +3,12 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,23 +129,36 @@ pub fn run(config_path: Option<&Path>, target_filter: Option<&str>, json_output:
         None => (false, Some("could not determine default targets.toml path".into()), BTreeMap::new()),
     };
 
-    let mut targets = Vec::new();
-    for (name, target) in targets_map {
-        if let Some(filter) = target_filter
-            && name != filter
-        {
-            continue;
-        }
-        let health = check_target(&name, &target, resolved_path.as_deref());
-        targets.push(health);
-    }
+    let filtered: Vec<(String, LooseTarget)> = targets_map
+        .into_iter()
+        .filter(|(name, _)| target_filter.is_none_or(|filter| name == filter))
+        .collect();
 
     if let Some(filter) = target_filter
-        && targets.is_empty()
+        && filtered.is_empty()
         && config_error.is_none()
     {
         return Err(format!("target {filter:?} not found in targets.toml"));
     }
+
+    // Deduplicate `code agent ps` across AHP targets sharing the same `(code, user_data_dir)`
+    // and probe targets in parallel so doctor completes in ~max(target) instead of sum(targets).
+    let ahp_cache: Mutex<BTreeMap<(String, Option<String>), Result<Output, String>>> =
+        Mutex::new(BTreeMap::new());
+    let config_ref = resolved_path.as_deref();
+    let targets: Vec<TargetHealth> = thread::scope(|scope| {
+        let handles: Vec<_> = filtered
+            .iter()
+            .map(|(name, target)| {
+                let ahp_cache = &ahp_cache;
+                scope.spawn(move || check_target(name, target, config_ref, ahp_cache))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("doctor target probe panicked"))
+            .collect()
+    });
 
     let report = DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -162,9 +179,69 @@ fn default_config_path() -> Option<PathBuf> {
     crate::targets::default_config_path()
 }
 
-fn check_target(name: &str, target: &LooseTarget, config_path: Option<&Path>) -> TargetHealth {
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(err.to_string());
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn check_target(
+    name: &str,
+    target: &LooseTarget,
+    config_path: Option<&Path>,
+    ahp_cache: &Mutex<BTreeMap<(String, Option<String>), Result<Output, String>>>,
+) -> TargetHealth {
     match target.backend.as_str() {
-        "ahp" => check_ahp_target(name, target, config_path),
+        "ahp" => check_ahp_target(name, target, config_path, ahp_cache),
         "claude" => check_claude_target(name, target),
         "google" => check_google_target(name, target),
         "codex" => check_codex_target(name, target),
@@ -183,7 +260,12 @@ fn check_target(name: &str, target: &LooseTarget, config_path: Option<&Path>) ->
     }
 }
 
-fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>) -> TargetHealth {
+fn check_ahp_target(
+    name: &str,
+    target: &LooseTarget,
+    config_path: Option<&Path>,
+    ahp_cache: &Mutex<BTreeMap<(String, Option<String>), Result<Output, String>>>,
+) -> TargetHealth {
     let saved_chat = target.assignment.as_ref().and_then(|saved| {
         let dir = config_path.and_then(Path::parent)?;
         crate::assignment::saved_chat(&dir.join(&saved.config), &dir.join(&saved.receipt)).ok()
@@ -197,12 +279,26 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
         .as_ref()
         .and_then(|c| c.user_data_dir.as_deref())
         .or(target.user_data_dir.as_deref());
-    let mut cmd = Command::new(code_bin);
-    cmd.args(["agent", "ps", "--all", "--json"]);
-    if let Some(profile) = effective_user_data_dir {
-        cmd.args(["--user-data-dir", profile]);
-    }
-    let output = match cmd.output() {
+    let cache_key = (
+        code_bin.to_string(),
+        effective_user_data_dir.map(str::to_owned),
+    );
+    let output = {
+        let mut cache = ahp_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let mut cmd = Command::new(code_bin);
+            cmd.args(["agent", "ps", "--all", "--json"]);
+            if let Some(profile) = effective_user_data_dir {
+                cmd.args(["--user-data-dir", profile]);
+            }
+            let result = run_command_with_timeout(cmd, Duration::from_secs(10));
+            cache.insert(cache_key, result.clone());
+            result
+        }
+    };
+    let output = match output {
         Ok(out) => out,
         Err(err) => {
             return TargetHealth {
@@ -212,7 +308,11 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
                 model: target.model.clone(),
                 ready: false,
                 status: "degraded".into(),
-                reason: Some("vscode_cli_missing".into()),
+                reason: Some(if err.contains("timed out") {
+                    "vscode_ps_timeout".into()
+                } else {
+                    "vscode_cli_missing".into()
+                }),
                 remediation: Some(format!("Ensure `{code_bin}` is on PATH and VS Code is installed ({err}).")),
                 usage: None,
                 details: json!({ "code": code_bin }),
@@ -426,7 +526,8 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
     let claude_bin = crate::claude::default_claude_bin();
     let mut cmd = Command::new(&claude_bin);
     let _ = crate::env::scrub_command(&mut cmd);
-    let output = match cmd.args(["auth", "status"]).output() {
+    cmd.args(["auth", "status"]);
+    let output = match run_command_with_timeout(cmd, Duration::from_secs(10)) {
         Ok(out) => out,
         Err(err) => {
             return TargetHealth {
@@ -436,7 +537,11 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
                 model: target.model.clone(),
                 ready: false,
                 status: "degraded".into(),
-                reason: Some("claude_cli_missing".into()),
+                reason: Some(if err.contains("timed out") {
+                    "claude_auth_status_timeout".into()
+                } else {
+                    "claude_cli_missing".into()
+                }),
                 remediation: Some(format!(
                     "Install Claude Code CLI ({claude_bin}) on PATH ({err})."
                 )),
@@ -560,7 +665,8 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
     }
     let mut agy_ver_cmd = Command::new("agy");
     let _ = crate::env::scrub_command(&mut agy_ver_cmd);
-    let output = match agy_ver_cmd.arg("--version").output() {
+    agy_ver_cmd.arg("--version");
+    let output = match run_command_with_timeout(agy_ver_cmd, Duration::from_secs(8)) {
         Ok(out) => out,
         Err(err) => {
             return TargetHealth {
@@ -570,7 +676,11 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
                 model: target.model.clone(),
                 ready: false,
                 status: "degraded".into(),
-                reason: Some("agy_cli_missing".into()),
+                reason: Some(if err.contains("timed out") {
+                    "agy_cli_timeout".into()
+                } else {
+                    "agy_cli_missing".into()
+                }),
                 remediation: Some(format!("Install Antigravity CLI (`agy`) on PATH ({err}).")),
                 usage: None,
                 details: json!({}),
@@ -917,9 +1027,8 @@ pub fn check_codex_target_paths(
 fn check_codex_target(name: &str, target: &LooseTarget) -> TargetHealth {
     let mut codex_ver_cmd = Command::new("codex");
     let _ = crate::env::scrub_command(&mut codex_ver_cmd);
-    let codex_bin_ok = codex_ver_cmd
-        .arg("--version")
-        .output()
+    codex_ver_cmd.arg("--version");
+    let codex_bin_ok = run_command_with_timeout(codex_ver_cmd, Duration::from_secs(8))
         .is_ok_and(|o| o.status.success());
     if !codex_bin_ok {
         return TargetHealth {
@@ -1120,5 +1229,20 @@ Weekly quota: 59% remaining, resets in 3d 4h
         assert_eq!(usage.windows[1].used_percent, Some(41));
         assert_eq!(usage.windows[1].remaining_percent, Some(59));
         assert_eq!(usage.windows[1].resets_in.as_deref(), Some("3d 4h"));
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_stalled_probe_cleanly() {
+        let cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 6 127.0.0.1 >nul"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        let err = run_command_with_timeout(cmd, Duration::from_millis(150)).unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
     }
 }
