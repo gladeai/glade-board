@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir, hostname } from 'node:os'
 import { createInterface } from 'node:readline/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   fetchThreadCheckpoint,
@@ -14,8 +14,25 @@ import {
   resolveAgentDelegationBinary,
   runAgentDelegationDoctor,
 } from './executor.ts'
+import {
+  ensureFleetSchemas,
+  FLEET_UPDATE_RESTART_EXIT_CODE,
+  postFleetUpdate,
+  readFleetUpdateStatuses,
+} from './fleet.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import { startDelegationInspector } from './inspect.ts'
+import {
+  classifyRuntimeOrigin,
+  compareVersions,
+  displayPath,
+  ensureManagedInstall,
+  fetchLatestPublishedVersion,
+  managedInstallStatus,
+  readPinnedDelegationVersion,
+  resolveManagedInstallPaths,
+  upgradeManagedBoard,
+} from './install.ts'
 import {
   connectBoardAtUrl,
   DEFAULT_LOCAL_BOARD_PORT,
@@ -27,7 +44,10 @@ import {
   stopLocalBoard,
 } from './local.ts'
 import { runBoardMcpServer } from './mcp.ts'
-import { publishBoardProjectPolicy } from './policies.ts'
+import {
+  publishBoardProjectPolicy,
+  readBoardProjectPolicies,
+} from './policies.ts'
 import {
   defaultMachineId,
   publishWorkerPresence,
@@ -36,11 +56,14 @@ import {
 } from './presence.ts'
 import { listBoardThreads } from './threads.ts'
 import { ensureAgentDelegationBinary } from './provision.ts'
-import { installBoardService } from './service.ts'
+import { installBoardService, restartBoardService } from './service.ts'
 import {
   addProjectPolicy,
   alignTargetsToml,
+  detectGitProject,
   initTargetsToml,
+  parseDelegateCliArgs,
+  resolveProjectAddArgs,
   seedBoardProjectPolicies,
   setBoardConnection,
 } from './setup.ts'
@@ -143,11 +166,7 @@ async function discoverActiveVercelTeam(): Promise<string | null> {
   }
   return null
 }
-import {
-  loadTargetsConfig,
-  resolveTargetsTomlPath,
-  type BillingDomain,
-} from './targets.ts'
+import { loadTargetsConfig, resolveTargetsTomlPath } from './targets.ts'
 
 async function readOwnPackageVersion(): Promise<string | undefined> {
   try {
@@ -161,56 +180,29 @@ async function readOwnPackageVersion(): Promise<string | undefined> {
   }
 }
 
-async function fetchLatestNpmVersion(
-  timeoutMs = 1500,
-): Promise<string | undefined> {
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
-  try {
-    const res = await fetch(
-      'https://registry.npmjs.org/@gladeai%2fagent-plugins-board/latest',
-      { signal: ctrl.signal },
-    )
-    if (!res.ok) return undefined
-    const data = (await res.json()) as { readonly version?: unknown }
-    return typeof data.version === 'string' ? data.version : undefined
-  } catch {
-    return undefined
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-function compareSemver(a: string, b: string): number {
-  const pa = a.replace(/^v/, '').split('.').map(Number)
-  const pb = b.replace(/^v/, '').split('.').map(Number)
-  for (let i = 0; i < 3; i += 1) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
-    if (diff !== 0) return diff
-  }
-  return 0
-}
-
 function printHelp(): void {
   console.log(`glade-board — manage the singleton local Board, workers, and delegation MCP
 
 Commands:
   setup [--name <label>] [--team <slug>] [--local] [--no-service] [--config <path>]
                                                                   One-command machine setup: provision agent-delegation, save [board] team, register schemas, and install login service
-  update [--team <slug>] [--local] [--no-service] [--config <path>]
-                                                                  Upgrade @gladeai/agent-plugins-board to @latest, refresh agent-delegation, and restart the local login service
+  update [--version <x.y.z>] [--allow-downgrade] [--no-service] [--dir <home>]
+                                                                  Install the latest (or a specific) published version into the managed prefix, refresh agent-delegation, and restart the login service onto it
+  fleet update [--version <x.y.z>] [--machine <id>...] [--wait] [--timeout <sec>] [--config <path>]
+                                                                  Post an owner-authenticated fleet update directive on the Board and optionally watch per-machine rollout status
+  fleet status <threadId> [--config <path>]                       Show per-machine rollout status for a fleet update thread
   up [--port <port>] [--dir <home>] [--tailscale <host>] [--remote] [--with-workers] [--config <path>]
                                                                   Start local Board (or connect to BOARD_URL with --remote) and optionally supervise workers
   status [--dir <home>] [--config <path>]                         Show Board status, local doctor health, and live Board worker presence
   logs [--dir <home>] [--lines <n>]                               Print recent Board and supervisor logs
   stop [--dir <home>]                                             Stop the managed local Board cleanly
   init [--config <path>] [--force]                                Scaffold targets.toml with work/personal targets, aliases, and starter org policies
-  project add <pattern> --allowed <domains> --prefer <domain> [--workspace <path>] [--config <path>]
-                                                                  Add or update a [projects."..."] policy in targets.toml (and sync org policy to Board)
+  project add [<org/*|org/repo>] [--personal | --work | --both | --allowed <domains> --prefer <domain>] [--workspace <path>] [--config <path>]
+                                                                  Register the current Git repo (or pattern) in targets.toml; inherits synced Board billing rules on additional machines
   targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
   worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
-  delegate --project <p> --colleague <c> --summary <text|--summary-file path> [--assignment-id <id>] [--workspace-mode required|none|worktree] [--machine <id>] [--json]
-                                                                  Create a delegated assignment on the Board without needing MCP tools
+  delegate [<target> "<summary>"] [--project <p>] [--colleague <c>] [--summary <text>|--summary-file <path>] [--workspace-mode required|none|worktree] [--machine <id>] [--json]
+                                                                  Create a delegated assignment on the Board from the CLI (infers --project from Git origin)
   inspect [<threadId>] [--json | --port <port> --host <host>]     Inspect a delegation thread in the terminal, or serve the projected web inspector UI when no threadId is given
   review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]
                                                                   Record an independent coordinator review on a Board verdict
@@ -229,6 +221,257 @@ function flagValue(args: readonly string[], name: string): string | undefined {
     throw new Error(`Flag "${name}" requires a value.`)
   }
   return next
+}
+
+function flagValues(args: readonly string[], name: string): string[] {
+  const out: string[] = []
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] !== name) continue
+    const next = args[i + 1]
+    if (next === undefined || next.startsWith('--')) {
+      throw new Error(`Flag "${name}" requires a value.`)
+    }
+    out.push(next)
+    i += 1
+  }
+  return out
+}
+
+async function runFleetCommand(
+  subArgs: readonly string[],
+  ctx: CliMachineContext,
+): Promise<void> {
+  const sub = subArgs[0]
+  const rest = subArgs.slice(1)
+  const boardUrl = await requireBoardUrl({
+    rootDir: ctx.rootDir,
+    configPath: ctx.configPath,
+  })
+  const { raw } = connectBoardAtUrl(boardUrl)
+
+  if (sub === 'update') {
+    const requestedVersion = flagValue(rest, '--version')
+    const targetMachines = flagValues(rest, '--machine')
+    const wait = rest.includes('--wait')
+    const timeoutStr = flagValue(rest, '--timeout')
+    const timeoutMs = (timeoutStr ? Number(timeoutStr) : 120) * 1000
+    const json = rest.includes('--json')
+
+    const posted = await postFleetUpdate(raw, {
+      ...(requestedVersion !== undefined ? { requestedVersion } : {}),
+      ...(targetMachines.length > 0 ? { targetMachines } : {}),
+    })
+
+    if (!wait) {
+      if (json) {
+        console.log(JSON.stringify(posted, null, 2))
+      } else {
+        console.log(
+          `Posted owner-authenticated fleet update -> ${posted.targetVersion}`,
+        )
+        console.log(`  Thread:    ${posted.threadId}`)
+        console.log(`  Update ID: ${posted.updateId}`)
+        console.log(`  Principal: ${posted.principal}`)
+        if (targetMachines.length > 0) {
+          console.log(`  Machines:  ${targetMachines.join(', ')}`)
+        }
+        console.log(`  Watch:     glade-board fleet status ${posted.threadId}`)
+      }
+      return
+    }
+
+    const expectedMachines = new Set<string>(
+      targetMachines.length > 0
+        ? targetMachines
+        : (await readWorkerPresence(raw)).map((w) => w.machineId),
+    )
+    if (!json) {
+      console.log(
+        `Fleet update ${posted.updateId} -> ${posted.targetVersion} (thread ${posted.threadId})`,
+      )
+      console.log(
+        expectedMachines.size > 0
+          ? `Waiting for ${String(expectedMachines.size)} machine(s): ${[...expectedMachines].join(', ')}`
+          : 'Waiting for machine replies...',
+      )
+    }
+    const deadline = Date.now() + timeoutMs
+    const seenPhase = new Map<string, string>()
+    const terminal = new Set(['restarting', 'up_to_date', 'skipped', 'failed'])
+    let latestStatuses = await readFleetUpdateStatuses(raw, posted.threadId)
+    while (Date.now() < deadline) {
+      latestStatuses = await readFleetUpdateStatuses(raw, posted.threadId)
+      for (const s of latestStatuses) {
+        if (seenPhase.get(s.machineId) !== s.phase) {
+          seenPhase.set(s.machineId, s.phase)
+          if (!json) {
+            const label = s.machineName
+              ? `${s.machineName} (${s.machineId})`
+              : s.machineId
+            console.log(
+              `  ${label}: ${s.phase}${s.detail ? ` — ${s.detail}` : ''}`,
+            )
+          }
+        }
+      }
+      if (
+        expectedMachines.size > 0 &&
+        [...expectedMachines].every((m) => {
+          const match = latestStatuses.find(
+            (s) =>
+              s.machineId === m ||
+              (s.machineName &&
+                s.machineName.toLowerCase() === m.toLowerCase()),
+          )
+          return match !== undefined && terminal.has(match.phase)
+        })
+      ) {
+        break
+      }
+      await new Promise((r) => setTimeout(r, 2000))
+    }
+    if (json) {
+      console.log(
+        JSON.stringify({ ...posted, statuses: latestStatuses }, null, 2),
+      )
+    }
+    return
+  }
+
+  if (sub === 'status') {
+    const threadId = rest[0]
+    if (!threadId || threadId.startsWith('--')) {
+      throw new Error('Usage: glade-board fleet status <threadId> [--json]')
+    }
+    const statuses = await readFleetUpdateStatuses(raw, threadId)
+    if (rest.includes('--json')) {
+      console.log(JSON.stringify({ threadId, statuses }, null, 2))
+      return
+    }
+    if (statuses.length === 0) {
+      console.log(`No machine status replies yet on ${threadId}.`)
+      return
+    }
+    console.log(`Fleet update thread ${threadId}:`)
+    for (const s of statuses) {
+      const label = s.machineName
+        ? `${s.machineName} (${s.machineId})`
+        : s.machineId
+      console.log(
+        `  ${label} [${s.platform}]: ${s.phase} (${s.fromVersion ?? '?'} -> ${s.targetVersion})${s.detail ? ` — ${s.detail}` : ''}`,
+      )
+    }
+    return
+  }
+
+  throw new Error(
+    'Usage: glade-board fleet update [--version <x.y.z>] [--machine <id>...] [--wait] | glade-board fleet status <threadId>',
+  )
+}
+
+/**
+ * `glade-board update` — install the requested (or latest) published version
+ * into the managed prefix, activate it, refresh `agent-delegation` to the
+ * newly installed version's pin, and restart/migrate the login service onto
+ * the stable launcher.
+ */
+async function runUpdateCommand(forwardArgs: readonly string[]): Promise<void> {
+  const rootDir = flagValue(forwardArgs, '--dir')
+  const configPath = flagValue(forwardArgs, '--config')
+  const paths = resolveManagedInstallPaths(rootDir)
+  const requested = flagValue(forwardArgs, '--version')
+  const allowDowngrade = forwardArgs.includes('--allow-downgrade')
+  const skipService = forwardArgs.includes('--no-service')
+  const verbose = forwardArgs.includes('--verbose')
+
+  const before = await managedInstallStatus({ rootDir })
+  const from = before.active?.version
+  console.log(`[glade-board] managed install: ${displayPath(paths.rootDir)}`)
+  console.log(
+    from
+      ? `[glade-board] current version: ${from}`
+      : '[glade-board] current version: none (first managed install)',
+  )
+  const origin = classifyRuntimeOrigin(
+    fileURLToPath(new URL('./cli.js', import.meta.url)),
+    paths,
+  )
+  if (origin === 'npx' || origin === 'checkout') {
+    console.log(
+      `[glade-board] note: this run came from ${origin === 'npx' ? "npm's npx cache" : 'a source checkout'}, not the managed install`,
+    )
+  }
+
+  const outcome = await upgradeManagedBoard({
+    ...(rootDir !== undefined ? { rootDir } : {}),
+    ...(requested !== undefined ? { requestedVersion: requested } : {}),
+    ...(allowDowngrade ? { allowDowngrade } : {}),
+  })
+
+  if (outcome.changed) {
+    console.log(
+      `[glade-board] installed ${outcome.version}${outcome.reusedExisting ? ' (already on disk)' : ''}`,
+    )
+  } else {
+    console.log(`[glade-board] already on ${outcome.version}`)
+  }
+  console.log(`[glade-board] launcher: ${displayPath(paths.launcherPath)}`)
+  if (!outcome.launcherOnPath) {
+    console.warn(
+      `[glade-board] warning: ${displayPath(paths.launcherDir)} is not on PATH; add it to use "glade-board" directly.`,
+    )
+    if (
+      outcome.pathChangeReason &&
+      outcome.pathChangeReason !== 'not-windows'
+    ) {
+      console.warn(
+        `[glade-board] PATH update failed: ${outcome.pathChangeReason}`,
+      )
+    }
+  }
+  if (outcome.pruned.length > 0) {
+    console.log(
+      `[glade-board] removed old versions: ${outcome.pruned.join(', ')}`,
+    )
+  }
+
+  // Refresh the pinned agent-delegation binary using the newly installed
+  // package's pin rather than this (possibly older) CLI's compiled constant.
+  const targetDelegationVersion = await readPinnedDelegationVersion(
+    outcome.cliPath,
+  )
+  const delegation = await ensureAgentDelegationBinary({
+    rootDir,
+    ...(targetDelegationVersion ? { version: targetDelegationVersion } : {}),
+  })
+  console.log(
+    `[glade-board] agent-delegation ${delegation.version} (${delegation.downloaded ? 'downloaded' : 'cached'})`,
+  )
+
+  if (skipService) {
+    console.log('[glade-board] login service restart skipped (--no-service)')
+    return
+  }
+  // Only restart the login service when this update targeted the home that
+  // service actually runs out of. Updating an unrelated `--dir` must not bounce
+  // the user's live Board.
+  const serviceRoot = resolve(resolveLocalBoardPaths().rootDir)
+  if (paths.rootDir !== serviceRoot) {
+    console.log(
+      `[glade-board] login service left alone: it runs from ${displayPath(serviceRoot)}, not ${displayPath(paths.rootDir)}`,
+    )
+    return
+  }
+  const restart = await restartBoardService({
+    rootDir,
+    configPath,
+    launcherPath: paths.launcherPath,
+  })
+  if (restart.restarted) {
+    console.log(`[glade-board] login service restarted (${restart.detail})`)
+  } else if (verbose) {
+    console.log(`[glade-board] login service not restarted: ${restart.detail}`)
+  }
 }
 
 interface CliMachineContext {
@@ -259,23 +502,11 @@ async function main(): Promise<void> {
 
   switch (command) {
     case 'update': {
-      const forwardArgs = args.slice(1)
-      const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx'
-      const res = spawnSync(
-        npxBin,
-        [
-          '-y',
-          '--prefer-online',
-          '@gladeai/agent-plugins-board@latest',
-          'setup',
-          ...forwardArgs,
-        ],
-        {
-          stdio: 'inherit',
-          shell: process.platform === 'win32',
-        },
-      )
-      process.exitCode = res.status ?? 1
+      await runUpdateCommand(args.slice(1))
+      break
+    }
+    case 'fleet': {
+      await runFleetCommand(args.slice(1), ctx)
       break
     }
     case 'setup': {
@@ -292,6 +523,18 @@ async function main(): Promise<void> {
         throw new Error('Expected a machine label after --name.')
       }
 
+      // Establish the managed install first. Everything after this point — the
+      // login service in particular — can then reference a stable launcher
+      // instead of whichever `cli.js` happens to be running, which for an `npx`
+      // invocation is a cache directory npm may evict at any time.
+      const ownVersion = await readOwnPackageVersion()
+      const managed = await ensureManagedInstall({
+        rootDir,
+        minimumVersion: ownVersion,
+        verbose,
+      })
+      if (managed.warning)
+        console.warn(`[glade-board] warning: ${managed.warning}`)
       const provisioned = await ensureAgentDelegationBinary({ rootDir })
       const initRes = await initTargetsToml({ configPath })
       const shouldAlign = args.includes('--align')
@@ -321,6 +564,7 @@ async function main(): Promise<void> {
       let conn = connectBoardAtUrl(boardUrl)
       try {
         await ensureCollaborationSchemas(conn.raw)
+        await ensureFleetSchemas(conn.raw)
       } catch (err) {
         if (team && isNotLoggedInError(err) && process.stdin.isTTY) {
           if (!runInteractiveVercelLogin()) {
@@ -330,6 +574,7 @@ async function main(): Promise<void> {
           }
           conn = connectBoardAtUrl(boardUrl)
           await ensureCollaborationSchemas(conn.raw)
+          await ensureFleetSchemas(conn.raw)
         } else {
           throw err
         }
@@ -387,6 +632,7 @@ async function main(): Promise<void> {
             remote: Boolean(team),
             rootDir,
             configPath,
+            launcherPath: managed.launcherPath,
           })
 
       const doc = await runAgentDelegationDoctor({
@@ -474,7 +720,7 @@ async function main(): Promise<void> {
         process.on('SIGINT', handleShutdownSignal)
         process.on('SIGTERM', handleShutdownSignal)
         const boardVersion = await readOwnPackageVersion()
-        await runSupervisedWorkers({
+        const supRes = await runSupervisedWorkers({
           boardUrl,
           rootDir,
           configPath,
@@ -484,22 +730,42 @@ async function main(): Promise<void> {
           drainSignal: drainController.signal,
           signal: abortController.signal,
         })
+        if (supRes.restartRequested) {
+          console.log(
+            `[glade-board] exiting with code ${String(FLEET_UPDATE_RESTART_EXIT_CODE)} so service manager relaunches onto ${supRes.updatedToVersion ?? 'new version'}`,
+          )
+          process.exitCode = FLEET_UPDATE_RESTART_EXIT_CODE
+        }
       }
       break
     }
     case 'status': {
       const verbose = args.includes('--verbose')
       const status = await localBoardStatus({ rootDir, configPath })
+      // Resolve the install once, outside the running/stopped branch, so the
+      // report is identical whether or not the Board happens to be up.
+      const installInfo = {
+        status: await managedInstallStatus({ rootDir }),
+        origin: classifyRuntimeOrigin(
+          fileURLToPath(new URL('./cli.js', import.meta.url)),
+          resolveManagedInstallPaths(rootDir),
+        ),
+      }
       if (status.running) {
         const boardLabel = status.team
           ? `connected to ${status.team}`
           : `local (${status.source})`
         let workers: Awaited<ReturnType<typeof readWorkerPresence>> = []
         let activeThreads: Awaited<ReturnType<typeof listBoardThreads>> = []
+        // The managed install is the version that actually persists and runs
+        // under the login service. Compare that against npm, not whichever
+        // `cli.js` happens to be executing: an `npx` run would otherwise report
+        // a stale "update available" forever.
         const [ownVersion, latestNpm] = await Promise.all([
           readOwnPackageVersion(),
-          fetchLatestNpmVersion(),
+          fetchLatestPublishedVersion({ timeoutMs: 1500, httpOnly: true }),
         ])
+        const comparedVersion = installInfo.status.active?.version ?? ownVersion
         try {
           const { raw } = connectBoardAtUrl(status.url)
           ;[workers, activeThreads] = await Promise.all([
@@ -513,8 +779,10 @@ async function main(): Promise<void> {
           activeThreads = []
         }
         const updateHint =
-          ownVersion && latestNpm && compareSemver(latestNpm, ownVersion) > 0
-            ? `Update available: ${ownVersion} → ${latestNpm}  (run: glade-board update)`
+          comparedVersion &&
+          latestNpm &&
+          compareVersions(latestNpm, comparedVersion) > 0
+            ? `Update available: ${comparedVersion} → ${latestNpm}  (run: glade-board update)`
             : undefined
         process.stdout.write(
           renderBoardSummary({
@@ -536,6 +804,22 @@ async function main(): Promise<void> {
         }
         console.log('  Start with: glade-board up')
         process.exitCode = 1
+      }
+      // Report the install separately from Board liveness: the machine may well
+      // be stopped, which is exactly when a stale `npx` invocation is easiest to
+      // mistake for a working managed install.
+      const managedVersion = installInfo.status.active?.version
+      if (managedVersion) {
+        if (verbose || installInfo.origin !== 'managed') {
+          console.log(`  install: ${managedVersion} (managed)`)
+          console.log(
+            `  launcher: ${displayPath(installInfo.status.launcherPath)}${installInfo.status.launcherOnPath ? '' : '  (not on PATH)'}`,
+          )
+        }
+      } else if (installInfo.origin === 'npx') {
+        console.log(
+          '  install: none — running from npx. Run `glade-board update` once to install a managed copy.',
+        )
       }
       break
     }
@@ -573,78 +857,142 @@ async function main(): Promise<void> {
     }
     case 'project': {
       const sub = args[1]
-      const pattern = args[2]
-      if (sub !== 'add' || !pattern) {
+      if (sub !== 'add') {
         console.error(
-          'Usage: glade-board project add <org/*|org/repo> --allowed <work,personal> --prefer <work|personal> [--workspace <path>] [--config <path>]',
+          'Usage: glade-board project add [<org/*|org/repo>] [--personal | --work | --both | --allowed <work,personal> --prefer <work|personal>] [--workspace <path>] [--config <path>]',
         )
         process.exit(1)
       }
-      const allowedRaw = flagValue(args, '--allowed') ?? 'work'
-      const rawTokens = allowedRaw
-        .split(',')
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0)
-      const allowedDomains = rawTokens.filter(
-        (s): s is BillingDomain => s === 'work' || s === 'personal',
-      )
+      const rawPositional = args[2]
+      const explicitPattern =
+        rawPositional && !rawPositional.startsWith('--')
+          ? rawPositional
+          : undefined
+      const cfgPath = flagValue(args, '--config')
+      const detectedGit = await detectGitProject()
+      let localPolicies: Awaited<
+        ReturnType<typeof loadTargetsConfig>
+      >['projects'] = []
+      try {
+        localPolicies = (await loadTargetsConfig(cfgPath)).projects
+      } catch {
+        // targets.toml may not exist yet; addProjectPolicy will scaffold it.
+      }
+      let boardPolicies: Awaited<ReturnType<typeof readBoardProjectPolicies>> =
+        []
+      const boardStatus = await localBoardStatus({
+        rootDir,
+        configPath: cfgPath,
+      }).catch(() => ({ running: false as const }))
+      if (boardStatus.running) {
+        try {
+          const { raw } = connectBoardAtUrl(boardStatus.url)
+          boardPolicies = await readBoardProjectPolicies(raw)
+        } catch {
+          // Best-effort read of synced policies.
+        }
+      }
+
+      let personalFlag = args.includes('--personal')
+      let workFlag = args.includes('--work')
+      let bothFlag = args.includes('--both')
+      const allowedFlag = flagValue(args, '--allowed')
+      const preferFlag = flagValue(args, '--prefer')
+      const explicitWorkspace = flagValue(args, '--workspace')
+
+      let resolved = resolveProjectAddArgs({
+        explicitPattern,
+        explicitWorkspace,
+        allowedFlag,
+        preferFlag,
+        personalFlag,
+        workFlag,
+        bothFlag,
+        detectedGit,
+        localPolicies,
+        boardPolicies,
+      })
+
       if (
-        allowedDomains.length === 0 ||
-        allowedDomains.length !== rawTokens.length
+        !resolved.ok &&
+        resolved.needsDomainChoice &&
+        process.stdin.isTTY &&
+        process.stderr.isTTY
       ) {
-        console.error(
-          `Invalid --allowed "${allowedRaw}": must be a comma-separated list of "work" and/or "personal".`,
-        )
+        const prompt = createInterface({
+          input: process.stdin,
+          output: process.stderr,
+        })
+        try {
+          const answer = (
+            await prompt.question(
+              `Billing domain for ${resolved.pattern} — [p]ersonal, [w]ork, or [b]oth [personal]: `,
+            )
+          )
+            .trim()
+            .toLowerCase()
+          if (answer === '' || answer === 'p' || answer === 'personal') {
+            personalFlag = true
+          } else if (answer === 'w' || answer === 'work') {
+            workFlag = true
+          } else if (answer === 'b' || answer === 'both') {
+            bothFlag = true
+          }
+        } finally {
+          prompt.close()
+        }
+        resolved = resolveProjectAddArgs({
+          explicitPattern,
+          explicitWorkspace,
+          allowedFlag,
+          preferFlag,
+          personalFlag,
+          workFlag,
+          bothFlag,
+          detectedGit,
+          localPolicies,
+          boardPolicies,
+        })
+      }
+
+      if (!resolved.ok) {
+        console.error(resolved.message)
         process.exit(1)
       }
-      const preferRaw = flagValue(args, '--prefer')
-      const preferDomain: BillingDomain =
-        preferRaw === undefined
-          ? allowedDomains[0]!
-          : preferRaw === 'personal' || preferRaw === 'work'
-            ? preferRaw
-            : (() => {
-                console.error(
-                  `Invalid --prefer "${preferRaw}": must be "work" or "personal".`,
-                )
-                process.exit(1)
-              })()
-      if (!allowedDomains.includes(preferDomain)) {
-        console.error(
-          `Invalid --prefer "${preferDomain}": must be included in --allowed (${allowedDomains.join(',')}).`,
-        )
-        process.exit(1)
-      }
+
       const localOnly = args.includes('--local-only')
       const updatedPath = await addProjectPolicy({
-        configPath: flagValue(args, '--config'),
-        pattern,
-        allowedDomains,
-        preferDomain,
-        workspace: flagValue(args, '--workspace'),
+        configPath: cfgPath,
+        pattern: resolved.pattern,
+        allowedDomains: resolved.allowedDomains,
+        preferDomain: resolved.preferDomain,
+        workspace: resolved.workspace,
       })
       let syncedToBoard = false
-      if (!localOnly) {
+      if (!localOnly && resolved.shouldSyncPolicy && boardStatus.running) {
         try {
-          const status = await localBoardStatus({
-            rootDir,
-            configPath: flagValue(args, '--config'),
+          const { raw } = connectBoardAtUrl(boardStatus.url)
+          await publishBoardProjectPolicy(raw, {
+            pattern: resolved.pattern,
+            allowedDomains: resolved.allowedDomains,
+            preferDomain: resolved.preferDomain,
           })
-          if (status.running) {
-            const { raw } = connectBoardAtUrl(status.url)
-            await publishBoardProjectPolicy(raw, {
-              pattern,
-              allowedDomains,
-              preferDomain,
-            })
-            syncedToBoard = true
-          }
+          syncedToBoard = true
         } catch {
           // Best-effort sync; local targets.toml is already updated.
         }
       }
+      const sourceNote =
+        resolved.billingSource === 'board'
+          ? ' · inherited policy from Board'
+          : syncedToBoard
+            ? ' · synced to Board'
+            : ''
+      const workspaceNote = resolved.workspace
+        ? ` · workspace=${displayPath(resolved.workspace)}`
+        : ''
       console.log(
-        `Updated [projects."${pattern}"] in ${updatedPath} (allowed=${allowedDomains.join(',')}, prefer=${preferDomain})${syncedToBoard ? ' · synced to Board' : ''}`,
+        `Registered ${resolved.pattern} in ${displayPath(updatedPath)} (allowed=${resolved.allowedDomains.join(',')}, prefer=${resolved.preferDomain}${workspaceNote})${sourceNote}`,
       )
       break
     }
@@ -734,15 +1082,18 @@ async function main(): Promise<void> {
       break
     }
     case 'delegate': {
-      const project = flagValue(args, '--project')
-      const colleague = flagValue(args, '--colleague')
-      const summaryFile = flagValue(args, '--summary-file')
-      const summary = summaryFile
-        ? await readFile(summaryFile, 'utf8')
-        : flagValue(args, '--summary')
+      const detectedGit = flagValue(args, '--project')
+        ? null
+        : await detectGitProject()
+      const parsed = parseDelegateCliArgs(args.slice(1), detectedGit?.project)
+      const project = parsed.project
+      const colleague = parsed.colleague
+      const summary = parsed.summaryFile
+        ? await readFile(parsed.summaryFile, 'utf8')
+        : parsed.summary
       if (!project || !colleague || !summary) {
         console.error(
-          'Usage: glade-board delegate --project <org/repo> --colleague <name> (--summary <text> | --summary-file <path>) [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--machine <id>] [--json]',
+          'Usage: glade-board delegate [<target> "<summary>"] [--project <org/repo>] [--colleague <name>] [--summary <text> | --summary-file <path>] [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--machine <id>] [--json]',
         )
         process.exit(1)
       }

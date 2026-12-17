@@ -91,6 +91,14 @@
     "./checkpoint-cli": {
       "types": "./dist/checkpoint-cli.d.ts",
       "default": "./dist/checkpoint-cli.js"
+    },
+    "./install": {
+      "types": "./dist/install.d.ts",
+      "default": "./dist/install.js"
+    },
+    "./fleet": {
+      "types": "./dist/fleet.d.ts",
+      "default": "./dist/fleet.js"
     }
   },
   "files": [

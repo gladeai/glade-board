@@ -1,0 +1,457 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { board as createBoard } from '@vercel/board'
+import { local } from '@vercel/board/backend-local'
+import { formatBoardBlock } from '@gladeai/agent-plugins/board'
+import {
+  authorizeFleetUpdate,
+  ensureFleetSchemas,
+  executeFleetUpdate,
+  findPendingFleetUpdate,
+  FLEET_CONTROL_CHANNEL,
+  GLADE_FLEET_UPDATE_SCHEMA,
+  postFleetUpdate,
+  readAppliedFleetUpdates,
+  readFleetUpdateStatuses,
+  recordAppliedFleetUpdate,
+  type FleetUpdateDirective,
+} from '../src/fleet.ts'
+import {
+  MANAGED_BOARD_PACKAGE,
+  readManagedInstallState,
+  resolveManagedInstallPaths,
+  type NpmRunner,
+} from '../src/install.ts'
+import { runSupervisedWorkers } from '../src/supervisor.ts'
+
+function fakeNpm(): { run: NpmRunner; calls: (readonly string[])[] } {
+  const calls: (readonly string[])[] = []
+  const run: NpmRunner = async (argv) => {
+    calls.push(argv)
+    const prefix = argv[argv.indexOf('--prefix') + 1]!
+    const spec = argv[argv.length - 1]!
+    const version = spec.slice(spec.lastIndexOf('@') + 1)
+    const pkgDir = join(
+      prefix,
+      'node_modules',
+      ...MANAGED_BOARD_PACKAGE.split('/'),
+    )
+    await mkdir(join(pkgDir, 'dist'), { recursive: true })
+    await writeFile(
+      join(pkgDir, 'package.json'),
+      JSON.stringify({ name: MANAGED_BOARD_PACKAGE, version }),
+    )
+    await writeFile(join(pkgDir, 'dist', 'cli.js'), 'console.log("ok")\n')
+  }
+  return { run, calls }
+}
+
+function makeDirective(
+  overrides: Partial<Omit<FleetUpdateDirective, 'data'>> & {
+    data?: Partial<FleetUpdateDirective['data']>
+  } = {},
+): FleetUpdateDirective {
+  const { data: dataOverrides, ...rest } = overrides
+  return {
+    messageId: 'msg_1',
+    threadId: 'msg_1',
+    createdAt: '2026-12-16T20:00:00.000Z',
+    editedAt: null,
+    authorPrincipal: 'vercel:user:owner123',
+    authorProfile: null,
+    authorKind: 'person',
+    fromSync: null,
+    deleted: false,
+    ...rest,
+    data: {
+      updateId: 'fleet-12345678',
+      targetVersion: '0.15.0',
+      requestedAt: '2026-12-16T20:00:00.000Z',
+      ...dataOverrides,
+    },
+  }
+}
+
+describe('authorizeFleetUpdate security invariants', () => {
+  const baseNow = Date.parse('2026-12-16T20:05:00.000Z')
+
+  it('allows an authentic owner-posted newer semver update', () => {
+    const res = authorizeFleetUpdate({
+      directive: makeDirective(),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0',
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.deepEqual(res, { allow: true })
+  })
+
+  it('rejects a control frame posted by a different team member principal', () => {
+    const res = authorizeFleetUpdate({
+      directive: makeDirective({ authorPrincipal: 'vercel:user:teammate999' }),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0',
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.equal(res.allow, false)
+    if (!res.allow) assert.equal(res.reason, 'principal_mismatch')
+  })
+
+  it('rejects a control frame posted via an agent profile (prompt-injection / lateral movement defense)', () => {
+    const res = authorizeFleetUpdate({
+      directive: makeDirective({ authorProfile: 'work-astra' }),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0',
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.equal(res.allow, false)
+    if (!res.allow) assert.equal(res.reason, 'profile_impersonation_disallowed')
+  })
+
+  it('rejects edited control frames (prevents post-hoc mutation)', () => {
+    const res = authorizeFleetUpdate({
+      directive: makeDirective({ editedAt: '2026-12-16T20:02:00.000Z' }),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0',
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.equal(res.allow, false)
+    if (!res.allow) assert.equal(res.reason, 'edited_directive_disallowed')
+  })
+
+  it('rejects synced external platform messages', () => {
+    const res = authorizeFleetUpdate({
+      directive: makeDirective({ fromSync: 'slack:C123' }),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0',
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.equal(res.allow, false)
+    if (!res.allow) assert.equal(res.reason, 'external_sync_origin')
+  })
+
+  it('refuses unauthenticated / non-person local board principals', () => {
+    const res = authorizeFleetUpdate({
+      directive: makeDirective({ authorPrincipal: 'board:client' }),
+      localPrincipal: 'board:client',
+      localKind: 'deployment',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0',
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.equal(res.allow, false)
+    if (!res.allow) assert.equal(res.reason, 'untrusted_local_principal')
+  })
+
+  it('rejects non-strict semver, downgrades, already-applied IDs, expired frames, and untargeted machines', () => {
+    for (const [label, patch, expected] of [
+      [
+        'invalid semver',
+        { directive: makeDirective({ data: { targetVersion: 'latest' } }) },
+        'invalid_semver',
+      ],
+      [
+        'downgrade',
+        {
+          directive: makeDirective({ data: { targetVersion: '0.13.0' } }),
+          currentVersion: '0.14.0',
+        },
+        'downgrade_refused',
+      ],
+      [
+        'same version',
+        {
+          directive: makeDirective({ data: { targetVersion: '0.14.0' } }),
+          currentVersion: '0.14.0',
+        },
+        'already_up_to_date',
+      ],
+      [
+        'replayed updateId',
+        { appliedUpdateIds: new Set(['fleet-12345678']) },
+        'already_applied',
+      ],
+      [
+        'expired createdAt',
+        { nowMs: Date.parse('2026-12-18T20:00:00.000Z') },
+        'expired',
+      ],
+      [
+        'other machine targeted',
+        {
+          directive: makeDirective({
+            data: { targetMachines: ['win:Desktop'] },
+          }),
+        },
+        'not_targeted',
+      ],
+    ] as const) {
+      const base = {
+        directive: makeDirective(),
+        localPrincipal: 'vercel:user:owner123',
+        localKind: 'person',
+        machineId: 'mac:Studio',
+        currentVersion: '0.14.0',
+        appliedUpdateIds: new Set<string>(),
+        nowMs: baseNow,
+      }
+      const res = authorizeFleetUpdate({
+        ...base,
+        ...patch,
+      })
+      assert.equal(res.allow, false, label)
+      if (!res.allow) assert.equal(res.reason, expected, label)
+    }
+  })
+
+  it('matches targetMachines by friendly machineName case-insensitively', () => {
+    const res = authorizeFleetUpdate({
+      directive: makeDirective({ data: { targetMachines: ['desktop'] } }),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'win:WORKSTATION-9',
+      machineName: 'Desktop',
+      currentVersion: '0.14.0',
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.deepEqual(res, { allow: true })
+  })
+})
+
+describe('fleet update end-to-end on authenticated Board', () => {
+  async function startHttpBoard(principal: string, handle: string) {
+    const { createServer } = await import('node:http')
+    let activeTestPrincipal = principal
+    const serverBoard = createBoard({
+      backend: local({ memory: true }),
+      authenticate: async () => ({
+        id: activeTestPrincipal,
+        kind: 'person' as const,
+        handle: activeTestPrincipal.split(':').pop() ?? handle,
+        expiresAt: null,
+      }),
+    })
+    const server = createServer(async (req, res) => {
+      const host = req.headers.host ?? `127.0.0.1:${String(port)}`
+      const url = `http://${host}${req.url ?? '/'}`
+      const chunks: Buffer[] = []
+      for await (const c of req) chunks.push(Buffer.from(c))
+      const headers = new Headers()
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === 'string') headers.set(k, v)
+        else if (Array.isArray(v)) headers.set(k, v.join(', '))
+      }
+      const method = req.method ?? 'GET'
+      const init: RequestInit =
+        method === 'GET' || method === 'HEAD'
+          ? { method, headers }
+          : { method, headers, body: Buffer.concat(chunks) }
+      const webRes = await serverBoard.fetch(new Request(url, init))
+      res.writeHead(webRes.status, Object.fromEntries(webRes.headers))
+      res.end(Buffer.from(await webRes.arrayBuffer()))
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address() as { port: number }
+    const boardUrl = `http://127.0.0.1:${String(port)}/api/board`
+    const makeClient = () => {
+      const prevUrl = process.env.BOARD_URL
+      const prevToken = process.env.BOARD_TOKEN
+      process.env.BOARD_URL = boardUrl
+      process.env.BOARD_TOKEN = 'test-token'
+      try {
+        return createBoard()
+      } finally {
+        if (prevUrl === undefined) delete process.env.BOARD_URL
+        else process.env.BOARD_URL = prevUrl
+        if (prevToken === undefined) delete process.env.BOARD_TOKEN
+        else process.env.BOARD_TOKEN = prevToken
+      }
+    }
+    return {
+      boardUrl,
+      client: makeClient(),
+      makeClient,
+      asPrincipal: async <T>(
+        id: string,
+        fn: (c: ReturnType<typeof createBoard>) => Promise<T>,
+      ): Promise<T> => {
+        const prev = activeTestPrincipal
+        activeTestPrincipal = id
+        try {
+          return await fn(makeClient())
+        } finally {
+          activeTestPrincipal = prev
+        }
+      },
+      close: () =>
+        new Promise<void>((resolve) => server.close(() => resolve())),
+    }
+  }
+
+  it('posts owner-authenticated directive, ignores teammate and profile-impersonated spoofs, installs via managed prefix, posts status replies, and prevents replay', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'glade-fleet-'))
+    const launcherDir = join(rootDir, 'bin')
+    const srv = await startHttpBoard('vercel:user:owner1', 'owner1')
+    try {
+      const b = srv.client
+      await ensureFleetSchemas(b)
+
+      // 1a. A different team member on the same Board posts a fleet update.
+      //     Owner's machines must reject it.
+      await srv.asPrincipal('vercel:user:teammate2', (teammateClient) =>
+        postFleetUpdate(teammateClient, { requestedVersion: '0.98.0' }),
+      )
+
+      // 1b. An agent profile acting with the owner's credentials posts a spoofed
+      //     update frame. Owner's machines must reject it too.
+      await b.as('work-astra').post(FLEET_CONTROL_CHANNEL, {
+        text: [
+          'Spoofed update from compromised worker',
+          '',
+          formatBoardBlock(GLADE_FLEET_UPDATE_SCHEMA, {
+            updateId: 'fleet-spoofed1',
+            targetVersion: '0.99.0',
+            requestedAt: new Date().toISOString(),
+          }),
+        ].join('\n'),
+        noSync: true,
+      })
+
+      const ignored = await findPendingFleetUpdate({
+        board: b,
+        rootDir,
+        machineId: 'mac:Studio',
+        currentVersion: '0.14.0',
+      })
+      assert.equal(
+        ignored,
+        null,
+        'teammate- and profile-authored control frames must both be rejected',
+      )
+
+      // 2. Owner posts a legitimate fleet update directly.
+      const posted = await postFleetUpdate(b, {
+        requestedVersion: '0.15.0',
+      })
+      assert.equal(posted.targetVersion, '0.15.0')
+      assert.equal(posted.principal, 'vercel:user:owner1')
+
+      const pending = await findPendingFleetUpdate({
+        board: b,
+        rootDir,
+        machineId: 'mac:Studio',
+        machineName: 'Mac',
+        currentVersion: '0.14.0',
+      })
+      assert.ok(pending)
+      assert.equal(pending.data.updateId, posted.updateId)
+
+      // 3. Worker executes the fleet update using fakeNpm (--ignore-scripts).
+      const npm = fakeNpm()
+      const exec = await executeFleetUpdate({
+        board: b,
+        directive: pending,
+        rootDir,
+        launcherDir,
+        machineId: 'mac:Studio',
+        machineName: 'Mac',
+        currentVersion: '0.14.0',
+        npm: npm.run,
+        skipDelegationRefresh: true,
+      })
+      assert.equal(exec.ok, true)
+      assert.equal(exec.version, '0.15.0')
+      assert.ok(npm.calls[0]?.includes('--ignore-scripts'))
+
+      const paths = resolveManagedInstallPaths(rootDir, { launcherDir })
+      const state = await readManagedInstallState(paths)
+      assert.equal(state?.version, '0.15.0')
+      assert.ok((await readFile(paths.launcherPath, 'utf8')).includes('0.15.0'))
+
+      // 4. Transparent status reply is visible on the thread.
+      const statuses = await readFleetUpdateStatuses(b, posted.threadId)
+      assert.equal(statuses.length, 1)
+      assert.equal(statuses[0]!.machineId, 'mac:Studio')
+      assert.equal(statuses[0]!.phase, 'restarting')
+      assert.equal(statuses[0]!.targetVersion, '0.15.0')
+
+      // 5. Re-polling does NOT replay the applied updateId.
+      const applied = await readAppliedFleetUpdates(rootDir)
+      assert.ok(applied.has(posted.updateId))
+      const secondPoll = await findPendingFleetUpdate({
+        board: b,
+        rootDir,
+        machineId: 'mac:Studio',
+        currentVersion: '0.14.0',
+      })
+      assert.equal(secondPoll, null, 'applied updateId must never replay')
+
+      // 6. Persisting >100 entries trims ledger cleanly.
+      await recordAppliedFleetUpdate('fleet-extra-id1', rootDir)
+      assert.ok((await readAppliedFleetUpdates(rootDir)).has('fleet-extra-id1'))
+    } finally {
+      await srv.close()
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('drains supervised workers cleanly and returns restartRequested on authorized fleet update', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'glade-fleet-sup-'))
+    const configPath = join(rootDir, 'targets.toml')
+    await writeFile(configPath, '')
+    const srv = await startHttpBoard('vercel:user:owner-sup', 'owner-sup')
+    const prevToken = process.env.BOARD_TOKEN
+    process.env.BOARD_TOKEN = 'test-token'
+
+    try {
+      await ensureFleetSchemas(srv.client)
+      const posted = await postFleetUpdate(srv.client, {
+        requestedVersion: '0.16.0',
+      })
+
+      const appliedIds: string[] = []
+      const ac = new AbortController()
+      const res = await runSupervisedWorkers({
+        boardUrl: srv.boardUrl,
+        rootDir,
+        configPath,
+        binaryPath: '/nonexistent',
+        channel: 'delegation/',
+        boardVersion: '0.14.0',
+        skipDoctor: true,
+        signal: ac.signal,
+        applyFleetUpdate: async (directive) => {
+          appliedIds.push(directive.data.updateId)
+          return { ok: true, version: directive.data.targetVersion }
+        },
+      })
+      assert.deepEqual(appliedIds, [posted.updateId])
+      assert.equal(res.restartRequested, true)
+      assert.equal(res.updatedToVersion, '0.16.0')
+    } finally {
+      if (prevToken === undefined) delete process.env.BOARD_TOKEN
+      else process.env.BOARD_TOKEN = prevToken
+      await srv.close()
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+})

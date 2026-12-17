@@ -9,8 +9,12 @@ import { publishWorkerPresence, readWorkerPresence } from '../src/presence.ts'
 import { parseSha256Sums, platformReleaseAsset } from '../src/provision.ts'
 import { buildMacLaunchdPlist } from '../src/service.ts'
 import {
+  addProjectPolicy,
   alignTargetsToml,
   initTargetsToml,
+  parseDelegateCliArgs,
+  parseGitRemoteProject,
+  resolveProjectAddArgs,
   setBoardConnection,
 } from '../src/setup.ts'
 import { classifyTargetDomain, parseTargetsConfig } from '../src/targets.ts'
@@ -124,6 +128,23 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *agent-delegati
     assert.ok(plist.includes('work &amp; home/targets.toml'))
     assert.match(plist, /<string>--remote<\/string>/)
     assert.match(plist, /<string>com\.gladeai\.glade-board<\/string>/)
+
+    const managedPlist = buildMacLaunchdPlist({
+      nodePath: '/usr/local/bin/node',
+      cliPath: '/opt/glade-board/cli.js',
+      launcherPath: '/tmp/home/.local/bin/glade-board',
+      remote: true,
+      stdoutLog: '/tmp/out.log',
+      stderrLog: '/tmp/err.log',
+      pathEnv: '/usr/local/bin:/usr/bin',
+      homeDir: '/tmp/home',
+      workingDir: '/tmp/home',
+    })
+    assert.match(
+      managedPlist,
+      /<key>ProgramArguments<\/key>\s*<array>\s*<string>\/tmp\/home\/\.local\/bin\/glade-board<\/string>\s*<string>up<\/string>\s*<string>--remote<\/string>\s*<\/array>/,
+    )
+    assert.doesNotMatch(managedPlist, /\/opt\/glade-board\/cli\.js/)
   })
 
   it('automatically aligns legacy personal target names and adds canonical aliases', async () => {
@@ -319,5 +340,157 @@ model = "gemini-2.5-pro"
     })
     assert.doesNotMatch(summary, /\bWork\b/)
     assert.match(summary, /Personal\s+work-example\s+\(Mac\)/)
+  })
+
+  it('parses SSH, HTTPS, and ssh:// Git remote URLs into org/repo', () => {
+    assert.equal(
+      parseGitRemoteProject('git@github.com:gladeai/agent-plugins.git'),
+      'gladeai/agent-plugins',
+    )
+    assert.equal(
+      parseGitRemoteProject('https://github.com/example/app.git'),
+      'example/app',
+    )
+    assert.equal(
+      parseGitRemoteProject('https://github.com/example/app/'),
+      'example/app',
+    )
+    assert.equal(
+      parseGitRemoteProject('ssh://git@github.com/acme/tools.git'),
+      'acme/tools',
+    )
+    assert.equal(parseGitRemoteProject('/local/bare/repo'), undefined)
+  })
+
+  it('resolves zero-flag project add from Git origin and Board-synced billing policy', () => {
+    const git = { repoRoot: '/projects/app', project: 'example/app' }
+
+    // Machine 1: `--personal` shorthand infers org/repo + workspace from git.
+    const first = resolveProjectAddArgs({
+      personalFlag: true,
+      detectedGit: git,
+    })
+    assert.equal(first.ok, true)
+    if (first.ok) {
+      assert.equal(first.pattern, 'example/app')
+      assert.equal(first.workspace, '/projects/app')
+      assert.deepEqual(first.allowedDomains, ['personal'])
+      assert.equal(first.preferDomain, 'personal')
+      assert.equal(first.billingSource, 'flags')
+      assert.equal(first.shouldSyncPolicy, true)
+    }
+
+    // Machine 2: zero flags inherits billing policy from Board and records local workspace.
+    const second = resolveProjectAddArgs({
+      detectedGit: { repoRoot: 'C:\\projects\\app', project: 'example/app' },
+      boardPolicies: [
+        {
+          pattern: 'example/*',
+          allowedDomains: ['personal', 'work'],
+          preferDomain: 'personal',
+        },
+      ],
+    })
+    assert.equal(second.ok, true)
+    if (second.ok) {
+      assert.equal(second.pattern, 'example/app')
+      assert.equal(second.workspace, 'C:\\projects\\app')
+      assert.deepEqual(second.allowedDomains, ['personal', 'work'])
+      assert.equal(second.preferDomain, 'personal')
+      assert.equal(second.billingSource, 'board')
+      assert.equal(second.shouldSyncPolicy, false)
+    }
+
+    // Explicit wildcard pattern never attaches a single repo's workspace path automatically.
+    const wildcard = resolveProjectAddArgs({
+      explicitPattern: 'example/*',
+      workFlag: true,
+      detectedGit: git,
+    })
+    assert.equal(wildcard.ok, true)
+    if (wildcard.ok) {
+      assert.equal(wildcard.workspace, undefined)
+      assert.deepEqual(wildcard.allowedDomains, ['work'])
+    }
+
+    // No policy yet and no flags asks for domain choice instead of silently defaulting to work.
+    const unknown = resolveProjectAddArgs({ detectedGit: git })
+    assert.equal(unknown.ok, false)
+    if (!unknown.ok) {
+      assert.equal(unknown.needsDomainChoice, true)
+      assert.equal(unknown.pattern, 'example/app')
+    }
+  })
+
+  it('preserves existing publish policy when updating a project entry with addProjectPolicy', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-proj-'))
+    const configPath = join(dir, 'targets.toml')
+    try {
+      const { writeFile } = await import('node:fs/promises')
+      await writeFile(
+        configPath,
+        `[projects."example/app"]
+allowed_domains = ["personal"]
+prefer_domain = "personal"
+publish = "never"
+`,
+      )
+      await addProjectPolicy({
+        configPath,
+        pattern: 'example/app',
+        allowedDomains: ['personal'],
+        preferDomain: 'personal',
+        workspace: '/projects/app',
+      })
+      const parsed = parseTargetsConfig(await readFile(configPath, 'utf8'))
+      assert.deepEqual(parsed.projects[0], {
+        pattern: 'example/app',
+        allowedDomains: ['personal'],
+        preferDomain: 'personal',
+        workspace: '/projects/app',
+        publish: 'never',
+      })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('parses both positional shorthand and explicit flags in parseDelegateCliArgs', () => {
+    assert.deepEqual(
+      parseDelegateCliArgs(
+        [
+          'personal-codex',
+          'Check Windows path edge cases',
+          '--workspace-mode',
+          'none',
+        ],
+        'example/app',
+      ),
+      {
+        project: 'example/app',
+        colleague: 'personal-codex',
+        summary: 'Check Windows path edge cases',
+        summaryFile: undefined,
+      },
+    )
+    assert.deepEqual(
+      parseDelegateCliArgs(
+        [
+          '--project',
+          'acme/api',
+          '--colleague',
+          'reviewer',
+          '--summary-file',
+          'brief.txt',
+        ],
+        'example/app',
+      ),
+      {
+        project: 'acme/api',
+        colleague: 'reviewer',
+        summary: undefined,
+        summaryFile: 'brief.txt',
+      },
+    )
   })
 })

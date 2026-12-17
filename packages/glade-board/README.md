@@ -4,6 +4,95 @@
 
 Projects the runtime-portable `BoardHandle` contract onto hosted Vercel Board, local `vb serve`, or in-process `@vercel/board/backend-local` (`local({ memory: true })`), keeping `@gladeai/agent-plugins` browser-safe (`node=[]`) with zero `@vercel/board` dependency.
 
+## The managed install
+
+`glade-board setup` is usually run through `npx`, so the CLI it starts lives in
+npm's `_npx` cache. Handing that path to a LaunchAgent or Scheduled Task produces
+a login service that works today and then breaks weeks later, when npm evicts a
+directory the service still depends on. `setup` therefore establishes a stable
+install first and points the login service at a launcher:
+
+```
+~/.local/share/glade-board/          # %LOCALAPPDATA%\glade-board on Windows
+  versions/0.14.0/node_modules/…     # one exact published version per directory
+  staging/                           # in-progress installs, same filesystem
+  current.json                       # which version is active, and which node runs it
+  bin/glade-board.cmd                # Windows only: launcher dir, added to user PATH
+~/.local/bin/glade-board             # the launcher (POSIX)
+```
+
+`GLADE_BOARD_HOME` moves that prefix, and the launcher follows `XDG_BIN_HOME`.
+
+Activating a version writes `current.json` and rewrites the launcher, then
+prunes older versions: three are kept in total, and the active one is always
+among them. Both writes replace small files atomically, so switching versions
+never has to move a directory that a running process holds open — which is what
+makes it work on Windows, where renaming such a directory fails with `EBUSY`.
+
+Installs pin an exact version and pass `--ignore-scripts`: installing a package
+must not run arbitrary code as a side effect. Each tree is staged, checked for
+the expected package name, version, and CLI entrypoint, and only then promoted,
+so a truncated or substituted download can never become the running CLI.
+
+The launcher runs the Node binary recorded at activation time. Set
+`GLADE_BOARD_NODE` before invoking it to run the managed version under a
+different interpreter.
+
+### Updating
+
+```sh
+glade-board update                          # latest published version on this machine
+glade-board update --version 0.15.0         # an exact version
+glade-board update --allow-downgrade        # move backwards deliberately (local only)
+glade-board update --no-service             # install only; leave the login service
+glade-board update --dir <home>             # update a non-default Board home
+```
+
+An update installs into the versioned prefix, activates it, refreshes the
+pinned `agent-delegation` binary to match the newly installed package, and
+restarts the login service (migrating legacy direct-`cli.js` / `npx` services
+onto the stable launcher automatically).
+
+### Fleet updates across machines
+
+When you have multiple machines (for example, a Mac laptop and a Windows
+workstation) connected to the same Vercel `board`, you can roll out an update
+to all of them from one terminal:
+
+```sh
+glade-board fleet update --wait                     # update all connected machines to latest
+glade-board fleet update --version 0.15.0 --wait    # pin an exact version
+glade-board fleet update --machine Desktop --wait   # target specific machine(s)
+glade-board fleet status <threadId>                 # inspect per-machine rollout replies
+```
+
+Each connected supervisor polls `delegation/control` and posts transparent
+`noSync` status replies (`seen` / `draining` → `updating` → `restarting`,
+`up_to_date`, or `failed`) on the update thread, draining any in-flight worker
+turns before restarting onto the newly activated version.
+
+Fleet updates fail closed on every security boundary:
+
+- **Owner-only principal:** Workers verify `msg.by.principal === (await board.me()).principal` against the Board server's verified identity (never payload text) and require an authenticated `person` principal.
+- **No agent-profile impersonation:** Control frames posted through `board.as(<profile>)` (`msg.by.profile !== null`), synced from external platforms (`msg.from !== null`), or edited after posting (`msg.editedAt !== null`) are rejected, so a compromised delegated worker cannot trigger fleet updates on sibling machines.
+- **Strict npm supply-chain bounds:** Only strict `major.minor.patch` versions of `@gladeai/agent-plugins-board` are accepted, installed with `--ignore-scripts` and `npm_config_ignore_scripts=true`, verified for package name/version and non-symlink CLI entrypoint before promotion, and never downgraded remotely.
+- **Replay & freshness protection:** Directives outside the 24-hour freshness window or already recorded in `<rootDir>/fleet-updates.json` are ignored.
+
+`--dir` updates that home only. When it names a different home than the one the
+login service runs out of, the service is left alone.
+
+`setup` stays forgiving when it cannot establish an install — a first run on a
+machine with no network still produces a working setup. The service then runs
+the CLI through `npx`, `setup` says so, and re-running it later fixes the
+service in place.
+
+`glade-board status` stays quiet about a healthy managed install, and otherwise
+says where it stands: it names the active version and launcher (`--verbose`
+always prints them), and when the running CLI came from `npx` it says so and
+points at `glade-board update`. A login service that quietly runs out of npm's
+cache is the failure this install exists to prevent, so it should be visible
+rather than inferred.
+
 ## Codex workers on Windows
 
 Put the matching `codex.exe` and `codex-code-mode-host.exe` from the same release of `@openai/codex-win32-x64` together in a directory on the worker's `PATH`, ahead of any npm or mise shims. Run `where.exe codex` to check that `codex.exe` appears first. A `codex.cmd` shim passes the delegated prompt through `cmd.exe`, which can mangle or truncate multiline arguments to `codex exec`.

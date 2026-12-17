@@ -15,7 +15,10 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { Board } from '@vercel/board'
 import { extractReleaseArchive } from '../src/provision.ts'
-import { installWindowsBoardService } from '../src/service.ts'
+import {
+  installWindowsBoardService,
+  restartBoardService,
+} from '../src/service.ts'
 import { initTargetsToml, seedBoardProjectPolicies } from '../src/setup.ts'
 import {
   loadTargetsConfig,
@@ -73,6 +76,59 @@ it('migrates the Startup launcher to a limited, interactive task and restarts th
     restart,
     /Stop-ScheduledTask.*Get-CimInstance.*node\.exe.*agent-plugins-board.*up.*Stop-Process.*Start-ScheduledTask.*Get-ScheduledTask/s,
   )
+})
+
+it('writes a Windows launcher using GLADE_BOARD_LAUNCHER when launcherPath is provided and migrates legacy npx VBS on restart', async (t) => {
+  const opts = await fixture(t)
+  const managedLauncher = join(opts.rootDir, 'bin', 'glade-board.cmd')
+  const scripts: string[] = []
+  const runPs = async (script: string) => {
+    scripts.push(script)
+    return 'Running'
+  }
+  // 1. Seed a legacy npx-based supervisor.vbs first.
+  await installWindowsBoardService(opts, runPs)
+  const legacyVbs = await readFile(
+    join(opts.rootDir, 'supervisor.vbs'),
+    'utf16le',
+  )
+  assert.match(legacyVbs, /npx -y @gladeai\/agent-plugins-board up --remote/)
+
+  // 2. restartBoardService with launcherPath should migrate supervisor.vbs and restart.
+  scripts.length = 0
+  const restarted = await restartBoardService({
+    rootDir: opts.rootDir,
+    launcherPath: managedLauncher,
+    platform: 'win32',
+    runPowerShell: runPs,
+  })
+  assert.equal(restarted.restarted, true)
+  assert.equal(restarted.migrated, true)
+  const migratedVbs = await readFile(
+    join(opts.rootDir, 'supervisor.vbs'),
+    'utf16le',
+  )
+  assert.ok(
+    migratedVbs.includes(`env("GLADE_BOARD_LAUNCHER") = "${managedLauncher}"`),
+  )
+  assert.match(
+    migratedVbs,
+    /WScript\.Quit WshShell\.Run\("cmd\.exe \/d \/c call ""%GLADE_BOARD_LAUNCHER%"" up --remote >> ""supervisor\.log"" 2>&1", 0, True\)/,
+  )
+  assert.equal(scripts.length, 2, 'migration registers + restarts task')
+
+  // 3. Subsequent restartBoardService calls only restart without re-registering.
+  scripts.length = 0
+  const second = await restartBoardService({
+    rootDir: opts.rootDir,
+    launcherPath: managedLauncher,
+    platform: 'win32',
+    runPowerShell: runPs,
+  })
+  assert.equal(second.restarted, true)
+  assert.equal(second.migrated, false)
+  assert.equal(scripts.length, 1, 'already-migrated service only restarts')
+  assert.match(scripts[0]!, /Start-ScheduledTask/)
 })
 
 it('installs a logging Startup fallback for next logon when registration is denied', async (t) => {
@@ -140,6 +196,52 @@ it(
         '-y @gladeai/agent-plugins-board up --remote',
         'supervisor failed',
       ],
+    )
+  },
+)
+
+it(
+  'propagates the supervisor exit code through WSH and appends both output streams via managed launcher',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const opts = await fixture(t)
+    const managedDir = join(opts.rootDir, 'bin')
+    const managedLauncher = join(managedDir, 'glade-board.cmd')
+    await mkdir(managedDir, { recursive: true })
+    await writeFile(
+      managedLauncher,
+      '@echo off\r\necho %*\r\necho managed failed 1>&2\r\nexit /b 23\r\n',
+    )
+    await installWindowsBoardService(
+      { ...opts, launcherPath: managedLauncher },
+      async () => 'Ready',
+    )
+    const systemRoot = process.env.SystemRoot!
+    const system32 = join(systemRoot, 'System32')
+    const wscript = join(system32, 'wscript.exe')
+    const log = join(opts.rootDir, 'supervisor.log')
+    await writeFile(log, 'prior managed run\r\n')
+    await assert.rejects(
+      promisify(execFile)(
+        wscript,
+        ['//B', '//NoLogo', join(opts.rootDir, 'supervisor.vbs')],
+        {
+          timeout: 10000,
+          env: {
+            SystemRoot: systemRoot,
+            Path: system32,
+            PATHEXT: '.EXE;.CMD',
+          },
+        },
+      ),
+      { code: 23 },
+    )
+    assert.deepEqual(
+      (await readFile(log, 'utf8'))
+        .trimEnd()
+        .split(/\r?\n/)
+        .map((line) => line.trimEnd()),
+      ['prior managed run', 'up --remote', 'managed failed'],
     )
   },
 )

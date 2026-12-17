@@ -234,6 +234,7 @@ export async function startLocalBoard(
   const args = [
     cliPath,
     'serve',
+    '--no-open',
     '--port',
     String(port),
     '--dir',

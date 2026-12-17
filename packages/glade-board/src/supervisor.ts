@@ -5,6 +5,13 @@ import {
   type DoctorReport,
   type DoctorTargetHealth,
 } from './executor.ts'
+import {
+  executeFleetUpdate,
+  findPendingFleetUpdate,
+  FLEET_UPDATE_RESTART_EXIT_CODE,
+  postFleetUpdateStatus,
+  type FleetUpdateDirective,
+} from './fleet.ts'
 import { createVercelBoardHandle, toBoardClaim } from './index.ts'
 import { connectBoardAtUrl, resolveLocalBoardPaths } from './local.ts'
 import { readBoardProjectPolicies } from './policies.ts'
@@ -62,6 +69,11 @@ export interface RunSupervisedWorkersOptions {
    */
   readonly drainSignal?: AbortSignal | undefined
   readonly signal: AbortSignal
+  /**
+   * Disable polling `delegation/control` for owner-authenticated fleet updates.
+   * Defaults to enabled when running under `glade-board up`.
+   */
+  readonly disableFleetUpdate?: boolean | undefined
   /** Optional dependency hooks for deterministic testing. */
   readonly loadConfig?: (configPath: string) => Promise<TargetsConfig>
   readonly runDoctor?: (opts: {
@@ -73,6 +85,17 @@ export interface RunSupervisedWorkersOptions {
     readonly target: DelegationTarget
     readonly onProviderDegraded: (reason: string, remediation: string) => void
   }) => DelegationExecutor
+  /** Optional hook overriding the fleet-update executor in tests. */
+  readonly applyFleetUpdate?: (directive: FleetUpdateDirective) => Promise<{
+    readonly ok: boolean
+    readonly version?: string
+    readonly error?: string
+  }>
+}
+
+export interface RunSupervisedWorkersResult {
+  readonly restartRequested?: boolean | undefined
+  readonly updatedToVersion?: string | undefined
 }
 
 /**
@@ -85,7 +108,7 @@ export interface RunSupervisedWorkersOptions {
  */
 export async function runSupervisedWorkers(
   opts: RunSupervisedWorkersOptions,
-): Promise<void> {
+): Promise<RunSupervisedWorkersResult> {
   const { raw } = connectBoardAtUrl(opts.boardUrl)
   const handle = createVercelBoardHandle(raw)
   const paths = resolveLocalBoardPaths(opts.rootDir)
@@ -379,6 +402,36 @@ export async function runSupervisedWorkers(
     }
   }
 
+  let pendingFleetUpdate: FleetUpdateDirective | null = null
+  let triggerFleetDrain: ((directive: FleetUpdateDirective) => void) | null =
+    null
+  let fleetUpdateResult: RunSupervisedWorkersResult = {}
+
+  const checkFleetUpdates = async () => {
+    if (
+      opts.disableFleetUpdate ||
+      opts.once ||
+      pendingFleetUpdate ||
+      opts.signal.aborted ||
+      opts.drainSignal?.aborted
+    ) {
+      return
+    }
+    const directive = await findPendingFleetUpdate({
+      board: raw,
+      rootDir: opts.rootDir,
+      machineId,
+      machineName: state.machineName,
+      currentVersion: opts.boardVersion,
+    }).catch(() => null)
+    if (!directive) return
+    pendingFleetUpdate = directive
+    console.log(
+      `[glade-board] authorized fleet update ${directive.data.updateId}: ${opts.boardVersion ?? 'unknown'} -> ${directive.data.targetVersion}`,
+    )
+    triggerFleetDrain?.(directive)
+  }
+
   const swept = await sweepPersistedClaims({ board: handle, claimStore })
   if (swept > 0) {
     console.log(
@@ -387,37 +440,63 @@ export async function runSupervisedWorkers(
   }
 
   await reconcile(true)
+  await checkFleetUpdates()
 
   if (opts.once) {
     // Wait until all single-shot worker loops finish their first turn.
     while (activeWorkers.size > 0 && !opts.signal.aborted) {
       await new Promise((r) => setTimeout(r, 100))
     }
-    return
+    return {}
   }
 
   // Stay alive and periodically re-probe doctor + refresh presence heartbeats
   // so targets (e.g. VS Code AHP) come online automatically if opened after login,
   // and live machines remain fresh within DEFAULT_PRESENCE_TTL_MS.
-  // On `drainSignal`, stop claiming new tasks and wait for any in-flight turns
-  // to finish cleanly instead of interrupting active colleagues.
+  // On `drainSignal` (or an authorized `glade.fleet-update@1` directive), stop
+  // claiming new tasks and wait for any in-flight turns to finish cleanly
+  // instead of interrupting active colleagues.
   await new Promise<void>((resolve) => {
     let settled = false
+    let timer: ReturnType<typeof setInterval> | undefined
+    let fleetTimer: ReturnType<typeof setInterval> | undefined
+
+    const stopTimers = () => {
+      if (timer) clearInterval(timer)
+      if (fleetTimer) clearInterval(fleetTimer)
+      timer = undefined
+      fleetTimer = undefined
+    }
+
+    const startTimers = () => {
+      stopTimers()
+      timer = setInterval(() => {
+        if (
+          !opts.signal.aborted &&
+          !opts.drainSignal?.aborted &&
+          !pendingFleetUpdate
+        ) {
+          void reconcile(false)
+        }
+      }, reprobeIntervalMs)
+      // Poll `delegation/control` more frequently than doctor re-probing so
+      // `glade-board fleet update` feels responsive across connected machines.
+      const fleetPollMs = Math.min(reprobeIntervalMs, 15_000)
+      fleetTimer = setInterval(() => {
+        void checkFleetUpdates()
+      }, fleetPollMs)
+    }
+
     const finish = () => {
       if (settled) return
       settled = true
-      clearInterval(timer)
+      stopTimers()
       resolve()
     }
 
-    const timer = setInterval(() => {
-      if (!opts.signal.aborted && !opts.drainSignal?.aborted) {
-        void reconcile(false)
-      }
-    }, reprobeIntervalMs)
+    startTimers()
 
-    const beginDrain = () => {
-      clearInterval(timer)
+    const drainAllWorkers = async () => {
       const pending = [...activeWorkers.values()]
       if (pending.length > 0) {
         console.log(
@@ -425,11 +504,77 @@ export async function runSupervisedWorkers(
         )
       }
       for (const entry of pending) entry.drain()
-      void Promise.all(pending.map((e) => e.done)).then(finish)
+      await Promise.all(pending.map((e) => e.done))
     }
 
+    const beginDrain = () => {
+      stopTimers()
+      void drainAllWorkers().then(finish)
+    }
+
+    const beginFleetUpdate = (directive: FleetUpdateDirective) => {
+      stopTimers()
+      void (async () => {
+        const activeCount = activeWorkers.size
+        await postFleetUpdateStatus(raw, directive.threadId, {
+          updateId: directive.data.updateId,
+          machineId,
+          machineName: state.machineName,
+          platform: process.platform,
+          phase: activeCount > 0 ? 'draining' : 'seen',
+          fromVersion: opts.boardVersion,
+          targetVersion: directive.data.targetVersion,
+          ...(activeCount > 0
+            ? {
+                detail: `draining ${String(activeCount)} active worker loop(s)`,
+              }
+            : {}),
+        }).catch(() => undefined)
+
+        await drainAllWorkers()
+        if (opts.signal.aborted) {
+          finish()
+          return
+        }
+
+        const applied = opts.applyFleetUpdate
+          ? await opts.applyFleetUpdate(directive)
+          : await executeFleetUpdate({
+              board: raw,
+              directive,
+              rootDir: opts.rootDir,
+              machineId,
+              machineName: state.machineName,
+              currentVersion: opts.boardVersion,
+            })
+
+        if (applied.ok) {
+          fleetUpdateResult = {
+            restartRequested: true,
+            updatedToVersion: applied.version ?? directive.data.targetVersion,
+          }
+          finish()
+          return
+        }
+
+        // Update failed cleanly (status reply already posted). Resume normal
+        // supervision instead of crashing the daemon; the updateId is already
+        // recorded so we will not retry it in a tight loop.
+        console.error(
+          `[glade-board] fleet update ${directive.data.updateId} failed: ${applied.error ?? 'unknown error'}`,
+        )
+        pendingFleetUpdate = null
+        await reconcile(false)
+        if (!settled && !opts.signal.aborted && !opts.drainSignal?.aborted) {
+          startTimers()
+        }
+      })()
+    }
+
+    triggerFleetDrain = beginFleetUpdate
+
     const forceAbort = () => {
-      clearInterval(timer)
+      stopTimers()
       for (const entry of activeWorkers.values()) entry.abort()
       activeWorkers.clear()
       finish()
@@ -443,7 +588,15 @@ export async function runSupervisedWorkers(
       beginDrain()
       return
     }
+    if (pendingFleetUpdate) {
+      beginFleetUpdate(pendingFleetUpdate)
+      return
+    }
     opts.drainSignal?.addEventListener('abort', beginDrain, { once: true })
     opts.signal.addEventListener('abort', forceAbort, { once: true })
   })
+
+  return fleetUpdateResult
 }
+
+export { FLEET_UPDATE_RESTART_EXIT_CODE }

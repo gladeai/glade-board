@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,8 +30,24 @@ export function buildMacLaunchdPlist(opts: {
   readonly pathEnv: string
   readonly homeDir: string
   readonly workingDir: string
+  /**
+   * Managed launcher that always resolves to the active installed version.
+   *
+   * Pointing the LaunchAgent at the launcher rather than at a version-specific
+   * `cli.js` is what makes updates invisible to launchd: `glade-board update`
+   * rewrites the launcher, the service restarts, and the plist never changes.
+   */
+  readonly launcherPath?: string | undefined
 }): string {
   const modeFlag = opts.remote ? '--remote' : '--with-workers'
+  const program = opts.launcherPath
+    ? `    <string>${xmlEscape(opts.launcherPath)}</string>
+    <string>up</string>
+    <string>${modeFlag}</string>`
+    : `    <string>${xmlEscape(opts.nodePath)}</string>
+    <string>${xmlEscape(opts.cliPath)}</string>
+    <string>up</string>
+    <string>${modeFlag}</string>`
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -40,10 +56,7 @@ export function buildMacLaunchdPlist(opts: {
   <string>${MAC_LAUNCHD_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${xmlEscape(opts.nodePath)}</string>
-    <string>${xmlEscape(opts.cliPath)}</string>
-    <string>up</string>
-    <string>${modeFlag}</string>
+${program}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -100,34 +113,71 @@ async function runWindowsPowerShell(script: string): Promise<string> {
   }
 }
 
+/**
+ * Escape a value for embedding inside a VBScript double-quoted string literal.
+ */
+function escapeVbsString(value: string): string {
+  return value.replaceAll('"', '""')
+}
+
+function buildWindowsRestartScript(name: string): string {
+  return `if ((Get-ScheduledTask -TaskName ${name}).State -in 'Running', 'Queued') {
+  Stop-ScheduledTask -TaskName ${name}
+}
+Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -match 'agent-plugins-board' -and $_.CommandLine -match '(?:^|\\s)"?up"?(?:\\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-ScheduledTask -TaskName ${name}
+foreach ($attempt in 1..10) {
+  Start-Sleep -Milliseconds 200
+  $state = (Get-ScheduledTask -TaskName ${name}).State
+  if ($state -eq 'Running') { break }
+}
+$state.ToString()`
+}
+
 export async function installWindowsBoardService(
   opts: {
     readonly rootDir: string
     readonly startupDir: string
     readonly configPath?: string | undefined
     readonly remote: boolean
+    /** Managed launcher; keeps the task off the evictable `_npx` cache. */
+    readonly launcherPath?: string | undefined
   },
   runPowerShell = runWindowsPowerShell,
 ) {
   const root = resolve(opts.rootDir)
   const launcher = join(root, 'supervisor.vbs')
   const startup = join(opts.startupDir, 'glade-board.vbs')
-  // Set the log directory outside cmd's command line so spaces, %, and &
-  // in a profile path remain literal. WScript.Quit propagates failures to
-  // Task Scheduler. The BOM selects Windows Script Host's Unicode encoding.
+  // Set the log directory and launcher path via process environment outside
+  // cmd's command line so spaces, %, &, and quotes in a profile path remain
+  // literal. WScript.Quit propagates failures to Task Scheduler. The BOM
+  // selects Windows Script Host's Unicode encoding.
   const modeFlag = opts.remote ? '--remote' : '--with-workers'
+  // Prefer the managed launcher so the task survives npm cache eviction. Only
+  // fall back to npx when setup ran without a managed install.
+  // Note: `call "%GLADE_BOARD_LAUNCHER%"` keeps cmd.exe /d /c on a single
+  // command line with no nested-quote stripping and passes the launcher path
+  // safely through the process environment rather than inline cmd parsing.
+  const command = opts.launcherPath
+    ? `call ""%GLADE_BOARD_LAUNCHER%"" up ${modeFlag} >> ""supervisor.log"" 2>&1`
+    : `npx -y @gladeai/agent-plugins-board up ${modeFlag} >> ""supervisor.log"" 2>&1`
   const vbs = Buffer.from(
     [
       '\uFEFFSet WshShell = CreateObject("WScript.Shell")',
-      `WshShell.CurrentDirectory = "${root.replaceAll('"', '""')}"`,
+      `WshShell.CurrentDirectory = "${escapeVbsString(root)}"`,
       'Set env = WshShell.Environment("Process")',
       'env("GLADE_BOARD_HOME") = WshShell.CurrentDirectory',
-      ...(opts.configPath
+      ...(opts.launcherPath
         ? [
-            `env("AGENT_DELEGATION_CONFIG") = "${opts.configPath.replaceAll('"', '""')}"`,
+            `env("GLADE_BOARD_LAUNCHER") = "${escapeVbsString(resolve(opts.launcherPath))}"`,
           ]
         : []),
-      `WScript.Quit WshShell.Run("cmd.exe /d /c npx -y @gladeai/agent-plugins-board up ${modeFlag} >> ""supervisor.log"" 2>&1", 0, True)`,
+      ...(opts.configPath
+        ? [
+            `env("AGENT_DELEGATION_CONFIG") = "${escapeVbsString(opts.configPath)}"`,
+          ]
+        : []),
+      `WScript.Quit WshShell.Run("cmd.exe /d /c ${command}", 0, True)`,
       '',
     ].join('\r\n'),
     'utf16le',
@@ -156,18 +206,7 @@ Register-ScheduledTask -TaskName ${name} -Action $action -Trigger $trigger -Prin
 
   await rm(startup, { force: true })
   // Stopping the task alone leaves its node.exe supervisor behind.
-  const state =
-    await runPowerShell(`if ((Get-ScheduledTask -TaskName ${name}).State -in 'Running', 'Queued') {
-  Stop-ScheduledTask -TaskName ${name}
-}
-Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -match 'agent-plugins-board' -and $_.CommandLine -match '(?:^|\\s)"?up"?(?:\\s|$)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-ScheduledTask -TaskName ${name}
-foreach ($attempt in 1..10) {
-  Start-Sleep -Milliseconds 200
-  $state = (Get-ScheduledTask -TaskName ${name}).State
-  if ($state -eq 'Running') { break }
-}
-$state.ToString()`)
+  const state = await runPowerShell(buildWindowsRestartScript(name))
   return {
     installed: true,
     location: `Scheduled Task: ${WIN_TASK_NAME}`,
@@ -175,6 +214,171 @@ $state.ToString()`)
       state === 'Running'
         ? 'Scheduled Task running'
         : `Scheduled Task installed (state: ${state || 'unknown'}). See glade-board logs.`,
+  }
+}
+
+export interface RestartBoardServiceResult {
+  readonly restarted: boolean
+  readonly migrated: boolean
+  readonly detail: string
+}
+
+/**
+ * Restart the installed login service so it picks up the active managed
+ * version, migrating legacy direct-`cli.js` / `npx` service definitions onto
+ * `launcherPath` first when detected.
+ */
+export async function restartBoardService(
+  opts: {
+    readonly rootDir?: string | undefined
+    readonly configPath?: string | undefined
+    readonly launcherPath?: string | undefined
+    readonly platform?: NodeJS.Platform | undefined
+    readonly runPowerShell?: ((script: string) => Promise<string>) | undefined
+  } = {},
+): Promise<RestartBoardServiceResult> {
+  const platform = opts.platform ?? process.platform
+  const paths = resolveLocalBoardPaths(opts.rootDir)
+
+  if (platform === 'darwin') {
+    const plistPath = join(
+      homedir(),
+      'Library',
+      'LaunchAgents',
+      `${MAC_LAUNCHD_LABEL}.plist`,
+    )
+    let existingPlist: string | null = null
+    try {
+      existingPlist = await readFile(plistPath, 'utf8')
+    } catch {
+      return {
+        restarted: false,
+        migrated: false,
+        detail: 'no LaunchAgent installed (run `glade-board setup` to install)',
+      }
+    }
+    const uid =
+      typeof process.getuid === 'function' ? String(process.getuid()) : ''
+    if (!uid) {
+      return { restarted: false, migrated: false, detail: 'no uid available' }
+    }
+
+    // If a legacy LaunchAgent still targets a direct `cli.js` (e.g. an old
+    // `_npx` cache path or manual `releases/board-*` path) instead of the
+    // stable managed launcher, rewrite and reload it so updates take effect.
+    const needsMigration =
+      Boolean(opts.launcherPath) &&
+      !existingPlist.includes(
+        `<string>${xmlEscape(opts.launcherPath!)}</string>`,
+      )
+    if (needsMigration) {
+      const remote = existingPlist.includes('<string>--remote</string>')
+      await installBoardService({
+        remote,
+        rootDir: opts.rootDir,
+        configPath: opts.configPath,
+        launcherPath: opts.launcherPath,
+      })
+      return {
+        restarted: true,
+        migrated: true,
+        detail: 'LaunchAgent migrated to managed launcher and reloaded',
+      }
+    }
+
+    try {
+      await execFileAsync('launchctl', [
+        'kickstart',
+        '-k',
+        `gui/${uid}/${MAC_LAUNCHD_LABEL}`,
+      ])
+      return {
+        restarted: true,
+        migrated: false,
+        detail: 'launchd kickstart',
+      }
+    } catch (err) {
+      return {
+        restarted: false,
+        migrated: false,
+        detail: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  if (platform === 'win32') {
+    const runPowerShell = opts.runPowerShell ?? runWindowsPowerShell
+    const vbsPath = join(resolve(paths.rootDir), 'supervisor.vbs')
+    let existingVbs: string | null = null
+    try {
+      existingVbs = await readFile(vbsPath, 'utf16le')
+    } catch {
+      return {
+        restarted: false,
+        migrated: false,
+        detail: 'no Windows login service installed',
+      }
+    }
+
+    const expectedLauncher = opts.launcherPath
+      ? escapeVbsString(resolve(opts.launcherPath))
+      : undefined
+    const needsMigration =
+      Boolean(expectedLauncher) &&
+      !existingVbs.includes(
+        `env("GLADE_BOARD_LAUNCHER") = "${expectedLauncher}"`,
+      )
+
+    if (needsMigration) {
+      const remote = existingVbs.includes('up --remote')
+      const appData =
+        process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming')
+      const res = await installWindowsBoardService(
+        {
+          rootDir: paths.rootDir,
+          launcherPath: opts.launcherPath,
+          startupDir: join(
+            appData,
+            'Microsoft',
+            'Windows',
+            'Start Menu',
+            'Programs',
+            'Startup',
+          ),
+          remote,
+          configPath: opts.configPath,
+        },
+        runPowerShell,
+      )
+      return {
+        restarted: res.label === 'Scheduled Task running',
+        migrated: true,
+        detail: `Windows service migrated to managed launcher (${res.label})`,
+      }
+    }
+
+    try {
+      const state = await runPowerShell(
+        buildWindowsRestartScript(`'${WIN_TASK_NAME}'`),
+      )
+      return {
+        restarted: state === 'Running',
+        migrated: false,
+        detail: `Scheduled Task ${state || 'unknown'}`,
+      }
+    } catch (err) {
+      return {
+        restarted: false,
+        migrated: false,
+        detail: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  return {
+    restarted: false,
+    migrated: false,
+    detail: 'manual service mode: restart `glade-board up` to apply',
   }
 }
 
@@ -188,6 +392,15 @@ export async function installBoardService(opts: {
   readonly remote: boolean
   readonly rootDir?: string | undefined
   readonly cliPath?: string | undefined
+  /**
+   * Stable managed launcher to run the service through.
+   *
+   * Without it the LaunchAgent or Scheduled Task would point at whichever
+   * `cli.js` happened to run `setup`, including npm's `_npx` cache entry that
+   * npm is free to evict. The service survives updates only when it targets the
+   * launcher, which is rewritten in place by `glade-board update`.
+   */
+  readonly launcherPath?: string | undefined
 }): Promise<{
   readonly installed: boolean
   readonly location: string
@@ -211,6 +424,9 @@ export async function installBoardService(opts: {
     const plist = buildMacLaunchdPlist({
       nodePath: process.execPath,
       cliPath,
+      ...(opts.launcherPath !== undefined
+        ? { launcherPath: opts.launcherPath }
+        : {}),
       remote: opts.remote,
       configPath,
       stdoutLog: join(paths.rootDir, 'supervisor.stdout.log'),
@@ -246,6 +462,9 @@ export async function installBoardService(opts: {
     const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming')
     return installWindowsBoardService({
       rootDir: paths.rootDir,
+      ...(opts.launcherPath !== undefined
+        ? { launcherPath: opts.launcherPath }
+        : {}),
       startupDir: join(
         appData,
         'Microsoft',

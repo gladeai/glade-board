@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  rename,
   rm,
   writeFile,
 } from 'node:fs/promises'
@@ -169,10 +170,20 @@ export async function ensureAgentDelegationBinary(
     const exeName =
       process.platform === 'win32' ? 'agent-delegation.exe' : 'agent-delegation'
     const extracted = await readFile(join(stageDir, exeName))
-    await rm(dest, { force: true })
-    await writeFile(dest, extracted, { mode: 0o755 })
+    const tmpDest = `${dest}.tmp-${String(process.pid)}`
+    await writeFile(tmpDest, extracted, { mode: 0o755 })
     if (process.platform !== 'win32') {
-      await chmod(dest, 0o755)
+      await chmod(tmpDest, 0o755)
+    }
+    try {
+      await rename(tmpDest, dest)
+    } catch {
+      // On Windows, renaming over an open running executable can fail; fall
+      // back to remove + rename, leaving the prior binary intact if remove fails.
+      await rm(dest, { force: true })
+      await rename(tmpDest, dest)
+    } finally {
+      await rm(tmpDest, { force: true }).catch(() => undefined)
     }
     return { path: dest, downloaded: true, version }
   } finally {
