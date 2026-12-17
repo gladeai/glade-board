@@ -35,7 +35,7 @@ pub fn run(
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: agent-delegation codex run --task FILE --run-dir DIR [--cwd DIR] [--model ID] [--codex-home DIR] [--sandbox MODE] [--resume-from PREVIOUS_RUN [--fresh-scratch] [--reviewed-tool-failure]]"
+                    "Usage: glade-worker codex run --task FILE --run-dir DIR [--cwd DIR] [--model ID] [--codex-home DIR] [--sandbox MODE] [--resume-from PREVIOUS_RUN [--fresh-scratch] [--reviewed-tool-failure]]"
                 );
                 return Ok(0);
             }
@@ -85,7 +85,7 @@ pub fn run(
 
     if subcmd != Some("run") {
         return Err(
-            "use `agent-delegation codex run --task FILE --run-dir DIR [--cwd DIR] [--model ID]`"
+            "use `glade-worker codex run --task FILE --run-dir DIR [--cwd DIR] [--model ID]`"
                 .into(),
         );
     }
@@ -184,6 +184,7 @@ pub fn run(
         .map_err(|e| format!("failed to open {}: {e}", stderr_path.display()))?;
 
     let mut cmd = Command::new("codex");
+    let _ = crate::env::scrub_command(&mut cmd);
     cmd.env("CODEX_HOME", &effective_home);
     // `-a never` is a top-level codex flag (must precede `exec`), and passing the
     // prompt over stdin (`-`) avoids Windows `.cmd` newline mangling and non-TTY hangs.

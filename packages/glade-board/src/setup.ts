@@ -14,7 +14,9 @@ import {
   resolveTargetsTomlPath,
   type BillingDomain,
   type ProjectPolicy,
+  type PublishPolicy,
 } from './targets.ts'
+import { findWorkerBinarySync } from './worker-bin.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -445,11 +447,46 @@ prefer_domain = "personal"
 `
 }
 
+async function runWorkerConfig(
+  args: readonly string[],
+): Promise<string | null> {
+  const workerBin = findWorkerBinarySync()
+  if (!workerBin) return null
+  try {
+    const { stdout } = await execFileAsync(workerBin, ['config', ...args], {
+      windowsHide: true,
+    })
+    return stdout
+  } catch (err) {
+    const stderr =
+      typeof (err as { readonly stderr?: unknown }).stderr === 'string'
+        ? (err as { readonly stderr: string }).stderr.trim()
+        : ''
+    if (stderr.length > 0) {
+      throw new Error(stderr)
+    }
+    return null
+  }
+}
+
 export async function initTargetsToml(opts: {
   readonly configPath?: string | undefined
   readonly force?: boolean | undefined
 }): Promise<{ readonly path: string; readonly created: boolean }> {
   const path = resolveTargetsTomlPath(opts.configPath)
+  const workerOut = await runWorkerConfig([
+    'init',
+    '--config',
+    path,
+    ...(opts.force ? ['--force'] : []),
+    '--json',
+  ])
+  if (workerOut !== null) {
+    return JSON.parse(workerOut) as {
+      readonly path: string
+      readonly created: boolean
+    }
+  }
   if (!opts.force) {
     try {
       await readFile(path, 'utf8')
@@ -469,6 +506,14 @@ export async function setBoardConnection(opts: {
   readonly url?: string | undefined
 }): Promise<string> {
   const path = resolveTargetsTomlPath(opts.configPath)
+  const workerArgs: string[] = ['set-board', '--config', path, '--json']
+  if (opts.name !== undefined) workerArgs.push('--name', opts.name)
+  if (opts.team !== undefined) workerArgs.push('--team', opts.team)
+  if (opts.url !== undefined) workerArgs.push('--url', opts.url)
+  const workerOut = await runWorkerConfig(workerArgs)
+  if (workerOut !== null) {
+    return (JSON.parse(workerOut) as { readonly path: string }).path
+  }
   let raw = ''
   try {
     raw = await readFile(path, 'utf8')
@@ -517,6 +562,10 @@ export async function alignTargetsToml(opts: {
   readonly configPath?: string | undefined
 }): Promise<AlignmentResult> {
   const path = resolveTargetsTomlPath(opts.configPath)
+  const workerOut = await runWorkerConfig(['align', '--config', path, '--json'])
+  if (workerOut !== null) {
+    return JSON.parse(workerOut) as AlignmentResult
+  }
   let raw = ''
   try {
     raw = await readFile(path, 'utf8')
@@ -601,8 +650,45 @@ export async function addProjectPolicy(opts: {
   readonly allowedDomains: readonly BillingDomain[]
   readonly preferDomain: BillingDomain
   readonly workspace?: string | undefined
+  readonly repo?: string | undefined
+  readonly publish?: PublishPolicy | undefined
+  readonly defaultColleague?: string | undefined
+  readonly allowedColleagues?: readonly string[] | undefined
 }): Promise<string> {
   const path = resolveTargetsTomlPath(opts.configPath)
+  const workerArgs: string[] = [
+    'project-add',
+    '--config',
+    path,
+    '--name',
+    opts.pattern,
+    '--allowed',
+    opts.allowedDomains.join(','),
+    '--prefer',
+    opts.preferDomain,
+    '--json',
+  ]
+  if (opts.workspace !== undefined) {
+    workerArgs.push('--workspace', opts.workspace)
+  }
+  if (opts.repo !== undefined) {
+    workerArgs.push('--repo', opts.repo)
+  }
+  if (opts.publish !== undefined) {
+    workerArgs.push('--publish', opts.publish)
+  }
+  if (opts.defaultColleague !== undefined) {
+    workerArgs.push('--default-colleague', opts.defaultColleague)
+  }
+  if (opts.allowedColleagues) {
+    for (const c of opts.allowedColleagues) {
+      workerArgs.push('--allowed-colleague', c)
+    }
+  }
+  const workerOut = await runWorkerConfig(workerArgs)
+  if (workerOut !== null) {
+    return (JSON.parse(workerOut) as { readonly path: string }).path
+  }
   let raw = ''
   try {
     raw = await readFile(path, 'utf8')
@@ -635,6 +721,18 @@ export async function addProjectPolicy(opts: {
   }
   if (opts.workspace !== undefined) {
     nextEntry.workspace = opts.workspace
+  }
+  if (opts.repo !== undefined) {
+    nextEntry.repo = opts.repo
+  }
+  if (opts.publish !== undefined) {
+    nextEntry.publish = opts.publish
+  }
+  if (opts.defaultColleague !== undefined) {
+    nextEntry.default_colleague = opts.defaultColleague
+  }
+  if (opts.allowedColleagues && opts.allowedColleagues.length > 0) {
+    nextEntry.allowed_colleagues = [...opts.allowedColleagues]
   }
   projects[opts.pattern] = nextEntry
   parsed.projects = projects

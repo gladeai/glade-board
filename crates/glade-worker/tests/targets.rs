@@ -6,11 +6,11 @@ fn named_and_direct_provider_commands_launch_their_own_runner() {
     let config = dir.path().join("targets.toml");
     fs::write(&config, "[targets.personal]\nbackend='google'\nmodel='g'\n[targets.writer]\nbackend='claude'\nmodel='c'\n").unwrap();
     for (backend, name, expected) in [
-        ("google", "personal", "agent-delegation google run "),
-        ("claude", "writer", "Usage: agent-delegation claude "),
+        ("google", "personal", "glade-worker google run "),
+        ("claude", "writer", "Usage: glade-worker claude "),
     ] {
         for args in [vec![backend, "--help"], vec!["--target", name, "--help"]] {
-            let output = Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+            let output = Command::new(env!("CARGO_BIN_EXE_glade-worker"))
                 .env("AGENT_DELEGATION_CONFIG", &config)
                 .args(&args)
                 .output()
@@ -65,7 +65,7 @@ fn named_ahp_editor_and_profile_are_independent_of_shell_overrides() {
                 vec![shell_profile],
                 vec![shell_code, shell_profile],
             ] {
-                let output = Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+                let output = Command::new(env!("CARGO_BIN_EXE_glade-worker"))
                     .arg("--config")
                     .arg(&config)
                     .args(["--target", "work", "status"])
@@ -96,7 +96,7 @@ fn named_targets_bind_native_runs_and_leave_direct_commands_independent() {
     let config = dir.join("targets.toml");
     fs::write(&config, "[targets.personal]\nbackend='google'\nmodel='gemini-test'\n[targets.writer]\nbackend='claude'\nmodel='claude-test'\n").unwrap();
     let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+        Command::new(env!("CARGO_BIN_EXE_glade-worker"))
             .env("AGENT_DELEGATION_CONFIG", &config)
             .args(args)
             .output()
@@ -131,7 +131,7 @@ fn named_targets_bind_native_runs_and_leave_direct_commands_independent() {
     // caller happens to have the internal runner variable in its environment.
     for backend in ["google", "claude"] {
         let run = |ambient: bool| {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-delegation"));
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_glade-worker"));
             cmd.args([backend, "run", "--model", "another-model"])
                 .env_remove("AGENT_DELEGATION_TARGET_MODEL");
             if ambient {
@@ -186,7 +186,7 @@ fn saved_target_keeps_the_receipt_location_and_chat_identity_in_one_place() {
     let definition = "[targets.work-neon]\nbackend = 'ahp'\nassignment = { config = 'config.json', receipt = 'receipt.json' }\n";
     fs::write(&registry, definition).unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+        Command::new(env!("CARGO_BIN_EXE_glade-worker"))
             .arg("--config")
             .arg(&registry)
             .args(args)

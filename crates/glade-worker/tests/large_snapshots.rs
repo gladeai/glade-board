@@ -78,7 +78,7 @@ async fn reconnect(oversized: bool) {
             }
         }
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+    let output = Command::new(env!("CARGO_BIN_EXE_glade-worker"))
         .args(["ahp", "reconnect"])
         .arg(&config)
         .arg(&receipt)

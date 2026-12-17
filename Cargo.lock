@@ -3,29 +3,6 @@
 version = 4
 
 [[package]]
-name = "agent-delegation"
-version = "0.4.6"
-dependencies = [
- "ahp",
- "ahp-types",
- "base64",
- "cap-std",
- "chrono",
- "futures-util",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "shlex",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "toml",
- "url",
- "uuid",
-]
-
-[[package]]
 name = "ahp"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -336,6 +313,29 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 7.2.0",
+]
+
+[[package]]
+name = "glade-worker"
+version = "0.1.0"
+dependencies = [
+ "ahp",
+ "ahp-types",
+ "base64",
+ "cap-std",
+ "chrono",
+ "futures-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "url",
+ "uuid",
 ]
 
 [[package]]

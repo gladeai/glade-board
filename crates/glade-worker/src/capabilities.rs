@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 pub(crate) fn describe() -> Value {
     json!({
         "version": 1,
-        "program": "agent-delegation",
+        "program": "glade-worker",
         "packageVersion": env!("CARGO_PKG_VERSION"),
         "scope": "compiled-protocol-only",
         "action": {

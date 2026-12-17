@@ -123,7 +123,7 @@ esac
     }
 
     fn command(&self, mode: &str) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-delegation"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_glade-worker"));
         if self.named {
             cmd.arg("--config")
                 .arg(self.dir.join("targets.toml"))
@@ -883,7 +883,7 @@ async fn reject_new_receipt_without_discovery(f: &Fixture, prior: &Path, destina
     .unwrap();
     let output = timeout(
         Duration::from_secs(10),
-        Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+        Command::new(env!("CARGO_BIN_EXE_glade-worker"))
             .args(["ahp", "new-receipt"])
             .arg(f.dir.join("config"))
             .arg(prior)

@@ -433,6 +433,10 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
         "google" => Ok(Invocation::Google(provider_args(rest, None, None)?)),
         "codex" => Ok(Invocation::Codex(provider_args(rest, None, None)?)),
         "doctor" => parse_doctor(rest, None),
+        "config" => Ok(Invocation::Config {
+            config: None,
+            args: rest.to_vec(),
+        }),
         "ahp" => ahp(rest, None),
         "action" => {
             let [command, store, request] = rest else {
@@ -547,6 +551,15 @@ pub fn invocation(args: Vec<String>) -> Result<Option<Invocation>, UsageError> {
             }
             Some(inv)
         });
+    }
+    if rest.first().is_some_and(|arg| arg == "config") {
+        if name.is_some() {
+            return Err("do not pass --target with `config`".into());
+        }
+        return Ok(Some(Invocation::Config {
+            config: config.map(PathBuf::from),
+            args: rest[1..].to_vec(),
+        }));
     }
     if name.is_none() && rest != ["targets"] {
         if config.is_some() || rest.first().is_some_and(|arg| arg == "targets") {

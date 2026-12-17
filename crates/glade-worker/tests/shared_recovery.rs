@@ -672,7 +672,7 @@ impl Drop for Fixture {
                 .output()
                 .is_ok_and(|output| {
                     String::from_utf8_lossy(&output.stdout)
-                        .contains(env!("CARGO_BIN_EXE_agent-delegation"))
+                        .contains(env!("CARGO_BIN_EXE_glade-worker"))
                 });
             if ours {
                 // SAFETY: kill takes plain integers and has no memory preconditions.
@@ -753,7 +753,7 @@ impl Fixture {
     }
 
     async fn native(&self, arguments: &[&str], request: Option<&Value>) -> Result<Value, String> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegation"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_glade-worker"));
         command.args(arguments).kill_on_drop(true);
         if let Some(request) = request {
             let path = self

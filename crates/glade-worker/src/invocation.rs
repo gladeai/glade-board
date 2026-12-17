@@ -45,6 +45,10 @@ pub enum Invocation {
         target: Option<String>,
         json: bool,
     },
+    Config {
+        config: Option<PathBuf>,
+        args: Vec<String>,
+    },
     Version,
 }
 

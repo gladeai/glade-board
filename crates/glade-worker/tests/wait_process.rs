@@ -143,7 +143,7 @@ impl Fixture {
     }
     fn spawn(store: &Path, request: &Path, verb: &str) -> Process {
         Process(Some(
-            Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+            Command::new(env!("CARGO_BIN_EXE_glade-worker"))
                 .args(["action", verb])
                 .arg(store)
                 .arg(request)

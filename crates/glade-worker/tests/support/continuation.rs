@@ -224,7 +224,7 @@ async fn interrupted_launcher_and_missing_consumption_mapping_never_resend_a_con
         let reference = prepare(&f, &store, &req).await;
         let path = f.dir.join("launch.json");
         fs::write(&path, req.to_string()).unwrap();
-        let mut launcher = Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+        let mut launcher = Command::new(env!("CARGO_BIN_EXE_glade-worker"))
             .args(["action", "launch"])
             .arg(&store)
             .arg(&path)
@@ -303,7 +303,7 @@ async fn outside_turn_winning_after_preflight_is_not_replaced_by_our_submission(
     let reference = prepare(&f, &store, &req).await;
     let path = f.dir.join("race-launch.json");
     fs::write(&path, req.to_string()).unwrap();
-    let launcher = Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+    let launcher = Command::new(env!("CARGO_BIN_EXE_glade-worker"))
         .args(["action", "launch"])
         .arg(&store)
         .arg(path)

@@ -105,7 +105,7 @@ fi
 
     fn run(&self, dir: &Path, resume: bool, emitted: &str, extra: &[&str]) -> Output {
         let root = self.tmp.path();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-delegation"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_glade-worker"));
         cmd.current_dir(if resume { &self.home } else { root })
             .env_clear()
             .env("PATH", root)

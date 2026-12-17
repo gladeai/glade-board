@@ -1,4 +1,4 @@
-import { access, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/glade-board-protocol/collaboration'
 import { runAhpColleagueTurn, runAhpSavedAssignmentTurn } from './ahp-runner.ts'
@@ -9,7 +9,6 @@ import {
 import { runNativeProviderTurn } from './native-runner.ts'
 import { mergeProjectPolicies } from './policies.ts'
 import { defaultMachineId } from './presence.ts'
-import { managedAgentDelegationPath } from './provision.ts'
 import { runSubprocess, sanitizedEnv } from './subprocess.ts'
 import {
   classifyTargetDomain,
@@ -20,6 +19,7 @@ import {
   type TargetsConfig,
 } from './targets.ts'
 import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
+import { resolveWorkerBinary } from './worker-bin.ts'
 import {
   exportWorktreeCheckpoint,
   materializeAttemptWorktree,
@@ -80,23 +80,7 @@ export async function resolveAgentDelegationBinary(
   explicitPath?: string,
   rootDir?: string,
 ): Promise<string> {
-  const candidates = [
-    explicitPath,
-    process.env.AGENT_DELEGATION_BIN,
-    managedAgentDelegationPath(rootDir),
-    'agent-delegation',
-  ].filter((v): v is string => typeof v === 'string' && v.length > 0)
-
-  for (const candidate of candidates) {
-    if (candidate === 'agent-delegation') return candidate
-    try {
-      await access(candidate)
-      return candidate
-    } catch {
-      // try next
-    }
-  }
-  return 'agent-delegation'
+  return resolveWorkerBinary(explicitPath, rootDir)
 }
 
 /**

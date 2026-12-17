@@ -11,16 +11,39 @@ const STRIPPED_ENV_KEYS = [
   'CLAUDE_CODE_USE_FOUNDRY',
   'OPENAI_API_KEY',
   'OPENAI_BASE_URL',
+  'OPENAI_ORG_ID',
+  'OPENAI_ORGANIZATION',
+  'OPENAI_PROJECT',
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
+  'GOOGLE_GEMINI_BASE_URL',
+  'AGY_ADC_AUTH',
   'GOOGLE_APPLICATION_CREDENTIALS',
   'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_GENAI_USE_VERTEXAI',
 ] as const
 
+const STRIPPED_ENV_PREFIXES = [
+  'AGY_LLM_GATEWAY_',
+  'ANTHROPIC_',
+  'OPENAI_',
+  'GEMINI_',
+] as const
+
+const STRIPPED_ENV_SET = new Set<string>(STRIPPED_ENV_KEYS)
+
+export function isScrubbedEnvKey(key: string): boolean {
+  const upper = key.toUpperCase()
+  if (STRIPPED_ENV_SET.has(upper)) return true
+  return STRIPPED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+}
+
 export function sanitizedEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of STRIPPED_ENV_KEYS) {
-    delete env[key]
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!isScrubbedEnvKey(key)) {
+      env[key] = value
+    }
   }
   return env
 }

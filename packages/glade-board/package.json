@@ -40,6 +40,10 @@
       "types": "./dist/targets.d.ts",
       "default": "./dist/targets.js"
     },
+    "./worker-bin": {
+      "types": "./dist/worker-bin.d.ts",
+      "default": "./dist/worker-bin.js"
+    },
     "./executor": {
       "types": "./dist/executor.d.ts",
       "default": "./dist/executor.js"
