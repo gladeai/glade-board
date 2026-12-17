@@ -8,6 +8,7 @@ import {
   isStrictSemver,
   MANAGED_BOARD_PACKAGE,
   readPinnedDelegationVersion,
+  ReleaseAgeBlockedError,
   resolveTargetVersion,
   upgradeManagedBoard,
   type NpmRunner,
@@ -806,12 +807,13 @@ export async function executeFleetUpdate(opts: {
     return { ok: true, version: outcome.version }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
+    const phase = err instanceof ReleaseAgeBlockedError ? 'skipped' : 'failed'
     await postFleetUpdateStatus(opts.board, directive.threadId, {
       updateId,
       machineId: opts.machineId,
       machineName: opts.machineName,
       platform: process.platform,
-      phase: 'failed',
+      phase,
       fromVersion: opts.currentVersion,
       targetVersion,
       detail: detail.slice(0, 450),

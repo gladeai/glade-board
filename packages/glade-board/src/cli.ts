@@ -27,9 +27,12 @@ import {
   compareVersions,
   displayPath,
   ensureManagedInstall,
-  fetchLatestPublishedVersion,
+  fetchPublishedAvailability,
+  formatEligibleAfter,
+  formatStatusUpdateHint,
   managedInstallStatus,
   readPinnedDelegationVersion,
+  ReleaseAgeBlockedError,
   resolveManagedInstallPaths,
   upgradeManagedBoard,
 } from './install.ts'
@@ -402,11 +405,23 @@ async function runUpdateCommand(forwardArgs: readonly string[]): Promise<void> {
     )
   }
 
-  const outcome = await upgradeManagedBoard({
-    ...(rootDir !== undefined ? { rootDir } : {}),
-    ...(requested !== undefined ? { requestedVersion: requested } : {}),
-    ...(allowDowngrade ? { allowDowngrade } : {}),
-  })
+  let outcome: Awaited<ReturnType<typeof upgradeManagedBoard>>
+  try {
+    outcome = await upgradeManagedBoard({
+      ...(rootDir !== undefined ? { rootDir } : {}),
+      ...(requested !== undefined ? { requestedVersion: requested } : {}),
+      ...(allowDowngrade ? { allowDowngrade } : {}),
+    })
+  } catch (err) {
+    if (err instanceof ReleaseAgeBlockedError) {
+      console.log(`[glade-board] ${err.message}`)
+      console.log(
+        '[glade-board] no update applied; re-run after the cooldown window or adjust your npm min-release-age policy.',
+      )
+      return
+    }
+    throw err
+  }
 
   if (outcome.changed) {
     console.log(
@@ -414,6 +429,17 @@ async function runUpdateCommand(forwardArgs: readonly string[]): Promise<void> {
     )
   } else {
     console.log(`[glade-board] already on ${outcome.version}`)
+  }
+  if (
+    outcome.heldVersion &&
+    compareVersions(outcome.heldVersion.version, outcome.version) > 0
+  ) {
+    const until = outcome.heldVersion.eligibleAfter
+      ? ` until ${formatEligibleAfter(outcome.heldVersion.eligibleAfter)}`
+      : ''
+    console.log(
+      `[glade-board] note: newer release ${outcome.heldVersion.version} is held by ${outcome.heldVersion.policyLabel}${until}`,
+    )
   }
   console.log(`[glade-board] launcher: ${displayPath(paths.launcherPath)}`)
   if (!outcome.launcherOnPath) {
@@ -761,9 +787,9 @@ async function main(): Promise<void> {
         // under the login service. Compare that against npm, not whichever
         // `cli.js` happens to be executing: an `npx` run would otherwise report
         // a stale "update available" forever.
-        const [ownVersion, latestNpm] = await Promise.all([
+        const [ownVersion, availability] = await Promise.all([
           readOwnPackageVersion(),
-          fetchLatestPublishedVersion({ timeoutMs: 1500, httpOnly: true }),
+          fetchPublishedAvailability({ timeoutMs: 2500 }),
         ])
         const comparedVersion = installInfo.status.active?.version ?? ownVersion
         try {
@@ -778,12 +804,10 @@ async function main(): Promise<void> {
           workers = []
           activeThreads = []
         }
-        const updateHint =
-          comparedVersion &&
-          latestNpm &&
-          compareVersions(latestNpm, comparedVersion) > 0
-            ? `Update available: ${comparedVersion} → ${latestNpm}  (run: glade-board update)`
-            : undefined
+        const updateHint = formatStatusUpdateHint({
+          currentVersion: comparedVersion,
+          availability,
+        })
         process.stdout.write(
           renderBoardSummary({
             mode: 'status',

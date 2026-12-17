@@ -499,6 +499,418 @@ export async function pruneManagedVersions(
   return removed
 }
 
+export interface NpmReleasePolicy {
+  /** Number of days configured via npm `min-release-age`, if active. */
+  readonly minReleaseAgeDays?: number | undefined
+  /** Absolute cutoff timestamp (ms) from npm `before` or `min-release-age`. */
+  readonly beforeMs?: number | undefined
+  /** Package names / simple prefixes from `min-release-age-exclude`. */
+  readonly exclude: readonly string[]
+  /** Human-readable policy label (e.g. `npm min-release-age=2d`). */
+  readonly label?: string | undefined
+}
+
+export interface PublishedVersionAvailability {
+  /** Published `latest` dist-tag (regardless of release-age policy). */
+  readonly latest?: string | undefined
+  /** ISO publish timestamp of `latest`, when known. */
+  readonly latestPublishedAt?: string | undefined
+  /** Newest strict semver version eligible under the user's npm policy. */
+  readonly eligible?: string | undefined
+  /** When `latest` is held back by `min-release-age` / `before`. */
+  readonly held?:
+    | {
+        readonly version: string
+        readonly publishedAt?: string | undefined
+        readonly eligibleAfter?: string | undefined
+        readonly policyLabel: string
+      }
+    | undefined
+}
+
+const MS_PER_DAY = 86_400_000
+
+/**
+ * Check whether `packageName` matches an entry in npm's
+ * `min-release-age-exclude` list (exact match or simple `*` glob).
+ */
+export function isExcludedFromReleaseAge(
+  packageName: string,
+  exclude: readonly string[],
+): boolean {
+  for (const raw of exclude) {
+    const pattern = raw.trim()
+    if (!pattern) continue
+    if (pattern === packageName) return true
+    if (pattern.endsWith('/') && packageName.startsWith(pattern)) return true
+    if (pattern.includes('*')) {
+      const escaped = pattern
+        .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+        .replaceAll('*', '.*')
+      if (new RegExp(`^${escaped}$`).test(packageName)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Parse `npm config get min-release-age min-release-age-exclude before` output
+ * (or equivalent key=value lines) into a concrete cutoff policy.
+ */
+export function parseNpmReleasePolicy(
+  rawConfig: string,
+  nowMs: number = Date.now(),
+): NpmReleasePolicy {
+  const values = new Map<string, string>()
+  for (const line of rawConfig.split(/\r?\n/)) {
+    const eq = line.indexOf('=')
+    if (eq === -1) continue
+    const key = line.slice(0, eq).trim()
+    const val = line.slice(eq + 1).trim()
+    if (key) values.set(key, val)
+  }
+
+  const rawExclude = values.get('min-release-age-exclude') ?? ''
+  const exclude = rawExclude
+    ? rawExclude
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : []
+
+  const rawBefore = values.get('before')
+  if (rawBefore && rawBefore !== 'null' && rawBefore !== 'undefined') {
+    const parsed = Date.parse(rawBefore)
+    if (Number.isFinite(parsed)) {
+      return {
+        beforeMs: parsed,
+        exclude,
+        label: `npm before=${new Date(parsed).toISOString().slice(0, 10)}`,
+      }
+    }
+  }
+
+  const rawAge = values.get('min-release-age')
+  if (rawAge && rawAge !== 'null' && rawAge !== 'undefined') {
+    const days = Number(rawAge)
+    if (Number.isFinite(days) && days > 0) {
+      return {
+        minReleaseAgeDays: days,
+        beforeMs: nowMs - days * MS_PER_DAY,
+        exclude,
+        label: `npm min-release-age=${String(days)}d`,
+      }
+    }
+  }
+
+  return { exclude }
+}
+
+/**
+ * Read the user's effective npm release-age policy (`min-release-age`,
+ * `min-release-age-exclude`, `before`) from `npm config`, respecting CLI env
+ * overrides (`npm_config_min_release_age`, `npm_config_before`) and `~/.npmrc`.
+ */
+export async function readNpmReleasePolicy(
+  opts: {
+    readonly timeoutMs?: number | undefined
+    readonly nowMs?: number | undefined
+  } = {},
+): Promise<NpmReleasePolicy> {
+  const nowMs = opts.nowMs ?? Date.now()
+  // Honor explicit env overrides synchronously when they clearly disable or
+  // set the window (matching npm's own precedence: env > user ~/.npmrc).
+  const envBefore =
+    process.env.npm_config_before ?? process.env.NPM_CONFIG_BEFORE
+  if (envBefore !== undefined && envBefore.trim() !== '') {
+    const parsed = Date.parse(envBefore.trim())
+    if (Number.isFinite(parsed)) {
+      return {
+        beforeMs: parsed,
+        exclude: [],
+        label: `npm before=${new Date(parsed).toISOString().slice(0, 10)}`,
+      }
+    }
+  }
+  const envAge =
+    process.env.npm_config_min_release_age ??
+    process.env.NPM_CONFIG_MIN_RELEASE_AGE
+  if (envAge !== undefined && envAge.trim() !== '') {
+    const days = Number(envAge.trim())
+    if (Number.isFinite(days) && days <= 0) {
+      return { exclude: [] }
+    }
+    if (Number.isFinite(days) && days > 0) {
+      return {
+        minReleaseAgeDays: days,
+        beforeMs: nowMs - days * MS_PER_DAY,
+        exclude: [],
+        label: `npm min-release-age=${String(days)}d`,
+      }
+    }
+  }
+
+  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+  try {
+    const { stdout } = await execFileAsync(
+      npm,
+      ['config', 'get', 'min-release-age', 'min-release-age-exclude', 'before'],
+      {
+        cwd: homedir(),
+        shell: process.platform === 'win32',
+        windowsHide: true,
+        timeout: opts.timeoutMs ?? 5_000,
+      },
+    )
+    return parseNpmReleasePolicy(stdout, nowMs)
+  } catch {
+    return { exclude: [] }
+  }
+}
+
+/**
+ * Evaluate which published version is currently eligible under `policy`, and
+ * whether `latest` is held back by a release-age / `before` cooldown window.
+ */
+export function evaluatePublishedAvailability(opts: {
+  readonly latest?: string | undefined
+  readonly publishTimes: Readonly<Record<string, string>>
+  readonly policy: NpmReleasePolicy
+  readonly packageName?: string | undefined
+  readonly nowMs?: number | undefined
+}): PublishedVersionAvailability {
+  const packageName = opts.packageName ?? MANAGED_BOARD_PACKAGE
+  const { latest, publishTimes, policy } = opts
+  const latestPublishedAt = latest ? publishTimes[latest] : undefined
+
+  const policyActive =
+    policy.beforeMs !== undefined &&
+    !isExcludedFromReleaseAge(packageName, policy.exclude)
+
+  if (!policyActive) {
+    return {
+      ...(latest ? { latest, eligible: latest } : {}),
+      ...(latestPublishedAt ? { latestPublishedAt } : {}),
+    }
+  }
+
+  const cutoffMs = policy.beforeMs!
+  const policyLabel = policy.label ?? 'npm release-age policy'
+
+  const eligibleVersions = Object.entries(publishTimes)
+    .filter(([v, iso]) => {
+      if (!isStrictSemver(v)) return false
+      const ts = Date.parse(iso)
+      return Number.isFinite(ts) && ts <= cutoffMs
+    })
+    .map(([v]) => v)
+    .sort((a, b) => compareVersions(b, a))
+
+  const eligible = eligibleVersions[0]
+
+  const latestTs = latestPublishedAt
+    ? Date.parse(latestPublishedAt)
+    : Number.NaN
+  const latestHeld =
+    Boolean(latest) && Number.isFinite(latestTs) && latestTs > cutoffMs
+
+  if (latestHeld && latest) {
+    const eligibleAfter =
+      policy.minReleaseAgeDays !== undefined
+        ? new Date(
+            latestTs + policy.minReleaseAgeDays * MS_PER_DAY,
+          ).toISOString()
+        : undefined
+    return {
+      latest,
+      ...(latestPublishedAt ? { latestPublishedAt } : {}),
+      ...(eligible ? { eligible } : {}),
+      held: {
+        version: latest,
+        ...(latestPublishedAt ? { publishedAt: latestPublishedAt } : {}),
+        ...(eligibleAfter ? { eligibleAfter } : {}),
+        policyLabel,
+      },
+    }
+  }
+
+  return {
+    ...(latest ? { latest } : {}),
+    ...(latestPublishedAt ? { latestPublishedAt } : {}),
+    ...((eligible ?? latest) ? { eligible: eligible ?? latest } : {}),
+  }
+}
+
+/**
+ * Format an ISO timestamp as a short UTC date/time (`YYYY-MM-DD HH:MM UTC`)
+ * for release-age cooldown notices.
+ */
+export function formatEligibleAfter(iso: string): string {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return iso
+  const d = new Date(ms)
+  const date = d.toISOString().slice(0, 10)
+  const hhmm = d.toISOString().slice(11, 16)
+  return `${date} ${hhmm} UTC`
+}
+
+/**
+ * Inspect an npm install error to see whether it was caused by npm's
+ * `min-release-age` / `before` policy (`ETARGET ... with a date before ...`).
+ */
+export function parseNpmReleaseAgeError(
+  errorText: string,
+): { readonly beforeDate: string } | null {
+  const match =
+    /No matching version found for [^\n]+ with a date before ([^\n.]+?)(?:\.|\n|$)/i.exec(
+      errorText,
+    )
+  if (!match) return null
+  return { beforeDate: match[1]!.trim() }
+}
+
+/**
+ * Fetch published `latest` and per-version publish timestamps, then apply the
+ * user's effective npm release-age policy (`min-release-age` / `before`).
+ */
+export async function fetchPublishedAvailability(
+  opts: {
+    readonly packageName?: string | undefined
+    readonly registryUrl?: string | undefined
+    readonly timeoutMs?: number | undefined
+    readonly policy?: NpmReleasePolicy | undefined
+    readonly nowMs?: number | undefined
+  } = {},
+): Promise<PublishedVersionAvailability> {
+  const packageName = opts.packageName ?? MANAGED_BOARD_PACKAGE
+  const policy =
+    opts.policy ??
+    (await readNpmReleasePolicy({
+      timeoutMs: Math.min(opts.timeoutMs ?? 5_000, 5_000),
+      nowMs: opts.nowMs,
+    }))
+
+  const base = (opts.registryUrl ?? DEFAULT_REGISTRY).replace(/\/+$/, '')
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 8_000)
+  let latest: string | undefined
+  let publishTimes: Record<string, string> = {}
+
+  try {
+    // Full packument gives `dist-tags.latest` and `time` in a single request.
+    const res = await fetch(`${base}/${encodeURIComponent(packageName)}`, {
+      signal: ctrl.signal,
+      headers: { accept: 'application/json' },
+    })
+    if (res.ok) {
+      const data = (await res.json()) as {
+        readonly 'dist-tags'?: { readonly latest?: unknown }
+        readonly time?: Record<string, unknown>
+      }
+      if (
+        typeof data['dist-tags']?.latest === 'string' &&
+        isStrictSemver(data['dist-tags'].latest)
+      ) {
+        latest = data['dist-tags'].latest
+      }
+      if (data.time && typeof data.time === 'object') {
+        const cleaned: Record<string, string> = {}
+        for (const [k, v] of Object.entries(data.time)) {
+          if (typeof v === 'string') cleaned[k] = v
+        }
+        publishTimes = cleaned
+      }
+    }
+  } catch {
+    // Fall through to `npm view` below if public registry HTTPS failed.
+  } finally {
+    clearTimeout(timer)
+  }
+
+  if (!latest) {
+    latest = await fetchLatestPublishedVersion({
+      packageName,
+      registryUrl: opts.registryUrl,
+      timeoutMs: opts.timeoutMs,
+    })
+  }
+
+  // If the public HTTPS request was unreachable (e.g. air-gapped or private
+  // corporate mirror only), try `npm view <pkg> time --json` so the user's
+  // configured npm registry/auth applies.
+  if (Object.keys(publishTimes).length === 0 && policy.beforeMs !== undefined) {
+    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+    try {
+      const { stdout } = await execFileAsync(
+        npm,
+        ['view', packageName, 'time', '--json'],
+        {
+          cwd: homedir(),
+          shell: process.platform === 'win32',
+          windowsHide: true,
+          timeout: opts.timeoutMs ?? 8_000,
+        },
+      )
+      const parsed: unknown = JSON.parse(stdout.trim() || 'null')
+      const obj = Array.isArray(parsed) ? parsed[parsed.length - 1] : parsed
+      if (obj && typeof obj === 'object') {
+        const cleaned: Record<string, string> = {}
+        for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+          if (typeof v === 'string') cleaned[k] = v
+        }
+        publishTimes = cleaned
+      }
+    } catch {
+      // Proceed with whatever metadata we have.
+    }
+  }
+
+  return evaluatePublishedAvailability({
+    latest,
+    publishTimes,
+    policy,
+    packageName,
+    nowMs: opts.nowMs,
+  })
+}
+
+/**
+ * Format the `glade-board status` update line, respecting npm's
+ * `min-release-age` / `before` policy so users are told *why* a brand-new
+ * version isn't installable yet instead of being nudged into a failing update.
+ */
+export function formatStatusUpdateHint(opts: {
+  readonly currentVersion?: string | undefined
+  readonly availability: PublishedVersionAvailability
+}): string | undefined {
+  const { currentVersion, availability } = opts
+  if (!currentVersion || !isStrictSemver(currentVersion)) return undefined
+
+  if (
+    availability.eligible &&
+    compareVersions(availability.eligible, currentVersion) > 0
+  ) {
+    const heldNote =
+      availability.held &&
+      compareVersions(availability.held.version, availability.eligible) > 0
+        ? ` (${availability.held.version} held by ${availability.held.policyLabel})`
+        : ''
+    return `Update available: ${currentVersion} → ${availability.eligible}  (run: glade-board update)${heldNote}`
+  }
+
+  if (
+    availability.held &&
+    compareVersions(availability.held.version, currentVersion) > 0
+  ) {
+    const until = availability.held.eligibleAfter
+      ? ` · eligible after ${formatEligibleAfter(availability.held.eligibleAfter)}`
+      : ''
+    return `${availability.held.version} published${until} (held by ${availability.held.policyLabel})`
+  }
+
+  return undefined
+}
+
 /**
  * Resolve the current `latest` dist-tag, preferring `npm view` so the user's
  * registry, proxy, and auth configuration all apply. Falls back to the public
@@ -790,6 +1202,9 @@ export async function ensureManagedInstall(
     readonly log?: ((line: string) => void) | undefined
     readonly npm?: NpmRunner | undefined
     readonly latest?: (() => Promise<string | undefined>) | undefined
+    readonly availability?:
+      | (() => Promise<PublishedVersionAvailability>)
+      | undefined
   } = {},
 ): Promise<EnsuredManagedInstall> {
   const log = opts.log ?? ((line: string) => console.log(line))
@@ -835,10 +1250,24 @@ export async function ensureManagedInstall(
       launcherDir: opts.launcherDir,
       ...(opts.npm !== undefined ? { npm: opts.npm } : {}),
       ...(opts.latest !== undefined ? { latest: opts.latest } : {}),
+      ...(opts.availability !== undefined
+        ? { availability: opts.availability }
+        : {}),
     })
     log(
       `[glade-board] managed install: ${displayPath(paths.rootDir)} (${outcome.version})`,
     )
+    if (
+      outcome.heldVersion &&
+      compareVersions(outcome.heldVersion.version, outcome.version) > 0
+    ) {
+      const until = outcome.heldVersion.eligibleAfter
+        ? ` until ${formatEligibleAfter(outcome.heldVersion.eligibleAfter)}`
+        : ''
+      log(
+        `[glade-board] note: ${outcome.heldVersion.version} is held by ${outcome.heldVersion.policyLabel}${until}; installed newest eligible version (${outcome.version}).`,
+      )
+    }
     return {
       launcherPath: paths.launcherPath,
       version: outcome.version,
@@ -908,6 +1337,42 @@ export interface ManagedUpgradeOutcome {
   readonly launcherOnPath: boolean
   readonly pathChangeReason?: string | undefined
   readonly pruned: readonly string[]
+  /** Set when a newer `latest` exists but is held back by npm's release-age policy. */
+  readonly heldVersion?:
+    | {
+        readonly version: string
+        readonly eligibleAfter?: string | undefined
+        readonly policyLabel: string
+      }
+    | undefined
+}
+
+/**
+ * Thrown when an explicit `--version` (or the only available release) is
+ * blocked by npm's local `min-release-age` / `before` policy. Callers can catch
+ * this cleanly to explain the cooldown instead of dumping a raw `ETARGET` trace.
+ */
+export class ReleaseAgeBlockedError extends Error {
+  readonly version: string
+  readonly policyLabel: string
+  readonly eligibleAfter?: string | undefined
+
+  constructor(opts: {
+    readonly version: string
+    readonly policyLabel: string
+    readonly eligibleAfter?: string | undefined
+  }) {
+    const until = opts.eligibleAfter
+      ? ` until ${formatEligibleAfter(opts.eligibleAfter)}`
+      : ''
+    super(
+      `${MANAGED_BOARD_PACKAGE}@${opts.version} is held by ${opts.policyLabel}${until}.`,
+    )
+    this.name = 'ReleaseAgeBlockedError'
+    this.version = opts.version
+    this.policyLabel = opts.policyLabel
+    this.eligibleAfter = opts.eligibleAfter
+  }
 }
 
 /**
@@ -927,6 +1392,9 @@ export async function upgradeManagedBoard(
     readonly allowDowngrade?: boolean | undefined
     readonly force?: boolean | undefined
     readonly latest?: (() => Promise<string | undefined>) | undefined
+    readonly availability?:
+      | (() => Promise<PublishedVersionAvailability>)
+      | undefined
     readonly npm?: NpmRunner | undefined
     readonly platform?: NodeJS.Platform | undefined
   } = {},
@@ -939,10 +1407,62 @@ export async function upgradeManagedBoard(
     platform,
   })
   const before = await readManagedInstallState(paths)
-  const target = await resolveTargetVersion({
-    requested: opts.requestedVersion,
-    ...(opts.latest !== undefined ? { latest: opts.latest } : {}),
-  })
+
+  const requestedTrimmed = opts.requestedVersion?.trim()
+  const isImplicitLatest = !requestedTrimmed || requestedTrimmed === 'latest'
+  let heldVersion: ManagedUpgradeOutcome['heldVersion']
+  let target: string
+
+  if (isImplicitLatest && opts.latest === undefined) {
+    const avail = await (
+      opts.availability ?? (() => fetchPublishedAvailability())
+    )()
+    if (avail.held) {
+      heldVersion = {
+        version: avail.held.version,
+        ...(avail.held.eligibleAfter
+          ? { eligibleAfter: avail.held.eligibleAfter }
+          : {}),
+        policyLabel: avail.held.policyLabel,
+      }
+    }
+    if (avail.eligible) {
+      // On a machine with `min-release-age`, if the active install is already
+      // newer than the newest policy-eligible version, return cleanly without
+      // downloading or raising a downgrade error.
+      if (
+        before &&
+        !opts.allowDowngrade &&
+        !opts.force &&
+        compareVersions(avail.eligible, before.version) < 0
+      ) {
+        return {
+          previousVersion: before.version,
+          version: before.version,
+          cliPath: before.cliPath,
+          changed: false,
+          reusedExisting: true,
+          launcherOnPath: isDirOnPath(paths.launcherDir, undefined, platform),
+          pruned: [],
+          ...(heldVersion ? { heldVersion } : {}),
+        }
+      }
+      target = avail.eligible
+    } else if (avail.held) {
+      throw new ReleaseAgeBlockedError({
+        version: avail.held.version,
+        policyLabel: avail.held.policyLabel,
+        eligibleAfter: avail.held.eligibleAfter,
+      })
+    } else {
+      target = await resolveTargetVersion({ requested: opts.requestedVersion })
+    }
+  } else {
+    target = await resolveTargetVersion({
+      requested: opts.requestedVersion,
+      ...(opts.latest !== undefined ? { latest: opts.latest } : {}),
+    })
+  }
 
   if (
     before &&
@@ -956,12 +1476,27 @@ export async function upgradeManagedBoard(
     )
   }
 
-  const installed = await installManagedBoard({
-    paths,
-    version: target,
-    ...(opts.force !== undefined ? { force: opts.force } : {}),
-    ...(opts.npm !== undefined ? { npm: opts.npm } : {}),
-  })
+  let installed: ManagedInstallResult
+  try {
+    installed = await installManagedBoard({
+      paths,
+      version: target,
+      ...(opts.force !== undefined ? { force: opts.force } : {}),
+      ...(opts.npm !== undefined ? { npm: opts.npm } : {}),
+    })
+  } catch (err) {
+    const text = err instanceof Error ? err.message : String(err)
+    const ageErr = parseNpmReleaseAgeError(text)
+    if (ageErr) {
+      // If an explicit version hit npm's release-age cutoff, enrich with the
+      // policy label when available.
+      throw new ReleaseAgeBlockedError({
+        version: target,
+        policyLabel: `npm release-age policy (cutoff ${ageErr.beforeDate})`,
+      })
+    }
+    throw err
+  }
   await activateManagedBoard({ paths, version: target, platform })
   const pathResult =
     platform === 'win32'
@@ -982,5 +1517,6 @@ export async function upgradeManagedBoard(
       ? { pathChangeReason: pathResult.reason }
       : {}),
     pruned,
+    ...(heldVersion ? { heldVersion } : {}),
   }
 }

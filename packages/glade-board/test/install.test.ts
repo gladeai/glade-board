@@ -16,21 +16,27 @@ import {
   classifyRuntimeOrigin,
   cliPathForVersion,
   compareVersions,
+  displayPath,
   ensureManagedInstall,
+  evaluatePublishedAvailability,
+  formatStatusUpdateHint,
   installManagedBoard,
   isDirOnPath,
+  isExcludedFromReleaseAge,
   isStrictSemver,
   MANAGED_BOARD_PACKAGE,
   managedInstallStatus,
+  parseNpmReleaseAgeError,
+  parseNpmReleasePolicy,
   pruneManagedVersions,
   readManagedInstallState,
   readPinnedDelegationVersion,
+  ReleaseAgeBlockedError,
   renderLauncher,
   resolveManagedInstallPaths,
   resolveTargetVersion,
   upgradeManagedBoard,
   verifyInstalledPackage,
-  displayPath,
   type ManagedInstallPaths,
   type NpmRunner,
 } from '../src/install.ts'
@@ -862,5 +868,166 @@ describe('displayPath', () => {
       `~${join(home, '.local', 'bin').slice(home.length)}`,
     )
     assert.equal(displayPath('/etc/hosts'), '/etc/hosts')
+  })
+})
+
+describe('npm min-release-age policy handling', () => {
+  const nowMs = Date.parse('2026-12-17T02:00:00.000Z')
+  const publishTimes = {
+    '0.12.0': '2026-12-14T10:00:00.000Z',
+    '0.14.0': '2026-12-15T01:00:00.000Z',
+    '0.15.0': '2026-12-17T01:00:00.000Z',
+  }
+
+  it('parses npm min-release-age, before, and exclude lists', () => {
+    const agePolicy = parseNpmReleasePolicy(
+      'min-release-age=2\nmin-release-age-exclude=\nbefore=null\n',
+      nowMs,
+    )
+    assert.equal(agePolicy.minReleaseAgeDays, 2)
+    assert.equal(agePolicy.beforeMs, nowMs - 2 * 86_400_000)
+    assert.equal(agePolicy.label, 'npm min-release-age=2d')
+    assert.deepEqual(agePolicy.exclude, [])
+
+    const beforePolicy = parseNpmReleasePolicy(
+      'min-release-age=2\nbefore=2026-12-15T00:00:00.000Z\n',
+      nowMs,
+    )
+    assert.equal(beforePolicy.beforeMs, Date.parse('2026-12-15T00:00:00.000Z'))
+    assert.equal(beforePolicy.label, 'npm before=2026-12-15')
+
+    assert.equal(
+      isExcludedFromReleaseAge('@gladeai/agent-plugins-board', ['@gladeai/']),
+      true,
+    )
+    assert.equal(
+      isExcludedFromReleaseAge('@gladeai/agent-plugins-board', ['@gladeai/*']),
+      true,
+    )
+    assert.equal(
+      isExcludedFromReleaseAge('@gladeai/agent-plugins-board', ['@other/*']),
+      false,
+    )
+  })
+
+  it('identifies held latest and newest eligible release under min-release-age', () => {
+    const policy = parseNpmReleasePolicy(
+      'min-release-age=2\nbefore=null\n',
+      nowMs,
+    )
+    const avail = evaluatePublishedAvailability({
+      latest: '0.15.0',
+      publishTimes,
+      policy,
+      nowMs,
+    })
+    assert.equal(avail.latest, '0.15.0')
+    assert.equal(avail.eligible, '0.14.0')
+    assert.equal(avail.held?.version, '0.15.0')
+    assert.equal(avail.held?.eligibleAfter, '2026-12-19T01:00:00.000Z')
+    assert.equal(avail.held?.policyLabel, 'npm min-release-age=2d')
+
+    // On 0.14.0: status explains the cooldown without nudging `glade-board update`.
+    const onEligible = formatStatusUpdateHint({
+      currentVersion: '0.14.0',
+      availability: avail,
+    })
+    assert.match(
+      onEligible ?? '',
+      /0\.15\.0 published · eligible after 2026-12-19 01:00 UTC \(held by npm min-release-age=2d\)/,
+    )
+    assert.doesNotMatch(onEligible ?? '', /run: glade-board update/)
+
+    // On 0.12.0: status offers the eligible 0.14.0 update and notes 0.15.0 is held.
+    const behind = formatStatusUpdateHint({
+      currentVersion: '0.12.0',
+      availability: avail,
+    })
+    assert.match(
+      behind ?? '',
+      /Update available: 0\.12\.0 → 0\.14\.0  \(run: glade-board update\) \(0\.15\.0 held by npm min-release-age=2d\)/,
+    )
+  })
+
+  it('installs the newest eligible version in setup/update when latest is held by min-release-age', async () => {
+    await withPaths(async (paths) => {
+      const npm = fakeNpm()
+      const policy = parseNpmReleasePolicy(
+        'min-release-age=2\nbefore=null\n',
+        nowMs,
+      )
+      const avail = evaluatePublishedAvailability({
+        latest: '0.15.0',
+        publishTimes,
+        policy,
+        nowMs,
+      })
+
+      // First-time setup gets a real managed install on 0.14.0 instead of npx fallback.
+      const logs: string[] = []
+      const ensured = await ensureManagedInstall({
+        rootDir: paths.rootDir,
+        launcherDir: paths.launcherDir,
+        npm: npm.run,
+        availability: async () => avail,
+        log: (l) => logs.push(l),
+      })
+      assert.equal(ensured.installedNow, true)
+      assert.equal(ensured.version, '0.14.0')
+      assert.equal(ensured.warning, undefined)
+      assert.ok(
+        logs.some((l) =>
+          l.includes('0.15.0 is held by npm min-release-age=2d'),
+        ),
+      )
+
+      // If the user is already on 0.15.0 explicitly, a plain update stays on 0.15.0 cleanly.
+      await upgradeManagedBoard({
+        rootDir: paths.rootDir,
+        launcherDir: paths.launcherDir,
+        requestedVersion: '0.15.0',
+        npm: npm.run,
+        platform: 'darwin',
+      })
+      const stay = await upgradeManagedBoard({
+        rootDir: paths.rootDir,
+        launcherDir: paths.launcherDir,
+        npm: npm.run,
+        availability: async () => avail,
+        platform: 'darwin',
+      })
+      assert.equal(stay.version, '0.15.0')
+      assert.equal(stay.changed, false)
+      assert.equal(stay.heldVersion?.version, '0.15.0')
+    })
+  })
+
+  it('translates npm ETARGET min-release-age failures into ReleaseAgeBlockedError', async () => {
+    const parsed = parseNpmReleaseAgeError(
+      'npm error notarget No matching version found for @gladeai/agent-plugins-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
+    )
+    assert.deepEqual(parsed, { beforeDate: '12/14/2026, 5:50:47 PM' })
+
+    await withPaths(async (paths) => {
+      const blockedNpm: NpmRunner = async () => {
+        throw new Error(
+          'npm error code ETARGET\nnpm error notarget No matching version found for @gladeai/agent-plugins-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
+        )
+      }
+      await assert.rejects(
+        () =>
+          upgradeManagedBoard({
+            rootDir: paths.rootDir,
+            launcherDir: paths.launcherDir,
+            requestedVersion: '0.15.0',
+            npm: blockedNpm,
+            platform: 'darwin',
+          }),
+        (err: unknown) =>
+          err instanceof ReleaseAgeBlockedError &&
+          err.version === '0.15.0' &&
+          err.policyLabel.includes('12/14/2026'),
+      )
+    })
   })
 })

@@ -414,6 +414,51 @@ describe('fleet update end-to-end on authenticated Board', () => {
     }
   })
 
+  it('posts skipped (not failed) when local npm min-release-age blocks the fleet target version', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'glade-fleet-age-'))
+    const launcherDir = join(rootDir, 'bin')
+    const srv = await startHttpBoard('vercel:user:owner-age', 'owner-age')
+    try {
+      const b = srv.client
+      await ensureFleetSchemas(b)
+      const posted = await postFleetUpdate(b, { requestedVersion: '0.15.0' })
+      const pending = await findPendingFleetUpdate({
+        board: b,
+        rootDir,
+        machineId: 'mac:WorkMac',
+        machineName: 'Work Mac',
+        currentVersion: '0.14.0',
+      })
+      assert.ok(pending)
+
+      const blockedNpm: NpmRunner = async () => {
+        throw new Error(
+          'npm error notarget No matching version found for @gladeai/agent-plugins-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
+        )
+      }
+      const res = await executeFleetUpdate({
+        board: b,
+        directive: pending,
+        rootDir,
+        launcherDir,
+        machineId: 'mac:WorkMac',
+        machineName: 'Work Mac',
+        currentVersion: '0.14.0',
+        npm: blockedNpm,
+        skipDelegationRefresh: true,
+      })
+      assert.equal(res.ok, false)
+
+      const statuses = await readFleetUpdateStatuses(b, posted.threadId)
+      assert.equal(statuses.length, 1)
+      assert.equal(statuses[0]!.phase, 'skipped')
+      assert.match(statuses[0]!.detail ?? '', /held by npm release-age policy/)
+    } finally {
+      await srv.close()
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+
   it('drains supervised workers cleanly and returns restartRequested on authorized fleet update', async () => {
     const rootDir = await mkdtemp(join(tmpdir(), 'glade-fleet-sup-'))
     const configPath = join(rootDir, 'targets.toml')
