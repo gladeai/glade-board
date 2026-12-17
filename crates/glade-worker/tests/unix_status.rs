@@ -124,7 +124,7 @@ esac
 
     let mut paths = vec![dir.clone()];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-delegation"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_glade-worker"));
     if list_models {
         cmd.args(["ahp", mode, session])
             .env("AGENT_DELEGATION_CODE", &cli)

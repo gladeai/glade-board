@@ -11,7 +11,7 @@ fn offline_result_preserves_identity_across_repeated_prompts_and_editor_reload()
     let saved = json!({"session":"session","chat":"chat","attempt":{
         "turnId":"submitted","outcome":"complete","promptSha256":hash}});
     fs::write(&receipt, saved.to_string()).unwrap();
-    let cli = || Command::new(env!("CARGO_BIN_EXE_agent-delegation"));
+    let cli = || Command::new(env!("CARGO_BIN_EXE_glade-worker"));
     let result = || {
         cli()
             .args(["ahp", "result"])

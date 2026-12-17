@@ -4,7 +4,6 @@ use crate::provider_io::{
 use serde_json::{Value, json};
 use std::{
     env,
-    ffi::OsString,
     fs,
     fs::OpenOptions,
     io::{BufRead, BufReader, Write},
@@ -13,42 +12,13 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "agent-delegation google run --cwd DIR --model GEMINI_SLUG --task FILE --run-dir NEW_DIR\n\
-agent-delegation google run --resume-from PREVIOUS_DIR --task FILE --run-dir NEW_DIR\n\
-agent-delegation google review --run-dir DIR --note TEXT\n\
-agent-delegation google reconcile --run-dir DIR --note TEXT\n\
+const HELP: &str = "glade-worker google run --cwd DIR --model GEMINI_SLUG --task FILE --run-dir NEW_DIR\n\
+glade-worker google run --resume-from PREVIOUS_DIR --task FILE --run-dir NEW_DIR\n\
+glade-worker google review --run-dir DIR --note TEXT\n\
+glade-worker google reconcile --run-dir DIR --note TEXT\n\
 Optional: --expect FILE (repeatable), --timeout-seconds N (default 600)\n\n\
 Uses the signed-in Antigravity CLI (agy). Run agy models to see available slugs.\n\
 Review final.txt, stderr.txt and any requested files before accepting the work.";
-
-pub(crate) const ROUTE_OVERRIDES: &[&str] = &[
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_GEMINI_BASE_URL",
-    "AGY_ADC_AUTH",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-];
-
-pub(crate) const ROUTE_OVERRIDE_PREFIXES: &[&str] = &["AGY_LLM_GATEWAY_"];
-
-pub(crate) fn is_route_override_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    ROUTE_OVERRIDES.contains(&upper.as_str())
-        || ROUTE_OVERRIDE_PREFIXES
-            .iter()
-            .any(|prefix| upper.starts_with(prefix))
-}
-
-fn collect_route_override_keys() -> Vec<OsString> {
-    // Use `vars_os()` so unrelated non-UTF-8 environment values never panic.
-    env::vars_os()
-        .filter_map(|(k, _)| {
-            let key_str = k.to_str()?;
-            is_route_override_env_key(key_str).then_some(k)
-        })
-        .collect()
-}
 
 pub(crate) struct AgyUsageProbeOutput {
     pub success: bool,
@@ -64,9 +34,7 @@ pub(crate) fn run_agy_usage_probe(
     timeout: Duration,
 ) -> Result<AgyUsageProbeOutput, String> {
     let mut cmd = Command::new("agy");
-    for k in collect_route_override_keys() {
-        cmd.env_remove(&k);
-    }
+    let _ = crate::env::scrub_command(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -461,11 +429,12 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     });
 
     let outcome = (|| -> Result<Value, String> {
-        let stripped_os = collect_route_override_keys();
-        let stripped: Vec<String> = stripped_os
+        let stripped_os = crate::env::collect_scrubbed_os_keys();
+        let mut stripped: Vec<String> = stripped_os
             .iter()
             .filter_map(|k| k.to_str().map(str::to_owned))
             .collect();
+        stripped.sort();
 
         let mut intent = base.clone();
         intent["expected"] = json!(expected);
@@ -676,10 +645,10 @@ mod tests {
             "agy_llm_gateway_models",
             "AGY_LLM_GATEWAY_TIER_PRO",
         ] {
-            assert!(is_route_override_env_key(key), "expected override match for {key}");
+            assert!(crate::env::is_scrubbed_env_key(key), "expected override match for {key}");
         }
         for key in ["PATH", "HOME", "AGY_ACCOUNT", "AGY_LLM_GATEWAY"] {
-            assert!(!is_route_override_env_key(key), "unexpected override match for {key}");
+            assert!(!crate::env::is_scrubbed_env_key(key), "unexpected override match for {key}");
         }
     }
 }

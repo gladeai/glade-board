@@ -1,7 +1,12 @@
+import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { parse as parseToml } from 'smol-toml'
+import { findWorkerBinarySync } from './worker-bin.ts'
+
+const execFileAsync = promisify(execFile)
 
 export type TargetBackend = 'ahp' | 'claude' | 'google' | 'codex'
 export type BillingDomain = 'work' | 'personal'
@@ -43,6 +48,9 @@ export interface ProjectPolicy {
   readonly preferDomain: BillingDomain
   readonly workspace?: string | undefined
   readonly publish?: PublishPolicy | undefined
+  readonly repo?: string | undefined
+  readonly defaultColleague?: string | undefined
+  readonly allowedColleagues?: readonly string[] | undefined
 }
 
 export interface AliasMapping {
@@ -256,12 +264,18 @@ export function parseTargetsConfig(source: string): TargetsConfig {
         }
         publish = rawPublish
       }
+      const repo = asString(fields.repo)
+      const defaultColleague = asString(fields.default_colleague)
+      const allowedColleagues = asStringArray(fields.allowed_colleagues)
       projects.push({
         pattern,
         allowedDomains,
         preferDomain,
         workspace: asString(fields.workspace),
         ...(publish ? { publish } : {}),
+        ...(repo ? { repo } : {}),
+        ...(defaultColleague ? { defaultColleague } : {}),
+        ...(allowedColleagues ? { allowedColleagues } : {}),
       })
     }
   }
@@ -282,12 +296,105 @@ export function parseTargetsToml(source: string): readonly DelegationTarget[] {
   return parseTargetsConfig(source).targets
 }
 
+/**
+ * Load and parse machine-local `targets.toml` via the authoritative
+ * `glade-worker config load --json` CLI when the native binary is available,
+ * falling back to local TOML parsing when running before a native build.
+ */
 export async function loadTargetsConfig(
   explicitPath?: string,
 ): Promise<TargetsConfig> {
   const path = resolveTargetsTomlPath(explicitPath)
+  const workerBin = findWorkerBinarySync()
+  if (workerBin) {
+    try {
+      const { stdout } = await execFileAsync(
+        workerBin,
+        ['config', 'load', '--config', path, '--json'],
+        { windowsHide: true },
+      )
+      return JSON.parse(stdout) as TargetsConfig
+    } catch (err) {
+      const stderr =
+        typeof (err as { readonly stderr?: unknown }).stderr === 'string'
+          ? (err as { readonly stderr: string }).stderr.trim()
+          : ''
+      if (stderr.startsWith('ENOENT:')) {
+        const enoent = new Error(stderr) as NodeJS.ErrnoException
+        enoent.code = 'ENOENT'
+        throw enoent
+      }
+      if (stderr.length > 0) {
+        throw new Error(stderr)
+      }
+      // If executing the binary itself failed (e.g. missing/unexecutable), fall through.
+    }
+  }
   const content = await readFile(path, 'utf8')
   return parseTargetsConfig(content)
+}
+
+/**
+ * Resolve a colleague/alias against `targets.toml` (+ optional Board-synced
+ * policies) via the authoritative `glade-worker config resolve --json` CLI.
+ */
+export async function resolveColleagueViaWorker(opts: {
+  readonly configPath?: string | undefined
+  readonly project: string
+  readonly colleague: string
+  readonly boardPolicies?: readonly ProjectPolicy[] | undefined
+}): Promise<ResolvedColleagueSelection> {
+  const path = resolveTargetsTomlPath(opts.configPath)
+  const workerBin = findWorkerBinarySync()
+  if (workerBin) {
+    const args = [
+      'config',
+      'resolve',
+      '--config',
+      path,
+      '--project',
+      opts.project,
+      '--colleague',
+      opts.colleague,
+      '--json',
+    ]
+    if (opts.boardPolicies && opts.boardPolicies.length > 0) {
+      args.push('--board-policies-json', JSON.stringify(opts.boardPolicies))
+    }
+    try {
+      const { stdout } = await execFileAsync(workerBin, args, {
+        windowsHide: true,
+      })
+      return JSON.parse(stdout) as ResolvedColleagueSelection
+    } catch (err) {
+      const stderr =
+        typeof (err as { readonly stderr?: unknown }).stderr === 'string'
+          ? (err as { readonly stderr: string }).stderr.trim()
+          : ''
+      if (stderr.startsWith('ENOENT:')) {
+        const enoent = new Error(stderr) as NodeJS.ErrnoException
+        enoent.code = 'ENOENT'
+        throw enoent
+      }
+      if (stderr.length > 0) {
+        throw new Error(stderr)
+      }
+    }
+  }
+  const cfg = await loadTargetsConfig(path)
+  const mergedProjects = opts.boardPolicies?.length
+    ? [
+        ...opts.boardPolicies.filter(
+          (bp) => !cfg.projects.some((lp) => lp.pattern === bp.pattern),
+        ),
+        ...cfg.projects,
+      ]
+    : cfg.projects
+  return resolveColleagueForProject(
+    { ...cfg, projects: mergedProjects },
+    opts.project,
+    opts.colleague,
+  )
 }
 
 export async function loadTargetsToml(

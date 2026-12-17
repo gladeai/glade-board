@@ -22,7 +22,7 @@ import { mergeProjectPolicies, readBoardProjectPolicies } from './policies.ts'
 import { readWorkerPresence, type WorkerPresenceRecord } from './presence.ts'
 import {
   loadTargetsConfig,
-  resolveColleagueForProject,
+  resolveColleagueViaWorker,
   resolveTargetsTomlPath,
   type AliasMapping,
   type DelegationTarget,
@@ -366,15 +366,12 @@ export function createBoardCoordinator(
         const boardPolicies = await readBoardProjectPolicies(raw).catch(
           () => [],
         )
-        const effectiveConfig: TargetsConfig = {
-          ...localConfig,
-          projects: mergeProjectPolicies(localConfig.projects, boardPolicies),
-        }
-        const selection = resolveColleagueForProject(
-          effectiveConfig,
+        const selection = await resolveColleagueViaWorker({
+          configPath,
           project,
-          requestedColleague,
-        )
+          colleague: requestedColleague,
+          boardPolicies,
+        })
         if (!selection.ok) {
           return {
             status: 'refused',

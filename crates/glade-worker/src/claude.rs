@@ -23,19 +23,10 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 1800;
 const DEFAULT_SHUTDOWN_SECONDS: u64 = 20;
 const STALE_MS: u128 = 10_000;
 
-pub(crate) const BILLING_ENV: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-];
-
 const DELIVERY_NOTE: &str = "queued = durably enqueued for the live owner; sending/sent = written to the CLI stdin pipe; \
 replayed = CLI echoed this UUID; answered = a result event followed the replay. None of these prove the model applied the feedback.";
 
-const HELP: &str = "Usage: agent-delegation claude <command> [options]\n\n\
+const HELP: &str = "Usage: glade-worker claude <command> [options]\n\n\
   run       --run-dir ABS --cwd ABS --task FILE [--expect PATH]... [--resume-from OLD-RUN-DIR]\n\
             [--timeout-seconds N] [--shutdown-seconds N] [--max-turns N] [--max-budget-usd N]\n\
             [--tools CSV] [--allowed-tools CSV] [--background-tasks inherit|disabled] [--model ID] [--lock-dir ABS]\n\
@@ -47,7 +38,7 @@ const HELP: &str = "Usage: agent-delegation claude <command> [options]\n\n\
   review    --run-dir ABS --note TEXT\n\
   reconcile --run-dir ABS --note TEXT [--assume-owner-dead]\n\n\
 Exit codes: 0 ok, 1 delegate failed/rejected, 2 usage/refused, 3 wait timeout, 4 owner dead/unknown (reconcile).\n\
-See docs/claude.md in the agent-delegation repository.\n";
+See docs/claude.md in the glade-board repository.\n";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -148,17 +139,7 @@ pub(crate) fn default_claude_bin() -> String {
 }
 
 fn sanitized_env() -> (HashMap<String, String>, Vec<String>) {
-    let strip_set: HashSet<&str> = BILLING_ENV.iter().copied().collect();
-    let mut kept = HashMap::new();
-    let mut stripped = Vec::new();
-    for (k, v) in env::vars() {
-        if strip_set.contains(k.to_ascii_uppercase().as_str()) {
-            stripped.push(k);
-        } else {
-            kept.insert(k, v);
-        }
-    }
-    (kept, stripped)
+    crate::env::sanitized_env_map()
 }
 
 fn check_artifacts(paths: &[PathBuf]) -> Vec<Value> {

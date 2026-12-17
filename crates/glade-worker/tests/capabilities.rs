@@ -5,7 +5,7 @@ fn capabilities_do_not_require_configuration_or_an_editor() {
     let empty = tempfile::tempdir().unwrap();
     let missing = empty.path().join("must-not-be-read");
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+        Command::new(env!("CARGO_BIN_EXE_glade-worker"))
             .args(args)
             .current_dir(empty.path())
             .env("PATH", empty.path())

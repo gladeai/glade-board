@@ -17,8 +17,15 @@ import {
   resolveProjectAddArgs,
   setBoardConnection,
 } from '../src/setup.ts'
-import { classifyTargetDomain, parseTargetsConfig } from '../src/targets.ts'
+import { isScrubbedEnvKey, sanitizedEnv } from '../src/subprocess.ts'
+import {
+  classifyTargetDomain,
+  loadTargetsConfig,
+  parseTargetsConfig,
+  resolveColleagueViaWorker,
+} from '../src/targets.ts'
 import { renderBoardSummary } from '../src/ui.ts'
+import { findWorkerBinarySync } from '../src/worker-bin.ts'
 
 describe('one-command setup primitives', () => {
   it('maps OS/arch to expected agent-delegation release assets and parses SHA256SUMS', () => {
@@ -492,5 +499,73 @@ publish = "never"
         summaryFile: 'brief.txt',
       },
     )
+  })
+
+  it('delegates loadTargetsConfig, resolveColleagueViaWorker, and env scrubbing consistently with glade-worker', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-rust-bridge-'))
+    const configPath = join(dir, 'targets.toml')
+    try {
+      const workerBin = findWorkerBinarySync()
+      assert.ok(workerBin, 'expected freshly built glade-worker binary')
+
+      await initTargetsToml({ configPath })
+      await addProjectPolicy({
+        configPath,
+        pattern: 'acme/widget',
+        allowedDomains: ['personal', 'work'],
+        preferDomain: 'personal',
+        publish: 'never',
+        defaultColleague: 'personal-claude',
+        allowedColleagues: ['personal-claude'],
+      })
+
+      const loaded = await loadTargetsConfig(configPath)
+      const proj = loaded.projects.find((p) => p.pattern === 'acme/widget')
+      assert.equal(proj?.publish, 'never')
+      assert.equal(proj?.defaultColleague, 'personal-claude')
+      assert.deepEqual(proj?.allowedColleagues, ['personal-claude'])
+
+      const okRes = await resolveColleagueViaWorker({
+        configPath,
+        project: 'acme/widget',
+        colleague: 'reviewer',
+      })
+      assert.equal(okRes.ok, true)
+      if (okRes.ok) {
+        assert.equal(okRes.targetName, 'personal-claude')
+        assert.equal(okRes.resolvedViaAlias, true)
+        assert.equal(okRes.domain, 'personal')
+      }
+
+      const deniedRes = await resolveColleagueViaWorker({
+        configPath,
+        project: 'acme/widget',
+        colleague: 'personal-gemini',
+      })
+      assert.equal(deniedRes.ok, false)
+      if (!deniedRes.ok) {
+        assert.equal(deniedRes.code, 'domain_not_allowed')
+      }
+
+      // Unified env scrubbing matches Rust env.rs prefixes & keys
+      assert.equal(isScrubbedEnvKey('AGY_LLM_GATEWAY_URL'), true)
+      assert.equal(isScrubbedEnvKey('openai_api_key'), true)
+      assert.equal(isScrubbedEnvKey('ANTHROPIC_CUSTOM_HEADER'), true)
+      assert.equal(isScrubbedEnvKey('GEMINI_API_KEY'), true)
+      assert.equal(isScrubbedEnvKey('GOOGLE_API_KEY'), true)
+      assert.equal(isScrubbedEnvKey('PATH'), false)
+
+      const prevGw = process.env.AGY_LLM_GATEWAY_URL
+      process.env.AGY_LLM_GATEWAY_URL = 'https://gw.invalid'
+      try {
+        const clean = sanitizedEnv()
+        assert.equal(clean.AGY_LLM_GATEWAY_URL, undefined)
+      } finally {
+        if (prevGw === undefined) delete process.env.AGY_LLM_GATEWAY_URL
+        else process.env.AGY_LLM_GATEWAY_URL = prevGw
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

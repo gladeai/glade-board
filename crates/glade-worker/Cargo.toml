@@ -1,9 +1,9 @@
 [package]
-name = "agent-delegation"
-version = "0.4.6"
+name = "glade-worker"
+version = "0.1.0"
 edition = "2024"
 description = "Delegate through VS Code Agent Host, Claude Code, Google Antigravity, or Codex"
-repository = "https://github.com/wycats/agent-delegation"
+repository = "https://github.com/gladeai/glade-board"
 publish = false
 
 [dependencies]
@@ -15,7 +15,7 @@ futures-util = "0.3"
 serde_json = { version = "1", features = ["raw_value"] }
 uuid = { version = "1", features = ["v4"] }
 serde = { version = "1.0.229", features = ["derive"] }
-toml = { version = "1.2.2", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "1.2.2", default-features = false, features = ["display", "parse", "serde", "std"] }
 base64 = "0.22"
 sha2 = "0.10"
 shlex = "2"

@@ -319,7 +319,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
                         ready: false,
                         status: "unknown".into(),
                         reason: Some("provider_status_schema_unsupported".into()),
-                        remediation: Some("Update agent-delegation or vscode-vercel to matching status.json v1.".into()),
+                        remediation: Some("Update glade-worker or vscode-vercel to matching status.json v1.".into()),
                         usage: None,
                         details: json!({
                             "instanceId": instance_id,
@@ -425,9 +425,7 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
     // Sanitize billing env vars identically to execution so auth status reflects execution auth.
     let claude_bin = crate::claude::default_claude_bin();
     let mut cmd = Command::new(&claude_bin);
-    for key in crate::claude::BILLING_ENV {
-        cmd.env_remove(key);
-    }
+    let _ = crate::env::scrub_command(&mut cmd);
     let output = match cmd.args(["auth", "status"]).output() {
         Ok(out) => out,
         Err(err) => {
@@ -560,7 +558,9 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
             details: json!({ "model": m }),
         };
     }
-    let output = match Command::new("agy").arg("--version").output() {
+    let mut agy_ver_cmd = Command::new("agy");
+    let _ = crate::env::scrub_command(&mut agy_ver_cmd);
+    let output = match agy_ver_cmd.arg("--version").output() {
         Ok(out) => out,
         Err(err) => {
             return TargetHealth {
@@ -915,7 +915,12 @@ pub fn check_codex_target_paths(
 }
 
 fn check_codex_target(name: &str, target: &LooseTarget) -> TargetHealth {
-    let codex_bin_ok = Command::new("codex").arg("--version").output().is_ok_and(|o| o.status.success());
+    let mut codex_ver_cmd = Command::new("codex");
+    let _ = crate::env::scrub_command(&mut codex_ver_cmd);
+    let codex_bin_ok = codex_ver_cmd
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
     if !codex_bin_ok {
         return TargetHealth {
             name: name.to_string(),
@@ -980,7 +985,7 @@ fn check_codex_model_cache(cache_file: &Path, requested_model: &str) -> Result<(
 }
 
 fn format_human_report(report: &DoctorReport) -> String {
-    let mut out = format!("agent-delegation doctor (v{})\n", report.version);
+    let mut out = format!("glade-worker doctor (v{})\n", report.version);
     if let Some(path) = &report.config_path {
         out.push_str(&format!(
             "Config: {} ({})\n",
