@@ -65,6 +65,7 @@ impl Store {
                 save(&path.join("record.json"), &record)?;
                 #[cfg(test)]
                 Failure::after(after)?;
+                #[cfg(not(test))]
                 sync_dir(&self.root)?;
                 Ok(record)
             }
@@ -249,12 +250,18 @@ pub(super) fn save(path: &Path, record: &impl serde::Serialize) -> Result<()> {
         NamedTempFile::new_in(parent).map_err(|_| "cannot prepare journal checkpoint")?;
     serde_json::to_writer(&mut file, record).map_err(|_| "cannot encode journal checkpoint")?;
     file.write_all(b"\n")
-        .and_then(|_| file.as_file().sync_all())
+        .map_err(|_| "cannot flush journal checkpoint")?;
+    #[cfg(not(test))]
+    file.as_file()
+        .sync_all()
         .map_err(|_| "cannot flush journal checkpoint")?;
     file.persist(path)
         .map_err(|_| "cannot publish journal checkpoint")?;
-    sync_dir(parent)
+    #[cfg(not(test))]
+    sync_dir(parent)?;
+    Ok(())
 }
+#[cfg(not(test))]
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {

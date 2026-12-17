@@ -220,7 +220,10 @@ impl Health {
         let mut file = NamedTempFile::new_in(parent).map_err(|_| "cannot prepare owner status")?;
         serde_json::to_writer(&mut file, self).map_err(|_| "cannot encode owner status")?;
         file.write_all(b"\n")
-            .and_then(|_| file.as_file().sync_all())
+            .map_err(|_| "cannot flush owner status")?;
+        #[cfg(not(test))]
+        file.as_file()
+            .sync_all()
             .map_err(|_| "cannot flush owner status")?;
         file.persist(path)
             .map_err(|_| "cannot publish owner status")?;

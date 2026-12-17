@@ -1783,7 +1783,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn local_client_timeout_is_distinct_from_the_hosts_managed_settings_refusal() {
         let (_root, mut ahp, _unresponsive_peer) = pair(false).await;
         assert_eq!(
@@ -1803,7 +1803,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn create_session_retains_a_managed_settings_refusal_after_thirty_seconds() {
         let (_root, mut ahp, mut peer) = pair(false).await;
         let server = tokio::spawn(async move {
