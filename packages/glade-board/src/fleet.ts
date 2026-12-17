@@ -566,7 +566,10 @@ export async function postFleetUpdate(
     },
   })
   return {
-    threadId: posted.thread ?? posted.id,
+    // Always address the root message by `posted.id` (`msg_...`), never
+    // `posted.thread` (`thr_...`): hosted Vercel Board's `board.thread(ref)`
+    // and `board.reply(ref)` require a message ref, not a `thr_` key.
+    threadId: posted.id,
     updateId,
     targetVersion,
     principal: me.principal,
@@ -620,7 +623,9 @@ export async function readRecentFleetUpdates(
       if (!parsed) continue
       out.push({
         messageId: raw.id,
-        threadId: raw.thread ?? raw.id,
+        // Use the root message ID (`msg_...`) for `board.reply`/`board.thread`
+        // so replies work identically on local SQLite and hosted Vercel Board.
+        threadId: raw.id,
         createdAt: raw.createdAt ?? '',
         editedAt: raw.editedAt ?? null,
         authorPrincipal: raw.by?.principal ?? '',

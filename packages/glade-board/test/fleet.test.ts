@@ -364,6 +364,12 @@ describe('fleet update end-to-end on authenticated Board', () => {
       })
       assert.ok(pending)
       assert.equal(pending.data.updateId, posted.updateId)
+      assert.equal(
+        pending.threadId,
+        pending.messageId,
+        'threadId must be the root message ID (not thr_...) so hosted Vercel Board reply/thread calls succeed',
+      )
+      assert.equal(posted.threadId, pending.messageId)
 
       // 3. Worker executes the fleet update using fakeNpm (--ignore-scripts).
       const npm = fakeNpm()
