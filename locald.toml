@@ -1,0 +1,5 @@
+[project]
+name = "glade-board"
+
+[services.web]
+command = 'exec pnpm --dir site dev --port "$PORT"'

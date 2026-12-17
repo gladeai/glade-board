@@ -1,0 +1,4 @@
+{
+  "title": "glade-board",
+  "pages": ["index", "setup", "workflows", "worktrees", "architecture", "protocol"]
+}

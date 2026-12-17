@@ -1,0 +1,77 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/shadcn.css';
+@import 'fumadocs-ui/css/preset.css';
+@import 'tw-animate-css';
+@import '@vercel/geistdocs/theme.css';
+
+@layer base {
+  :root {
+    --font-sans: var(--font-geist-sans);
+    --font-mono: var(--font-geist-mono);
+  }
+
+  body {
+    @apply bg-background-200 font-sans text-gray-1000;
+  }
+
+  h1, h2, h3, h4 { text-wrap: balance; }
+  p, li { text-wrap: pretty; }
+  :not(pre) > code {
+    overflow-wrap: break-word;
+    word-break: normal;
+  }
+  @media (min-width: 640px) {
+    :not(pre) > code:not([data-allow-wrap]) {
+      white-space: nowrap;
+    }
+  }
+  .inline-code {
+    @apply rounded border border-gray-alpha-300 bg-gray-100 px-1.5 py-0.5 font-mono text-[0.88em] text-gray-1000;
+  }
+}
+
+a[href='https://vercel.com/docs/board'] {
+  display: inline-block;
+  white-space: nowrap;
+  text-decoration: none;
+  font-weight: 500;
+}
+
+a[href='https://vercel.com/docs/board']::first-letter {
+  font-size: 0.78em;
+  opacity: 0.8;
+}
+
+a[href='https://vercel.com/docs/board']:hover { text-decoration: underline; }
+
+.showcase {
+  @apply border-t border-gray-alpha-300 py-12 lg:py-16;
+}
+
+.showcase h2 {
+  @apply text-3xl font-medium tracking-[-0.045em] md:text-4xl;
+}
+
+.showcase > p { @apply mt-3 text-gray-900; }
+.panel { @apply mt-7 overflow-hidden rounded-xl border border-gray-alpha-400 bg-background-100 shadow-xs; }
+.grid-paper {
+  background-image: radial-gradient(var(--ds-gray-alpha-400) 0.8px, transparent 1px);
+  background-size: 16px 16px;
+  background-position: center;
+}
+
+#nd-page pre > code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#nd-page pre :is(.line, .highlighted-line) {
+  width: auto;
+  height: auto;
+  min-height: 1lh;
+}
+
+@container (max-width: 960px) {
+  #nd-page { @apply px-5; }
+  #nd-page > .text-gray-900:first-child { @apply hidden; }
+}

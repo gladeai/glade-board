@@ -1,0 +1,97 @@
+---
+title: Protocol Reference
+description: Wire schemas for glade.*@1 delegation and fleet frames, task states, and pure thread reduction.
+---
+
+Delegation threads are defined in [RFC 0003](https://github.com/gladeai/agent-plugins/blob/main/docs/rfcs/0003-board-mediation-and-delegation.md), and the versioned framing and reduction model is defined in [RFC 0004](https://github.com/gladeai/agent-plugins/blob/main/docs/rfcs/0004-board-protocols.md). [▲ board](https://vercel.com/docs/board) owns the underlying task state machine; the protocol gives each message in the thread a typed, server-validated meaning.
+
+## Framing and identifiers
+
+Each assignment opens a task thread in a channel like `delegation/example-app`. Messages carry human-readable prose alongside schema-tagged JSON fences validated by the board on write:
+
+````text
+```json#glade.review@1
+{
+  "assignmentId": "assign-42",
+  "contributionId": "change-1",
+  "verdictMessageId": "msg-3",
+  "decision": "accepted",
+  "notes": "Verified the diff and ran the Windows path tests."
+}
+```
+````
+
+Mutable labels help route and filter threads, but **author-immutable blocks are the sole source of authority**. Five IDs appear across a thread:
+
+- **Thread ID:** identifies the task on the board.
+- **Assignment ID:** identifies one round and doubles as its write idempotency key.
+- **Attempt ID:** distinguishes worker runs within a round.
+- **Contribution ID:** identifies the concrete work product returned by an attempt.
+- **Verdict message ID:** pins the exact posted verdict being reviewed.
+
+## `glade.assignment@1`
+
+Posted by the coordinator before execution, as the thread root for Round 1 and as a reply for follow-up rounds.
+
+| Required field | Meaning |
+| --- | --- |
+| `assignmentId` | Stable unique ID for this round. |
+| `project` | `{ name }` plus optional `workspace`, `workspaceMode` (`required` \| `none` \| `worktree`), `revision`, and `inputCheckpoint`. |
+| `target` | `{ profile, constraints }` with optional `host`, `machine`, `model`, `reasoning`, and `account` pins. |
+| `guidance` | `{ artifactDigest, revision, requiredSkills? }` (currently `"local"` / `"v1"`). |
+| `brief` | `{ promptHash, summary, artifactRefs? }`. |
+| `reviewPolicy` | `"independent_review"` (default for CLI and MCP) or `"auto_complete"`. |
+
+Optional top-level fields: `origin` (`human` or `agent` caller metadata), `reviewer` (`human` or `coordinator`), and `predecessor` (`{ threadId, contributionId, conversationRef? }`) for multi-round continuations.
+
+## `glade.delivery@1`
+
+Posted by the worker as a `noSync` reply (keeping transport chatter out of synced Slack/GitHub threads). Carries `assignmentId`, `attemptId`, `observedAt`, `transportState`, `attested`, and optional `conversationRef` / `lastChangedAt`.
+
+`attested` records what actually ran: `host`, `accountPrincipal`, `model`, `modelAttestation` (`per_turn` | `catalog` | `host_selected`), optional `machine` and `reasoning`, and `capabilities` (`streaming`, `steering`, `liveSkillServing`).
+
+| `transportState` | Meaning |
+| --- | --- |
+| `not_sent` | Preflight stopped before calling the host; safe to re-dispatch. |
+| `started` | Worker recorded intent right before dispatch; crashes from here on require reconciliation. |
+| `sent_unanswered` | Host may have received the prompt without returning a terminal answer; `replay: 'never'` holds the task. |
+| `answered` | Transport returned a result; read `glade.verdict@1` for the outcome. |
+
+## `glade.verdict@1`
+
+Terminal worker reply binding `assignmentId`, `attemptId`, and `contributionId` to an `outcome` (`completed_turn`, `interrupted`, `failed`, or `constraint_mismatch`), `hasWrittenReply`, and a compact `summary` (the message body above the fence carries the full prose reply). Optional fields: `error`, `artifactRefs`, and `checkpoint`.
+
+Both `verdict.checkpoint` and `assignment.project.inputCheckpoint` use the same reference shape (`attachmentId`, `baseOid`, `commitOid`, `sha256`, `files`, plus optional `treeOid` and `diffstat`), pointing at the attached thin Git bundle.
+
+## `glade.review@1`
+
+Coordinator decision binding `assignmentId`, `contributionId`, `verdictMessageId`, `decision` (`accepted` | `rejected` | `needs_followup`), and `notes`. Keyed per verdict message ID so conflicting reviews cannot race. Only a `completed_turn` on the latest round can be accepted.
+
+## `glade.steer@1`
+
+A `noSync` mid-turn steering frame (`{ steerId, payloadHash, message }`). The current `agent-delegation` executor does not wire live mid-turn steering; use a `needs_followup` review to start another round instead.
+
+## `glade.fleet-update@1` & `glade.fleet-update-status@1`
+
+Fleet self-update frames live on `delegation/control` (see [Architecture & Invariants](/docs/architecture#managed-self-update--fleet-trust-boundaries) for the owner-only authorization and replay rules):
+
+- **`glade.fleet-update@1`** (root message): `{ updateId, targetVersion, targetMachines?, requestedAt }`.
+- **`glade.fleet-update-status@1`** (`noSync` reply): `{ updateId, machineId, machineName?, platform, phase, fromVersion?, targetVersion, detail?, at }` with `phase` in `seen` | `draining` | `updating` | `restarting` | `up_to_date` | `skipped` | `failed`.
+
+## Task state transitions
+
+| Event | Board task state |
+| --- | --- |
+| Waiting on dependencies → unblocked | `waiting` → `ready` |
+| Eligible worker takes a fenced lease | `claimed` |
+| Missing checkout or uncertain delivery | Released if another worker can take it, or `blocked` (`missing_workspace` / `needs_reconciliation`) |
+| Pinned constraint fails preflight | `constraint_mismatch` verdict → `failed` |
+| Turn finishes under `independent_review` | `blocked` (`awaiting_review`); downstream tasks keep waiting |
+| `needs_followup` review | Review + Round N assignment appended, target assigned, task unblocked for a fresh claim |
+| `accepted` or `rejected` review | Coordinator takes ownership, unblocks, claims, and settles as `completed` or `failed` |
+
+## Pure thread reduction
+
+`@gladeai/agent-plugins/board` exports `defineProtocol`, `protocolBoardSchemas`, `formatProtocolFrame`, and `reduceProtocolThread`. Reduction performs no I/O: it walks the thread in log order, ignores unframed prose and unrelated protocols, and returns `{ threadId, taskState, state, frames, diagnostics }`. Bad or unrecognized blocks are surfaced explicitly as `unknown_frame`, `unsupported_version`, `invalid_frame`, or `unauthorized_role` diagnostics rather than dropped silently.
+
+See [`collaboration.ts`](https://github.com/gladeai/agent-plugins/blob/main/packages/agent-plugins/src/collaboration.ts) for the complete Standard Schema definitions and `readCollaborationThread`.
