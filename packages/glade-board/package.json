@@ -103,6 +103,10 @@
     "./protocol": {
       "types": "./dist/protocol-reexport.d.ts",
       "default": "./dist/protocol-reexport.js"
+    },
+    "./sessions": {
+      "types": "./dist/sessions.d.ts",
+      "default": "./dist/sessions.js"
     }
   },
   "files": [

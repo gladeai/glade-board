@@ -26,6 +26,7 @@ import {
   type HeldBoardTask,
 } from '@gladeai/glade-board-protocol/board'
 import { COLLABORATION_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/collaboration'
+import { SESSION_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/sessions'
 
 function toAuthor(message: MessageView): BoardAuthor {
   const by = message.by as {
@@ -190,7 +191,10 @@ export async function ensureCollaborationSchemas(
     // Fall back to direct createSchema calls if listing schemas is unavailable.
   }
 
-  for (const def of COLLABORATION_BOARD_SCHEMAS) {
+  for (const def of [
+    ...COLLABORATION_BOARD_SCHEMAS,
+    ...SESSION_BOARD_SCHEMAS,
+  ]) {
     if (existingKeys.has(def.schema)) continue
     const { name, version } = splitSchemaId(def.schema)
     try {

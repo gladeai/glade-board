@@ -65,8 +65,13 @@ export interface BoardConnectionConfig {
   readonly url?: string | undefined
 }
 
+export interface SessionSharingConfig {
+  readonly share: 'off' | 'summaries' | 'transcripts'
+}
+
 export interface TargetsConfig {
   readonly board?: BoardConnectionConfig | undefined
+  readonly sessions?: SessionSharingConfig | undefined
   readonly targets: readonly DelegationTarget[]
   readonly aliases: readonly AliasMapping[]
   readonly projects: readonly ProjectPolicy[]
@@ -280,8 +285,25 @@ export function parseTargetsConfig(source: string): TargetsConfig {
     }
   }
 
+  const sessionsTable = asRecord(doc.sessions)
+  let sessions: SessionSharingConfig | undefined
+  if (sessionsTable) {
+    const shareRaw = asString(sessionsTable.share) ?? 'off'
+    if (
+      shareRaw !== 'off' &&
+      shareRaw !== 'summaries' &&
+      shareRaw !== 'transcripts'
+    ) {
+      throw new Error(
+        `Invalid [sessions].share "${shareRaw}": expected "off", "summaries", or "transcripts".`,
+      )
+    }
+    sessions = { share: shareRaw }
+  }
+
   return {
     ...(board && (board.name || board.team || board.url) ? { board } : {}),
+    ...(sessions ? { sessions } : {}),
     targets,
     aliases,
     projects,

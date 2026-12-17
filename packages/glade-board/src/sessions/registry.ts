@@ -1,0 +1,691 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import type { Board as VercelBoard } from '@vercel/board'
+import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
+import {
+  GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA,
+  GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA,
+  GLADE_SESSION_TRIAGE_SCHEMA,
+  GLADE_SESSIONS_SCHEMA,
+  redactSessionSummaryForWire,
+  SESSIONS_PRESENCE_CHANNEL,
+  SESSIONS_RPC_CHANNEL,
+  SESSIONS_TRIAGE_CHANNEL,
+  type GladeSessionsV1,
+  type GladeSessionTranscriptPageV1,
+  type GladeSessionTranscriptRequestV1,
+  type GladeSessionTriageV1,
+  type ListSessionsOptions,
+  type ProviderDiagnostic,
+  type ReadTranscriptOptions,
+  type SessionProvider,
+  type SessionRef,
+  type SessionRegistry,
+  type SessionSummary,
+  type TranscriptPage,
+  type TranscriptResult,
+  type TranscriptTurn,
+  type WireSessionSummary,
+} from '@gladeai/glade-board-protocol/sessions'
+import { defaultMachineId } from '../presence.ts'
+import { createAntigravityProvider } from './antigravity.ts'
+import { createCodexProvider } from './codex.ts'
+import { createCopilotProvider } from './copilot.ts'
+
+export const DEFAULT_SESSION_PRESENCE_TTL_MS = 5 * 60_000
+export const DEFAULT_SESSION_RPC_TIMEOUT_MS = 10_000
+const MAX_INLINE_PAGE_BYTES = 6 * 1024
+const MAX_COMPRESSED_ATTACHMENT_BYTES = 2 * 1024 * 1024
+const MAX_RPC_REQUEST_AGE_MS = 2 * 60_000
+
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----/g,
+  /\b(Authorization:\s*Bearer\s+)[^\s"'`]+/gi,
+  /\b(sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,})\b/g,
+  /\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g,
+  /\b(vck_[A-Za-z0-9_-]{16,})\b/g,
+  /\b(xox[baprs]-[A-Za-z0-9-]{16,})\b/g,
+]
+
+export function scrubSecretsFromText(text: string): string {
+  let out = text
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, (match, prefix?: string) => {
+      if (
+        typeof prefix === 'string' &&
+        prefix.toLowerCase().startsWith('authorization:')
+      ) {
+        return `${prefix}[REDACTED]`
+      }
+      return '[REDACTED]'
+    })
+  }
+  return out
+}
+
+export function scrubTranscriptPage(page: TranscriptPage): TranscriptPage {
+  const turns: TranscriptTurn[] = page.turns.map((turn) => ({
+    ...turn,
+    text: scrubSecretsFromText(turn.text),
+    ...(turn.segments
+      ? {
+          segments: turn.segments.map((s) => ({
+            ...(s.quote ? { quote: scrubSecretsFromText(s.quote) } : {}),
+            text: scrubSecretsFromText(s.text),
+          })),
+        }
+      : {}),
+  }))
+  return { ...page, turns }
+}
+
+export interface RemoteSessionBridge {
+  listRemoteSessions(options?: {
+    readonly localMachineId: string
+    readonly nowMs?: number | undefined
+  }): Promise<{
+    readonly sessions: readonly SessionSummary[]
+    readonly diagnostics: readonly ProviderDiagnostic[]
+  }>
+  readRemoteTranscript(
+    ref: SessionRef,
+    options?: ReadTranscriptOptions,
+  ): Promise<TranscriptResult>
+  readTriageMap?(options?: {
+    readonly limit?: number | undefined
+  }): Promise<ReadonlyMap<string, GladeSessionTriageV1>>
+  publishTriage?(entry: GladeSessionTriageV1): Promise<void>
+}
+
+export interface CreateSessionRegistryOptions {
+  readonly machineId?: string | undefined
+  readonly localProviders?: readonly SessionProvider[] | undefined
+  readonly excludeCodexThreadIds?: ReadonlySet<string> | undefined
+  readonly excludeCopilotSessionIds?: ReadonlySet<string> | undefined
+  readonly includeCopilot?: boolean | undefined
+  readonly remoteBridge?: RemoteSessionBridge | undefined
+}
+
+export function createSessionRegistry(
+  options: CreateSessionRegistryOptions = {},
+): SessionRegistry {
+  const machineId = options.machineId ?? defaultMachineId()
+  const providers: readonly SessionProvider[] = options.localProviders ?? [
+    createAntigravityProvider(),
+    createCodexProvider({ excludeThreadIds: options.excludeCodexThreadIds }),
+    ...(options.includeCopilot !== false
+      ? [
+          createCopilotProvider({
+            excludeSessionIds: options.excludeCopilotSessionIds,
+          }),
+        ]
+      : []),
+  ]
+  const byHost = new Map<string, SessionProvider>(
+    providers.map((p) => [p.host, p]),
+  )
+
+  return {
+    machineId,
+
+    async listSessions(opts?: ListSessionsOptions) {
+      const diagnostics: ProviderDiagnostic[] = []
+      const seen = new Set<string>()
+      const sessions: SessionSummary[] = []
+
+      const results = await Promise.allSettled(
+        providers.map((p) => p.listSessions(opts)),
+      )
+      for (let i = 0; i < results.length; i++) {
+        const res = results[i]!
+        const provider = providers[i]!
+        if (res.status === 'rejected') {
+          const msg =
+            res.reason instanceof Error
+              ? res.reason.message
+              : String(res.reason)
+          diagnostics.push({
+            source: `local:${provider.host}`,
+            code: msg.includes('SQLITE_BUSY') ? 'locked' : 'error',
+            message: msg,
+          })
+          continue
+        }
+        for (const item of res.value) {
+          const dedupeKey = `${machineId}:${item.host}:${item.nativeId}`
+          if (seen.has(dedupeKey)) continue
+          seen.add(dedupeKey)
+          const { host, nativeId, ...rest } = item
+          sessions.push({
+            ...rest,
+            ref: { machineId, host, nativeId },
+          })
+        }
+      }
+
+      if (options.remoteBridge) {
+        try {
+          const remote = await options.remoteBridge.listRemoteSessions({
+            localMachineId: machineId,
+            nowMs: opts?.nowMs,
+          })
+          diagnostics.push(...remote.diagnostics)
+          for (const item of remote.sessions) {
+            if (item.ref.machineId === machineId) continue
+            const dedupeKey = `${item.ref.machineId}:${item.ref.host}:${item.ref.nativeId}`
+            if (seen.has(dedupeKey)) continue
+            seen.add(dedupeKey)
+            sessions.push(item)
+          }
+        } catch (err) {
+          diagnostics.push({
+            source: 'remote:board',
+            code: 'error',
+            message: err instanceof Error ? err.message : String(err),
+          })
+        }
+      }
+
+      sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      return {
+        sessions: sessions.slice(0, opts?.limit ?? 60),
+        diagnostics,
+      }
+    },
+
+    async readTranscript(
+      refOrHost: SessionRef | string,
+      nativeIdOrOptions?: string | ReadTranscriptOptions,
+      maybeOptions?: ReadTranscriptOptions,
+    ): Promise<TranscriptResult> {
+      const ref: SessionRef =
+        typeof refOrHost === 'string'
+          ? {
+              machineId,
+              host: refOrHost,
+              nativeId:
+                typeof nativeIdOrOptions === 'string' ? nativeIdOrOptions : '',
+            }
+          : refOrHost
+      const opts: ReadTranscriptOptions | undefined =
+        typeof refOrHost === 'string'
+          ? maybeOptions
+          : typeof nativeIdOrOptions === 'object'
+            ? nativeIdOrOptions
+            : maybeOptions
+
+      if (ref.machineId !== machineId) {
+        if (!options.remoteBridge) {
+          return {
+            status: 'offline',
+            reason: `Remote machine ${ref.machineId} is unreachable without a Board session bridge.`,
+          }
+        }
+        return options.remoteBridge.readRemoteTranscript(ref, opts)
+      }
+
+      const provider = byHost.get(ref.host)
+      if (!provider) return { status: 'not_found' }
+      const res = await provider.readTranscript(ref.nativeId, opts)
+      if (res.status !== 'ok') return res
+      const { host: h, nativeId: nid, ...rest } = res.page
+      return {
+        status: 'ok',
+        page: {
+          ...rest,
+          ref: { machineId, host: h, nativeId: nid },
+        },
+      }
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Board-mediated remoting over isolated `sessions/*` channels (RFC 0006)
+// ---------------------------------------------------------------------------
+
+function extractBlockData<T>(
+  msg: {
+    readonly blocks?: readonly {
+      readonly schema?: string
+      readonly data?: unknown
+    }[]
+  },
+  schemaPrefix: string,
+): T | null {
+  const blocks = Array.isArray(msg.blocks) ? msg.blocks : []
+  for (const b of blocks) {
+    if (b.schema === schemaPrefix && b.data && typeof b.data === 'object') {
+      return b.data as T
+    }
+  }
+  return null
+}
+
+function isFreshPresence(record: GladeSessionsV1, nowMs: number): boolean {
+  const publishedMs = Date.parse(record.publishedAt)
+  if (!Number.isFinite(publishedMs)) return false
+  return nowMs - publishedMs <= record.ttlMs
+}
+
+export async function publishMachineSessionPresence(
+  raw: VercelBoard,
+  opts: {
+    readonly machineId: string
+    readonly sessions: readonly SessionSummary[]
+    readonly ttlMs?: number | undefined
+    readonly lastDigest?: string | undefined
+    readonly lastPublishedAtMs?: number | undefined
+    readonly nowMs?: number | undefined
+  },
+): Promise<{
+  readonly published: boolean
+  readonly digest: string
+  readonly publishedAtMs: number
+}> {
+  const nowMs = opts.nowMs ?? Date.now()
+  const ttlMs = opts.ttlMs ?? DEFAULT_SESSION_PRESENCE_TTL_MS
+  const wireSessions: WireSessionSummary[] = opts.sessions
+    .slice(0, 40)
+    .map(redactSessionSummaryForWire)
+
+  const digest = createHash('sha256')
+    .update(JSON.stringify(wireSessions))
+    .digest('hex')
+
+  const ttlNearExpiry =
+    opts.lastPublishedAtMs === undefined ||
+    nowMs - opts.lastPublishedAtMs >= Math.floor(ttlMs * 0.75)
+
+  if (opts.lastDigest === digest && !ttlNearExpiry) {
+    return {
+      published: false,
+      digest,
+      publishedAtMs: opts.lastPublishedAtMs ?? nowMs,
+    }
+  }
+
+  const payload: GladeSessionsV1 = {
+    machineId: opts.machineId,
+    publishedAt: new Date(nowMs).toISOString(),
+    ttlMs,
+    sessions: wireSessions,
+  }
+  const block = formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload)
+  await raw.post(SESSIONS_PRESENCE_CHANNEL, { text: block, noSync: true })
+  return { published: true, digest, publishedAtMs: nowMs }
+}
+
+export interface BoardSessionBridgeOptions {
+  readonly rpcTimeoutMs?: number | undefined
+  readonly pollIntervalMs?: number | undefined
+}
+
+export function createBoardSessionBridge(
+  raw: VercelBoard,
+  options: BoardSessionBridgeOptions = {},
+): RemoteSessionBridge {
+  const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_SESSION_RPC_TIMEOUT_MS
+  const pollIntervalMs = options.pollIntervalMs ?? 350
+
+  return {
+    async listRemoteSessions(listOpts) {
+      const localMachineId = listOpts?.localMachineId ?? ''
+      const nowMs = listOpts?.nowMs ?? Date.now()
+      const diagnostics: ProviderDiagnostic[] = []
+      const page = await raw
+        .channel(SESSIONS_PRESENCE_CHANNEL)
+        .messages({ limit: 50 })
+      const newestByMachine = new Map<string, GladeSessionsV1>()
+      for (const msg of page.messages ?? []) {
+        const data = extractBlockData<GladeSessionsV1>(msg, 'glade.sessions')
+        if (!data || !data.machineId || data.machineId === localMachineId) {
+          continue
+        }
+        const existing = newestByMachine.get(data.machineId)
+        if (!existing || data.publishedAt > existing.publishedAt) {
+          newestByMachine.set(data.machineId, data)
+        }
+      }
+
+      const sessions: SessionSummary[] = []
+      for (const record of newestByMachine.values()) {
+        if (!isFreshPresence(record, nowMs)) continue
+        for (const s of record.sessions) {
+          sessions.push(s)
+        }
+      }
+      return { sessions, diagnostics }
+    },
+
+    async readRemoteTranscript(
+      ref: SessionRef,
+      readOpts?: ReadTranscriptOptions,
+    ): Promise<TranscriptResult> {
+      const me = await raw.me().catch(() => null)
+      const ownerPrincipal =
+        me && typeof (me as { principal?: unknown }).principal === 'string'
+          ? (me as { principal: string }).principal
+          : null
+
+      const requestId = `sreq-${randomUUID().slice(0, 12)}`
+      const reqPayload: GladeSessionTranscriptRequestV1 = {
+        requestId,
+        targetMachineId: ref.machineId,
+        host: ref.host,
+        nativeId: ref.nativeId,
+        limit: Math.max(1, Math.min(100, Math.floor(readOpts?.limit ?? 40))),
+        ...(readOpts?.before ? { before: readOpts.before } : {}),
+        ...(readOpts?.after ? { after: readOpts.after } : {}),
+        ...(readOpts?.includeActivity !== undefined
+          ? { includeActivity: readOpts.includeActivity }
+          : {}),
+        requestedAt: new Date().toISOString(),
+      }
+      const posted = await raw.post(SESSIONS_RPC_CHANNEL, {
+        text: formatBoardBlock(
+          GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA,
+          reqPayload,
+        ),
+        noSync: true,
+      })
+      const threadId =
+        (posted as { id?: string; message?: { id?: string } }).id ??
+        (posted as { message?: { id?: string } }).message?.id
+      if (!threadId) {
+        return {
+          status: 'error',
+          reason: 'Board did not return a request thread ID.',
+        }
+      }
+
+      const deadline = Date.now() + rpcTimeoutMs
+      while (Date.now() < deadline) {
+        const thread = await raw.thread(threadId, { limit: 20 })
+        for (const reply of thread.replies ?? []) {
+          if (ownerPrincipal) {
+            const by = (reply as { by?: { principal?: string } }).by
+            if (by?.principal && by.principal !== ownerPrincipal) continue
+          }
+          const data = extractBlockData<GladeSessionTranscriptPageV1>(
+            reply,
+            'glade.session-transcript-page',
+          )
+          if (
+            !data ||
+            data.requestId !== requestId ||
+            data.machineId !== ref.machineId
+          ) {
+            continue
+          }
+          if (data.status === 'not_found') return { status: 'not_found' }
+          if (data.status === 'refused') {
+            return {
+              status: 'refused',
+              reason:
+                data.error ?? 'Remote machine refused transcript request.',
+            }
+          }
+          if (data.status === 'error') {
+            return {
+              status: 'error',
+              reason: data.error ?? 'Remote machine returned an error.',
+            }
+          }
+          if (data.page) {
+            return { status: 'ok', page: data.page }
+          }
+          if (data.attachment) {
+            const downloaded = await (
+              raw as unknown as {
+                attachments?: {
+                  download(id: string): Promise<Uint8Array | ArrayBuffer>
+                }
+              }
+            ).attachments?.download(data.attachment.id)
+            if (!downloaded) {
+              return {
+                status: 'error',
+                reason: 'Board client cannot download transcript attachment.',
+              }
+            }
+            const buf = Buffer.from(
+              downloaded instanceof Uint8Array
+                ? downloaded
+                : new Uint8Array(downloaded),
+            )
+            const actualHash = createHash('sha256').update(buf).digest('hex')
+            if (actualHash !== data.attachment.sha256) {
+              return {
+                status: 'error',
+                reason: 'Transcript attachment checksum mismatch.',
+              }
+            }
+            const jsonText = gunzipSync(buf).toString('utf8')
+            const parsed = JSON.parse(jsonText) as TranscriptPage
+            return { status: 'ok', page: parsed }
+          }
+        }
+        await new Promise((r) => setTimeout(r, pollIntervalMs))
+      }
+
+      return {
+        status: 'offline',
+        reason: `Remote machine ${ref.machineId} did not respond within ${Math.round(rpcTimeoutMs / 1000)}s.`,
+      }
+    },
+
+    async readTriageMap(opts?: { readonly limit?: number | undefined }) {
+      const page = await raw.channel(SESSIONS_TRIAGE_CHANNEL).messages({
+        limit: opts?.limit ?? 100,
+      })
+      const byKey = new Map<string, GladeSessionTriageV1>()
+      for (const msg of page.messages ?? []) {
+        const data = extractBlockData<GladeSessionTriageV1>(
+          msg,
+          'glade.session-triage',
+        )
+        if (!data?.ref?.host || !data.ref.nativeId) continue
+        const key = `${data.ref.host}:${data.ref.nativeId}`
+        const prev = byKey.get(key)
+        if (!prev || data.recordedAt > prev.recordedAt) {
+          byKey.set(key, data)
+        }
+      }
+      return byKey
+    },
+
+    async publishTriage(entry: GladeSessionTriageV1) {
+      await raw.post(SESSIONS_TRIAGE_CHANNEL, {
+        text: formatBoardBlock(GLADE_SESSION_TRIAGE_SCHEMA, entry),
+        noSync: true,
+      })
+    },
+  }
+}
+
+export interface ServeSessionRpcOptions {
+  readonly machineId: string
+  readonly share: 'off' | 'summaries' | 'transcripts'
+  readonly registry: SessionRegistry
+  readonly answeredRequestIds: Set<string>
+  readonly nowMs?: number | undefined
+}
+
+/**
+ * Poll `sessions/rpc` once and answer any fresh, owner-authenticated transcript
+ * requests targeting `opts.machineId`, enforcing the four RFC 0006 / fleet-update
+ * invariants:
+ *   1. `msg.by.principal === ownerPrincipal` with authenticated `person` principal
+ *   2. `msg.by.profile === null` (reject agent profiles)
+ *   3. `msg.from === null` (reject externally synced messages)
+ *   4. `msg.editedAt === null` and fresh (`<= 2 min`)
+ */
+export async function handlePendingSessionRpcRequests(
+  raw: VercelBoard,
+  opts: ServeSessionRpcOptions,
+): Promise<number> {
+  if (opts.share === 'off') return 0
+  const nowMs = opts.nowMs ?? Date.now()
+  const me = (await raw.me()) as {
+    readonly principal?: string
+    readonly kind?: string
+  }
+  if (!me?.principal || me.kind !== 'person') return 0
+
+  const page = await raw.channel(SESSIONS_RPC_CHANNEL).messages({ limit: 30 })
+  let handled = 0
+  for (const rawMsg of page.messages ?? []) {
+    const msg = rawMsg as {
+      readonly id: string
+      readonly createdAt?: string
+      readonly editedAt?: string | null
+      readonly from?: string | null
+      readonly deleted?: boolean
+      readonly by?: {
+        readonly principal?: string
+        readonly profile?: string | null
+      }
+      readonly blocks?: readonly {
+        readonly schema?: string
+        readonly data?: unknown
+      }[]
+    }
+    if (msg.deleted) continue
+    if (msg.editedAt !== null && msg.editedAt !== undefined) continue
+    if (msg.from !== null && msg.from !== undefined) continue
+    if (msg.by?.principal !== me.principal) continue
+    if (msg.by?.profile !== null && msg.by?.profile !== undefined) continue
+
+    const req = extractBlockData<GladeSessionTranscriptRequestV1>(
+      msg,
+      'glade.session-transcript-request',
+    )
+    if (!req || req.targetMachineId !== opts.machineId) continue
+    if (opts.answeredRequestIds.has(req.requestId)) continue
+
+    const createdMs = Date.parse(msg.createdAt ?? req.requestedAt)
+    if (
+      !Number.isFinite(createdMs) ||
+      nowMs - createdMs > MAX_RPC_REQUEST_AGE_MS
+    ) {
+      continue
+    }
+
+    opts.answeredRequestIds.add(req.requestId)
+    handled += 1
+
+    let replyPayload: GladeSessionTranscriptPageV1
+    if (opts.share !== 'transcripts') {
+      replyPayload = {
+        requestId: req.requestId,
+        machineId: opts.machineId,
+        status: 'refused',
+        error: 'Remote transcript sharing is disabled on this machine.',
+        respondedAt: new Date(nowMs).toISOString(),
+      }
+    } else {
+      const res = await opts.registry.readTranscript(
+        { machineId: opts.machineId, host: req.host, nativeId: req.nativeId },
+        {
+          limit: req.limit,
+          before: req.before,
+          after: req.after,
+          includeActivity: req.includeActivity ?? false,
+        },
+      )
+      if (res.status === 'not_found') {
+        replyPayload = {
+          requestId: req.requestId,
+          machineId: opts.machineId,
+          status: 'not_found',
+          respondedAt: new Date(nowMs).toISOString(),
+        }
+      } else if (res.status !== 'ok') {
+        replyPayload = {
+          requestId: req.requestId,
+          machineId: opts.machineId,
+          status: res.status === 'refused' ? 'refused' : 'error',
+          error: res.reason,
+          respondedAt: new Date(nowMs).toISOString(),
+        }
+      } else {
+        const scrubbed = scrubTranscriptPage(res.page)
+        const serialized = JSON.stringify(scrubbed)
+        if (Buffer.byteLength(serialized, 'utf8') <= MAX_INLINE_PAGE_BYTES) {
+          replyPayload = {
+            requestId: req.requestId,
+            machineId: opts.machineId,
+            status: 'ok',
+            page: scrubbed,
+            respondedAt: new Date(nowMs).toISOString(),
+          }
+        } else {
+          const compressed = gzipSync(Buffer.from(serialized, 'utf8'))
+          const uploader = (
+            raw as unknown as {
+              attachments?: {
+                upload(
+                  data: Uint8Array,
+                  opts: { filename: string; contentType: string },
+                ): Promise<{ id: string }>
+              }
+            }
+          ).attachments
+          if (
+            uploader &&
+            compressed.byteLength <= MAX_COMPRESSED_ATTACHMENT_BYTES
+          ) {
+            const uploaded = await uploader.upload(compressed, {
+              filename: `${req.requestId}.json.gz`,
+              contentType: 'application/gzip',
+            })
+            const sha256 = createHash('sha256').update(compressed).digest('hex')
+            replyPayload = {
+              requestId: req.requestId,
+              machineId: opts.machineId,
+              status: 'ok',
+              attachment: {
+                id: uploaded.id,
+                encoding: 'gzip+json',
+                sha256,
+                compressedBytes: compressed.byteLength,
+                uncompressedBytes: Buffer.byteLength(serialized, 'utf8'),
+              },
+              respondedAt: new Date(nowMs).toISOString(),
+            }
+          } else {
+            // Trim to newest turns fitting inline if attachments are unavailable or over 2MB.
+            const trimmedTurns = [...scrubbed.turns]
+            while (
+              trimmedTurns.length > 1 &&
+              Buffer.byteLength(
+                JSON.stringify({ ...scrubbed, turns: trimmedTurns }),
+                'utf8',
+              ) > MAX_INLINE_PAGE_BYTES
+            ) {
+              trimmedTurns.shift()
+            }
+            replyPayload = {
+              requestId: req.requestId,
+              machineId: opts.machineId,
+              status: 'ok',
+              page: { ...scrubbed, turns: trimmedTurns },
+              truncated: true,
+              respondedAt: new Date(nowMs).toISOString(),
+            }
+          }
+        }
+      }
+    }
+
+    await raw.reply(msg.id, {
+      text: formatBoardBlock(
+        GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA,
+        replyPayload,
+      ),
+      noSync: true,
+    })
+  }
+  return handled
+}
