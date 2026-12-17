@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Board as VercelBoard } from '@vercel/board'
-import { formatBoardBlock } from '@gladeai/agent-plugins/board'
+import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
 import {
   compareVersions,
   isStrictSemver,

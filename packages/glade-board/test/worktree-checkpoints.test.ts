@@ -10,7 +10,7 @@ import { promisify } from 'node:util'
 import {
   createAssignment,
   readCollaborationThread,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 import { board as createVercelBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import {

@@ -5,7 +5,7 @@ import type {
   BoardClaim,
   BoardClaimProof,
   BoardHandle,
-} from '@gladeai/agent-plugins/board'
+} from '@gladeai/glade-board-protocol/board'
 import {
   canDispatchAssignment,
   checkTargetConstraints,
@@ -17,7 +17,7 @@ import {
   type GladeAssignmentV1,
   type GladeCheckpointRef,
   type GladeVerdictV1,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 import type { ExportedCheckpoint } from './worktree.ts'
 
 export interface PersistedClaim {

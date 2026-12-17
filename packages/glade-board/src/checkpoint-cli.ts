@@ -1,8 +1,8 @@
-import type { BoardHandle } from '@gladeai/agent-plugins/board'
+import type { BoardHandle } from '@gladeai/glade-board-protocol/board'
 import {
   readCollaborationThread,
   type GladeCheckpointRef,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 import { runSubprocess } from './subprocess.ts'
 import {
   loadTargetsConfig,

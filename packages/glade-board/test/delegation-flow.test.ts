@@ -7,7 +7,7 @@ import {
   postVerdictAndHold,
   readCollaborationThread,
   stripProtocolBlocks,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 import { board as createVercelBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { isSafePrePromptAhpError } from '../src/ahp-runner.ts'

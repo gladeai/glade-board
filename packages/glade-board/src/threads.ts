@@ -2,7 +2,7 @@ import type { Board as VercelBoard } from '@vercel/board'
 import type {
   AssignmentOrigin,
   AssignmentReviewer,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 
 export interface BoardThreadSummary {
   readonly threadId: string

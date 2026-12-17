@@ -1,16 +1,16 @@
 {
-  "name": "@gladeai/agent-plugins-board",
-  "version": "0.15.1",
+  "name": "@gladeai/glade-board",
+  "version": "0.1.0",
   "type": "module",
-  "description": "Vercel Board (@vercel/board) adapter for @gladeai/agent-plugins/board and @gladeai/agent-plugins/collaboration",
+  "description": "Coordinate coding agents across harnesses and machines over Vercel board",
   "license": "MIT",
   "publishConfig": {
     "access": "public"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/gladeai/agent-plugins.git",
-    "directory": "packages/agent-plugins-board"
+    "url": "git+https://github.com/gladeai/glade-board.git",
+    "directory": "packages/glade-board"
   },
   "engines": {
     "node": ">=24"
@@ -99,6 +99,10 @@
     "./fleet": {
       "types": "./dist/fleet.d.ts",
       "default": "./dist/fleet.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol-reexport.d.ts",
+      "default": "./dist/protocol-reexport.js"
     }
   },
   "files": [
@@ -115,7 +119,7 @@
     "format:check": "oxfmt --check ."
   },
   "dependencies": {
-    "@gladeai/agent-plugins": "workspace:*",
+    "@gladeai/glade-board-protocol": "workspace:*",
     "@vercel/board": "^0.86.1",
     "cliui": "^9.0.1",
     "smol-toml": "^1.9.1"

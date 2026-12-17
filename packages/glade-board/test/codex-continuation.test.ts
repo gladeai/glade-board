@@ -14,7 +14,7 @@ import { it } from 'node:test'
 import type {
   CollaborationThreadView,
   GladeAssignmentV1,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 import { createAgentDelegationExecutor } from '../src/executor.ts'
 
 it('resumes only the pinned Board contribution and writes a fresh attempt', async (t) => {

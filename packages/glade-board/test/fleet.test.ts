@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { board as createBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
-import { formatBoardBlock } from '@gladeai/agent-plugins/board'
+import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
 import {
   authorizeFleetUpdate,
   ensureFleetSchemas,

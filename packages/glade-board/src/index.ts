@@ -24,8 +24,8 @@ import {
   type BoardTaskStatus,
   type BoardThread,
   type HeldBoardTask,
-} from '@gladeai/agent-plugins/board'
-import { COLLABORATION_BOARD_SCHEMAS } from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/board'
+import { COLLABORATION_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/collaboration'
 
 function toAuthor(message: MessageView): BoardAuthor {
   const by = message.by as {

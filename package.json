@@ -1,0 +1,23 @@
+{
+  "name": "glade-board-monorepo",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gladeai/glade-board.git"
+  },
+  "packageManager": "pnpm@10.29.2",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "check": "pnpm -r check",
+    "guard:public": "node scripts/guard-public-hygiene.ts",
+    "test": "pnpm -r test",
+    "test:rust": "cargo test --workspace",
+    "lint": "pnpm -r lint",
+    "format:check": "pnpm -r format:check",
+    "verify": "pnpm build && pnpm check && pnpm guard:public && pnpm test && pnpm test:rust && pnpm lint && pnpm format:check"
+  }
+}

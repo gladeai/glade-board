@@ -1,6 +1,6 @@
 import { access, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { AttestedWorker } from '@gladeai/agent-plugins/collaboration'
+import type { AttestedWorker } from '@gladeai/glade-board-protocol/collaboration'
 import { runAhpColleagueTurn, runAhpSavedAssignmentTurn } from './ahp-runner.ts'
 import {
   resolveCodexPredecessor,

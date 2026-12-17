@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import {
   checkTargetConstraints,
   type AttestedWorker,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 import type { DelegationExecutor } from './worker.ts'
 
 export type TurnRequest = Parameters<DelegationExecutor['executeTurn']>[0]

@@ -8,7 +8,7 @@ import {
   type AssignmentReviewer,
   type CollaborationThreadView,
   type GladeAssignmentV1,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 import { runAgentDelegationDoctor, type DoctorReport } from './executor.ts'
 import { createVercelBoardHandle } from './index.ts'
 import {

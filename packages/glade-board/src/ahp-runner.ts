@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { GladeAssignmentV1 } from '@gladeai/agent-plugins/collaboration'
+import type { GladeAssignmentV1 } from '@gladeai/glade-board-protocol/collaboration'
 import { resolveAbsoluteCliPath, runSubprocess } from './subprocess.ts'
 import type { ColleagueTarget, SavedAssignmentTarget } from './targets.ts'
 import type { TurnExecutionResult } from './worker.ts'

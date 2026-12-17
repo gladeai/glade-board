@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import type { GladeAssignmentV1 } from '@gladeai/agent-plugins/collaboration'
+import type { GladeAssignmentV1 } from '@gladeai/glade-board-protocol/collaboration'
 import type { CodexResume } from './codex-predecessor.ts'
 import { readTextIfExists, runSubprocess } from './subprocess.ts'
 import type { DelegationTarget } from './targets.ts'

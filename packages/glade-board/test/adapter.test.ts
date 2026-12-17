@@ -16,7 +16,7 @@ import {
   recordReviewAndSettle,
   type AttestedWorker,
   type GladeAssignmentV1,
-} from '@gladeai/agent-plugins/collaboration'
+} from '@gladeai/glade-board-protocol/collaboration'
 import {
   createVercelBoardHandle,
   ensureCollaborationSchemas,

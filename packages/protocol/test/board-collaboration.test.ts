@@ -1,13 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { defineOperation } from '../src/operation.ts'
-import {
-  BOARD_PROVIDER,
-  Board,
-  boardAccessOf,
-  formatBoardBlock,
-  isBoardRequirement,
-} from '../src/board.ts'
+import { formatBoardBlock } from '../src/board.ts'
 import {
   canDispatchAssignment,
   checkTargetConstraints,
@@ -21,83 +14,15 @@ import {
   type AttestedWorker,
   type GladeAssignmentV1,
 } from '../src/collaboration.ts'
-import { z } from 'zod'
 
-describe('@gladeai/agent-plugins/board', () => {
-  it('declares static board channel requirements and deduplicates permissions', () => {
-    const req = Board.channel('delegation/', ['read', 'post', 'read', 'task'])
-    assert.equal(req.provider, BOARD_PROVIDER)
-    assert.equal(req.channel, 'delegation/')
-    assert.deepEqual(req.permissions, ['read', 'post', 'task'])
-    assert.equal(isBoardRequirement(req), true)
-
-    const readOnly = Board.read('delegation/')
-    assert.deepEqual(readOnly.permissions, ['read'])
-    assert.equal(isBoardRequirement(readOnly), true)
-  })
-
-  it('rejects empty, wildcard, or malformed channels and empty permissions', () => {
-    assert.throws(() => Board.channel('  ', ['read']))
-    assert.throws(() => Board.channel('*', ['read']))
-    assert.throws(() => Board.channel('delegation/', []))
-  })
-
-  it('collects static board access across operations without running them', () => {
-    const opA = defineOperation({
-      name: 'start-assignment',
-      description: 'Start an assignment',
-      input: z.object({ summary: z.string() }),
-      output: z.object({ id: z.string() }),
-      approval: {
-        title: 'Start assignment',
-        progress: 'Starting assignment',
-        question: 'Start?',
-        subject: (input) => input.summary,
-      },
-      requires: {
-        board: Board.channel('delegation/', ['post', 'task']),
-      },
-      async execute() {
-        throw new Error('should not execute during static inspection')
-      },
-      present: (out) => out.id,
-      presentUnfinished: (reason) => reason,
-    })
-
-    const opB = defineOperation({
-      name: 'read-assignment',
-      description: 'Read an assignment',
-      input: z.object({ id: z.string() }),
-      output: z.object({ status: z.string() }),
-      approval: {
-        title: 'Read assignment',
-        progress: 'Reading assignment',
-        question: 'Read?',
-        subject: (input) => input.id,
-      },
-      requires: {
-        board: Board.channel('delegation/', ['read']),
-      },
-      async execute() {
-        throw new Error('should not execute during static inspection')
-      },
-      present: (out) => out.status,
-      presentUnfinished: (reason) => reason,
-    })
-
-    const access = boardAccessOf([opA, opB])
-    assert.deepEqual(access, [
-      { channel: 'delegation/', permissions: ['post', 'task', 'read'] },
-    ])
-  })
-
+describe('@gladeai/glade-board-protocol/board', () => {
   it('formats versioned JSON data blocks', () => {
     const formatted = formatBoardBlock('glade.assignment@1', { id: 'a1' })
     assert.equal(formatted, '```json#glade.assignment@1\n{"id":"a1"}\n```')
   })
 })
 
-describe('@gladeai/agent-plugins/collaboration', () => {
+describe('@gladeai/glade-board-protocol/collaboration', () => {
   const validWorker: AttestedWorker = {
     host: 'ahp',
     accountPrincipal: 'wycats',

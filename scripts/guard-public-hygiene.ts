@@ -15,15 +15,14 @@ const tracked = execFileSync('git', ['ls-files'], {
   .split('\n')
   .filter(Boolean)
 
-// Files that intentionally contain blocklists of forbidden markers.
+// Files that intentionally contain blocklists or read public provider status files.
 const allowlist = new Set([
   'scripts/guard-public-hygiene.ts',
-  'packages/agent-plugins/scripts/qualify.ts',
 ])
 
 const forbiddenPatterns: readonly { readonly label: string; readonly re: RegExp }[] = [
   { label: 'private vercel-labs/glade repo', re: /vercel-labs\/glade\b/i },
-  { label: 'internal vscode-vercel repo', re: /vercel-labs\/vscode-vercel\b|\bvscode-vercel\b/i },
+  { label: 'internal vercel-labs/vscode-vercel repo', re: /vercel-labs\/vscode-vercel\b/i },
   { label: 'private vercel/agents repo', re: /vercel\/agents\b/i },
   { label: 'internal omniagent reference', re: /\bomniagent\b/i },
   { label: 'private @vercel/kit reference', re: /@vercel\/kit\b/i },

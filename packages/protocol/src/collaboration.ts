@@ -5,6 +5,7 @@ import type {
 import {
   defineProtocol,
   formatBoardBlock,
+  parseSchema,
   protocolBoardSchemas,
   reduceProtocolThread,
   type BoardAttachment,
@@ -13,7 +14,6 @@ import {
   type BoardThread,
   type HeldBoardTask,
 } from './board.ts'
-import { parseSchema } from './operation.ts'
 
 export const GLADE_ASSIGNMENT_SCHEMA = 'glade.assignment@1' as const
 export const GLADE_DELIVERY_SCHEMA = 'glade.delivery@1' as const

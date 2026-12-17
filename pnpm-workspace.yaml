@@ -1,0 +1,9 @@
+packages:
+  - packages/protocol
+  - packages/glade-board
+
+linkWorkspacePackages: true
+
+minimumReleaseAgeExclude:
+  - '@vercel/board'
+  - '@gladeai/*'
