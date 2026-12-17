@@ -20,9 +20,111 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  # Fast OS-independent checks (~45s on Ubuntu, no Rust toolchain required).
-  static-and-docs:
-    name: Static checks & docs site
+  # Classify changed files on PRs (pushes to main always run full coverage) so
+  # docs-only or site-only changes skip unrelated Rust/Node matrix builds while
+  # keeping public hygiene checks active on every change.
+  changes:
+    name: Detect changed scopes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+      site: ${{ steps.scope.outputs.site }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute affected scopes
+        id: scope
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "site=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE="${{ github.event.pull_request.base.sha }}"
+          FILES="$(git diff --name-only "$BASE"...HEAD || true)"
+          echo "Changed files:"
+          printf '%s\n' "$FILES"
+
+          CODE="false"
+          SITE="false"
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              site/*)
+                SITE="true"
+                ;;
+              .github/workflows/ci.yml)
+                CODE="true"
+                SITE="true"
+                ;;
+              docs/*|*.md|LICENSE|.gitignore|.gitattributes)
+                ;;
+              *)
+                CODE="true"
+                ;;
+            esac
+          done <<< "$FILES"
+
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "site=$SITE" >> "$GITHUB_OUTPUT"
+
+  # Fast OS-independent checks on Ubuntu (no Rust toolchain required).
+  static:
+    name: Static checks
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run public OSS hygiene guard
+        run: node scripts/guard-public-hygiene.ts
+
+      - name: Setup pnpm
+        if: needs.changes.outputs.code == 'true'
+        uses: pnpm/action-setup@v4
+
+      - name: Restore pnpm cache
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install workspace dependencies
+        if: needs.changes.outputs.code == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript packages
+        if: needs.changes.outputs.code == 'true'
+        run: pnpm build
+
+      - name: Typecheck TypeScript packages
+        if: needs.changes.outputs.code == 'true'
+        run: pnpm check
+
+      - name: Lint
+        if: needs.changes.outputs.code == 'true'
+        run: pnpm lint
+
+      - name: Format check
+        if: needs.changes.outputs.code == 'true'
+        run: pnpm format:check
+
+  docs-site:
+    name: Verify docs site
+    needs: changes
+    if: needs.changes.outputs.site == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -36,34 +138,31 @@ jobs:
         with:
           node-version: '24'
           cache: 'pnpm'
+          cache-dependency-path: site/pnpm-lock.yaml
 
-      - name: Install workspace dependencies
+      - name: Cache Next.js build output
+        uses: actions/cache@v4
+        with:
+          path: site/.next/cache
+          key: nextjs-${{ runner.os }}-${{ hashFiles('site/pnpm-lock.yaml') }}-${{ hashFiles('site/**') }}
+          restore-keys: |
+            nextjs-${{ runner.os }}-${{ hashFiles('site/pnpm-lock.yaml') }}-
+            nextjs-${{ runner.os }}-
+
+      - name: Install docs dependencies
+        working-directory: site
         run: pnpm install --frozen-lockfile
 
-      - name: Build TypeScript packages
-        run: pnpm build
-
-      - name: Typecheck TypeScript packages
-        run: pnpm check
-
-      - name: Run public OSS hygiene guard
-        run: pnpm guard:public
-
-      - name: Lint
-        run: pnpm lint
-
-      - name: Format check
-        run: pnpm format:check
-
-      - name: Verify docs site
+      - name: Typecheck & build docs site
         working-directory: site
         run: |
-          pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm build
 
   verify:
     name: Verify (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
