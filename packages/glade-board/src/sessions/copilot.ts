@@ -1,4 +1,12 @@
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -370,9 +378,43 @@ export function inspectCopilotTailStatus(eventsPath: string): {
   }
 }
 
+function loadAhpWorkerPromptPrefixes(runsRoot: string): ReadonlySet<string> {
+  const out = new Set<string>()
+  const threadsDir = join(runsRoot, 'threads')
+  if (!existsSync(threadsDir)) return out
+  try {
+    for (const threadEntry of readdirSync(threadsDir)) {
+      const storeDir = join(threadsDir, threadEntry, 'ahp-action-store')
+      if (!existsSync(storeDir)) continue
+      for (const opDir of readdirSync(storeDir)) {
+        const recordPath = join(storeDir, opDir, 'record.json')
+        if (!existsSync(recordPath)) continue
+        try {
+          const parsed = JSON.parse(readFileSync(recordPath, 'utf8')) as {
+            original?: { recordedInput?: Record<string, unknown> }
+          }
+          const rec = parsed.original?.recordedInput
+          if (!rec || typeof rec !== 'object') continue
+          for (const val of Object.values(rec)) {
+            if (typeof val === 'string' && val.length >= 24) {
+              out.add(val.replace(/\s+/g, ' ').trim().slice(0, 60))
+            }
+          }
+        } catch {
+          // ignore malformed record
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable runs dir
+  }
+  return out
+}
+
 function isNoiseCopilotRow(
   row: { id: string; cwd?: string | undefined; summary?: string | undefined },
   excludeIds: ReadonlySet<string>,
+  ahpPromptPrefixes: ReadonlySet<string>,
 ): boolean {
   if (excludeIds.has(row.id)) return true
   const cwd = (row.cwd ?? '').toLowerCase()
@@ -385,11 +427,16 @@ function isNoiseCopilotRow(
   ) {
     return true
   }
+  if (row.summary && ahpPromptPrefixes.size > 0) {
+    const norm = row.summary.replace(/\s+/g, ' ').trim().slice(0, 60)
+    if (norm.length >= 24 && ahpPromptPrefixes.has(norm)) return true
+  }
   return false
 }
 
 export interface CopilotProviderOptions {
   readonly copilotDir?: string | undefined
+  readonly gladeBoardRunsDir?: string | undefined
   readonly excludeSessionIds?: ReadonlySet<string> | undefined
   readonly gitRepoResolver?: ((dir: string) => string | undefined) | undefined
 }
@@ -401,6 +448,9 @@ export function createCopilotProvider(
     options.copilotDir ??
     process.env.COPILOT_HOME?.trim() ??
     join(homedir(), '.copilot')
+  const runsDir =
+    options.gladeBoardRunsDir ??
+    join(homedir(), '.local', 'share', 'glade-board', 'runs')
   const dbPath = join(copilotDir, 'session-store.db')
   const stateDir = join(copilotDir, 'session-state')
   const excludeIds = options.excludeSessionIds ?? new Set<string>()
@@ -428,6 +478,7 @@ export function createCopilotProvider(
         nowMs - (opts?.maxAgeMs ?? DEFAULT_MAX_AGE_MS),
       ).toISOString()
       const limit = opts?.limit ?? 60
+      const ahpPromptPrefixes = loadAhpWorkerPromptPrefixes(runsDir)
 
       let db: DatabaseSync | null = null
       try {
@@ -467,6 +518,7 @@ export function createCopilotProvider(
             isNoiseCopilotRow(
               { id: nativeId, cwd, summary: rawSummary },
               excludeIds,
+              ahpPromptPrefixes,
             )
           ) {
             continue
