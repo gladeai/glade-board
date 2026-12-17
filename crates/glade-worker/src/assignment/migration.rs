@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
 };
 use tokio::time::{Duration, timeout};
@@ -257,12 +257,13 @@ pub(super) fn receipt_guard_exclusive(path: &Path) -> Result<FileLease> {
     lock(&sidecar(path, ".migration-guard.lock"), true)
 }
 fn sync_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(test)))]
     {
-        File::open(path)
+        fs::File::open(path)
             .and_then(|f| f.sync_all())
             .map_err(|_| "cannot flush migration directory")?;
     }
+    let _ = path;
     Ok(())
 }
 fn publish(path: &Path, value: &impl Serialize, new: bool) -> Result<()> {

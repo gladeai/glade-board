@@ -98,6 +98,12 @@ jobs:
         with:
           key: release-${{ matrix.os_group }}
 
+      - name: Exclude build directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:TEMP -ErrorAction SilentlyContinue
+
       - name: Build release binaries
         shell: bash
         run: |

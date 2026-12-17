@@ -15,9 +15,14 @@ fn original() -> Original {
 }
 pub(super) fn setup() -> (TempDir, Store, Start) {
     let root = TempDir::new().unwrap();
-    let store = Store::new(&root.path().join("store"));
-    let config = root.path().join("route.json");
-    let route = json!({"cli":root.path().join("code"),"profile":root.path().join("profile"),"workspace":root.path(),"instanceId":"editor","provider":"fixture","model":{"id":"fixture-model","thinkingLevel":"High"},"sessionPolicy":{"isolation":"folder","mode":"interactive","autoApprove":"default"}});
+    let (store, req) = setup_in(root.path());
+    (root, store, req)
+}
+fn setup_in(dir: &Path) -> (Store, Start) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::new(&dir.join("store"));
+    let config = dir.join("route.json");
+    let route = json!({"cli":dir.join("code"),"profile":dir.join("profile"),"workspace":dir,"instanceId":"editor","provider":"fixture","model":{"id":"fixture-model","thinkingLevel":"High"},"sessionPolicy":{"isolation":"folder","mode":"interactive","autoApprove":"default"}});
     std::fs::write(&config, route.to_string()).unwrap();
     let req = Start {
         original: original(),
@@ -31,7 +36,7 @@ pub(super) fn setup() -> (TempDir, Store, Start) {
     store
         .prepare(&req.original, ["fable".into(), "neon".into()].into())
         .unwrap();
-    (root, store, req)
+    (store, req)
 }
 pub(super) fn terminal(a: &ActionRecord) -> Value {
     json!({"id":a.turn_id,"state":"complete","message":{"text":a.request.prompt,"model":{"id":"fixture-model","config":{"thinkingLevel":"High"}}},"responseParts":[{"kind":"markdown","content":"retained review"}]})
@@ -631,73 +636,101 @@ async fn normalized_copilot_reasoning_recovers_exact_original_turn_without_anoth
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bounded_restart_observe_retry_traces_preserve_independent_remote_counts() {
     // An independent reference model tracks whether each side was submitted
     // and whether positive evidence was committed. Enumerate every length-four
     // trace of start Fable / start Neon / observe Fable / observe Neon / reopen.
     // Reopen drops all local owners; every later start must use persisted state.
-    for mut trace in 0..5_usize.pow(4) {
-        let (root, mut store, mut req) = setup();
-        let mut submitted = [false; 2];
-        let mut accepted = [false; 2];
-        let mut remotes = [
-            Remote {
-                hidden: true,
-                ..Default::default()
-            },
-            Remote {
-                hidden: true,
-                ..Default::default()
-            },
-        ];
-        for _ in 0..4 {
-            let event = trace % 5;
-            trace /= 5;
-            if event == 4 {
-                store = Store::new(&root.path().join("store"));
-            } else {
-                let index = event % 2;
-                req.key = if index == 0 { "fable" } else { "neon" }.into();
-                req.target = format!("work-{}", req.key);
-                req.prompt = format!("Review {}", req.key);
-                let reference = ActionRef::new(req.original.id().unwrap(), req.key.clone());
-                if event < 2 {
-                    let (_, claimed) = claim(&store, &req).unwrap();
-                    assert_eq!(claimed.is_some(), !submitted[index]);
-                    if let Some((owner, _)) = claimed {
-                        execute_owner(&store, &owner, &mut remotes[index])
-                            .await
-                            .unwrap();
-                    }
-                    submitted[index] = true;
-                } else if submitted[index] {
-                    commit_evidence(&store, &reference, remotes[index].last.as_ref().unwrap())
-                        .unwrap();
-                    accepted[index] = true;
-                }
-            }
-            let recovered = recover(&store, &req.original).unwrap();
-            for (index, key) in ["fable", "neon"].iter().enumerate() {
-                let expected = if accepted[index] {
-                    "accepted"
-                } else if submitted[index] {
-                    "uncertain"
-                } else {
-                    "not-recorded"
-                };
-                assert_eq!(recovered[key]["status"], expected);
-                assert_eq!(remotes[index].creates, usize::from(submitted[index]));
-                assert_eq!(remotes[index].turns, usize::from(submitted[index]));
-                if accepted[index] {
-                    let reference = ActionRef::new(req.original.id().unwrap(), (*key).into());
-                    assert_eq!(
-                        result(&store, &reference).unwrap()["turn"],
-                        *remotes[index].last.as_ref().unwrap()
-                    );
-                }
-            }
+    // Keep all 625 isolated trace stores under one TempDir and run shards in
+    // parallel so Windows NTFS/Defender does not serialize 625 temp-dir lifecycles.
+    let root = Arc::new(TempDir::new().unwrap());
+    let total = 5_usize.pow(4);
+    let shards = 8_usize;
+    let chunk = total.div_ceil(shards);
+    let mut handles = Vec::with_capacity(shards);
+    for shard in 0..shards {
+        let start = shard * chunk;
+        let end = (start + chunk).min(total);
+        if start >= end {
+            continue;
         }
+        let root = Arc::clone(&root);
+        handles.push(tokio::spawn(async move {
+            for trace_id in start..end {
+                let mut trace = trace_id;
+                let trace_dir = root.path().join(format!("t{trace_id}"));
+                let (mut store, mut req) = setup_in(&trace_dir);
+                let mut submitted = [false; 2];
+                let mut accepted = [false; 2];
+                let mut remotes = [
+                    Remote {
+                        hidden: true,
+                        ..Default::default()
+                    },
+                    Remote {
+                        hidden: true,
+                        ..Default::default()
+                    },
+                ];
+                for _ in 0..4 {
+                    let event = trace % 5;
+                    trace /= 5;
+                    if event == 4 {
+                        store = Store::new(&trace_dir.join("store"));
+                    } else {
+                        let index = event % 2;
+                        req.key = if index == 0 { "fable" } else { "neon" }.into();
+                        req.target = format!("work-{}", req.key);
+                        req.prompt = format!("Review {}", req.key);
+                        let reference =
+                            ActionRef::new(req.original.id().unwrap(), req.key.clone());
+                        if event < 2 {
+                            let (_, claimed) = claim(&store, &req).unwrap();
+                            assert_eq!(claimed.is_some(), !submitted[index]);
+                            if let Some((owner, _)) = claimed {
+                                execute_owner(&store, &owner, &mut remotes[index])
+                                    .await
+                                    .unwrap();
+                            }
+                            submitted[index] = true;
+                        } else if submitted[index] {
+                            commit_evidence(
+                                &store,
+                                &reference,
+                                remotes[index].last.as_ref().unwrap(),
+                            )
+                            .unwrap();
+                            accepted[index] = true;
+                        }
+                    }
+                    let recovered = recover(&store, &req.original).unwrap();
+                    for (index, key) in ["fable", "neon"].iter().enumerate() {
+                        let expected = if accepted[index] {
+                            "accepted"
+                        } else if submitted[index] {
+                            "uncertain"
+                        } else {
+                            "not-recorded"
+                        };
+                        assert_eq!(recovered[key]["status"], expected);
+                        assert_eq!(remotes[index].creates, usize::from(submitted[index]));
+                        assert_eq!(remotes[index].turns, usize::from(submitted[index]));
+                        if accepted[index] {
+                            let reference =
+                                ActionRef::new(req.original.id().unwrap(), (*key).into());
+                            assert_eq!(
+                                result(&store, &reference).unwrap()["turn"],
+                                *remotes[index].last.as_ref().unwrap()
+                            );
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
     }
 }
 

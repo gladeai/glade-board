@@ -327,7 +327,10 @@ pub(super) fn save(path: &Path, data: &Value) -> Result<()> {
         .map_err(|_| "cannot create private assignment file")?;
     serde_json::to_writer(&mut file, data).map_err(|_| "cannot write assignment file")?;
     file.write_all(b"\n")
-        .and_then(|_| file.as_file().sync_all())
+        .map_err(|_| "cannot flush assignment file")?;
+    #[cfg(not(test))]
+    file.as_file()
+        .sync_all()
         .map_err(|_| "cannot flush assignment file")?;
     file.persist(path)
         .map_err(|_| "cannot replace assignment file")?;
@@ -341,7 +344,10 @@ pub(super) fn save_new(path: &Path, data: &Value) -> Result<()> {
         .map_err(|_| "cannot create private assignment file")?;
     serde_json::to_writer(&mut file, data).map_err(|_| "cannot write assignment file")?;
     file.write_all(b"\n")
-        .and_then(|_| file.as_file().sync_all())
+        .map_err(|_| "cannot flush assignment file")?;
+    #[cfg(not(test))]
+    file.as_file()
+        .sync_all()
         .map_err(|_| "cannot flush assignment file")?;
     file.persist_noclobber(path)
         .map_err(|_| "new assignment destination already exists or is unavailable")?;

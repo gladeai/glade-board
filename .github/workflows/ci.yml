@@ -15,8 +15,53 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Line tables are sufficient for backtraces in CI while shrinking linker time
+  # and rust-cache archive size substantially.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # Fast OS-independent checks (~45s on Ubuntu, no Rust toolchain required).
+  static-and-docs:
+    name: Static checks & docs site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript packages
+        run: pnpm build
+
+      - name: Typecheck TypeScript packages
+        run: pnpm check
+
+      - name: Run public OSS hygiene guard
+        run: pnpm guard:public
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Verify docs site
+        working-directory: site
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+
   verify:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -38,6 +83,18 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      # Exclude GitHub workspace and temp/Cargo paths from Windows Defender
+      # real-time scanning so Rust compilation and temp-dir tests are not
+      # serialized behind AV hooks.
+      - name: Exclude build directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:TEMP -ErrorAction SilentlyContinue
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
@@ -47,11 +104,10 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
 
-      - name: Build Rust workspace
-        run: cargo build --workspace
-
-      - name: Test Rust workspace
-        run: cargo test --workspace
+      # `cargo nextest` builds the workspace binary and test harnesses once and
+      # schedules tests across all available cores.
+      - name: Build and test Rust workspace
+        run: cargo nextest run --workspace --no-fail-fast
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
@@ -59,25 +115,5 @@ jobs:
       - name: Build TypeScript packages
         run: pnpm build
 
-      - name: Typecheck TypeScript packages
-        run: pnpm check
-
-      - name: Run public OSS hygiene guard
-        run: pnpm guard:public
-
       - name: Run TypeScript tests
         run: pnpm test
-
-      - name: Lint
-        run: pnpm lint
-
-      - name: Format check
-        run: pnpm format:check
-
-      - name: Verify docs site (ubuntu-latest)
-        if: matrix.os == 'ubuntu-latest'
-        working-directory: site
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm typecheck
-          pnpm build
