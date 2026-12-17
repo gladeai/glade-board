@@ -78,7 +78,7 @@ Additive optional fields within `@1` (compatible with existing open-object regis
 - `GladeVerdictV1`:
   - `checkpoint?: { attachmentId: string; baseOid: string; commitOid: string; treeOid: string; sha256: string; files: readonly string[]; diffstat: string }`
 
-Workers that do not understand `workspaceMode: "worktree"` must fail closed rather than silently running inside the user's primary checkout.
+Workers that do not understand `workspaceMode: "worktree"` must reject the task rather than silently running inside the user's primary checkout.
 
 ### 3. Security and Git isolation boundaries (`@gladeai/agent-plugins-board`)
 

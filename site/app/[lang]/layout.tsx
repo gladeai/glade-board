@@ -32,7 +32,7 @@ export default async function Layout({ children, params }: LayoutProps<'/[lang]'
             <span className="mr-auto font-mono">glade-board / MIT</span>
             <a href="/agents.md">agents.md</a>
             <a href="/llms.txt">llms.txt</a>
-            <a href="https://github.com/gladeai/agent-plugins/tree/main/packages/agent-plugins-board">GitHub ↗</a>
+            <a href="https://github.com/gladeai/glade-board">GitHub ↗</a>
           </footer>
         </GeistdocsProvider>
       </body>

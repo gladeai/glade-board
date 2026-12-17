@@ -5,6 +5,16 @@ description: Trust boundaries, strict billing rules, lease fencing, replay prote
 
 `glade-board` splits responsibility across three roles: the **coordinator** decides what to ask for, [▲ board](https://vercel.com/docs/board) holds the shared record and arbitrates task leases, and the **worker** decides whether and where it is allowed to run. Machines never accept inbound connections from each other.
 
+## Repository, runtime & lockstep packaging
+
+The standalone [`gladeai/glade-board`](https://github.com/gladeai/glade-board) repository separates network coordination from machine-local execution across three layers:
+
+- **Rust native engine (`glade-worker`)** owns all machine-local mechanics: parsing `targets.toml` and evaluating billing policy, running `doctor` and usage probes, scrubbing conflicting API-key and endpoint environment variables, executing turns across VS Code (AHP), Claude Code, Antigravity, and Codex, and materializing/bundling Git worktree checkpoints.
+- **Thin TypeScript layer (`@gladeai/glade-board`)** owns [▲ board](https://vercel.com/docs/board) transport and auth, the `glade-board` CLI and stdio MCP front door, the background login supervisor, managed self-updates and fleet updates, and the projected web inspector.
+- **Browser-safe protocol contracts (`@gladeai/glade-board/protocol` / `@gladeai/glade-board-protocol`)** define `BoardHandle`, `defineProtocol`, `reduceProtocolThread`, the `glade.*@1` delegation schemas, and `panel@1` with zero Node.js dependencies.
+
+Each release of `@gladeai/glade-board` declares platform-specific `optionalDependencies` (`@gladeai/glade-board-<os>-<arch>`) pinned to the exact same version. npm installs the matching native `glade-worker` binary right alongside the TypeScript package, so `glade-board setup` and `glade-board update` upgrade both layers atomically with no separate binary downloads or external release fetches.
+
 ## What is shared vs. machine-local
 
 | Shared on ▲ board | Machine-local only |
@@ -13,7 +23,7 @@ description: Trust boundaries, strict billing rules, lease fencing, replay prote
 | Org/project billing rules (`delegation/policies`) and worker presence (`delegation/workers`) | Local policy overrides, checkout paths, and bare Git caches |
 | Task leases, deliveries, verdicts, reviews, and checkpoint bundles | Attempt directories, host transcripts, and native conversation state |
 
-Each supervisor periodically re-probes `agent-delegation doctor` and refreshes its heartbeat on `delegation/workers` (5-minute default TTL). If a laptop sleeps, it ages out of the ready list without losing any thread history. Presence helps you pick a live destination; leases enforce who actually owns a task.
+Each supervisor periodically re-probes `glade-worker doctor` and refreshes its heartbeat on `delegation/workers` (5-minute default TTL). If a laptop sleeps, it ages out of the ready list without losing any thread history. Presence helps you pick a live destination; leases enforce who actually owns a task.
 
 ## Strict billing and constraint checks
 
@@ -72,13 +82,13 @@ If a worker uses a plugin with `SessionStart` hooks, grant hook trust once inter
 
 `glade-board setup` creates a versioned managed install under `~/.local/share/glade-board/` (`%LOCALAPPDATA%\glade-board\` on Windows), records the active version in `current.json`, and writes a stable launcher shim (`~/.local/bin/glade-board` on POSIX, `%LOCALAPPDATA%\glade-board\bin\glade-board.cmd` added to your user `PATH` on Windows). Both macOS LaunchAgents (`com.gladeai.glade-board`) and Windows Scheduled Tasks (`GladeBoardSupervisor`) target that launcher rather than npm's `_npx` cache, so background workers survive cache eviction and Windows never hits `EBUSY` renaming an active directory.
 
-Local `glade-board update` runs `npm install --ignore-scripts` into a staged sibling directory from `$HOME` (with `npm_config_ignore_scripts=true`), verifies package name, version, and non-symlink CLI entrypoints before promotion, flips `current.json` and the launcher atomically, refreshes `agent-delegation` to the new package's pin, keeps 3 versions on disk for rollback, and restarts (or migrates) the login service.
+Local `glade-board update` runs `npm install --ignore-scripts` into a staged sibling directory from `$HOME` (with `npm_config_ignore_scripts=true`), pulling `@gladeai/glade-board` and its lockstep `@gladeai/glade-board-<os>-<arch>` native engine package together. It verifies package name, version, and non-symlink CLI entrypoints before promotion, flips `current.json` and the launcher atomically, keeps 3 versions on disk for rollback, and restarts (or migrates) the login service.
 
 Remote `glade-board fleet update` directives (`glade.fleet-update@1` on `delegation/control`) reuse that same local installer and enforce four checks before touching `npm` (rejecting the directive if any check fails):
 
 - **Owner principal only:** Verifies server-attested `msg.by.principal === (await board.me()).principal` and requires an authenticated `person` principal.
 - **No agent-profile lateral movement:** Rejects control frames posted through `board.as(<profile>)` (`msg.by.profile !== null`), synced from external platforms (`msg.from !== null`), or edited after posting (`msg.editedAt !== null`), so a prompt-injected worker running under your Vercel login cannot push updates to your other machines.
-- **Strict upgrades only:** Accepts only strict `major.minor.patch` versions of `@gladeai/agent-plugins-board` strictly newer than the running version (fleet updates never downgrade).
+- **Strict upgrades only:** Accepts only strict `major.minor.patch` versions of `@gladeai/glade-board` strictly newer than the running version (fleet updates never downgrade).
 - **Freshness & replay ledger:** Ignores directives older than 24 hours (by server `createdAt`) or already recorded in `fleet-updates.json`.
 
 Next: [Protocol Reference](/docs/protocol) for the exact schemas and state transitions.

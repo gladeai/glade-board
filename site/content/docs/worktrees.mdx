@@ -67,6 +67,6 @@ glade-board publish THREAD_ID --round 1 --repo . --branch fix/windows-paths --pr
 
 To forbid pushes from a machine altogether for a project, add `publish = "never"` to its `[projects.*]` table in `targets.toml` (the default is `"on-request"`). Updating the entry with `glade-board project add` preserves `publish`.
 
-For design background and alternatives, see [RFC 0005](https://github.com/gladeai/agent-plugins/blob/main/docs/rfcs/0005-worktree-checkpoints.md) (its inbound `--dirty` flag is not yet implemented).
+For design background and alternatives, see [RFC 0005](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0005-worktree-checkpoints.md) (its inbound `--dirty` flag is not yet implemented).
 
 Next: [Architecture & Invariants](/docs/architecture) for trust boundaries, lease fencing, and fleet self-update security.

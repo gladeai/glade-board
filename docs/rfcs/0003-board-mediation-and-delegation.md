@@ -6,7 +6,7 @@ stage: available
 
 ## Summary
 
-Add a portable `Board` capability (`@gladeai/agent-plugins/board`) and a delegation protocol (`@gladeai/agent-plugins/collaboration`) to `@gladeai/agent-plugins`. A feature can declare the board channels and permissions it needs just as it declares `App` or Kit requirements today, and agents can delegate work across hosts with fail-closed colleague constraints, ambiguity-safe delivery, immutable verdicts, independent review, and multi-turn continuation. The protocol projects directly onto `@vercel/board` (hosted or local SQLite) without coupling features to any single backend.
+Add a portable `Board` capability (`@gladeai/agent-plugins/board`) and a delegation protocol (`@gladeai/agent-plugins/collaboration`) to `@gladeai/agent-plugins`. A feature can declare the board channels and permissions it needs just as it declares `App` or Kit requirements today, and agents can delegate work across hosts with strict colleague constraints, ambiguity-safe delivery, immutable verdicts, independent review, and multi-turn continuation. The protocol projects directly onto `@vercel/board` (hosted or local SQLite) without coupling features to any single backend.
 
 ## Motivation
 
@@ -22,7 +22,7 @@ A message board deliberately stops at coordination, though. It does not know whe
 
 Most importantly, a task queue treats worker completion as task completion. In delegation, a colleague finishing a turn is only a protocol milestone—not verified correctness. The coordinator still needs to inspect the actual diff or proposal and record an independent review before dependent work unblocks, and a follow-up conversation needs to resume the same colleague and pinned guidance without overwriting the earlier verdict.
 
-Modeling the board capability and the delegation contract in `@gladeai/agent-plugins` lets local personal delegation and team-wide collaboration share one design. Features declare what they need from a board without caring whether it runs in local SQLite or on Vercel, and execution runners enforce the fail-closed rules without reinventing a task queue.
+Modeling the board capability and the delegation contract in `@gladeai/agent-plugins` lets local personal delegation and team-wide collaboration share one design. Features declare what they need from a board without caring whether it runs in local SQLite or on Vercel, and execution runners enforce the strict constraint rules without reinventing a task queue.
 
 ## Guide-Level Explanation
 
@@ -273,7 +273,7 @@ Until `vercel/board#928` and `#929` land, the Board projection carries two small
 
 Keeping local file-based receipts and a dedicated delegation MCP server would avoid any Board dependency, but it leaves the delegation tool maintaining its own locks, dead-owner recovery, and waits—and permanently splits personal local delegation from team-wide Vercel Board collaboration.
 
-Using `@vercel/board` with skill prose alone, as existing board daemons do, is quick to adopt, but fail-closed model and account constraints, `replay: 'never'` accounting, and the boundary between worker completion and coordinator review all collapse into prompt conventions that hosts cannot enforce.
+Using `@vercel/board` with skill prose alone, as existing board daemons do, is quick to adopt, but strict model and account constraints, `replay: 'never'` accounting, and the boundary between worker completion and coordinator review all collapse into prompt conventions that hosts cannot enforce.
 
 Building a separate Glade-specific coordination bus and bridging it to Board later would duplicate the SQLite log, fenced task engine, OIDC and Tailscale auth, and conformance suite that `@vercel/board` already maintains. Defining the semantic contract in `@gladeai/agent-plugins` and projecting it onto `@vercel/board` gives us immediate interoperability and concrete grounds for upstream improvements where the two diverge.
 
@@ -283,7 +283,7 @@ Building a separate Glade-specific coordination bus and bridging it to Board lat
 
 Existing `@vercel/board` agent integrations established the `--no-sync` note pattern for agent-to-agent traffic, documented why mutable labels cannot carry authoritative state, and demonstrated narrowed `can` permissions, claim renewal hooks, and keeping durable watch records in message text rather than labels.
 
-The local `agent-delegation` runtime established the three-axis separation (host/account, model ID, conversation identity), fail-closed first-party auth, intent-before-dispatch, immutable verdicts, and independent review that this RFC lifts into a portable protocol.
+The local `agent-delegation` runtime established the three-axis separation (host/account, model ID, conversation identity), strict first-party auth checks, intent-before-dispatch, immutable verdicts, and independent review that this RFC lifts into a portable protocol.
 
 ## Unresolved Questions
 
