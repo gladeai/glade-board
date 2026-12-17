@@ -1233,7 +1233,7 @@ Weekly quota: 59% remaining, resets in 3d 4h
 
     #[test]
     fn run_command_with_timeout_kills_stalled_probe_cleanly() {
-        let mut cmd = if cfg!(windows) {
+        let cmd = if cfg!(windows) {
             let mut c = Command::new("cmd");
             c.args(["/C", "ping -n 6 127.0.0.1 >nul"]);
             c
