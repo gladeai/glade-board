@@ -329,7 +329,7 @@ export async function runBoardMcpServer(
             capabilities: { tools: {} },
             serverInfo: {
               name: '@gladeai/glade-board',
-              version: '0.1.0',
+              version: '0.2.0',
             },
           },
         })

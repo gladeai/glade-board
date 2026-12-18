@@ -1,10 +1,14 @@
 {
   "name": "@gladeai/glade-board-linux-x64",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Linux (x64) glade-worker native binary for @gladeai/glade-board",
   "license": "MIT",
-  "os": ["linux"],
-  "cpu": ["x64"],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
   "preferUnplugged": true,
   "publishConfig": {
     "access": "public"
@@ -18,5 +22,9 @@
     "./package.json": "./package.json",
     "./bin/glade-worker": "./bin/glade-worker"
   },
-  "files": ["bin/", "README.md", "LICENSE"]
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ]
 }
