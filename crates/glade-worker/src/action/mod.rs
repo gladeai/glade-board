@@ -132,6 +132,7 @@ struct SendPermit {
 }
 enum Begin {
     Admitted(ActionRecord, SendPermit),
+    #[cfg_attr(not(test), allow(dead_code))]
     Refused(admission::Refusal),
 }
 enum Admission {
@@ -350,55 +351,6 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
         }
         ActionCommand::ValidateSaved => validate::saved(root, request),
     }
-}
-
-/// The explicitly opted-in deployment supplies this binding for old callers
-/// whose prepare request predates sharedControl. Reads never call this helper.
-pub(crate) fn require_deployment(root: &Path, control: &Path, may_join: bool) -> Result<()> {
-    if !admission::is_registered(root)? && !may_join {
-        return Err("deployment store requires explicit coordinator enrollment".into());
-    }
-    admission::join(root, control)?;
-    if admission::shared_runtime(root)?.is_none() {
-        return Err("deployment store has no committed shared runtime".into());
-    }
-    Ok(())
-}
-
-pub(crate) async fn deployed(
-    command: ActionCommand,
-    root: &Path,
-    request: &Path,
-    control: &Path,
-    may_join: bool,
-) -> Result<Value> {
-    if command == ActionCommand::Prepare {
-        let req: Prepare = read(request)?;
-        if req
-            .shared_control
-            .as_ref()
-            .is_some_and(|declared| declared != control)
-        {
-            return Err("caller shared control differs from deployment".into());
-        }
-        // Validate the request before a first-use enrollment changes membership.
-        req.original.id()?;
-        req.original.input_digest()?;
-        let keys: BTreeSet<_> = req.keys.iter().cloned().collect();
-        if keys.is_empty() || keys.len() != req.keys.len() || keys.iter().any(String::is_empty) {
-            return Err("invalid expected action keys".into());
-        }
-        require_deployment(root, control, may_join)?;
-        let record = Store::new(root).prepare(&req.original, keys)?;
-        return Ok(json!({"operation":record.original.id()?,"keys":record.keys}));
-    }
-    if matches!(
-        command,
-        ActionCommand::Start | ActionCommand::Launch | ActionCommand::Reconcile
-    ) {
-        require_deployment(root, control, false)?;
-    }
-    run(command, root, request).await
 }
 
 #[cfg(test)]
@@ -708,6 +660,7 @@ fn verify_evidence(a: &ActionRecord, turn: &Value) -> Result<bool> {
     Ok(terminal)
 }
 /// Evidence from a process entitled to say how the turn ended.
+#[cfg(test)]
 fn commit_evidence(store: &Store, reference: &ActionRef, turn: &Value) -> Result<()> {
     commit_observed(store, reference, turn, Trust::Terminal)
 }

@@ -1,7 +1,6 @@
 //! A managed assignment has one native service owner. Launch transfers the
 //! request over a private pipe; only the detached child can claim dispatch.
 //! Reopening a reference can observe it, never recreate that authority.
-use super::service::ServiceLease;
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, process::Stdio};
@@ -539,7 +538,7 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
             &reference,
             &mut backend,
             &mut health,
-            Authority::Dispatch(&owner),
+            &owner,
             sending,
             &chat,
         )
@@ -560,25 +559,15 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
     run
 }
 
-/// Which authority keeps an action's service running.
-pub(super) enum Authority<'a> {
-    /// The original owner, which may still learn its exact turn was refused.
-    Dispatch(&'a Owner),
-    /// A recovered service. It exists only for committed acceptance and may
-    /// republish the captured plugin; it can never create a session or send.
-    Service(&'a mut ServiceLease),
-}
-
 /// Serve the captured plugin and observe the exact turn until its terminal
-/// result, or the original refusal, is retained. The original owner and a
-/// recovered service both run this loop. Neither can mint a send permit here,
-/// so no failure inside it can dispatch the prompt again.
+/// result, or the original refusal, is retained. No failure inside this loop
+/// can mint a send permit or dispatch the prompt again.
 pub(super) async fn serve(
     store: &Store,
     reference: &ActionRef,
     backend: &mut Ahp,
     health: &mut Health,
-    mut authority: Authority<'_>,
+    owner: &Owner,
     mut action: ActionRecord,
     chat: &String,
 ) -> Result<Value> {
@@ -619,17 +608,10 @@ pub(super) async fn serve(
             // A delayed refusal cannot undo previously verified acceptance.
             backend.rejected = false;
         } else if backend.rejected {
-            match &authority {
-                Authority::Dispatch(owner) => match rejected(store, owner, health) {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(_) => {
-                        health.detail = Some("Exact rejection could not yet be retained.".into());
-                    }
-                },
-                // Recovery serves only committed acceptance. A refusal echo for
-                // unaccepted work means this lease should never have served.
-                Authority::Service(_) => {
-                    return Err("a service authority cannot record a refusal".into());
+            match rejected(store, owner, health) {
+                Ok(outcome) => return Ok(outcome),
+                Err(_) => {
+                    health.detail = Some("Exact rejection could not yet be retained.".into());
                 }
             }
         }
@@ -667,20 +649,6 @@ pub(super) async fn serve(
                     }.into());
                     let _ = health.save(store, reference);
                     continue;
-                }
-            }
-            // The original owner never republishes its plugin. Restoring it
-            // is exactly what a service lease is for, and each publication
-            // uses a sequence made durable first.
-            if let Authority::Service(lease) = &mut authority
-                && backend.needs_customizations()
-            {
-                let restored = match lease.reserve(store, reference, health, &action) {
-                    Ok(reserved) => backend.restore_customizations(&action, reserved).await,
-                    Err(error) => Err(error),
-                };
-                if restored.is_err() {
-                    health.detail = Some("Required skills could not be restored on the original session; exact-turn observation continues.".into());
                 }
             }
         }
