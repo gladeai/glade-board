@@ -30,7 +30,7 @@ const REQUIRED: &str = ".admission-required.json";
 const RUNTIME: &str = ".runtime-required.json";
 const STATE: &str = "control.json";
 const GATE: &str = ".admission.lock";
-const SHARED_WAIT: Duration = Duration::from_millis(250);
+const SHARED_WAIT: Duration = Duration::from_millis(500);
 const SHARED_RETRY: Duration = Duration::from_millis(10);
 const JOIN_WAIT: Duration = Duration::from_secs(2);
 
@@ -104,6 +104,7 @@ pub(super) struct SharedRuntime {
 pub(crate) struct SavedLease {
     pub control: PathBuf,
     pub transport: Transport,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub generation: u64,
     pub provider: String,
     _gate: FileLease,
@@ -1313,6 +1314,15 @@ mod tests {
             let (temp, control, roots, initial) = setup();
             resume(temp.path(), &control, &initial).unwrap();
             let coordinator = lock_existing(&control, true).unwrap();
+            let next_state = paused.then(|| {
+                let mut state = load(&control).unwrap();
+                state.pause = Some(Pause {
+                    id: "committed-while-waiting".into(),
+                    reason: "explicit pause".into(),
+                });
+                state.revision += 1;
+                state
+            });
             let root = roots[0].clone();
             let (started, ready) = std::sync::mpsc::channel();
             let waiter = std::thread::spawn(move || {
@@ -1320,14 +1330,8 @@ mod tests {
                 enter(&root).map(|lease| drop(lease))
             });
             ready.recv().unwrap();
-            std::thread::sleep(SHARED_RETRY * 3);
-            if paused {
-                let mut state = load(&control).unwrap();
-                state.pause = Some(Pause {
-                    id: "committed-while-waiting".into(),
-                    reason: "explicit pause".into(),
-                });
-                state.revision += 1;
+            std::thread::sleep(SHARED_RETRY * 2);
+            if let Some(state) = next_state {
                 store::save(&control.join(STATE), &state).unwrap();
             }
             drop(coordinator);

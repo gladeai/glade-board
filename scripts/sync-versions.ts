@@ -1,8 +1,10 @@
 // Synchronize or verify lockstep versions across:
 //   - crates/glade-worker/Cargo.toml
+//   - Cargo.lock (glade-worker package version)
 //   - packages/protocol/package.json
 //   - packages/glade-board/package.json (version + optionalDependencies)
 //   - packages/npm-platforms/*/package.json
+//   - pnpm-lock.yaml (optionalDependencies specifiers)
 //   - packages/glade-board/src/mcp.ts (serverInfo.version)
 //
 // Usage:
@@ -37,6 +39,8 @@ const rawTarget =
       : undefined
 
 const cargoTomlPath = join(repoRoot, 'crates', 'glade-worker', 'Cargo.toml')
+const cargoLockPath = join(repoRoot, 'Cargo.lock')
+const pnpmLockPath = join(repoRoot, 'pnpm-lock.yaml')
 const protocolPkgPath = join(repoRoot, 'packages', 'protocol', 'package.json')
 const mainPkgPath = join(repoRoot, 'packages', 'glade-board', 'package.json')
 const mcpTsPath = join(repoRoot, 'packages', 'glade-board', 'src', 'mcp.ts')
@@ -45,6 +49,59 @@ const platformPkgPaths = PLATFORM_KEYS.map((key) => ({
   name: `@gladeai/glade-board-${key}`,
   path: join(repoRoot, 'packages', 'npm-platforms', key, 'package.json'),
 }))
+
+function readCargoLockVersion(lockText: string): string {
+  const match =
+    /\[\[package\]\]\r?\nname = "glade-worker"\r?\nversion = "([^"]+)"/.exec(
+      lockText,
+    )
+  if (!match) {
+    throw new Error(
+      `Could not find glade-worker package version in ${cargoLockPath}`,
+    )
+  }
+  return match[1]!
+}
+
+function replaceCargoLockVersion(lockText: string, version: string): string {
+  const pattern =
+    /(\[\[package\]\]\r?\nname = "glade-worker"\r?\nversion = )"[^"]+"/
+  if (!pattern.test(lockText)) {
+    throw new Error(
+      `Could not find glade-worker package version in ${cargoLockPath}`,
+    )
+  }
+  return lockText.replace(pattern, `$1"${version}"`)
+}
+
+function readPnpmLockPlatformSpecifier(
+  lockText: string,
+  pkgName: string,
+): string | undefined {
+  const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = new RegExp(
+    `'${escaped}':\\r?\\n\\s+specifier:\\s*([^\\r\\n]+)`,
+  ).exec(lockText)
+  return match?.[1]?.trim()
+}
+
+function replacePnpmLockPlatformSpecifiers(
+  lockText: string,
+  version: string,
+): string {
+  let updated = lockText
+  for (const p of platformPkgPaths) {
+    const escaped = p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pattern = new RegExp(
+      `('${escaped}':\\r?\\n\\s+specifier:\\s*)([^\\r\\n]+)`,
+    )
+    if (!pattern.test(updated)) {
+      throw new Error(`Could not find ${p.name} specifier in ${pnpmLockPath}`)
+    }
+    updated = updated.replace(pattern, `$1${version}`)
+  }
+  return updated
+}
 
 function readCargoVersion(tomlText: string): string {
   const pkgSection = /\[package\]([\s\S]*?)(?:\n\[|$)/.exec(tomlText)
@@ -122,6 +179,21 @@ if (checkMode) {
       `crates/glade-worker/Cargo.toml: ${cargoVersion} !== ${expected}`,
     )
   }
+  const cargoLockVersion = readCargoLockVersion(
+    await readFile(cargoLockPath, 'utf8'),
+  )
+  if (cargoLockVersion !== expected) {
+    mismatches.push(`Cargo.lock (glade-worker): ${cargoLockVersion} !== ${expected}`)
+  }
+  const pnpmLockText = await readFile(pnpmLockPath, 'utf8')
+  for (const p of platformPkgPaths) {
+    const spec = readPnpmLockPlatformSpecifier(pnpmLockText, p.name)
+    if (spec !== expected) {
+      mismatches.push(
+        `pnpm-lock.yaml optionalDependencies["${p.name}"]: ${String(spec)} !== ${expected}`,
+      )
+    }
+  }
   const mcpText = await readFile(mcpTsPath, 'utf8')
   const mcpMatch =
     /serverInfo:\s*\{\s*name:\s*'@gladeai\/glade-board',\s*version:\s*'([^']+)'/.exec(
@@ -156,9 +228,14 @@ if (!STRICT_SEMVER.test(nextVersion)) {
   )
 }
 
-// 1. crates/glade-worker/Cargo.toml
+// 1. crates/glade-worker/Cargo.toml + Cargo.lock
 const cargoText = await readFile(cargoTomlPath, 'utf8')
 await writeFile(cargoTomlPath, replaceCargoVersion(cargoText, nextVersion))
+const cargoLockText = await readFile(cargoLockPath, 'utf8')
+await writeFile(
+  cargoLockPath,
+  replaceCargoLockVersion(cargoLockText, nextVersion),
+)
 
 // 2. packages/protocol/package.json
 const protocolPkg = JSON.parse(
@@ -180,7 +257,7 @@ for (const p of platformPkgPaths) {
 mainPkg.optionalDependencies = optDeps
 await writeFile(mainPkgPath, `${JSON.stringify(mainPkg, null, 2)}\n`)
 
-// 4. packages/npm-platforms/*/package.json
+// 4. packages/npm-platforms/*/package.json + pnpm-lock.yaml
 for (const p of platformPkgPaths) {
   const pkg = JSON.parse(await readFile(p.path, 'utf8')) as Record<
     string,
@@ -189,6 +266,11 @@ for (const p of platformPkgPaths) {
   pkg.version = nextVersion
   await writeFile(p.path, `${JSON.stringify(pkg, null, 2)}\n`)
 }
+const pnpmLockText = await readFile(pnpmLockPath, 'utf8')
+await writeFile(
+  pnpmLockPath,
+  replacePnpmLockPlatformSpecifiers(pnpmLockText, nextVersion),
+)
 
 // 5. packages/glade-board/src/mcp.ts
 const mcpText = await readFile(mcpTsPath, 'utf8')
@@ -198,4 +280,6 @@ const updatedMcp = mcpText.replace(
 )
 await writeFile(mcpTsPath, updatedMcp)
 
-console.log(`Synced all lockstep packages + Cargo.toml to ${nextVersion}`)
+console.log(
+  `Synced all lockstep packages, Cargo.toml, Cargo.lock, and pnpm-lock.yaml to ${nextVersion}`,
+)
