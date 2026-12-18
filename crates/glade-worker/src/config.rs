@@ -191,11 +191,38 @@ pub struct ProjectPolicy {
     pub allowed_colleagues: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionShareMode {
+    Off,
+    Summaries,
+    Transcripts,
+}
+
+impl SessionShareMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "summaries" => Some(Self::Summaries),
+            "transcripts" => Some(Self::Transcripts),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSharingConfig {
+    pub share: SessionShareMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetsConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardConnectionConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<SessionSharingConfig>,
     pub targets: Vec<DelegationTarget>,
     pub aliases: Vec<AliasMapping>,
     pub projects: Vec<ProjectPolicy>,
@@ -450,8 +477,23 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
         }
     }
 
+    let sessions = match doc.get("sessions").and_then(toml::Value::as_table) {
+        Some(sessions_table) => {
+            let share_raw = non_empty_str(sessions_table.get("share"))
+                .unwrap_or_else(|| "off".to_string());
+            let Some(share) = SessionShareMode::parse(&share_raw) else {
+                return Err(format!(
+                    "Invalid [sessions].share \"{share_raw}\": expected \"off\", \"summaries\", or \"transcripts\"."
+                ));
+            };
+            Some(SessionSharingConfig { share })
+        }
+        None => None,
+    };
+
     Ok(TargetsConfig {
         board,
+        sessions,
         targets,
         aliases,
         projects,

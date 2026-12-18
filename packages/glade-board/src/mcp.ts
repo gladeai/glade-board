@@ -225,20 +225,20 @@ export async function handleBoardMcpToolCall(
           ? rawOrigin.host.trim()
           : typeof args.originHost === 'string' && args.originHost.trim()
             ? args.originHost.trim()
-            : undefined
+            : process.env.GLADE_ORIGIN_HOST?.trim() || undefined
       const originSessionId =
         typeof rawOrigin?.sessionId === 'string' && rawOrigin.sessionId.trim()
           ? rawOrigin.sessionId.trim()
           : typeof args.originSessionId === 'string' &&
               args.originSessionId.trim()
             ? args.originSessionId.trim()
-            : undefined
+            : process.env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
       const originLabel =
         typeof rawOrigin?.label === 'string' && rawOrigin.label.trim()
           ? rawOrigin.label.trim()
           : typeof args.originLabel === 'string' && args.originLabel.trim()
             ? args.originLabel.trim()
-            : undefined
+            : process.env.GLADE_ORIGIN_LABEL?.trim() || undefined
       return coordinator.delegate({
         project: String(args.project ?? ''),
         colleague: String(args.colleague ?? ''),

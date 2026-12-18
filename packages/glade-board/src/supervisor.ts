@@ -21,8 +21,14 @@ import {
   publishWorkerPresence,
 } from './presence.ts'
 import {
+  createSessionRegistry,
+  handlePendingSessionRpcRequests,
+  publishMachineSessionPresence,
+} from './sessions.ts'
+import {
   loadTargetsConfig,
   type DelegationTarget,
+  type SessionSharingConfig,
   type TargetsConfig,
 } from './targets.ts'
 import {
@@ -44,6 +50,7 @@ export interface ActiveWorkerHandle {
 
 export interface ReconcileSupervisorState {
   machineName?: string | undefined
+  sessionShare: SessionSharingConfig['share']
   doctorTargets: DoctorTargetHealth[]
   doctorVersion: string | undefined
   localProjects: readonly string[]
@@ -129,11 +136,16 @@ export async function runSupervisedWorkers(
 
   const activeWorkers = new Map<string, ActiveWorkerHandle>()
   const state: ReconcileSupervisorState = {
+    sessionShare: 'off',
     doctorTargets: [],
     doctorVersion: undefined,
     localProjects: [],
     reconcileInFlight: false,
   }
+  const sessionRegistry = createSessionRegistry({ machineId })
+  const answeredSessionRequests = new Set<string>()
+  let lastSessionDigest: string | undefined
+  let lastSessionPublishedAtMs: number | undefined
 
   const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
     await publishWorkerPresence(raw, {
@@ -308,6 +320,7 @@ export async function runSupervisedWorkers(
         return
       }
       state.machineName = config.board?.name
+      state.sessionShare = config.sessions?.share ?? 'off'
       state.localProjects = config.projects
         .filter((p) => Boolean(p.workspace))
         .map((p) => p.pattern)
@@ -407,6 +420,40 @@ export async function runSupervisedWorkers(
     null
   let fleetUpdateResult: RunSupervisedWorkersResult = {}
 
+  const pollSessions = async () => {
+    if (
+      state.sessionShare === 'off' ||
+      opts.once ||
+      opts.signal.aborted ||
+      opts.drainSignal?.aborted
+    ) {
+      return
+    }
+    try {
+      const { sessions } = await sessionRegistry.listSessions({ limit: 40 })
+      const published = await publishMachineSessionPresence(raw, {
+        machineId,
+        sessions,
+        lastDigest: lastSessionDigest,
+        lastPublishedAtMs: lastSessionPublishedAtMs,
+      })
+      lastSessionDigest = published.digest
+      lastSessionPublishedAtMs = published.publishedAtMs
+    } catch {
+      // Best-effort session presence; never fail delegation workers
+    }
+    try {
+      await handlePendingSessionRpcRequests(raw, {
+        machineId,
+        share: state.sessionShare,
+        registry: sessionRegistry,
+        answeredRequestIds: answeredSessionRequests,
+      })
+    } catch {
+      // Best-effort session RPC handling
+    }
+  }
+
   const checkFleetUpdates = async () => {
     if (
       opts.disableFleetUpdate ||
@@ -484,6 +531,7 @@ export async function runSupervisedWorkers(
       const fleetPollMs = Math.min(reprobeIntervalMs, 15_000)
       fleetTimer = setInterval(() => {
         void checkFleetUpdates()
+        void pollSessions()
       }, fleetPollMs)
     }
 

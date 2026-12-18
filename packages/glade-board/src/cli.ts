@@ -1115,11 +1115,53 @@ async function main(): Promise<void> {
         )
         process.exit(1)
       }
+      const reviewerRaw = flagValue(args, '--reviewer')
+      const reviewer: 'coordinator' | 'human' =
+        reviewerRaw === 'human'
+          ? 'human'
+          : reviewerRaw === 'coordinator' || reviewerRaw === undefined
+            ? 'coordinator'
+            : (() => {
+                console.error('--reviewer must be "coordinator" or "human".')
+                process.exit(1)
+              })()
+      const originKindRaw = flagValue(args, '--origin-kind')
+      const originKind: 'agent' | 'human' =
+        originKindRaw === 'human'
+          ? 'human'
+          : originKindRaw === 'agent' || originKindRaw === undefined
+            ? reviewer === 'human'
+              ? 'human'
+              : 'agent'
+            : (() => {
+                console.error('--origin-kind must be "agent" or "human".')
+                process.exit(1)
+              })()
+      const originHost =
+        flagValue(args, '--origin-host') ??
+        process.env.GLADE_ORIGIN_HOST?.trim() ??
+        undefined
+      const originSessionId =
+        flagValue(args, '--origin-session') ??
+        process.env.GLADE_ORIGIN_SESSION_ID?.trim() ??
+        undefined
+      const originLabel =
+        flagValue(args, '--origin-label') ??
+        process.env.GLADE_ORIGIN_LABEL?.trim() ??
+        undefined
+
       const coord = createBoardCoordinator({ rootDir, configPath })
       const res = await coord.delegate({
         project,
         colleague,
         summary,
+        origin: {
+          kind: originKind,
+          ...(originHost ? { host: originHost } : {}),
+          ...(originSessionId ? { sessionId: originSessionId } : {}),
+          ...(originLabel ? { label: originLabel } : {}),
+        },
+        reviewer,
         workspace: flagValue(args, '--workspace'),
         workspaceMode,
         revision: flagValue(args, '--revision'),
