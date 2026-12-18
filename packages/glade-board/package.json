@@ -1,6 +1,6 @@
 {
   "name": "@gladeai/glade-board",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Coordinate coding agents across harnesses and machines over Vercel board",
   "license": "MIT",
@@ -129,11 +129,11 @@
     "smol-toml": "^1.9.1"
   },
   "optionalDependencies": {
-    "@gladeai/glade-board-darwin-arm64": "0.2.0",
-    "@gladeai/glade-board-darwin-x64": "0.2.0",
-    "@gladeai/glade-board-linux-x64": "0.2.0",
-    "@gladeai/glade-board-win32-x64": "0.2.0",
-    "@gladeai/glade-board-win32-arm64": "0.2.0"
+    "@gladeai/glade-board-darwin-arm64": "0.2.1",
+    "@gladeai/glade-board-darwin-x64": "0.2.1",
+    "@gladeai/glade-board-linux-x64": "0.2.1",
+    "@gladeai/glade-board-win32-x64": "0.2.1",
+    "@gladeai/glade-board-win32-arm64": "0.2.1"
   },
   "devDependencies": {
     "@types/node": "24.10.4",

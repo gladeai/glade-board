@@ -67,19 +67,19 @@ importers:
         version: 5.9.3
     optionalDependencies:
       '@gladeai/glade-board-darwin-arm64':
-        specifier: 0.2.0
+        specifier: 0.2.1
         version: link:../npm-platforms/darwin-arm64
       '@gladeai/glade-board-darwin-x64':
-        specifier: 0.2.0
+        specifier: 0.2.1
         version: link:../npm-platforms/darwin-x64
       '@gladeai/glade-board-linux-x64':
-        specifier: 0.2.0
+        specifier: 0.2.1
         version: link:../npm-platforms/linux-x64
       '@gladeai/glade-board-win32-arm64':
-        specifier: 0.2.0
+        specifier: 0.2.1
         version: link:../npm-platforms/win32-arm64
       '@gladeai/glade-board-win32-x64':
-        specifier: 0.2.0
+        specifier: 0.2.1
         version: link:../npm-platforms/win32-x64
 
   packages/npm-platforms/darwin-arm64: {}

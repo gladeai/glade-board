@@ -1,6 +1,6 @@
 {
   "name": "@gladeai/glade-board-win32-arm64",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Windows (ARM64) glade-worker native binary for @gladeai/glade-board",
   "license": "MIT",
   "os": [
