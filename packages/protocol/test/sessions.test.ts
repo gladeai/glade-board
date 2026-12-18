@@ -29,8 +29,8 @@ describe('protocol/sessions', () => {
         archive: false,
       },
       local: {
-        cwd: '/Users/example/Code/glade-board',
-        workspacePaths: ['/Users/example/Code/glade-board'],
+        cwd: '/workspace/glade-board',
+        workspacePaths: ['/workspace/glade-board'],
         nativeHref: 'conversation://conv-1',
       },
     }

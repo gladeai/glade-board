@@ -296,7 +296,7 @@ share = "transcripts"
                   approvals: false,
                   archive: false,
                 },
-                local: { cwd: '/Users/private/repo' },
+                local: { cwd: '/srv/private/repo' },
               },
             ]
           },
@@ -331,7 +331,7 @@ share = "transcripts"
     })
     assert.equal(pub.published, true)
     assert.equal(posted[0]?.channel, SESSIONS_PRESENCE_CHANNEL)
-    assert.doesNotMatch(posted[0]?.text ?? '', /\/Users\/private\/repo/)
+    assert.doesNotMatch(posted[0]?.text ?? '', /\/srv\/private\/repo/)
 
     const answered = new Set<string>()
     const count = await handlePendingSessionRpcRequests(mockBoard, {
