@@ -7,13 +7,14 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
   writeFile,
 } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, posix, resolve, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { resolveLocalBoardPaths } from './local.ts'
 
@@ -374,19 +375,215 @@ export interface ManagedInstallResult {
 
 export type NpmRunner = (args: readonly string[]) => Promise<void>
 
+export interface NpmInvocation {
+  readonly file: string
+  readonly prefixArgs: readonly string[]
+  readonly shell: boolean
+  readonly env: NodeJS.ProcessEnv
+}
+
+/**
+ * Return a shallow copy of `env` with `dir` prepended to `PATH` (if not
+ * already present). On Windows, preserves the existing case-insensitive `Path`
+ * key and collapses duplicate casing variants so `CreateProcess` sees one entry.
+ */
+export function prependDirToEnvPath(
+  env: NodeJS.ProcessEnv,
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const copy: NodeJS.ProcessEnv = { ...env }
+  const trimmed = dir.trim()
+  if (!trimmed || trimmed === '.') return copy
+
+  const isWin = platform === 'win32'
+  const sep = isWin ? ';' : ':'
+  const pathKeys = isWin
+    ? Object.keys(copy).filter((k) => k.toLowerCase() === 'path')
+    : Object.keys(copy).filter((k) => k === 'PATH')
+  const primaryKey = pathKeys[0] ?? (isWin ? 'Path' : 'PATH')
+  const existingParts: string[] = []
+  for (const key of pathKeys) {
+    const val = copy[key]
+    if (typeof val === 'string' && val.length > 0) {
+      existingParts.push(...val.split(sep).filter((p) => p.length > 0))
+    }
+    if (key !== primaryKey) {
+      delete copy[key]
+    }
+  }
+
+  const normalize = (entry: string): string => {
+    const stripped = entry.replace(/^"+|"+$/g, '')
+    if (isWin) {
+      return stripped.replace(/[\\/]+$/, '').toLowerCase()
+    }
+    return stripped.length > 1 ? stripped.replace(/\/+$/, '') : stripped
+  }
+
+  const targetNorm = normalize(trimmed)
+  const alreadyPresent = existingParts.some(
+    (entry) => normalize(entry) === targetNorm,
+  )
+  if (alreadyPresent) {
+    if (pathKeys.length > 1) {
+      copy[primaryKey] = existingParts.join(sep)
+    }
+    return copy
+  }
+
+  copy[primaryKey] =
+    existingParts.length > 0
+      ? `${trimmed}${sep}${existingParts.join(sep)}`
+      : trimmed
+  return copy
+}
+
+/**
+ * Resolve how to invoke `npm` reliably even inside a login service (Windows
+ * Scheduled Task or macOS LaunchAgent) whose `PATH` does not include the
+ * directory holding `process.execPath`.
+ *
+ * Resolution order:
+ * 1. Bundled `npm-cli.js` beside `nodePath` (or its symlink target), invoked
+ *    directly via `nodePath` with `shell: false` — avoids both `PATH` lookup
+ *    and `cmd.exe` quoting pitfalls when Node lives under a spaced directory
+ *    such as `C:\Program Files\nodejs`.
+ * 2. Sibling `npm` / `npm.cmd` beside `nodePath` (handles shims like Volta or
+ *    Scoop that do not colocate `node_modules/npm`).
+ * 3. Bare `npm` / `npm.cmd` fallback, still with `dirname(nodePath)` on `PATH`.
+ */
+export async function resolveNpmInvocation(
+  opts: {
+    readonly nodePath?: string | undefined
+    readonly platform?: NodeJS.Platform | undefined
+    readonly env?: NodeJS.ProcessEnv | undefined
+    readonly exists?: ((path: string) => Promise<boolean>) | undefined
+    readonly resolveRealPath?: ((path: string) => Promise<string>) | undefined
+  } = {},
+): Promise<NpmInvocation> {
+  const platform = opts.platform ?? process.platform
+  const isWin = platform === 'win32'
+  const pathMod = isWin ? win32 : posix
+  const nodePath = opts.nodePath ?? process.execPath
+  const baseEnv = opts.env ?? process.env
+  const exists = opts.exists ?? pathExists
+  const resolveRealPath = opts.resolveRealPath ?? ((p: string) => realpath(p))
+
+  const nodeDir = pathMod.dirname(nodePath)
+  const searchDirs: string[] = [nodeDir]
+  try {
+    const resolved = await resolveRealPath(nodePath)
+    const realDir = pathMod.dirname(resolved)
+    if (
+      realDir &&
+      (isWin
+        ? realDir.toLowerCase() !== nodeDir.toLowerCase()
+        : realDir !== nodeDir)
+    ) {
+      searchDirs.push(realDir)
+    }
+  } catch {
+    // Non-existent or virtual nodePath (e.g. in tests); stick with nodeDir.
+  }
+
+  const envWithNodeDir = prependDirToEnvPath(baseEnv, nodeDir, platform)
+
+  // 1. Direct `node <npm-cli.js>` invocation (no shell, no PATH dependency).
+  for (const dir of searchDirs) {
+    const cliCandidates = isWin
+      ? [pathMod.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js')]
+      : [
+          pathMod.join(
+            dir,
+            '..',
+            'lib',
+            'node_modules',
+            'npm',
+            'bin',
+            'npm-cli.js',
+          ),
+          pathMod.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        ]
+    for (const candidate of cliCandidates) {
+      if (await exists(candidate)) {
+        return {
+          file: nodePath,
+          prefixArgs: [candidate],
+          shell: false,
+          env: envWithNodeDir,
+        }
+      }
+    }
+  }
+
+  // 2. Sibling `npm.cmd` / `npm` shim beside node (Volta, Scoop, etc.).
+  for (const dir of searchDirs) {
+    const sibling = pathMod.join(dir, isWin ? 'npm.cmd' : 'npm')
+    if (await exists(sibling)) {
+      if (isWin) {
+        // Putting `dir` first on PATH and calling bare `npm.cmd` avoids
+        // `cmd.exe` quoting failures when `dir` contains spaces.
+        const envWithShimDir = prependDirToEnvPath(
+          envWithNodeDir,
+          dir,
+          platform,
+        )
+        return {
+          file: 'npm.cmd',
+          prefixArgs: [],
+          shell: true,
+          env: envWithShimDir,
+        }
+      }
+      return {
+        file: sibling,
+        prefixArgs: [],
+        shell: false,
+        env: envWithNodeDir,
+      }
+    }
+  }
+
+  // 3. Fallback to PATH lookup with `nodeDir` prepended.
+  return {
+    file: isWin ? 'npm.cmd' : 'npm',
+    prefixArgs: [],
+    shell: isWin,
+    env: envWithNodeDir,
+  }
+}
+
+async function execNpm(
+  args: readonly string[],
+  opts: {
+    readonly cwd?: string | undefined
+    readonly env?: NodeJS.ProcessEnv | undefined
+    readonly timeout?: number | undefined
+    readonly maxBuffer?: number | undefined
+  } = {},
+): Promise<{ readonly stdout: string; readonly stderr: string }> {
+  const inv = await resolveNpmInvocation({ env: opts.env })
+  return await execFileAsync(inv.file, [...inv.prefixArgs, ...args], {
+    ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+    env: inv.env,
+    shell: inv.shell,
+    windowsHide: true,
+    ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
+    ...(opts.maxBuffer !== undefined ? { maxBuffer: opts.maxBuffer } : {}),
+  })
+}
+
 async function defaultNpmRunner(args: readonly string[]): Promise<void> {
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
   // Strip npm script-enabling env vars so a caller's environment cannot
   // silently re-enable lifecycle scripts or inject an untrusted userconfig.
   const env: NodeJS.ProcessEnv = { ...process.env }
   delete env.npm_config_ignore_scripts
   env.npm_config_ignore_scripts = 'true'
   try {
-    await execFileAsync(npm, [...args], {
+    await execNpm(args, {
       cwd: homedir(),
       env,
-      shell: process.platform === 'win32',
-      windowsHide: true,
       maxBuffer: 32 * 1024 * 1024,
     })
   } catch (err) {
@@ -650,15 +847,11 @@ export async function readNpmReleasePolicy(
     }
   }
 
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
   try {
-    const { stdout } = await execFileAsync(
-      npm,
+    const { stdout } = await execNpm(
       ['config', 'get', 'min-release-age', 'min-release-age-exclude', 'before'],
       {
         cwd: homedir(),
-        shell: process.platform === 'win32',
-        windowsHide: true,
         timeout: opts.timeoutMs ?? 5_000,
       },
     )
@@ -839,15 +1032,11 @@ export async function fetchPublishedAvailability(
   // corporate mirror only), try `npm view <pkg> time --json` so the user's
   // configured npm registry/auth applies.
   if (Object.keys(publishTimes).length === 0 && policy.beforeMs !== undefined) {
-    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
     try {
-      const { stdout } = await execFileAsync(
-        npm,
+      const { stdout } = await execNpm(
         ['view', packageName, 'time', '--json'],
         {
           cwd: homedir(),
-          shell: process.platform === 'win32',
-          windowsHide: true,
           timeout: opts.timeoutMs ?? 8_000,
         },
       )
@@ -927,14 +1116,10 @@ export async function fetchLatestPublishedVersion(
 ): Promise<string | undefined> {
   const packageName = opts.packageName ?? MANAGED_BOARD_PACKAGE
   if (!opts.httpOnly) {
-    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
     try {
-      const { stdout } = await execFileAsync(
-        npm,
+      const { stdout } = await execNpm(
         ['view', packageName, 'dist-tags.latest', '--json'],
         {
-          shell: process.platform === 'win32',
-          windowsHide: true,
           timeout: opts.timeoutMs ?? 30_000,
         },
       )

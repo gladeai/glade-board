@@ -226,7 +226,7 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ needs.prepare.outputs.version }}"
-          PACKAGES=(
+          PENDING=(
             "@gladeai/glade-board-darwin-arm64"
             "@gladeai/glade-board-darwin-x64"
             "@gladeai/glade-board-linux-x64"
@@ -235,20 +235,29 @@ jobs:
             "@gladeai/glade-board-protocol"
             "@gladeai/glade-board"
           )
-          for pkg in "${PACKAGES[@]}"; do
-            echo "==> Verifying $pkg@$VERSION"
-            ok=0
-            for attempt in $(seq 1 12); do
+          # npm packuments carry `cache-control: public, max-age=300` at the CDN
+          # edge and large native tarballs can take several minutes to clear
+          # async processing, so poll all remaining packages against a shared
+          # 10-minute deadline rather than failing after 60s on the first one.
+          DEADLINE=$((SECONDS + 600))
+          while [ "${#PENDING[@]}" -gt 0 ]; do
+            NEXT=()
+            for pkg in "${PENDING[@]}"; do
               tarball="$(npm view "${pkg}@${VERSION}" dist.tarball 2>/dev/null || true)"
               if [ -n "$tarball" ] && curl -sfI "$tarball" >/dev/null; then
-                echo "  verified: $tarball"
-                ok=1
-                break
+                echo "  verified: ${pkg}@${VERSION} ($tarball)"
+              else
+                NEXT+=("$pkg")
               fi
-              sleep 5
             done
-            if [ "$ok" -ne 1 ]; then
-              echo "Failed to verify propagation for ${pkg}@${VERSION}" >&2
+            PENDING=("${NEXT[@]}")
+            if [ "${#PENDING[@]}" -eq 0 ]; then
+              break
+            fi
+            if [ "$SECONDS" -ge "$DEADLINE" ]; then
+              echo "Failed to verify propagation within 600s for: ${PENDING[*]}" >&2
               exit 1
             fi
+            echo "  waiting on ${#PENDING[@]} package(s): ${PENDING[*]}"
+            sleep 15
           done

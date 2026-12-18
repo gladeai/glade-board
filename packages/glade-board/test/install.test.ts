@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import {
   mkdir,
   mkdtemp,
@@ -11,6 +12,7 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { promisify } from 'node:util'
 import {
   activateManagedBoard,
   classifyRuntimeOrigin,
@@ -28,17 +30,21 @@ import {
   managedInstallStatus,
   parseNpmReleaseAgeError,
   parseNpmReleasePolicy,
+  prependDirToEnvPath,
   pruneManagedVersions,
   readManagedInstallState,
   ReleaseAgeBlockedError,
   renderLauncher,
   resolveManagedInstallPaths,
+  resolveNpmInvocation,
   resolveTargetVersion,
   upgradeManagedBoard,
   verifyInstalledPackage,
   type ManagedInstallPaths,
   type NpmRunner,
 } from '../src/install.ts'
+
+const execFileAsync = promisify(execFile)
 
 /** A throwaway root dir with an injected launcher dir, so tests never write to ~/.local/bin. */
 async function withPaths(
@@ -1016,5 +1022,126 @@ describe('npm min-release-age policy handling', () => {
           err.policyLabel.includes('12/14/2026'),
       )
     })
+  })
+})
+
+describe('resolveNpmInvocation and prependDirToEnvPath', () => {
+  it('preserves Windows Path casing, deduplicates case-insensitively, and collapses duplicates', () => {
+    const added = prependDirToEnvPath(
+      { Path: 'C:\\Windows\\System32;C:\\Windows' },
+      'C:\\Program Files\\nodejs',
+      'win32',
+    )
+    assert.equal(
+      added.Path,
+      'C:\\Program Files\\nodejs;C:\\Windows\\System32;C:\\Windows',
+    )
+    assert.equal('PATH' in added, false)
+
+    const deduped = prependDirToEnvPath(
+      {
+        Path: 'C:\\Windows\\System32;c:\\program files\\nodejs\\',
+        PATH: 'C:\\Tools',
+      },
+      'C:\\Program Files\\nodejs',
+      'win32',
+    )
+    assert.equal(
+      deduped.Path,
+      'C:\\Windows\\System32;c:\\program files\\nodejs\\;C:\\Tools',
+    )
+    assert.equal('PATH' in deduped, false)
+  })
+
+  it('prepends to POSIX PATH once without mutating the input env', () => {
+    const orig: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin' }
+    const next = prependDirToEnvPath(orig, '/opt/node/bin', 'darwin')
+    assert.equal(orig.PATH, '/usr/bin:/bin')
+    assert.equal(next.PATH, '/opt/node/bin:/usr/bin:/bin')
+
+    const again = prependDirToEnvPath(next, '/opt/node/bin/', 'darwin')
+    assert.equal(again.PATH, '/opt/node/bin:/usr/bin:/bin')
+  })
+
+  it('invokes bundled npm-cli.js directly via node.exe on Windows without a shell', async () => {
+    const nodePath = 'C:\\Program Files\\nodejs\\node.exe'
+    const cliPath =
+      'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js'
+    const inv = await resolveNpmInvocation({
+      nodePath,
+      platform: 'win32',
+      env: { Path: 'C:\\Windows\\System32' },
+      exists: async (p) => p === cliPath,
+      resolveRealPath: async (p) => p,
+    })
+    assert.equal(inv.file, nodePath)
+    assert.deepEqual(inv.prefixArgs, [cliPath])
+    assert.equal(inv.shell, false)
+    assert.equal(
+      inv.env.Path,
+      'C:\\Program Files\\nodejs;C:\\Windows\\System32',
+    )
+  })
+
+  it('falls back to sibling npm.cmd with shim dir on Path for Windows shims like Volta', async () => {
+    const nodePath = 'C:\\Tools\\Volta\\bin\\node.exe'
+    const npmCmd = 'C:\\Tools\\Volta\\bin\\npm.cmd'
+    const inv = await resolveNpmInvocation({
+      nodePath,
+      platform: 'win32',
+      env: { Path: 'C:\\Windows\\System32' },
+      exists: async (p) => p === npmCmd,
+      resolveRealPath: async (p) => p,
+    })
+    assert.equal(inv.file, 'npm.cmd')
+    assert.deepEqual(inv.prefixArgs, [])
+    assert.equal(inv.shell, true)
+    assert.equal(inv.env.Path, 'C:\\Tools\\Volta\\bin;C:\\Windows\\System32')
+  })
+
+  it('follows symlinked POSIX node binaries to find bundled npm-cli.js', async () => {
+    const nodePath = '/opt/homebrew/bin/node'
+    const realNode = '/opt/homebrew/Cellar/node/24.0.0/bin/node'
+    const cliPath =
+      '/opt/homebrew/Cellar/node/24.0.0/lib/node_modules/npm/bin/npm-cli.js'
+    const inv = await resolveNpmInvocation({
+      nodePath,
+      platform: 'darwin',
+      env: { PATH: '/usr/bin:/bin' },
+      exists: async (p) => p === cliPath,
+      resolveRealPath: async () => realNode,
+    })
+    assert.equal(inv.file, nodePath)
+    assert.deepEqual(inv.prefixArgs, [cliPath])
+    assert.equal(inv.shell, false)
+    assert.equal(inv.env.PATH, '/opt/homebrew/bin:/usr/bin:/bin')
+  })
+
+  it('executes npm --version against the current Node runtime even with a minimal PATH', async () => {
+    const minimalEnv: NodeJS.ProcessEnv = { ...process.env }
+    for (const key of Object.keys(minimalEnv)) {
+      if (key.toLowerCase() === 'path') {
+        delete minimalEnv[key]
+      }
+    }
+    if (process.platform === 'win32') {
+      const sysRoot = process.env.SystemRoot ?? 'C:\\Windows'
+      minimalEnv.Path = `${sysRoot}\\System32`
+    } else {
+      minimalEnv.PATH = '/usr/bin:/bin'
+    }
+
+    const inv = await resolveNpmInvocation({ env: minimalEnv })
+    const { stdout } = await execFileAsync(
+      inv.file,
+      [...inv.prefixArgs, '--version'],
+      {
+        env: inv.env,
+        shell: inv.shell,
+        windowsHide: true,
+        timeout: 15_000,
+      },
+    )
+    assert.match(stdout.trim(), /^\d+\.\d+\.\d+/)
   })
 })
