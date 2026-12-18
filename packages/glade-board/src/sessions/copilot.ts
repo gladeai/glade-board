@@ -3,7 +3,6 @@ import {
   existsSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
   statSync,
 } from 'node:fs'
@@ -378,36 +377,111 @@ export function inspectCopilotTailStatus(eventsPath: string): {
   }
 }
 
+const ahpRecordPrefixCache = new Map<
+  string,
+  { readonly mtimeMs: number; readonly prefixes: readonly string[] }
+>()
+let ahpDirScanCache: {
+  readonly at: number
+  readonly runsRoot: string
+  readonly prefixes: ReadonlySet<string>
+} | null = null
+const AHP_SCAN_TTL_MS = 60_000
+const AHP_HEADER_READ_BYTES = 4096
+
+function extractRecordedInputPrefixesFromHeader(header: string): string[] {
+  const marker = '"recordedInput":'
+  const idx = header.indexOf(marker)
+  if (idx === -1) return []
+  const slice = header.slice(idx + marker.length)
+  const out: string[] = []
+  // Match `"<key>":"<value>"` strings inside `recordedInput` without parsing the
+  // multi-megabyte action transcript stored later in `record.json`.
+  const re = /"[^"\\]{1,80}"\s*:\s*"((?:[^"\\]|\\.){24,500})/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(slice)) !== null) {
+    try {
+      const raw = m[1]!.replace(/\\$/, '')
+      const decoded = JSON.parse(`"${raw}"`) as string
+      const norm = decoded.replace(/\s+/g, ' ').trim().slice(0, 60)
+      if (norm.length >= 24) out.push(norm)
+    } catch {
+      // Fallback: decode basic escapes when truncated mid-escape
+      const fallback = m[1]!
+        .replace(/\\n/g, ' ')
+        .replace(/\\t/g, ' ')
+        .replace(/\\"/g, '"')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 60)
+      if (fallback.length >= 24) out.push(fallback)
+    }
+  }
+  return out
+}
+
 function loadAhpWorkerPromptPrefixes(runsRoot: string): ReadonlySet<string> {
+  const now = Date.now()
+  if (
+    ahpDirScanCache &&
+    ahpDirScanCache.runsRoot === runsRoot &&
+    now - ahpDirScanCache.at < AHP_SCAN_TTL_MS
+  ) {
+    return ahpDirScanCache.prefixes
+  }
+
   const out = new Set<string>()
   const threadsDir = join(runsRoot, 'threads')
-  if (!existsSync(threadsDir)) return out
+  if (!existsSync(threadsDir)) {
+    ahpDirScanCache = { at: now, runsRoot, prefixes: out }
+    return out
+  }
+
+  const headerBuf = Buffer.allocUnsafe(AHP_HEADER_READ_BYTES)
   try {
     for (const threadEntry of readdirSync(threadsDir)) {
       const storeDir = join(threadsDir, threadEntry, 'ahp-action-store')
       if (!existsSync(storeDir)) continue
       for (const opDir of readdirSync(storeDir)) {
         const recordPath = join(storeDir, opDir, 'record.json')
-        if (!existsSync(recordPath)) continue
+        let mtimeMs: number
         try {
-          const parsed = JSON.parse(readFileSync(recordPath, 'utf8')) as {
-            original?: { recordedInput?: Record<string, unknown> }
-          }
-          const rec = parsed.original?.recordedInput
-          if (!rec || typeof rec !== 'object') continue
-          for (const val of Object.values(rec)) {
-            if (typeof val === 'string' && val.length >= 24) {
-              out.add(val.replace(/\s+/g, ' ').trim().slice(0, 60))
+          const st = statSync(recordPath)
+          if (!st.isFile()) continue
+          mtimeMs = st.mtimeMs
+        } catch {
+          continue
+        }
+        const cached = ahpRecordPrefixCache.get(recordPath)
+        if (cached && cached.mtimeMs === mtimeMs) {
+          for (const p of cached.prefixes) out.add(p)
+          continue
+        }
+        let fd: number | null = null
+        try {
+          fd = openSync(recordPath, 'r')
+          const bytesRead = readSync(fd, headerBuf, 0, AHP_HEADER_READ_BYTES, 0)
+          const header = headerBuf.subarray(0, bytesRead).toString('utf8')
+          const prefixes = extractRecordedInputPrefixesFromHeader(header)
+          ahpRecordPrefixCache.set(recordPath, { mtimeMs, prefixes })
+          for (const p of prefixes) out.add(p)
+        } catch {
+          // ignore unreadable record
+        } finally {
+          if (fd !== null) {
+            try {
+              closeSync(fd)
+            } catch {
+              // ignore
             }
           }
-        } catch {
-          // ignore malformed record
         }
       }
     }
   } catch {
     // ignore unreadable runs dir
   }
+  ahpDirScanCache = { at: now, runsRoot, prefixes: out }
   return out
 }
 
