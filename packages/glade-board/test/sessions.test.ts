@@ -923,8 +923,8 @@ share = "transcripts"
         approvals: false,
       },
       local: {
-        cwd: '/Users/secret/Code/agent-plugins',
-        workspacePaths: ['/Users/secret/Code/agent-plugins'],
+        cwd: '/projects/secret/agent-plugins',
+        workspacePaths: ['/projects/secret/agent-plugins'],
       },
     }
     const wire = redactSessionSummaryForWire(summary)
@@ -966,7 +966,7 @@ share = "transcripts"
             name: 'update_focus',
             args: { focus: '"Fixing Specimen 4 topbar collision"' },
           },
-          { name: 'read_file', args: { Path: '"/Users/example/Code/foo.ts"' } },
+          { name: 'read_file', args: { Path: '"/projects/example/foo.ts"' } },
         ],
       }),
       JSON.stringify({
