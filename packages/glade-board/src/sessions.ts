@@ -19,6 +19,12 @@ export {
   type AntigravityProviderOptions,
 } from './sessions/antigravity.ts'
 export {
+  createClaudeCodeProvider,
+  inspectClaudeCodeTailStatus,
+  parseClaudeCodeJsonl,
+  type ClaudeCodeProviderOptions,
+} from './sessions/claude-code.ts'
+export {
   createCodexProvider,
   parseCodexRolloutJsonl,
   type CodexProviderOptions,

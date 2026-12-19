@@ -1,16 +1,27 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import type { Board as VercelBoard } from '@vercel/board'
 import {
+  board as createVercelBoard,
+  type Board as VercelBoard,
+} from '@vercel/board'
+import { local as localBoardBackend } from '@vercel/board/backend-local'
+import { ensureCollaborationSchemas } from '../src/index.ts'
+import {
+  createBoardSessionBridge,
+  createClaudeCodeProvider,
   createCopilotProvider,
   createSessionRegistry,
   handlePendingSessionRpcRequests,
+  inspectClaudeCodeTailStatus,
   inspectCopilotTailStatus,
   parseAntigravityTranscriptJsonl,
+  parseClaudeCodeJsonl,
   parseCodexRolloutJsonl,
   parseCopilotEventsJsonl,
   publishMachineSessionPresence,
@@ -344,5 +355,543 @@ share = "transcripts"
     assert.equal(replies.length, 1)
     assert.equal(replies[0]?.id, 'm_owner')
     assert.doesNotMatch(replies[0]?.text ?? '', /vck_secret123456/)
+  })
+
+  it('parses Claude Code JSONL transcripts including work blocks, AskUserQuestion answers, and error filtering', () => {
+    const turns = parseClaudeCodeJsonl(
+      [
+        JSON.stringify({
+          type: 'api-request-blob',
+          timestamp: '2026-12-18T00:00:00Z',
+          blob: 'x'.repeat(2048),
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-meta',
+          isMeta: true,
+          timestamp: '2026-12-18T00:00:01Z',
+          message: { role: 'user', content: 'Output token limit hit. Resume.' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-sidechain',
+          isSidechain: true,
+          timestamp: '2026-12-18T00:00:01Z',
+          message: { role: 'user', content: 'Sidechain prompt' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-1',
+          timestamp: '2026-12-18T00:00:02Z',
+          message: {
+            role: 'user',
+            content:
+              '<system-reminder>internal note</system-reminder>\nAdd session remoting tests',
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-1',
+          timestamp: '2026-12-18T00:00:03Z',
+          message: {
+            role: 'assistant',
+            model: 'claude-opus-5-5',
+            content: [
+              { type: 'thinking', thinking: 'Let me inspect the files' },
+              { type: 'text', text: 'Checking the test suite first.' },
+              {
+                type: 'tool_use',
+                id: 'tu-read',
+                name: 'Read',
+                input: { file_path: '/srv/demo/app/src/index.ts' },
+              },
+              {
+                type: 'tool_use',
+                id: 'tu-bash',
+                name: 'Bash',
+                input: {
+                  command: 'pnpm test',
+                  description: 'Run package tests',
+                },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-tr',
+          timestamp: '2026-12-18T00:00:04Z',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'tool_result', tool_use_id: 'tu-read', content: 'ok' },
+              { type: 'tool_result', tool_use_id: 'tu-bash', content: 'pass' },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-ask',
+          timestamp: '2026-12-18T00:00:05Z',
+          message: {
+            role: 'assistant',
+            model: 'claude-opus-5-5',
+            content: [
+              {
+                type: 'tool_use',
+                id: 'tu-ask',
+                name: 'AskUserQuestion',
+                input: {
+                  questions: [
+                    {
+                      question:
+                        'Which channel should carry remote transcripts?',
+                      options: [
+                        { label: 'sessions/rpc' },
+                        { label: 'delegation/control' },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-ans',
+          timestamp: '2026-12-18T00:00:06Z',
+          message: {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu-ask',
+                content: JSON.stringify({
+                  answers: {
+                    'Which channel should carry remote transcripts?':
+                      'sessions/rpc',
+                  },
+                }),
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-final',
+          timestamp: '2026-12-18T00:00:07Z',
+          message: {
+            role: 'assistant',
+            model: 'claude-opus-5-5',
+            content: [{ type: 'text', text: 'Done and verified.' }],
+          },
+        }),
+      ].join('\n'),
+    )
+
+    assert.equal(turns.length, 5)
+    assert.equal(turns[0]?.role, 'user')
+    assert.equal(turns[0]?.text, 'Add session remoting tests')
+    assert.equal(turns[1]?.role, 'assistant')
+    assert.equal(turns[1]?.text, 'Checking the test suite first.')
+    assert.equal(turns[2]?.role, 'work')
+    assert.equal(turns[2]?.work?.stepCount, 2)
+    assert.equal(turns[2]?.work?.steps[0]?.kind, 'read')
+    assert.equal(turns[2]?.work?.steps[1]?.kind, 'command')
+    assert.equal(turns[2]?.work?.steps[1]?.label, 'Run package tests')
+    assert.equal(turns[3]?.role, 'question')
+    assert.equal(turns[3]?.question?.pending, false)
+    assert.equal(turns[3]?.question?.items[0]?.answer, 'sessions/rpc')
+    assert.equal(turns[4]?.role, 'assistant')
+    assert.equal(turns[4]?.text, 'Done and verified.')
+  })
+
+  it('discovers Claude Code sessions, inspects tail status, handles large files, and blocks traversal', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gb-claude-test-'))
+    try {
+      const projDir = join(dir, 'projects', '-srv-demo-glade-board')
+      mkdirSync(projDir, { recursive: true })
+      const nowIso = new Date().toISOString()
+
+      // 1. Large session (> 200 KiB telemetry blobs between head and tail) waiting on AskUserQuestion
+      const askPath = join(projDir, 'sess-ask-1.jsonl')
+      const bigBlob = JSON.stringify({
+        type: 'api-request-blob',
+        timestamp: nowIso,
+        payload: 'b'.repeat(90_000),
+      })
+      writeFileSync(
+        askPath,
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u1',
+            cwd: '/srv/demo/glade-board',
+            timestamp: nowIso,
+            message: { role: 'user', content: 'Refactor session discovery' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a0',
+            cwd: '/srv/demo/glade-board',
+            timestamp: nowIso,
+            message: {
+              role: 'assistant',
+              model: '<synthetic>',
+              content: [{ type: 'text', text: 'Synthetic notice' }],
+            },
+          }),
+          bigBlob,
+          bigBlob,
+          bigBlob,
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a1',
+            cwd: '/srv/demo/glade-board',
+            timestamp: nowIso,
+            message: {
+              role: 'assistant',
+              model: 'claude-opus-5-5',
+              content: [
+                {
+                  type: 'tool_use',
+                  id: 'ask-99',
+                  name: 'AskUserQuestion',
+                  input: {
+                    questions: [
+                      {
+                        question: 'Proceed with migration?',
+                        options: [{ label: 'Yes' }, { label: 'No' }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        ].join('\n') + '\n',
+      )
+
+      // 2. Failed session (API error at tail)
+      const failPath = join(projDir, 'sess-fail-2.jsonl')
+      writeFileSync(
+        failPath,
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u-fail',
+            cwd: '/srv/demo/glade-board',
+            timestamp: nowIso,
+            message: { role: 'user', content: 'Run check' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a-fail',
+            cwd: '/srv/demo/glade-board',
+            isApiErrorMessage: true,
+            error: 'authentication_failed',
+            timestamp: nowIso,
+            message: {
+              role: 'assistant',
+              model: '<synthetic>',
+              content: [{ type: 'text', text: 'Not logged in' }],
+            },
+          }),
+        ].join('\n') + '\n',
+      )
+
+      // 3. Noise: Board worker run directory + pure sidechain file + nested subagent file (all skipped)
+      writeFileSync(
+        join(projDir, 'sess-worker-noise.jsonl'),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-w',
+          cwd: '/srv/home/.local/share/glade-board/runs/run-123',
+          timestamp: nowIso,
+          message: { role: 'user', content: 'Worker task' },
+        }) + '\n',
+      )
+      writeFileSync(
+        join(projDir, 'sess-sidechain.jsonl'),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-sc',
+          isSidechain: true,
+          cwd: '/srv/demo/glade-board',
+          timestamp: nowIso,
+          message: { role: 'user', content: 'Subagent sidechain' },
+        }) + '\n',
+      )
+      const subDir = join(projDir, 'sess-ask-1', 'subagents')
+      mkdirSync(subDir, { recursive: true })
+      writeFileSync(
+        join(subDir, 'nested-agent.jsonl'),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-sub',
+          cwd: '/srv/demo/glade-board',
+          timestamp: nowIso,
+          message: { role: 'user', content: 'Nested subagent' },
+        }) + '\n',
+      )
+
+      const tail = inspectClaudeCodeTailStatus(askPath)
+      assert.equal(tail.status, 'awaiting_input')
+      assert.match(tail.statusDetail ?? '', /Proceed with migration/)
+
+      const provider = createClaudeCodeProvider({
+        claudeDir: dir,
+        gitRepoResolver: (cwd) =>
+          cwd.endsWith('glade-board') ? 'gladeai/glade-board' : undefined,
+      })
+
+      const listed = await provider.listSessions()
+      assert.equal(listed.length, 2)
+      const askSummary = listed.find((s) => s.nativeId === 'sess-ask-1')
+      const failSummary = listed.find((s) => s.nativeId === 'sess-fail-2')
+      assert.ok(askSummary)
+      assert.equal(askSummary.host, 'claude-code')
+      assert.equal(askSummary.project, 'gladeai/glade-board')
+      assert.equal(askSummary.model, 'claude-opus-5-5')
+      assert.equal(askSummary.status, 'awaiting_input')
+      assert.equal(askSummary.title, 'Refactor session discovery')
+
+      assert.ok(failSummary)
+      assert.equal(failSummary.status, 'failed')
+      assert.equal(failSummary.model, undefined)
+
+      const page = await provider.readTranscript('sess-ask-1', { limit: 2 })
+      assert.equal(page.status, 'ok')
+      assert.equal(page.page.turns.length, 2)
+      assert.equal(page.page.turns[1]?.role, 'question')
+      assert.equal(page.page.turns[1]?.question?.pending, true)
+      assert.equal(page.page.hasMore, true)
+      assert.ok(page.page.nextCursor?.startsWith('byte:'))
+
+      const older = await provider.readTranscript('sess-ask-1', {
+        limit: 5,
+        before: page.page.nextCursor,
+      })
+      assert.equal(older.status, 'ok')
+      assert.equal(older.page.turns.length, 1)
+      assert.equal(older.page.turns[0]?.text, 'Refactor session discovery')
+
+      const traversal = await provider.readTranscript('../escape')
+      assert.equal(traversal.status, 'not_found')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('remotes Claude Code sessions across machines over a real @vercel/board instance (inline and gzip attachment)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gb-claude-remote-'))
+    const serverBoard = createVercelBoard({
+      backend: localBoardBackend({ memory: true }),
+      authenticate: async () => ({
+        kind: 'person' as const,
+        id: 'local:user:owner',
+        handle: 'owner',
+        name: 'Owner',
+        email: 'owner@example.com',
+      }),
+    })
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      }
+      const url = `http://127.0.0.1${req.url ?? '/'}`
+      const headers = new Headers()
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === 'string') headers.set(k, v)
+        else if (Array.isArray(v)) headers.set(k, v.join(', '))
+      }
+      const method = req.method ?? 'GET'
+      const init: RequestInit =
+        method === 'GET' || method === 'HEAD'
+          ? { method, headers }
+          : { method, headers, body: Buffer.concat(chunks) }
+      const webRes = await serverBoard.fetch(new Request(url, init))
+      res.writeHead(webRes.status, Object.fromEntries(webRes.headers))
+      res.end(Buffer.from(await webRes.arrayBuffer()))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const prevBoardUrl = process.env.BOARD_URL
+    const prevBoardToken = process.env.BOARD_TOKEN
+    process.env.BOARD_URL = `http://127.0.0.1:${port}/api/board`
+    process.env.BOARD_TOKEN = 'test-token'
+    const board = createVercelBoard()
+    try {
+      await ensureCollaborationSchemas(board)
+
+      const projDir = join(dir, 'projects', '-srv-win-demo')
+      mkdirSync(projDir, { recursive: true })
+      const nowIso = new Date().toISOString()
+
+      // Small session -> inline RPC page
+      writeFileSync(
+        join(projDir, 'win-inline.jsonl'),
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u1',
+            cwd: '/srv/win/demo',
+            timestamp: nowIso,
+            message: { role: 'user', content: 'Check Windows build' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a1',
+            cwd: '/srv/win/demo',
+            timestamp: nowIso,
+            message: {
+              role: 'assistant',
+              model: 'claude-opus-5-5',
+              content: [
+                {
+                  type: 'text',
+                  text: 'Build green; token ghp_1234567890abcdefghij1234567890 redacted.',
+                },
+              ],
+            },
+          }),
+        ].join('\n') + '\n',
+      )
+
+      // Large session (> 6 KiB serialized page) -> gzip attachment path
+      writeFileSync(
+        join(projDir, 'win-large.jsonl'),
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u-big',
+            cwd: '/srv/win/demo',
+            timestamp: nowIso,
+            message: { role: 'user', content: 'Dump large report' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a-big',
+            cwd: '/srv/win/demo',
+            timestamp: nowIso,
+            message: {
+              role: 'assistant',
+              model: 'claude-opus-5-5',
+              content: [{ type: 'text', text: 'Report line.\n'.repeat(800) }],
+            },
+          }),
+        ].join('\n') + '\n',
+      )
+
+      const winRegistry = createSessionRegistry({
+        machineId: 'win:Studio',
+        localProviders: [
+          createClaudeCodeProvider({
+            claudeDir: dir,
+            gitRepoResolver: () => 'gladeai/glade-board',
+          }),
+        ],
+      })
+      const macRegistry = createSessionRegistry({
+        machineId: 'mac:Laptop',
+        localProviders: [],
+        remoteBridge: createBoardSessionBridge(board, {
+          rpcTimeoutMs: 5_000,
+          pollIntervalMs: 25,
+        }),
+      })
+
+      const listedOnWin = await winRegistry.listSessions()
+      assert.equal(listedOnWin.sessions.length, 2)
+      const pub = await publishMachineSessionPresence(board, {
+        machineId: 'win:Studio',
+        sessions: listedOnWin.sessions,
+      })
+      assert.equal(pub.published, true)
+
+      const listedOnMac = await macRegistry.listSessions()
+      assert.equal(listedOnMac.sessions.length, 2)
+      for (const s of listedOnMac.sessions) {
+        assert.equal(s.ref.machineId, 'win:Studio')
+        assert.equal(s.ref.host, 'claude-code')
+        assert.equal(s.local, undefined)
+      }
+
+      const answered = new Set<string>()
+      let stopServe = false
+      const serveLoop = (async () => {
+        while (!stopServe) {
+          await handlePendingSessionRpcRequests(board, {
+            machineId: 'win:Studio',
+            share: 'transcripts',
+            registry: winRegistry,
+            answeredRequestIds: answered,
+          })
+          if (!stopServe) {
+            await new Promise((r) => setTimeout(r, 20))
+          }
+        }
+      })()
+
+      try {
+        const inlineRes = await macRegistry.readTranscript({
+          machineId: 'win:Studio',
+          host: 'claude-code',
+          nativeId: 'win-inline',
+        })
+        assert.equal(inlineRes.status, 'ok')
+        assert.equal(inlineRes.page.turns.length, 2)
+        assert.doesNotMatch(inlineRes.page.turns[1]?.text ?? '', /ghp_123456/)
+        assert.match(inlineRes.page.turns[1]?.text ?? '', /\[REDACTED\]/)
+
+        const largeRes = await macRegistry.readTranscript({
+          machineId: 'win:Studio',
+          host: 'claude-code',
+          nativeId: 'win-large',
+        })
+        assert.equal(largeRes.status, 'ok')
+        assert.equal(largeRes.page.turns.length, 2)
+        assert.ok((largeRes.page.turns[1]?.text.length ?? 0) > 8_000)
+
+        // Verify presence trims cleanly below Board's 10,000-char message limit
+        const manySessions = Array.from({ length: 40 }, (_, i) => ({
+          ref: {
+            machineId: 'win:Studio',
+            host: 'claude-code',
+            nativeId: `sess-${String(i).padStart(2, '0')}`,
+          },
+          hostLabel: 'Claude Code',
+          title: `Long session title number ${String(i)} ${'x'.repeat(80)}`,
+          summary: `Long summary ${'y'.repeat(140)}`,
+          project: 'gladeai/glade-board',
+          status: 'idle' as const,
+          updatedAt: nowIso,
+          capabilities: {
+            transcript: true,
+            stream: false,
+            reply: false,
+            approvals: false,
+            archive: false,
+          },
+        }))
+        const bigPub = await publishMachineSessionPresence(board, {
+          machineId: 'win:Studio',
+          sessions: manySessions,
+        })
+        assert.equal(bigPub.published, true)
+      } finally {
+        stopServe = true
+        await serveLoop
+      }
+    } finally {
+      if (prevBoardUrl === undefined) delete process.env.BOARD_URL
+      else process.env.BOARD_URL = prevBoardUrl
+      if (prevBoardToken === undefined) delete process.env.BOARD_TOKEN
+      else process.env.BOARD_TOKEN = prevBoardToken
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

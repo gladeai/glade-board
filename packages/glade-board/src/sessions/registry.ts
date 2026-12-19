@@ -29,14 +29,95 @@ import {
 } from '@gladeai/glade-board-protocol/sessions'
 import { defaultMachineId } from '../presence.ts'
 import { createAntigravityProvider } from './antigravity.ts'
+import { createClaudeCodeProvider } from './claude-code.ts'
 import { createCodexProvider } from './codex.ts'
 import { createCopilotProvider } from './copilot.ts'
 
 export const DEFAULT_SESSION_PRESENCE_TTL_MS = 5 * 60_000
 export const DEFAULT_SESSION_RPC_TIMEOUT_MS = 10_000
 const MAX_INLINE_PAGE_BYTES = 6 * 1024
+const MAX_BOARD_MESSAGE_CHARS = 9_200
 const MAX_COMPRESSED_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_RPC_REQUEST_AGE_MS = 2 * 60_000
+
+interface UploadedAttachmentRef {
+  readonly id: string
+  readonly name: string
+  readonly type: string
+  readonly size: number
+}
+
+async function uploadTranscriptAttachment(
+  raw: VercelBoard,
+  filename: string,
+  compressed: Uint8Array,
+): Promise<UploadedAttachmentRef | null> {
+  const copy = new Uint8Array(compressed.byteLength)
+  copy.set(compressed)
+  if (typeof raw.upload === 'function') {
+    const uploaded = await raw.upload({
+      name: filename,
+      data: copy,
+      type: 'application/gzip',
+    })
+    return {
+      id: uploaded.id,
+      name: uploaded.name,
+      type: uploaded.type,
+      size: uploaded.size,
+    }
+  }
+  const legacy = (
+    raw as unknown as {
+      attachments?: {
+        upload(
+          data: Uint8Array,
+          opts: { filename: string; contentType: string },
+        ): Promise<{ id: string }>
+      }
+    }
+  ).attachments
+  if (legacy && typeof legacy.upload === 'function') {
+    const uploaded = await legacy.upload(copy, {
+      filename,
+      contentType: 'application/gzip',
+    })
+    return {
+      id: uploaded.id,
+      name: filename,
+      type: 'application/gzip',
+      size: copy.byteLength,
+    }
+  }
+  return null
+}
+
+async function downloadTranscriptAttachment(
+  raw: VercelBoard,
+  id: string,
+): Promise<Uint8Array | null> {
+  if (typeof raw.download === 'function') {
+    const res = await raw.download(id)
+    if (!res.ok) {
+      throw new Error(
+        `Failed to download transcript attachment "${id}" (HTTP ${String(res.status)}).`,
+      )
+    }
+    return new Uint8Array(await res.arrayBuffer())
+  }
+  const legacy = (
+    raw as unknown as {
+      attachments?: {
+        download(id: string): Promise<Uint8Array | ArrayBuffer>
+      }
+    }
+  ).attachments
+  if (legacy && typeof legacy.download === 'function') {
+    const data = await legacy.download(id)
+    return data instanceof Uint8Array ? data : new Uint8Array(data)
+  }
+  return null
+}
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----/g,
@@ -100,8 +181,10 @@ export interface RemoteSessionBridge {
 export interface CreateSessionRegistryOptions {
   readonly machineId?: string | undefined
   readonly localProviders?: readonly SessionProvider[] | undefined
+  readonly excludeClaudeSessionIds?: ReadonlySet<string> | undefined
   readonly excludeCodexThreadIds?: ReadonlySet<string> | undefined
   readonly excludeCopilotSessionIds?: ReadonlySet<string> | undefined
+  readonly includeClaudeCode?: boolean | undefined
   readonly includeCopilot?: boolean | undefined
   readonly remoteBridge?: RemoteSessionBridge | undefined
 }
@@ -112,6 +195,13 @@ export function createSessionRegistry(
   const machineId = options.machineId ?? defaultMachineId()
   const providers: readonly SessionProvider[] = options.localProviders ?? [
     createAntigravityProvider(),
+    ...(options.includeClaudeCode !== false
+      ? [
+          createClaudeCodeProvider({
+            excludeSessionIds: options.excludeClaudeSessionIds,
+          }),
+        ]
+      : []),
     createCodexProvider({ excludeThreadIds: options.excludeCodexThreadIds }),
     ...(options.includeCopilot !== false
       ? [
@@ -289,6 +379,25 @@ export async function publishMachineSessionPresence(
     .slice(0, 40)
     .map(redactSessionSummaryForWire)
 
+  const publishedAtIso = new Date(nowMs).toISOString()
+  let payload: GladeSessionsV1 = {
+    machineId: opts.machineId,
+    publishedAt: publishedAtIso,
+    ttlMs,
+    sessions: wireSessions,
+  }
+  let block = formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload)
+  while (wireSessions.length > 0 && block.length > MAX_BOARD_MESSAGE_CHARS) {
+    wireSessions.pop()
+    payload = {
+      machineId: opts.machineId,
+      publishedAt: publishedAtIso,
+      ttlMs,
+      sessions: wireSessions,
+    }
+    block = formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload)
+  }
+
   const digest = createHash('sha256')
     .update(JSON.stringify(wireSessions))
     .digest('hex')
@@ -305,13 +414,6 @@ export async function publishMachineSessionPresence(
     }
   }
 
-  const payload: GladeSessionsV1 = {
-    machineId: opts.machineId,
-    publishedAt: new Date(nowMs).toISOString(),
-    ttlMs,
-    sessions: wireSessions,
-  }
-  const block = formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload)
   await raw.post(SESSIONS_PRESENCE_CHANNEL, { text: block, noSync: true })
   return { published: true, digest, publishedAtMs: nowMs }
 }
@@ -436,24 +538,17 @@ export function createBoardSessionBridge(
             return { status: 'ok', page: data.page }
           }
           if (data.attachment) {
-            const downloaded = await (
-              raw as unknown as {
-                attachments?: {
-                  download(id: string): Promise<Uint8Array | ArrayBuffer>
-                }
-              }
-            ).attachments?.download(data.attachment.id)
+            const downloaded = await downloadTranscriptAttachment(
+              raw,
+              data.attachment.id,
+            )
             if (!downloaded) {
               return {
                 status: 'error',
                 reason: 'Board client cannot download transcript attachment.',
               }
             }
-            const buf = Buffer.from(
-              downloaded instanceof Uint8Array
-                ? downloaded
-                : new Uint8Array(downloaded),
-            )
+            const buf = Buffer.from(downloaded)
             const actualHash = createHash('sha256').update(buf).digest('hex')
             if (actualHash !== data.attachment.sha256) {
               return {
@@ -538,6 +633,7 @@ export async function handlePendingSessionRpcRequests(
   for (const rawMsg of page.messages ?? []) {
     const msg = rawMsg as {
       readonly id: string
+      readonly re?: string | null
       readonly createdAt?: string
       readonly editedAt?: string | null
       readonly from?: string | null
@@ -552,6 +648,7 @@ export async function handlePendingSessionRpcRequests(
       }[]
     }
     if (msg.deleted) continue
+    if (msg.re !== null && msg.re !== undefined) continue
     if (msg.editedAt !== null && msg.editedAt !== undefined) continue
     if (msg.from !== null && msg.from !== undefined) continue
     if (msg.by?.principal !== me.principal) continue
@@ -576,6 +673,7 @@ export async function handlePendingSessionRpcRequests(
     handled += 1
 
     let replyPayload: GladeSessionTranscriptPageV1
+    let replyAttachments: readonly UploadedAttachmentRef[] | undefined
     if (opts.share !== 'transcripts') {
       replyPayload = {
         requestId: req.requestId,
@@ -622,25 +720,17 @@ export async function handlePendingSessionRpcRequests(
           }
         } else {
           const compressed = gzipSync(Buffer.from(serialized, 'utf8'))
-          const uploader = (
-            raw as unknown as {
-              attachments?: {
-                upload(
-                  data: Uint8Array,
-                  opts: { filename: string; contentType: string },
-                ): Promise<{ id: string }>
-              }
-            }
-          ).attachments
-          if (
-            uploader &&
+          const uploaded =
             compressed.byteLength <= MAX_COMPRESSED_ATTACHMENT_BYTES
-          ) {
-            const uploaded = await uploader.upload(compressed, {
-              filename: `${req.requestId}.json.gz`,
-              contentType: 'application/gzip',
-            })
+              ? await uploadTranscriptAttachment(
+                  raw,
+                  `${req.requestId}.json.gz`,
+                  compressed,
+                )
+              : null
+          if (uploaded) {
             const sha256 = createHash('sha256').update(compressed).digest('hex')
+            replyAttachments = [uploaded]
             replyPayload = {
               requestId: req.requestId,
               machineId: opts.machineId,
@@ -666,6 +756,19 @@ export async function handlePendingSessionRpcRequests(
             ) {
               trimmedTurns.shift()
             }
+            if (
+              trimmedTurns.length === 1 &&
+              Buffer.byteLength(
+                JSON.stringify({ ...scrubbed, turns: trimmedTurns }),
+                'utf8',
+              ) > MAX_INLINE_PAGE_BYTES
+            ) {
+              const only = trimmedTurns[0]!
+              trimmedTurns[0] = {
+                ...only,
+                text: `${only.text.slice(0, 4096)}… [truncated]`,
+              }
+            }
             replyPayload = {
               requestId: req.requestId,
               machineId: opts.machineId,
@@ -685,6 +788,7 @@ export async function handlePendingSessionRpcRequests(
         replyPayload,
       ),
       noSync: true,
+      ...(replyAttachments ? { attachments: [...replyAttachments] } : {}),
     })
   }
   return handled
