@@ -52,8 +52,10 @@ it('migrates the Startup launcher to a limited, interactive task and restarts th
   assert.ok(vbs.includes(`WshShell.CurrentDirectory = "${opts.rootDir}"`))
   assert.match(
     vbs,
-    /WScript.Quit WshShell.Run\("cmd\.exe .* up --remote >> ""supervisor\.log"" 2>&1", 0, True\)/,
+    /exitCode = WshShell\.Run\("cmd\.exe .* up --remote >> ""supervisor\.log"" 2>&1", 0, True\)/,
   )
+  assert.ok(vbs.includes('Loop While exitCode = 75'))
+  assert.ok(vbs.includes('WScript.Quit exitCode'))
   assert.equal(scripts.length, 2)
   const [registration, restart] = scripts as [string, string]
   assert.ok(
@@ -112,8 +114,10 @@ it('writes a Windows launcher using GLADE_BOARD_LAUNCHER when launcherPath is pr
   )
   assert.match(
     migratedVbs,
-    /WScript\.Quit WshShell\.Run\("cmd\.exe \/d \/c call ""%GLADE_BOARD_LAUNCHER%"" up --remote >> ""supervisor\.log"" 2>&1", 0, True\)/,
+    /exitCode = WshShell\.Run\("cmd\.exe \/d \/c call ""%GLADE_BOARD_LAUNCHER%"" up --remote >> ""supervisor\.log"" 2>&1", 0, True\)/,
   )
+  assert.ok(migratedVbs.includes('Loop While exitCode = 75'))
+  assert.ok(migratedVbs.includes('WScript.Quit exitCode'))
   assert.equal(scripts.length, 2, 'migration registers + restarts task')
 
   // 3. Subsequent restartBoardService calls only restart without re-registering.
@@ -128,6 +132,54 @@ it('writes a Windows launcher using GLADE_BOARD_LAUNCHER when launcherPath is pr
   assert.equal(second.migrated, false)
   assert.equal(scripts.length, 1, 'already-migrated service only restarts')
   assert.match(scripts[0]!, /Start-ScheduledTask/)
+})
+
+it('migrates a single-shot managed supervisor.vbs onto the exit-75 restart loop while preserving launcher and config', async (t) => {
+  const opts = await fixture(t)
+  const managedLauncher = join(opts.rootDir, 'bin', 'glade-board.cmd')
+  const configPath = join(opts.rootDir, 'targets.toml')
+  const vbsPath = join(opts.rootDir, 'supervisor.vbs')
+  // Seed a pre-fix single-shot managed supervisor.vbs (no Loop While exitCode = 75).
+  await writeFile(
+    vbsPath,
+    Buffer.from(
+      [
+        '\uFEFFSet WshShell = CreateObject("WScript.Shell")',
+        `WshShell.CurrentDirectory = "${opts.rootDir}"`,
+        'Set env = WshShell.Environment("Process")',
+        'env("GLADE_BOARD_HOME") = WshShell.CurrentDirectory',
+        `env("GLADE_BOARD_LAUNCHER") = "${managedLauncher}"`,
+        `env("AGENT_DELEGATION_CONFIG") = "${configPath}"`,
+        'WScript.Quit WshShell.Run("cmd.exe /d /c call ""%GLADE_BOARD_LAUNCHER%"" up --remote >> ""supervisor.log"" 2>&1", 0, True)',
+        '',
+      ].join('\r\n'),
+      'utf16le',
+    ),
+  )
+
+  const scripts: string[] = []
+  const runPs = async (script: string) => {
+    scripts.push(script)
+    return 'Running'
+  }
+  const migrated = await restartBoardService({
+    rootDir: opts.rootDir,
+    platform: 'win32',
+    runPowerShell: runPs,
+  })
+  assert.equal(migrated.restarted, true)
+  assert.equal(migrated.migrated, true)
+  assert.equal(scripts.length, 2, 'migrates single-shot VBS and restarts task')
+
+  const updatedVbs = await readFile(vbsPath, 'utf16le')
+  assert.ok(
+    updatedVbs.includes(`env("GLADE_BOARD_LAUNCHER") = "${managedLauncher}"`),
+  )
+  assert.ok(
+    updatedVbs.includes(`env("AGENT_DELEGATION_CONFIG") = "${configPath}"`),
+  )
+  assert.ok(updatedVbs.includes('Loop While exitCode = 75'))
+  assert.ok(updatedVbs.includes('WScript.Quit exitCode'))
 })
 
 it('installs a logging Startup fallback for next logon when registration is denied', async (t) => {
@@ -237,6 +289,59 @@ it(
         .split(/\r?\n/)
         .map((line) => line.trimEnd()),
       ['prior managed run', 'up --remote', 'managed failed'],
+    )
+  },
+)
+
+it(
+  'relaunches the managed launcher inside supervisor.vbs when it exits with fleet restart code 75',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const opts = await fixture(t)
+    const managedDir = join(opts.rootDir, 'bin')
+    const managedLauncher = join(managedDir, 'glade-board.cmd')
+    const marker = join(opts.rootDir, 'restarted.flag')
+    await mkdir(managedDir, { recursive: true })
+    await writeFile(
+      managedLauncher,
+      [
+        '@echo off',
+        `if exist "${marker}" goto second`,
+        `echo first > "${marker}"`,
+        'echo run 1 exiting 75',
+        'exit /b 75',
+        ':second',
+        'echo run 2 succeeded',
+        'exit /b 0',
+        '',
+      ].join('\r\n'),
+    )
+    await installWindowsBoardService(
+      { ...opts, launcherPath: managedLauncher },
+      async () => 'Ready',
+    )
+    const systemRoot = process.env.SystemRoot!
+    const system32 = join(systemRoot, 'System32')
+    const wscript = join(system32, 'wscript.exe')
+    const log = join(opts.rootDir, 'supervisor.log')
+    await promisify(execFile)(
+      wscript,
+      ['//B', '//NoLogo', join(opts.rootDir, 'supervisor.vbs')],
+      {
+        timeout: 15000,
+        env: {
+          SystemRoot: systemRoot,
+          Path: system32,
+          PATHEXT: '.EXE;.CMD',
+        },
+      },
+    )
+    assert.deepEqual(
+      (await readFile(log, 'utf8'))
+        .trimEnd()
+        .split(/\r?\n/)
+        .map((line) => line.trimEnd()),
+      ['run 1 exiting 75', 'run 2 succeeded'],
     )
   },
 )

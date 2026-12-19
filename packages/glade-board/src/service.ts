@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { FLEET_UPDATE_RESTART_EXIT_CODE } from './fleet.ts'
 import { resolveLocalBoardPaths } from './local.ts'
 
 const execFileAsync = promisify(execFile)
@@ -161,6 +162,13 @@ export async function installWindowsBoardService(
   const command = opts.launcherPath
     ? `call ""%GLADE_BOARD_LAUNCHER%"" up ${modeFlag} >> ""supervisor.log"" 2>&1`
     : `npx -y @gladeai/glade-board up ${modeFlag} >> ""supervisor.log"" 2>&1`
+  // Windows Task Scheduler treats any process exit (even non-zero) as a
+  // completed run rather than a launch failure, so RestartOnFailure does not
+  // relaunch the task after a fleet self-update exits with
+  // FLEET_UPDATE_RESTART_EXIT_CODE (75). Loop inside WSH on that exit code so
+  // `%GLADE_BOARD_LAUNCHER%` immediately relaunches onto the newly promoted
+  // version while still propagating all other exit codes via WScript.Quit.
+  const restartCode = String(FLEET_UPDATE_RESTART_EXIT_CODE)
   const vbs = Buffer.from(
     [
       '\uFEFFSet WshShell = CreateObject("WScript.Shell")',
@@ -177,7 +185,12 @@ export async function installWindowsBoardService(
             `env("AGENT_DELEGATION_CONFIG") = "${escapeVbsString(opts.configPath)}"`,
           ]
         : []),
-      `WScript.Quit WshShell.Run("cmd.exe /d /c ${command}", 0, True)`,
+      'Dim exitCode',
+      'Do',
+      `  exitCode = WshShell.Run("cmd.exe /d /c ${command}", 0, True)`,
+      `  If exitCode = ${restartCode} Then WScript.Sleep 1000`,
+      `Loop While exitCode = ${restartCode}`,
+      'WScript.Quit exitCode',
       '',
     ].join('\r\n'),
     'utf16le',
@@ -323,20 +336,34 @@ export async function restartBoardService(
     const expectedLauncher = opts.launcherPath
       ? escapeVbsString(resolve(opts.launcherPath))
       : undefined
-    const needsMigration =
+    const hasRestartLoop = existingVbs.includes(
+      `Loop While exitCode = ${String(FLEET_UPDATE_RESTART_EXIT_CODE)}`,
+    )
+    const needsLauncherMigration =
       Boolean(expectedLauncher) &&
       !existingVbs.includes(
         `env("GLADE_BOARD_LAUNCHER") = "${expectedLauncher}"`,
       )
+    const needsMigration = needsLauncherMigration || !hasRestartLoop
 
     if (needsMigration) {
       const remote = existingVbs.includes('up --remote')
+      const existingLauncherMatch = existingVbs.match(
+        /^env\("GLADE_BOARD_LAUNCHER"\) = "(.+)"$/m,
+      )
+      const existingConfigMatch = existingVbs.match(
+        /^env\("AGENT_DELEGATION_CONFIG"\) = "(.+)"$/m,
+      )
+      const resolvedLauncherPath =
+        opts.launcherPath ?? existingLauncherMatch?.[1]?.replaceAll('""', '"')
+      const resolvedConfigPath =
+        opts.configPath ?? existingConfigMatch?.[1]?.replaceAll('""', '"')
       const appData =
         process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming')
       const res = await installWindowsBoardService(
         {
           rootDir: paths.rootDir,
-          launcherPath: opts.launcherPath,
+          launcherPath: resolvedLauncherPath,
           startupDir: join(
             appData,
             'Microsoft',
@@ -346,14 +373,14 @@ export async function restartBoardService(
             'Startup',
           ),
           remote,
-          configPath: opts.configPath,
+          configPath: resolvedConfigPath,
         },
         runPowerShell,
       )
       return {
         restarted: res.label === 'Scheduled Task running',
         migrated: true,
-        detail: `Windows service migrated to managed launcher (${res.label})`,
+        detail: `Windows service migrated (${res.label})`,
       }
     }
 

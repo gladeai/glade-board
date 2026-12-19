@@ -32,9 +32,9 @@ const MAX_APPLIED_LEDGER_ENTRIES = 100
 
 /**
  * Process exit code used when a supervised worker exits after installing an
- * update so `launchd` (`KeepAlive: { SuccessfulExit: false }`) or Windows
- * Scheduled Task (`RestartCount`) relaunches the service onto the newly
- * activated launcher immediately.
+ * update so `launchd` (`KeepAlive: { SuccessfulExit: false }`) or the Windows
+ * `supervisor.vbs` wrapper (`Loop While exitCode = 75`) relaunches the service
+ * onto the newly activated launcher immediately.
  */
 export const FLEET_UPDATE_RESTART_EXIT_CODE = 75
 
