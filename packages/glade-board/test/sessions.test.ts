@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -13,21 +19,28 @@ import {
 import { local as localBoardBackend } from '@vercel/board/backend-local'
 import { ensureCollaborationSchemas } from '../src/index.ts'
 import {
+  cleanAntigravityUserInput,
   createBoardSessionBridge,
   createClaudeCodeProvider,
   createCopilotProvider,
   createSessionRegistry,
   handlePendingSessionRpcRequests,
+  IncrementalJsonlStore,
   inspectClaudeCodeTailStatus,
   inspectCopilotTailStatus,
+  paginateLocalTranscriptTurns,
   parseAntigravityTranscriptJsonl,
   parseClaudeCodeJsonl,
   parseCodexRolloutJsonl,
   parseCopilotEventsJsonl,
+  parseGitHubSlugFromOriginUrl,
   publishMachineSessionPresence,
+  redactSessionSummaryForWire,
   scrubSecretsFromText,
   SESSIONS_PRESENCE_CHANNEL,
   SESSIONS_RPC_CHANNEL,
+  type IndexedTurn,
+  type SessionSummary,
 } from '../src/sessions.ts'
 import { parseTargetsConfig } from '../src/targets.ts'
 
@@ -891,6 +904,405 @@ share = "transcripts"
       if (prevBoardToken === undefined) delete process.env.BOARD_TOKEN
       else process.env.BOARD_TOKEN = prevBoardToken
       await new Promise<void>((resolve) => server.close(() => resolve()))
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('strips local metadata before wire publishing', () => {
+    const summary: SessionSummary = {
+      ref: { machineId: 'mac:Test', host: 'antigravity', nativeId: 'conv-1' },
+      hostLabel: 'Antigravity',
+      title: 'Refactor',
+      project: 'gladeai/agent-plugins',
+      status: 'running',
+      updatedAt: '2026-12-16T20:00:00.000Z',
+      capabilities: {
+        transcript: true,
+        stream: false,
+        reply: false,
+        approvals: false,
+      },
+      local: {
+        cwd: '/Users/secret/Code/agent-plugins',
+        workspacePaths: ['/Users/secret/Code/agent-plugins'],
+      },
+    }
+    const wire = redactSessionSummaryForWire(summary)
+    assert.equal('local' in wire, false)
+    assert.equal(wire.project, 'gladeai/agent-plugins')
+  })
+
+  it('keeps parallel Antigravity turns with repeated step indices distinct across appends', () => {
+    const entries = ['First', 'Second'].map((content) =>
+      JSON.stringify({
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        content,
+        tool_calls: [{ name: 'read_file' }],
+      }),
+    )
+    const initial = parseAntigravityTranscriptJsonl(entries[0]!)
+    const turns = parseAntigravityTranscriptJsonl(entries.join('\n'))
+    assert.equal(new Set(turns.map((turn) => turn.id)).size, 4)
+    assert.deepEqual(turns.slice(0, initial.length), initial)
+  })
+
+  it('parses Antigravity work blocks, quotes, image uploads, errors, and ask_question turns', () => {
+    const sample = [
+      JSON.stringify({
+        step_index: '1',
+        type: 'USER_INPUT',
+        created_at: '2026-12-16T20:00:00Z',
+        content:
+          '<USER_REQUEST>\nFix the bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>',
+      }),
+      JSON.stringify({
+        step_index: '2',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-16T20:00:05Z',
+        content: '',
+        tool_calls: [
+          {
+            name: 'update_focus',
+            args: { focus: '"Fixing Specimen 4 topbar collision"' },
+          },
+          { name: 'read_file', args: { Path: '"/Users/example/Code/foo.ts"' } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: '3',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-16T20:00:10Z',
+        content: 'Fixed it in **foo.ts**.',
+      }),
+      JSON.stringify({
+        step_index: '4',
+        type: 'ERROR_MESSAGE',
+        created_at: '2026-12-16T20:00:15Z',
+        error: 'timeout awaiting response headers',
+      }),
+    ].join('\n')
+
+    const turns = parseAntigravityTranscriptJsonl(sample)
+    assert.equal(turns.length, 4)
+    assert.equal(turns[0]?.role, 'user')
+    assert.equal(turns[0]?.text, 'Fix the bug')
+    assert.equal(turns[1]?.role, 'work')
+    assert.equal(turns[1]?.status, 'completed')
+    assert.equal(turns[1]?.work?.headline, 'Fixing Specimen 4 topbar collision')
+    assert.equal(turns[1]?.work?.steps.length, 2)
+    assert.equal(turns[2]?.role, 'assistant')
+    assert.equal(turns[2]?.text, 'Fixed it in **foo.ts**.')
+    assert.equal(turns[3]?.role, 'system')
+    assert.equal(turns[3]?.status, 'failed')
+
+    // Trailing work block stays running when session is active
+    const runningSample = [
+      JSON.stringify({
+        step_index: '1',
+        type: 'USER_INPUT',
+        created_at: '2026-12-16T20:00:00Z',
+        content: '<USER_REQUEST>\nFix it before merging\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: '2',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-16T20:00:02Z',
+        content: '',
+        tool_calls: [
+          {
+            name: 'update_focus',
+            args: { focus: '"Fixing topbar collision"' },
+          },
+        ],
+      }),
+    ].join('\n')
+    const runningTurns = parseAntigravityTranscriptJsonl(runningSample, {
+      isRunning: true,
+    })
+    assert.equal(runningTurns.length, 2)
+    assert.equal(runningTurns[1]?.role, 'work')
+    assert.equal(runningTurns[1]?.status, 'running')
+    assert.equal(runningTurns[1]?.work?.endedAt, undefined)
+
+    assert.equal(
+      cleanAntigravityUserInput(
+        '<USER_REQUEST></USER_REQUEST><ADDITIONAL_METADATA>The user has uploaded 2 image(s):</ADDITIONAL_METADATA>',
+      ),
+      '*[Uploaded 2 images]*',
+    )
+
+    // Preserves mid-message @[Quote] text blocks as structured segments
+    const quotedSample = JSON.stringify({
+      step_index: '9',
+      type: 'USER_INPUT',
+      created_at: '2026-12-16T20:05:00Z',
+      content: `<USER_REQUEST>\nyeah that's fine. @[Quote] Why is describe a function?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n@[Quote] is a [Text Block]:\ndescribe: () => string\n</ADDITIONAL_METADATA>`,
+    })
+    const quotedTurns = parseAntigravityTranscriptJsonl(quotedSample)
+    assert.equal(quotedTurns.length, 1)
+    assert.equal(quotedTurns[0]?.segments?.length, 2)
+    assert.equal(quotedTurns[0]?.segments?.[0]?.text, "yeah that's fine.")
+    assert.equal(quotedTurns[0]?.segments?.[1]?.quote, 'describe: () => string')
+    assert.equal(
+      quotedTurns[0]?.segments?.[1]?.text,
+      'Why is describe a function?',
+    )
+
+    // Renders ask_question tool calls as structured question turns with answers (and pending when unanswered)
+    const askSample = [
+      JSON.stringify({
+        step_index: '10',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-16T20:10:00Z',
+        content: '',
+        tool_calls: [
+          {
+            name: 'ask_question',
+            args: {
+              questions: JSON.stringify([
+                {
+                  question: 'How should we finalize Stage 0?',
+                  options: ['(Recommended) Option A', 'Option B'],
+                },
+              ]),
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: '11',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-16T20:11:00Z',
+        content: 'Created At: ...\nA1: (Recommended) Option A',
+      }),
+      JSON.stringify({
+        step_index: '12',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-16T20:12:00Z',
+        content: '',
+        tool_calls: [
+          {
+            name: 'ask_question',
+            args: {
+              questions: JSON.stringify([
+                {
+                  question: 'Last steering check?',
+                  options: ['Option 1', 'Option 2'],
+                },
+              ]),
+            },
+          },
+        ],
+      }),
+    ].join('\n')
+
+    const askTurns = parseAntigravityTranscriptJsonl(askSample, {
+      isRunning: true,
+    })
+    assert.equal(askTurns.length, 2)
+    assert.equal(askTurns[0]?.role, 'question')
+    assert.equal(askTurns[0]?.question?.pending, false)
+    assert.equal(
+      askTurns[0]?.question?.items[0]?.answer,
+      '(Recommended) Option A',
+    )
+    assert.equal(askTurns[1]?.role, 'question')
+    assert.equal(askTurns[1]?.question?.pending, true)
+    assert.equal(askTurns[1]?.question?.items[0]?.options.length, 2)
+  })
+
+  it('extracts GitHub owner/repo slugs from SSH and HTTPS origin URLs', () => {
+    assert.equal(
+      parseGitHubSlugFromOriginUrl('git@github.com:gladeai/agent-plugins.git'),
+      'gladeai/agent-plugins',
+    )
+    assert.equal(
+      parseGitHubSlugFromOriginUrl('https://github.com/vercel/ai-gateway.git'),
+      'vercel/ai-gateway',
+    )
+  })
+
+  it('paginates backward with stable start-anchored cursors and supports forward after refresh', () => {
+    const all = Array.from({ length: 5 }, (_, i) => ({
+      id: `t-${i}`,
+      role: 'assistant' as const,
+      author: 'Antigravity',
+      at: `2026-12-16T20:00:0${i}Z`,
+      text: `turn ${i}`,
+    }))
+
+    const res1 = paginateLocalTranscriptTurns(
+      'antigravity',
+      'conv-1',
+      all,
+      '2026-12-16T20:00:04Z',
+      { limit: 2 },
+    )
+    assert.equal(res1.status, 'ok')
+    assert.deepEqual(
+      res1.page.turns.map((t) => t.id),
+      ['t-3', 't-4'],
+    )
+    assert.equal(res1.page.hasMore, true)
+    assert.equal(res1.page.nextCursor, 'idx:3')
+    assert.equal(res1.page.tailCursor, 'idx:5')
+
+    const res2 = paginateLocalTranscriptTurns(
+      'antigravity',
+      'conv-1',
+      all,
+      '2026-12-16T20:00:04Z',
+      { limit: 2, before: res1.page.nextCursor },
+    )
+    assert.equal(res2.status, 'ok')
+    assert.deepEqual(
+      res2.page.turns.map((t) => t.id),
+      ['t-1', 't-2'],
+    )
+    assert.equal(res2.page.hasMore, true)
+    assert.equal(res2.page.nextCursor, 'idx:1')
+
+    const res3 = paginateLocalTranscriptTurns(
+      'antigravity',
+      'conv-1',
+      all,
+      '2026-12-16T20:00:04Z',
+      { limit: 2, before: res2.page.nextCursor },
+    )
+    assert.equal(res3.status, 'ok')
+    assert.deepEqual(
+      res3.page.turns.map((t) => t.id),
+      ['t-0'],
+    )
+    assert.equal(res3.page.hasMore, false)
+    assert.equal(res3.page.nextCursor, undefined)
+
+    // Appending a new turn does not shift earlier cursors and is returned via `after: tailCursor`
+    const extended = [
+      ...all,
+      {
+        id: 't-5',
+        role: 'assistant' as const,
+        author: 'Antigravity',
+        at: '2026-12-16T20:00:09Z',
+        text: 'turn 5',
+      },
+    ]
+    const resAfter = paginateLocalTranscriptTurns(
+      'antigravity',
+      'conv-1',
+      extended,
+      '2026-12-16T20:00:09Z',
+      { limit: 10, after: res1.page.tailCursor },
+    )
+    assert.equal(resAfter.status, 'ok')
+    assert.deepEqual(
+      resAfter.page.turns.map((t) => t.id),
+      ['t-5'],
+    )
+    assert.equal(resAfter.page.tailCursor, 'idx:6')
+
+    // Malformed cursor fails explicitly
+    const bad = paginateLocalTranscriptTurns(
+      'antigravity',
+      'conv-1',
+      all,
+      '2026-12-16T20:00:04Z',
+      { before: 'garbage' },
+    )
+    assert.equal(bad.status, 'error')
+  })
+
+  it('tails large JSONL files incrementally by byte offset without re-parsing prior bytes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gb-jsonl-tail-'))
+    try {
+      const filePath = join(dir, 'transcript.jsonl')
+      let fedLines = 0
+      const store = new IncrementalJsonlStore<{ turns: IndexedTurn[] }>(
+        {
+          createState: () => ({ turns: [] }),
+          feedLine: (state, line, byteOffset) => {
+            fedLines += 1
+            const obj = JSON.parse(line) as { n: number }
+            state.turns.push({
+              byteOffset,
+              turn: {
+                id: `b-${byteOffset}`,
+                role: 'assistant',
+                author: 'Test',
+                at: `2026-12-16T20:00:${String(obj.n).padStart(2, '0')}Z`,
+                text: `msg ${obj.n}`,
+              },
+            })
+          },
+          snapshot: (state) => state.turns,
+        },
+        { initialTailBytes: 120 },
+      )
+
+      const mkLine = (n: number) => `${JSON.stringify({ n })}\n`
+      writeFileSync(filePath, [1, 2, 3].map(mkLine).join(''))
+
+      const p1 = store.readPage(filePath, 'antigravity', 'c1', true, {
+        limit: 2,
+      })
+      assert.equal(p1.status, 'ok')
+      assert.deepEqual(
+        p1.page.turns.map((t) => t.text),
+        ['msg 2', 'msg 3'],
+      )
+      assert.equal(p1.page.hasMore, true)
+      assert.equal(fedLines, 3)
+
+      // Appending a partial line without newline does not corrupt or consume it
+      appendFileSync(filePath, '{"n":4')
+      const pPartial = store.readPage(filePath, 'antigravity', 'c1', true, {
+        limit: 2,
+      })
+      assert.equal(pPartial.status, 'ok')
+      assert.deepEqual(
+        pPartial.page.turns.map((t) => t.text),
+        ['msg 2', 'msg 3'],
+      )
+      assert.equal(fedLines, 3)
+
+      // Completing the line feeds ONLY the 1 new line (no re-parse of lines 1..3)
+      appendFileSync(filePath, '}\n')
+      const p2 = store.readPage(filePath, 'antigravity', 'c1', true, {
+        limit: 2,
+      })
+      assert.equal(p2.status, 'ok')
+      assert.deepEqual(
+        p2.page.turns.map((t) => t.text),
+        ['msg 3', 'msg 4'],
+      )
+      assert.equal(fedLines, 4)
+
+      // Backward pagination from p1.nextCursor stays valid even after line 4 appended
+      const pPrev = store.readPage(filePath, 'antigravity', 'c1', true, {
+        limit: 2,
+        before: p1.page.nextCursor,
+      })
+      assert.equal(pPrev.status, 'ok')
+      assert.deepEqual(
+        pPrev.page.turns.map((t) => t.text),
+        ['msg 1'],
+      )
+      assert.equal(pPrev.page.hasMore, false)
+
+      // Forward `after` from p1.tailCursor returns only line 4
+      const pAfter = store.readPage(filePath, 'antigravity', 'c1', true, {
+        limit: 10,
+        after: p1.page.tailCursor,
+      })
+      assert.equal(pAfter.status, 'ok')
+      assert.deepEqual(
+        pAfter.page.turns.map((t) => t.text),
+        ['msg 4'],
+      )
+    } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
