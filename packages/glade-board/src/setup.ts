@@ -311,6 +311,7 @@ const DELEGATE_VALUE_FLAGS = new Set([
   '--workspace',
   '--workspace-mode',
   '--revision',
+  '--repo',
   '--machine',
   '--host',
   '--model',

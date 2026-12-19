@@ -229,6 +229,92 @@ export async function exportWorktreeCheckpoint(opts: {
   }
 }
 
+export interface LocalWorktreeSnapshot {
+  readonly changed: boolean
+  readonly baseOid: string
+  readonly headOid: string
+  readonly checkpoint?: ExportedCheckpoint | undefined
+}
+
+interface WorkerSnapshotResponse {
+  readonly changed: boolean
+  readonly baseOid: string
+  readonly headOid: string
+  readonly commitOid?: string | undefined
+  readonly treeOid?: string | undefined
+  readonly sha256?: string | undefined
+  readonly files: readonly string[]
+  readonly diffstat: string
+}
+
+/**
+ * Snapshot uncommitted edits (and any unpushed local commits above `baseOid`)
+ * from a caller's local Git checkout or linked worktree using a temporary
+ * `GIT_INDEX_FILE`, leaving the caller's index and working tree untouched.
+ *
+ * Refuses blocked secret paths (`.env`, private keys) and bundles over 4 MB.
+ */
+export async function snapshotLocalWorktreeCheckpoint(opts: {
+  readonly repoPath: string
+  readonly baseCommit?: string | undefined
+  readonly trackedOnly?: boolean | undefined
+  readonly message?: string | undefined
+  readonly maxBytes?: number | undefined
+  readonly binaryPath?: string | undefined
+  readonly signal?: AbortSignal | undefined
+}): Promise<LocalWorktreeSnapshot> {
+  const tmpBundle = nextTmpPath('glade-snap', '.bundle')
+  try {
+    const args = [
+      'snapshot',
+      '--repo',
+      opts.repoPath,
+      '--bundle-out',
+      tmpBundle,
+    ]
+    if (opts.baseCommit?.trim()) {
+      args.push('--base-commit', opts.baseCommit.trim())
+    }
+    if (opts.trackedOnly) {
+      args.push('--tracked-only')
+    }
+    if (opts.message?.trim()) {
+      args.push('--message', opts.message.trim())
+    }
+    if (opts.maxBytes !== undefined) {
+      args.push('--max-bytes', String(opts.maxBytes))
+    }
+    const res = await runWorkerWorktree<WorkerSnapshotResponse>(args, {
+      binaryPath: opts.binaryPath,
+      signal: opts.signal,
+    })
+    if (!res.changed || !res.commitOid || !res.treeOid || !res.sha256) {
+      return {
+        changed: false,
+        baseOid: res.baseOid,
+        headOid: res.headOid,
+      }
+    }
+    const bundleBytes = new Uint8Array(await readFile(tmpBundle))
+    return {
+      changed: true,
+      baseOid: res.baseOid,
+      headOid: res.headOid,
+      checkpoint: {
+        baseOid: res.baseOid,
+        commitOid: res.commitOid,
+        treeOid: res.treeOid,
+        sha256: res.sha256,
+        files: res.files,
+        diffstat: res.diffstat,
+        bundleBytes,
+      },
+    }
+  } finally {
+    await rm(tmpBundle, { force: true }).catch(() => undefined)
+  }
+}
+
 /**
  * Import a downloaded thin Git bundle into `targetRepoPath` under `refName`
  * (e.g. `refs/glade/<threadId>/r1`) without modifying the active working tree.

@@ -498,6 +498,25 @@ publish = "never"
         summaryFile: 'brief.txt',
       },
     )
+    assert.deepEqual(
+      parseDelegateCliArgs(
+        [
+          'personal-codex',
+          'Ship the dirty patch',
+          '--dirty',
+          '--tracked-only',
+          '--repo',
+          '/srv/demo-repo',
+        ],
+        'example/app',
+      ),
+      {
+        project: 'example/app',
+        colleague: 'personal-codex',
+        summary: 'Ship the dirty patch',
+        summaryFile: undefined,
+      },
+    )
   })
 
   it('delegates loadTargetsConfig, resolveColleagueViaWorker, and env scrubbing consistently with glade-worker', async () => {

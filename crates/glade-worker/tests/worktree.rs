@@ -1,9 +1,5 @@
 use serde_json::Value;
-use std::{
-    fs,
-    path::Path,
-    process::Command,
-};
+use std::{fs, path::Path, process::Command};
 use tempfile::tempdir;
 
 fn cli() -> Command {
@@ -213,7 +209,12 @@ fn export_handles_modify_add_delete_nested_and_chains_into_target_branch() {
     files1.sort();
     assert_eq!(
         files1,
-        vec!["data.bin", "hello.txt", "nested/dir/new.txt", "src/delete_me.txt"]
+        vec![
+            "data.bin",
+            "hello.txt",
+            "nested/dir/new.txt",
+            "src/delete_me.txt"
+        ]
     );
     assert!(exp1["diffstat"].as_str().unwrap().contains("hello.txt"));
     assert!(bundle1.is_file());
@@ -506,7 +507,15 @@ fn rejects_mismatched_sha256_on_import_and_materialize_and_inspects_head() {
     let attempt2 = dir.path().join("attempt-2");
     let bundle = dir.path().join("checkpoint.bundle");
     let base_oid = create_sample_repo(&repo);
-    git(&repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/demo.git",
+        ],
+    );
 
     let clone_status = Command::new("git")
         .args(["clone", repo.to_str().unwrap(), target.to_str().unwrap()])
@@ -612,4 +621,259 @@ fn rejects_mismatched_sha256_on_import_and_materialize_and_inspects_head() {
         .unwrap();
     assert!(!bad_mat.status.success());
     assert!(String::from_utf8_lossy(&bad_mat.stderr).contains("SHA-256 mismatch"));
+}
+
+#[test]
+fn snapshot_captures_dirty_edits_unpushed_commits_and_linked_worktrees_without_touching_index() {
+    let dir = tempdir().unwrap();
+    let bare_origin = dir.path().join("origin.git");
+    let caller = dir.path().join("caller");
+    let remote = dir.path().join("remote");
+    let linked_wt = dir.path().join("caller-linked-wt");
+    let cache = dir.path().join("cache");
+
+    let init_bare = Command::new("git")
+        .args([
+            "init",
+            "--bare",
+            "-b",
+            "main",
+            bare_origin.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(init_bare.success());
+
+    let origin_oid = create_sample_repo(&caller);
+    git(
+        &caller,
+        &["remote", "add", "origin", bare_origin.to_str().unwrap()],
+    );
+    git(&caller, &["push", "-u", "origin", "main"]);
+
+    let clone_status = Command::new("git")
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "clone",
+            bare_origin.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(clone_status.success());
+
+    // 1. Clean repo at pushed origin/main -> changed=false, no bundle written.
+    let clean_bundle = dir.path().join("clean.bundle");
+    let clean = run_json(&[
+        "worktree",
+        "snapshot",
+        "--repo",
+        caller.to_str().unwrap(),
+        "--bundle-out",
+        clean_bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(clean["changed"], false);
+    assert_eq!(clean["baseOid"], origin_oid);
+    assert_eq!(clean["headOid"], origin_oid);
+    assert!(!clean_bundle.exists());
+
+    // 2. Clean working tree with an unpushed local commit ahead of origin/main
+    //    auto-resolves baseOid to origin/main and bundles the unpushed commit.
+    fs::write(caller.join("unpushed.txt"), "local commit only\n").unwrap();
+    git(&caller, &["add", "unpushed.txt"]);
+    git(&caller, &["commit", "-m", "unpushed commit"]);
+    let unpushed_head = git(&caller, &["rev-parse", "HEAD"]);
+
+    let unpushed_bundle = dir.path().join("unpushed.bundle");
+    let unpushed_snap = run_json(&[
+        "worktree",
+        "snapshot",
+        "--repo",
+        caller.to_str().unwrap(),
+        "--bundle-out",
+        unpushed_bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(unpushed_snap["changed"], true);
+    assert_eq!(unpushed_snap["baseOid"], origin_oid);
+    assert_eq!(unpushed_snap["headOid"], unpushed_head);
+    assert_eq!(unpushed_snap["commitOid"], unpushed_head);
+    assert!(unpushed_bundle.is_file());
+
+    // 3. Add staged edit + unstaged tracked edit + untracked file; verify
+    //    full snapshot and --tracked-only leave caller's status untouched.
+    fs::write(caller.join("README.md"), "# Sample\nstaged\n").unwrap();
+    git(&caller, &["add", "README.md"]);
+    fs::write(caller.join("hello.txt"), "line 1\ndirty edit\n").unwrap();
+    fs::write(caller.join("draft.txt"), "untracked draft\n").unwrap();
+    let status_before = git(&caller, &["status", "--porcelain"]);
+
+    let full_bundle = dir.path().join("full.bundle");
+    let full = run_json(&[
+        "worktree",
+        "snapshot",
+        "--repo",
+        caller.to_str().unwrap(),
+        "--bundle-out",
+        full_bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(full["changed"], true);
+    assert_eq!(full["baseOid"], origin_oid);
+    let mut full_files: Vec<String> = full["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    full_files.sort();
+    assert_eq!(
+        full_files,
+        vec!["README.md", "draft.txt", "hello.txt", "unpushed.txt"]
+    );
+    assert_eq!(git(&caller, &["status", "--porcelain"]), status_before);
+
+    let tracked_bundle = dir.path().join("tracked.bundle");
+    let tracked = run_json(&[
+        "worktree",
+        "snapshot",
+        "--repo",
+        caller.to_str().unwrap(),
+        "--tracked-only",
+        "--bundle-out",
+        tracked_bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    let mut tracked_files: Vec<String> = tracked["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    tracked_files.sort();
+    assert_eq!(
+        tracked_files,
+        vec!["README.md", "hello.txt", "unpushed.txt"]
+    );
+
+    // 4. Materialize the full snapshot onto remote (which only has origin_oid).
+    let attempt_remote = dir.path().join("attempt-remote");
+    let mat = run_json(&[
+        "worktree",
+        "materialize",
+        "--project",
+        "example-org/dirty-snap",
+        "--repo",
+        remote.to_str().unwrap(),
+        "--base-commit",
+        &origin_oid,
+        "--attempt-dir",
+        attempt_remote.to_str().unwrap(),
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--bundle-path",
+        full_bundle.to_str().unwrap(),
+        "--bundle-sha256",
+        full["sha256"].as_str().unwrap(),
+        "--snapshot-commit",
+        full["commitOid"].as_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(mat["baseOid"], full["commitOid"]);
+    assert_eq!(
+        fs::read_to_string(attempt_remote.join("unpushed.txt")).unwrap(),
+        "local commit only\n"
+    );
+    assert_eq!(
+        fs::read_to_string(attempt_remote.join("draft.txt")).unwrap(),
+        "untracked draft\n"
+    );
+    assert_eq!(
+        fs::read_to_string(attempt_remote.join("hello.txt")).unwrap(),
+        "line 1\ndirty edit\n"
+    );
+
+    // 5. Linked `git worktree` checkouts also snapshot cleanly, including when
+    //    `core.autocrlf = true` checks out CRLF line endings (Windows default).
+    git(&caller, &["config", "core.autocrlf", "true"]);
+    git(
+        &caller,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            linked_wt.to_str().unwrap(),
+            &origin_oid,
+        ],
+    );
+    fs::write(linked_wt.join("linked.txt"), "from linked worktree\n").unwrap();
+    let linked_bundle = dir.path().join("linked.bundle");
+    let linked_snap = run_json(&[
+        "worktree",
+        "snapshot",
+        "--repo",
+        linked_wt.to_str().unwrap(),
+        "--bundle-out",
+        linked_bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(linked_snap["changed"], true);
+    assert_eq!(linked_snap["baseOid"], origin_oid);
+    assert_eq!(
+        linked_snap["files"].as_array().unwrap(),
+        &vec![Value::String("linked.txt".into())]
+    );
+}
+
+#[test]
+fn snapshot_blocks_secret_files_and_oversized_bundles() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("source");
+    let _base_oid = create_sample_repo(&repo);
+
+    // Secret file refusal.
+    fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();
+    let secret_bundle = dir.path().join("secret.bundle");
+    let secret_out = cli()
+        .args([
+            "worktree",
+            "snapshot",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--bundle-out",
+            secret_bundle.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!secret_out.status.success());
+    assert!(String::from_utf8_lossy(&secret_out.stderr).contains("potential secret file(s)"));
+    assert!(!secret_bundle.exists());
+    fs::remove_file(repo.join(".env")).unwrap();
+
+    // Oversized bundle refusal via --max-bytes.
+    fs::write(repo.join("hello.txt"), "line 1\nmore content\n").unwrap();
+    let small_bundle = dir.path().join("small.bundle");
+    let small_out = cli()
+        .args([
+            "worktree",
+            "snapshot",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--bundle-out",
+            small_bundle.to_str().unwrap(),
+            "--max-bytes",
+            "16",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!small_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&small_out.stderr).contains("exceeds v1 4 MB attachment limit")
+    );
+    assert!(!small_bundle.exists());
 }
