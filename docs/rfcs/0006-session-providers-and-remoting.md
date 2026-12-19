@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: available
 ---
 
 # RFC 0006: Portable Session Providers and Board-Mediated Remoting

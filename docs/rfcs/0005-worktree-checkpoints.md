@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: available
 ---
 
 # RFC 0005: Runtime-Managed Worktrees and Board Checkpoints
