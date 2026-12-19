@@ -18,7 +18,23 @@ glade-board delegate personal-codex \
   --revision "$(git rev-parse HEAD)"
 ```
 
-If you omit `revision`, the worker bases the checkout on **its own checkout's `HEAD`**, not the coordinator's. Uncommitted edits and unpushed local commits on the coordinator are not uploaded automatically; commit and push (or pin a commit already present on the worker) before delegating.
+If you omit `revision`, the worker bases the checkout on **its own checkout's `HEAD`**, not the coordinator's. To send uncommitted local edits or unpushed commits without pushing a branch first, pass `--dirty` as described below.
+
+## Sending uncommitted edits (`--dirty`)
+
+Pass `--dirty` (or `dirty: true` over MCP) to snapshot your local working tree—including staged edits, unstaged edits, non-ignored untracked files, and unpushed local commits—without touching your index, branch, or working tree:
+
+```sh
+glade-board delegate personal-claude \
+  "Review the Windows path changes and run the unit tests." \
+  --machine win:STUDIO \
+  --dirty
+```
+
+- `--dirty` automatically selects `workspaceMode: "worktree"`, finds the nearest commit reachable from `origin` as the base, and runs `glade-worker worktree snapshot` with a temporary Git index to upload an inbound thin bundle (`base..snap`) alongside the assignment.
+- Pass `--tracked-only` (or `trackedOnly: true` over MCP) to omit untracked files from the snapshot, and `--repo <path>` when running from outside the checkout.
+- The destination worker materializes your exact snapshot into an isolated attempt directory, runs the colleague, and exports any follow-up edits as a second thin bundle rooted on your inbound snapshot.
+- The same **4 MiB** size limit and secret-filename guard run before uploading an inbound snapshot.
 
 ## Checkpoint lifecycle
 
@@ -26,7 +42,7 @@ If you omit `revision`, the worker bases the checkout on **its own checkout's `H
 2. **Snapshot.** On a `completed_turn`, `glade-board` stages the resulting working tree with a temporary Git index. If anything changed, it writes a synthetic commit with the base commit as its parent; if nothing changed, no bundle is uploaded.
 3. **Bundle and clean up.** The worker runs `git bundle create` for `base..snap`, computes its SHA-256 digest, attaches the bundle to the verdict alongside a file manifest and diffstat, and deletes the temporary attempt directory. The attachment on the board is the durable artifact; the remote attempt directory is ephemeral.
 
-Because the bundle is **thin**, it transfers only the new Git objects since `base` while preserving binary files and executable modes across macOS, Linux, and Windows. On multi-round follow-ups, Round 2 starts from Round 1's snapshot commit; if your local repo does not already have Round 1's commit, fetch earlier rounds in order before importing Round 2.
+Because the bundle is **thin**, it transfers only the new Git objects since `base` while preserving binary files and executable modes across macOS, Linux, and Windows. On `--dirty` tasks and multi-round follow-ups, `glade-board fetch` automatically resolves and imports the full prerequisite checkpoint chain in order, so even a clean third clone that has never seen your inbound snapshot can import the final verdict ref in one command.
 
 ## Size and secret guards
 
@@ -67,6 +83,6 @@ glade-board publish THREAD_ID --round 1 --repo . --branch fix/windows-paths --pr
 
 To forbid pushes from a machine altogether for a project, add `publish = "never"` to its `[projects.*]` table in `targets.toml` (the default is `"on-request"`). Updating the entry with `glade-board project add` preserves `publish`.
 
-For design background and alternatives, see [RFC 0005](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0005-worktree-checkpoints.md) (its inbound `--dirty` flag is not yet implemented).
+For design background and alternatives, see [RFC 0005](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0005-worktree-checkpoints.md).
 
-Next: [Architecture & Invariants](/docs/architecture) for trust boundaries, lease fencing, and fleet self-update security.
+Next: [Session Remoting](/docs/sessions) for viewing interactive agent transcripts across machines, or [Architecture & Invariants](/docs/architecture) for trust boundaries, lease fencing, and fleet self-update security.

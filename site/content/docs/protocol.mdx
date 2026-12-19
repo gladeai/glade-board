@@ -78,6 +78,15 @@ Fleet self-update frames live on `delegation/control` (see [Architecture & Invar
 - **`glade.fleet-update@1`** (root message): `{ updateId, targetVersion, targetMachines?, requestedAt }`.
 - **`glade.fleet-update-status@1`** (`noSync` reply): `{ updateId, machineId, machineName?, platform, phase, fromVersion?, targetVersion, detail?, at }` with `phase` in `seen` | `draining` | `updating` | `restarting` | `up_to_date` | `skipped` | `failed`.
 
+## `glade.sessions@1` & `sessions/` remoting
+
+Interactive session remoting frames live in the owner-scoped `sessions/*` namespace (see [Session Remoting](/docs/sessions) and [RFC 0006](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0006-session-providers-and-remoting.md)):
+
+- **`glade.sessions@1`** (`sessions/presence`, `noSync`): TTL-bounded machine session presence snapshot with machine-local `local` paths stripped.
+- **`glade.session-transcript-request@1`** (`sessions/rpc`, `noSync`): owner-authenticated request for a paginated transcript slice on a target `machineId`.
+- **`glade.session-transcript-page@1`** (`sessions/rpc`, `noSync` reply): scrubbed transcript page returned inline (up to 6 KiB) or via a gzip board attachment (up to 2 MiB compressed), with `status` in `ok` | `not_found` | `refused` | `error`.
+- **`glade.session-triage@1`** (`sessions/triage`, `noSync`): cross-machine archive/restore state keyed by `SessionRef`.
+
 ## Task state transitions
 
 | Event | Board task state |

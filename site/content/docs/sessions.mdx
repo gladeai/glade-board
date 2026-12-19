@@ -1,0 +1,52 @@
+---
+title: Interactive Session Remoting
+navTitle: Session Remoting
+description: Discover and read interactive Antigravity, Codex, Copilot, and Claude Code transcripts across machines over ▲ board.
+---
+
+Alongside delegated tasks, `glade-board` includes a portable `SessionProvider` layer and opt-in cross-machine remoting over [▲ board](https://vercel.com/docs/board) (specified in [RFC 0006](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0006-session-providers-and-remoting.md)). Desktop tools and local clients can inspect interactive sessions across macOS, Linux, and Windows without opening inbound network ports.
+
+## Supported providers
+
+`@gladeai/glade-board/sessions` ships four read-only local session providers behind a single normalized `SessionRegistry` interface:
+
+| Provider | Harness storage | What it discovers |
+| --- | --- | --- |
+| `AntigravityProvider` | Antigravity conversation summaries DB & `transcript.jsonl` | Recent interactive chats, pending `ask_question` prompts, and paginated turns. |
+| `CodexProvider` | Codex Desktop SQLite state & rollout JSONL logs | Recent Codex threads, status, and paginated turns. |
+| `CopilotProvider` | VS Code / Copilot session JSONL event logs | Recent Copilot chats and paginated turns (with header/mtime caching). |
+| `ClaudeCodeProvider` | `~/.claude/projects/*/*.jsonl` | Recent Claude Code transcripts with bounded head/tail discovery and paginated turns. |
+
+Every provider normalizes sessions into the browser-safe `SessionSummary` and `TranscriptTurn` contracts from `@gladeai/glade-board/protocol/sessions`.
+
+## Opt-in machine configuration
+
+Session sharing is **off by default**. To let your other machines see a machine's interactive sessions over your hosted [▲ board](https://vercel.com/docs/board), add a `[sessions]` section to that machine's `targets.toml` and restart its supervisor:
+
+```toml
+[sessions]
+share = "transcripts"
+```
+
+| `share` value | Behavior |
+| --- | --- |
+| `"off"` *(default)* | Nothing is published to `sessions/*` channels and transcript RPC requests are refused. |
+| `"summaries"` | Publishes TTL-bounded session summaries on `sessions/presence`; on-demand transcript reads return `refused`. |
+| `"transcripts"` | Publishes session summaries on `sessions/presence` and answers owner-authenticated transcript page requests on `sessions/rpc`. |
+
+## How remoting works
+
+1. **Presence snapshots (`sessions/presence`).** Each participating supervisor periodically scans its local providers, strips all machine-local paths (`local.cwd`, `local.workspacePaths`, `local.nativeHref`), and publishes a TTL-bounded `glade.sessions@1` snapshot (5-minute default TTL).
+2. **On-demand transcript RPC (`sessions/rpc`).** When a remote client calls `readRemoteTranscript` through `createBoardSessionBridge`, it posts a `glade.session-transcript-request@1` frame targeting a specific `machineId` and `SessionRef`. The destination supervisor polls `sessions/rpc`, reads the requested page from its local provider, scrubs obvious secret patterns, and replies with `glade.session-transcript-page@1`.
+3. **Attachment spill for large pages.** Small pages (up to **6 KiB**) travel inline in the reply frame. Larger pages are gzip-compressed and uploaded as a board attachment (up to **2 MiB** compressed), keeping every message under the board's message-size limit.
+4. **Cross-machine triage (`sessions/triage`).** Archive and restore markers travel on `sessions/triage` as `glade.session-triage@1` frames so clients can keep session lists tidy across machines.
+
+## Trust boundaries
+
+Session remoting reuses the same owner-only principal check as fleet self-updates:
+
+- **Owner principal only:** Supervisors only act on `sessions/rpc` requests where the board attests `msg.by.principal === (await board.me()).principal` for an authenticated `person` principal.
+- **No agent-profile or synced access:** Requests posted via `board.as(<profile>)`, synced from external integrations, edited after posting, or older than 2 minutes are ignored.
+- **Zero inbound ports:** All traffic flows outbound through [▲ board](https://vercel.com/docs/board) over the supervisor's existing connection.
+
+Next: [Architecture & Invariants](/docs/architecture) for trust boundaries, lease fencing, and fleet self-update security, or [Protocol Reference](/docs/protocol#glade-sessions1--sessions-remoting) for the wire frames.
