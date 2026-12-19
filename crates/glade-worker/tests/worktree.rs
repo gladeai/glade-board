@@ -795,7 +795,9 @@ fn snapshot_captures_dirty_edits_unpushed_commits_and_linked_worktrees_without_t
         "line 1\ndirty edit\n"
     );
 
-    // 5. Linked `git worktree` checkouts also snapshot cleanly.
+    // 5. Linked `git worktree` checkouts also snapshot cleanly, including when
+    //    `core.autocrlf = true` checks out CRLF line endings (Windows default).
+    git(&caller, &["config", "core.autocrlf", "true"]);
     git(
         &caller,
         &[

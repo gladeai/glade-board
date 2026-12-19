@@ -188,6 +188,15 @@ fn run_hardened_git(
     cwd: Option<&Path>,
     extra_env: &[(&str, &str)],
 ) -> Result<String, String> {
+    run_hardened_git_with_options(args, cwd, extra_env, true)
+}
+
+fn run_hardened_git_with_options(
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+    disable_autocrlf: bool,
+) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args([
         "-c",
@@ -196,9 +205,10 @@ fn run_hardened_git(
         "core.fsmonitor=false",
         "-c",
         "core.longpaths=true",
-        "-c",
-        "core.autocrlf=false",
     ]);
+    if disable_autocrlf {
+        cmd.args(["-c", "core.autocrlf=false"]);
+    }
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -886,8 +896,11 @@ pub fn snapshot_local_worktree(input: &SnapshotInput<'_>) -> Result<LocalSnapsho
             None,
             &git_env,
         )?;
+        // Respect the caller's configured core.autocrlf / .gitattributes when
+        // staging their own working tree so Windows checkouts with CRLF line
+        // endings do not mark every untouched tracked file as modified.
         let add_flag = if input.tracked_only { "-u" } else { "-A" };
-        run_hardened_git(
+        run_hardened_git_with_options(
             &[
                 "--git-dir",
                 &git_dir_s,
@@ -898,6 +911,7 @@ pub fn snapshot_local_worktree(input: &SnapshotInput<'_>) -> Result<LocalSnapsho
             ],
             None,
             &git_env,
+            false,
         )?;
         let tree_oid = run_hardened_git(&["--git-dir", &git_dir_s, "write-tree"], None, &git_env)?;
         let head_tree_ref = format!("{head_oid}^{{tree}}");
