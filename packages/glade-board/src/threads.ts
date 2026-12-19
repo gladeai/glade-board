@@ -10,6 +10,7 @@ export interface BoardThreadSummary {
   readonly project: string
   readonly colleague?: string | undefined
   readonly machine?: string | undefined
+  readonly workspace?: string | undefined
   readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
   readonly origin?: AssignmentOrigin | undefined
   readonly reviewer?: AssignmentReviewer | undefined
@@ -53,7 +54,9 @@ function extractAssignmentMeta(msg: {
   readonly blocks?: unknown
 }): {
   readonly projectName?: string | undefined
+  readonly colleague?: string | undefined
   readonly machine?: string | undefined
+  readonly workspace?: string | undefined
   readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
   readonly origin?: AssignmentOrigin | undefined
   readonly reviewer?: AssignmentReviewer | undefined
@@ -80,9 +83,11 @@ function extractAssignmentMeta(msg: {
         readonly reviewer?: unknown
         readonly project?: {
           readonly name?: unknown
+          readonly workspace?: unknown
           readonly workspaceMode?: unknown
         }
         readonly target?: {
+          readonly profile?: unknown
           readonly constraints?: { readonly machine?: unknown }
         }
       }
@@ -107,15 +112,26 @@ function extractAssignmentMeta(msg: {
         data.reviewer === 'human' || data.reviewer === 'coordinator'
           ? data.reviewer
           : undefined
+      const colleague =
+        typeof data.target?.profile === 'string' && data.target.profile.trim()
+          ? data.target.profile.trim()
+          : undefined
+      const workspace =
+        typeof data.project?.workspace === 'string' &&
+        data.project.workspace.trim()
+          ? data.project.workspace.trim()
+          : undefined
       return {
         projectName:
           typeof data.project?.name === 'string'
             ? data.project.name
             : undefined,
+        ...(colleague ? { colleague } : {}),
         machine:
           typeof data.target?.constraints?.machine === 'string'
             ? data.target.constraints.machine
             : undefined,
+        ...(workspace ? { workspace } : {}),
         workspaceMode:
           data.project?.workspaceMode === 'none' ||
           data.project?.workspaceMode === 'required' ||
@@ -207,25 +223,29 @@ export async function listBoardThreads(
 
   if (mode === 'recent') {
     queries.push(
-      board.tasks.list({ channel, state: 'open', limit }),
+      board.tasks.list({ channel, state: 'open', limit, latest: true }),
       board.tasks.list({
         channel,
         state: 'completed',
         limit: Math.min(limit, 15),
+        latest: true,
       }),
       board.tasks.list({
         channel,
         state: 'failed',
         limit: Math.min(limit, 10),
+        latest: true,
       }),
     )
   } else if (mode === 'active') {
     queries.push(
-      board.tasks.list({ channel, state: 'claimed', limit }),
-      board.tasks.list({ channel, state: 'ready', limit }),
+      board.tasks.list({ channel, state: 'claimed', limit, latest: true }),
+      board.tasks.list({ channel, state: 'ready', limit, latest: true }),
     )
   } else {
-    queries.push(board.tasks.list({ channel, state: mode, limit }))
+    queries.push(
+      board.tasks.list({ channel, state: mode, limit, latest: true }),
+    )
   }
 
   const pages = await Promise.all(queries)
@@ -253,8 +273,14 @@ export async function listBoardThreads(
         extractLatestDeliveryMachine(entry.last) ??
         meta.machine ??
         msg.labels?.['glade.machine']
-      const colleague =
+      const taskColleague =
         typeof task.for === 'string' ? task.for.split('+').at(-1) : undefined
+      // Completed/settled tasks are reassigned to `+coordinator` on Board; prefer the
+      // assigned colleague profile from the root `glade.assignment` block when available.
+      const colleague =
+        taskColleague && taskColleague !== 'coordinator'
+          ? taskColleague
+          : (meta.colleague ?? taskColleague)
       const updatedAt = latest.editedAt ?? latest.createdAt ?? msg.createdAt
 
       out.push({
@@ -263,6 +289,7 @@ export async function listBoardThreads(
         project: meta.projectName ?? msg.channel.replace(/^delegation\//, ''),
         ...(colleague ? { colleague } : {}),
         ...(machine ? { machine } : {}),
+        ...(meta.workspace ? { workspace: meta.workspace } : {}),
         ...(meta.workspaceMode ? { workspaceMode: meta.workspaceMode } : {}),
         ...(meta.origin ? { origin: meta.origin } : {}),
         ...(meta.reviewer ? { reviewer: meta.reviewer } : {}),
