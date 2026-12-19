@@ -1,6 +1,6 @@
 {
   "name": "@gladeai/glade-board-darwin-arm64",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "macOS (Apple Silicon / arm64) glade-worker native binary for @gladeai/glade-board",
   "license": "MIT",
   "os": [

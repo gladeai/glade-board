@@ -1,6 +1,6 @@
 {
   "name": "@gladeai/glade-board-linux-x64",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Linux (x64) glade-worker native binary for @gladeai/glade-board",
   "license": "MIT",
   "os": [
