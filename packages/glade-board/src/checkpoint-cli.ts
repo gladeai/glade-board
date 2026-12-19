@@ -117,6 +117,56 @@ export async function fetchThreadCheckpoint(
   const refName =
     opts.refName?.trim() || `refs/glade/${safeThread}/r${String(chosen.round)}`
   const checkpoint = chosen.verdict.data.checkpoint
+
+  // Reconstruct any ancestor checkpoint chain on this thread (for example an
+  // inbound `--dirty` checkpoint `base -> input` followed by `input -> r1`, or
+  // multi-round continuations `base -> r1 -> r2`) so importing on any machine
+  // that only shares `origin`'s base commit succeeds without missing
+  // prerequisite objects.
+  const byCommit = new Map<string, GladeCheckpointRef>()
+  for (const a of view.assignments) {
+    const ic = a.data.project.inputCheckpoint
+    if (ic) byCommit.set(ic.commitOid, ic)
+  }
+  for (const v of verdictsWithCheckpoint) {
+    if (v.round <= chosen.round) {
+      byCommit.set(
+        v.verdict.data.checkpoint.commitOid,
+        v.verdict.data.checkpoint,
+      )
+    }
+  }
+  const chain: GladeCheckpointRef[] = [checkpoint]
+  const seen = new Set<string>([checkpoint.commitOid])
+  let cursor = checkpoint
+  while (byCommit.has(cursor.baseOid) && !seen.has(cursor.baseOid)) {
+    const parent = byCommit.get(cursor.baseOid)!
+    chain.unshift(parent)
+    seen.add(parent.commitOid)
+    cursor = parent
+  }
+
+  for (let i = 0; i < chain.length - 1; i += 1) {
+    const ancestor = chain[i]!
+    const hasAncestor = await runSubprocess(
+      'git',
+      ['-C', repoPath, 'cat-file', '-t', ancestor.commitOid],
+      { env: process.env, signal: opts.signal },
+    )
+    if (hasAncestor.code === 0 && hasAncestor.stdout.trim() === 'commit') {
+      continue
+    }
+    const ancestorBytes = await opts.handle.download(ancestor.attachmentId)
+    await importCheckpointBundle({
+      targetRepoPath: repoPath,
+      bundleBytes: ancestorBytes,
+      expectedSha256: ancestor.sha256,
+      expectedCommitOid: ancestor.commitOid,
+      refName: `refs/glade/${safeThread}/ancestor-${ancestor.commitOid.slice(0, 12)}`,
+      signal: opts.signal,
+    })
+  }
+
   const bundleBytes = await opts.handle.download(checkpoint.attachmentId)
 
   await importCheckpointBundle({

@@ -84,6 +84,16 @@ const TOOL_DEFINITIONS = [
           description:
             'Optional Git commit OID to pin when workspaceMode is "worktree" (defaults to the worker checkout\'s HEAD).',
         },
+        dirty: {
+          type: 'boolean',
+          description:
+            'When true, snapshot uncommitted local edits (and any unpushed local commits above origin) as an inbound thin Git bundle checkpoint attached to the assignment (implies workspaceMode: "worktree").',
+        },
+        trackedOnly: {
+          type: 'boolean',
+          description:
+            'When dirty is true, snapshot tracked modifications only and exclude untracked files (defaults to false).',
+        },
         colleague: {
           type: 'string',
           description:
@@ -254,6 +264,8 @@ export async function handleBoardMcpToolCall(
           typeof args.workspace === 'string' ? args.workspace : undefined,
         workspaceMode,
         revision: typeof args.revision === 'string' ? args.revision : undefined,
+        dirty: args.dirty === true ? true : undefined,
+        trackedOnly: args.trackedOnly === true ? true : undefined,
         artifactRefs: Array.isArray(args.artifactRefs)
           ? args.artifactRefs.map(String)
           : undefined,

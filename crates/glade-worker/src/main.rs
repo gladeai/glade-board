@@ -15,9 +15,7 @@ mod provider_io;
 mod worktree;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
 use ahp_types::state::PendingMessageKind;
-use invocation::{
-    ChatAction, ChatCommand, Editor, HelpTopic, Invocation, UsageError,
-};
+use invocation::{ChatAction, ChatCommand, Editor, HelpTopic, Invocation, UsageError};
 mod targets;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -538,7 +536,11 @@ async fn main() {
             }
         },
         Invocation::Codex(call) => {
-            match codex::run(&call.args, call.model.as_deref(), call.codex_home.as_deref()) {
+            match codex::run(
+                &call.args,
+                call.model.as_deref(),
+                call.codex_home.as_deref(),
+            ) {
                 Ok(code) => std::process::exit(code),
                 Err(error) => {
                     eprintln!("{error}");
@@ -603,7 +605,7 @@ async fn main() {
 fn print_help(topic: HelpTopic) {
     match topic {
         HelpTopic::General => println!(
-            "glade-worker --version\nglade-worker capabilities --json\nglade-worker [--config PATH] config <load|resolve|project-add|init|set-board|align> [options]\nglade-worker worktree <ensure-cache|materialize|export|import|inspect-head> [options]\nglade-worker [--config PATH] doctor [--target NAME] [--json]\nglade-worker [--config PATH] targets\nglade-worker [--config PATH] --target NAME <command> [arguments]\nglade-worker <ahp|claude|google|codex> <command> [arguments]\nglade-worker action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nglade-worker claude --help\nglade-worker google --help\nglade-worker codex --help"
+            "glade-worker --version\nglade-worker capabilities --json\nglade-worker [--config PATH] config <load|resolve|project-add|init|set-board|align> [options]\nglade-worker worktree <ensure-cache|materialize|export|snapshot|import|inspect-head> [options]\nglade-worker [--config PATH] doctor [--target NAME] [--json]\nglade-worker [--config PATH] targets\nglade-worker [--config PATH] --target NAME <command> [arguments]\nglade-worker <ahp|claude|google|codex> <command> [arguments]\nglade-worker action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nglade-worker claude --help\nglade-worker google --help\nglade-worker codex --help"
         ),
         HelpTopic::Ahp => println!("{USAGE}"),
         HelpTopic::NamedAhp { assignments } => {

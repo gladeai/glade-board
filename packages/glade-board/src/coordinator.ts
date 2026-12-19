@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import type { BoardAttachment } from '@gladeai/glade-board-protocol/board'
 import {
   continueOnThread,
   createAssignment,
@@ -8,6 +9,7 @@ import {
   type AssignmentReviewer,
   type CollaborationThreadView,
   type GladeAssignmentV1,
+  type GladeCheckpointRef,
 } from '@gladeai/glade-board-protocol/collaboration'
 import { runAgentDelegationDoctor, type DoctorReport } from './executor.ts'
 import { createVercelBoardHandle } from './index.ts'
@@ -23,6 +25,7 @@ import { readWorkerPresence, type WorkerPresenceRecord } from './presence.ts'
 import {
   loadTargetsConfig,
   resolveColleagueViaWorker,
+  resolveProjectPolicy,
   resolveTargetsTomlPath,
   type AliasMapping,
   type DelegationTarget,
@@ -35,6 +38,7 @@ import {
   type BoardThreadSummary,
   type ListBoardThreadsOptions,
 } from './threads.ts'
+import { snapshotLocalWorktreeCheckpoint } from './worktree.ts'
 
 export interface BoardCoordinatorOptions extends LocalBoardOptions {
   readonly configPath?: string | undefined
@@ -72,6 +76,24 @@ export interface DelegateInput {
   readonly workspace?: string | undefined
   readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
   readonly revision?: string | undefined
+  /**
+   * Snapshot uncommitted local edits (and any unpushed local commits above
+   * `origin`) into an inbound thin Git bundle checkpoint and attach it to the
+   * assignment (`workspaceMode: "worktree"`).
+   */
+  readonly dirty?: boolean | undefined
+  /**
+   * When `dirty` is true, snapshot tracked file modifications only (skipping
+   * untracked files). Defaults to false (all tracked + non-ignored untracked
+   * files, refusing blocked secret paths).
+   */
+  readonly trackedOnly?: boolean | undefined
+  /**
+   * Local repository path to snapshot when `dirty` is true. Never stamped onto
+   * the Board assignment's `project.workspace` so remote machines resolve their
+   * own local checkout.
+   */
+  readonly dirtyRepoPath?: string | undefined
   readonly artifactRefs?: readonly string[] | undefined
   readonly host?: string | undefined
   readonly machine?: string | undefined
@@ -108,6 +130,7 @@ export type DelegateResult =
       readonly resolvedViaAlias: boolean
       readonly domain: string | undefined
       readonly inspectorUrl: string
+      readonly inputCheckpoint?: GladeCheckpointRef | undefined
       readonly activeOnProject?: readonly BoardThreadSummary[] | undefined
     }
 
@@ -403,8 +426,95 @@ export function createBoardCoordinator(
         }
       }
 
+      if (
+        input.dirty &&
+        input.workspaceMode &&
+        input.workspaceMode !== 'worktree'
+      ) {
+        return {
+          status: 'refused',
+          code: 'invalid_workspace_mode',
+          message: `--dirty requires workspaceMode "worktree" (got "${input.workspaceMode}").`,
+          remediation:
+            'Omit --workspace-mode (it defaults to "worktree" with --dirty) or pass --workspace-mode worktree.',
+        }
+      }
+
       const assignmentId =
         input.assignmentId?.trim() || `assign-${randomUUID()}`
+      let effectiveWorkspaceMode = input.workspaceMode
+      let effectiveRevision = input.revision?.trim() || undefined
+      let inputCheckpoint: GladeCheckpointRef | undefined
+      let assignmentAttachments: BoardAttachment[] | undefined
+
+      if (input.dirty) {
+        effectiveWorkspaceMode = 'worktree'
+        const localPolicy = localConfig
+          ? resolveProjectPolicy(localConfig, project)
+          : undefined
+        const repoToSnapshot =
+          input.dirtyRepoPath?.trim() ||
+          input.workspace?.trim() ||
+          localPolicy?.workspace ||
+          process.cwd()
+
+        let snapshot: Awaited<
+          ReturnType<typeof snapshotLocalWorktreeCheckpoint>
+        >
+        try {
+          snapshot = await snapshotLocalWorktreeCheckpoint({
+            repoPath: repoToSnapshot,
+            baseCommit: effectiveRevision,
+            trackedOnly: input.trackedOnly,
+            message: `glade-board inbound checkpoint (${assignmentId})`,
+            binaryPath: options.binaryPath,
+          })
+        } catch (err) {
+          return {
+            status: 'refused',
+            code: 'dirty_snapshot_failed',
+            message:
+              err instanceof Error
+                ? err.message
+                : `Failed to snapshot local repository: ${String(err)}`,
+            remediation:
+              'Ensure the target directory is a Git repository, remove any blocked secret files from the diff, and keep changes under the 4 MB v1 checkpoint bundle limit.',
+          }
+        }
+
+        if (snapshot.changed && snapshot.checkpoint) {
+          if (!handle.upload) {
+            return {
+              status: 'refused',
+              code: 'upload_unavailable',
+              message:
+                'BoardHandle does not support upload(); cannot attach --dirty inbound checkpoint.',
+              remediation:
+                'Connect to a Board backend with attachment storage enabled, or push your branch and delegate with --revision instead.',
+            }
+          }
+          const cp = snapshot.checkpoint
+          const uploaded = await handle.upload({
+            name: `input-${assignmentId}.bundle`,
+            contentType: 'application/octet-stream',
+            data: cp.bundleBytes,
+          })
+          assignmentAttachments = [uploaded]
+          effectiveRevision = cp.baseOid
+          inputCheckpoint = {
+            attachmentId: uploaded.id,
+            baseOid: cp.baseOid,
+            commitOid: cp.commitOid,
+            treeOid: cp.treeOid,
+            sha256: cp.sha256,
+            files: [...cp.files],
+            diffstat: cp.diffstat,
+          }
+        } else {
+          effectiveRevision = effectiveRevision ?? snapshot.headOid
+        }
+      }
+
       const promptHash = `sha256:${createHash('sha256').update(summary).digest('hex')}`
       const assignment: GladeAssignmentV1 = {
         assignmentId,
@@ -418,12 +528,11 @@ export function createBoardCoordinator(
           ...(input.workspace?.trim()
             ? { workspace: input.workspace.trim() }
             : {}),
-          ...(input.workspaceMode
-            ? { workspaceMode: input.workspaceMode }
+          ...(effectiveWorkspaceMode
+            ? { workspaceMode: effectiveWorkspaceMode }
             : {}),
-          ...(input.revision?.trim()
-            ? { revision: input.revision.trim() }
-            : {}),
+          ...(effectiveRevision ? { revision: effectiveRevision } : {}),
+          ...(inputCheckpoint ? { inputCheckpoint } : {}),
         },
         target: {
           profile: resolvedColleague,
@@ -452,9 +561,21 @@ export function createBoardCoordinator(
         state: 'active',
         limit: 10,
       }).catch(() => [])
-      const createOpts = assignment.target.constraints.machine
-        ? { labels: { 'glade.machine': assignment.target.constraints.machine } }
-        : undefined
+      const createOpts =
+        assignment.target.constraints.machine || assignmentAttachments
+          ? {
+              ...(assignment.target.constraints.machine
+                ? {
+                    labels: {
+                      'glade.machine': assignment.target.constraints.machine,
+                    },
+                  }
+                : {}),
+              ...(assignmentAttachments
+                ? { attachments: assignmentAttachments }
+                : {}),
+            }
+          : undefined
       const msg = await createAssignment(
         handle,
         channel,
@@ -470,6 +591,7 @@ export function createBoardCoordinator(
         resolvedViaAlias,
         domain: resolvedDomain,
         inspectorUrl,
+        ...(inputCheckpoint ? { inputCheckpoint } : {}),
         ...(activeOnProject.length > 0 ? { activeOnProject } : {}),
       }
     },

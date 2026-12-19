@@ -200,8 +200,8 @@ Commands:
                                                                   Register the current Git repo (or pattern) in targets.toml; inherits synced Board billing rules on additional machines
   targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
   worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
-  delegate [<target> "<summary>"] [--project <p>] [--colleague <c>] [--summary <text>|--summary-file <path>] [--workspace-mode required|none|worktree] [--machine <id>] [--json]
-                                                                  Create a delegated assignment on the Board from the CLI (infers --project from Git origin)
+  delegate [<target> "<summary>"] [--project <p>] [--colleague <c>] [--summary <text>|--summary-file <path>] [--workspace-mode required|none|worktree] [--dirty [--tracked-only]] [--machine <id>] [--json]
+                                                                  Create a delegated assignment on the Board from the CLI (infers --project from Git origin; --dirty attaches uncommitted edits as a thin Git bundle)
   inspect [<threadId>] [--json | --port <port> --host <host>]     Inspect a delegation thread in the terminal, or serve the projected web inspector UI when no threadId is given
   review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]
                                                                   Record an independent coordinator review on a Board verdict
@@ -1100,10 +1100,14 @@ async function main(): Promise<void> {
         : parsed.summary
       if (!project || !colleague || !summary) {
         console.error(
-          'Usage: glade-board delegate [<target> "<summary>"] [--project <org/repo>] [--colleague <name>] [--summary <text> | --summary-file <path>] [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--machine <id>] [--json]',
+          'Usage: glade-board delegate [<target> "<summary>"] [--project <org/repo>] [--colleague <name>] [--summary <text> | --summary-file <path>] [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--dirty [--tracked-only] [--repo <path>]] [--machine <id>] [--json]',
         )
         process.exit(1)
       }
+      const dirty = args.includes('--dirty')
+      const trackedOnly = args.includes('--tracked-only')
+      const dirtyRepoPath =
+        flagValue(args, '--repo') ?? detectedGit?.repoRoot ?? undefined
       const modeRaw = flagValue(args, '--workspace-mode')
       const workspaceMode =
         modeRaw === 'required' || modeRaw === 'none' || modeRaw === 'worktree'
@@ -1165,6 +1169,9 @@ async function main(): Promise<void> {
         workspace: flagValue(args, '--workspace'),
         workspaceMode,
         revision: flagValue(args, '--revision'),
+        dirty,
+        trackedOnly,
+        dirtyRepoPath,
         machine: flagValue(args, '--machine'),
         host: flagValue(args, '--host'),
         model: flagValue(args, '--model'),
@@ -1182,6 +1189,11 @@ async function main(): Promise<void> {
         console.log(`Delegated thread ${res.threadId} -> ${res.colleague}`)
         console.log(`  Assignment: ${res.assignmentId}`)
         console.log(`  Channel:    ${res.channel}`)
+        if (res.inputCheckpoint) {
+          console.log(
+            `  Checkpoint: ${res.inputCheckpoint.commitOid.slice(0, 12)} (${String(res.inputCheckpoint.files.length)} file${res.inputCheckpoint.files.length === 1 ? '' : 's'}, base ${res.inputCheckpoint.baseOid.slice(0, 12)})`,
+          )
+        }
       }
       break
     }

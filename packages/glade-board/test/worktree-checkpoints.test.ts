@@ -17,6 +17,7 @@ import {
   fetchThreadCheckpoint,
   publishThreadCheckpoint,
 } from '../src/checkpoint-cli.ts'
+import { createBoardCoordinator } from '../src/coordinator.ts'
 import {
   createVercelBoardHandle,
   ensureCollaborationSchemas,
@@ -26,6 +27,7 @@ import {
   importCheckpointBundle,
   isBlockedSecretPath,
   materializeAttemptWorktree,
+  snapshotLocalWorktreeCheckpoint,
 } from '../src/worktree.ts'
 import { runWorkerTask, type DelegationExecutor } from '../src/worker.ts'
 
@@ -540,6 +542,314 @@ test('fetchThreadCheckpoint and publishThreadCheckpoint honor publish policy and
         }),
       /already exists on origin/,
     )
+  } finally {
+    await srv.close()
+    await rm(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    })
+  }
+})
+
+test('snapshotLocalWorktreeCheckpoint captures dirty edits without mutating caller index, supports trackedOnly, and blocks secrets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'glade-wt-snap-'))
+  try {
+    const repo = join(root, 'repo')
+    const baseOid = await createSampleRepo(repo)
+
+    // Clean repo returns changed: false and no checkpoint bundle.
+    const clean = await snapshotLocalWorktreeCheckpoint({ repoPath: repo })
+    assert.equal(clean.changed, false)
+    assert.equal(clean.baseOid, baseOid)
+    assert.equal(clean.headOid, baseOid)
+    assert.equal(clean.checkpoint, undefined)
+
+    // Dirty tracked edit + untracked file; also stage a different file to
+    // verify the caller's real index stays untouched.
+    await writeFile(join(repo, 'hello.txt'), 'line 1\nlocal edit\n', 'utf8')
+    await writeFile(join(repo, 'untracked.txt'), 'draft notes\n', 'utf8')
+    await writeFile(join(repo, 'README.md'), '# Sample\nstaged line\n', 'utf8')
+    await git(repo, 'add', 'README.md')
+    const statusBefore = await git(repo, 'status', '--porcelain')
+
+    const full = await snapshotLocalWorktreeCheckpoint({ repoPath: repo })
+    assert.equal(full.changed, true)
+    assert.ok(full.checkpoint)
+    assert.equal(full.checkpoint.baseOid, baseOid)
+    assert.deepEqual([...full.checkpoint.files].sort(), [
+      'README.md',
+      'hello.txt',
+      'untracked.txt',
+    ])
+    assert.equal(await git(repo, 'status', '--porcelain'), statusBefore)
+
+    const tracked = await snapshotLocalWorktreeCheckpoint({
+      repoPath: repo,
+      trackedOnly: true,
+    })
+    assert.equal(tracked.changed, true)
+    assert.ok(tracked.checkpoint)
+    assert.deepEqual([...tracked.checkpoint.files].sort(), [
+      'README.md',
+      'hello.txt',
+    ])
+
+    // Secret file in working tree causes snapshot refusal.
+    await writeFile(join(repo, '.env'), 'SECRET_KEY=topsecret\n', 'utf8')
+    await assert.rejects(
+      () => snapshotLocalWorktreeCheckpoint({ repoPath: repo }),
+      /potential secret file\(s\): \.env/,
+    )
+  } finally {
+    await rm(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    })
+  }
+})
+
+test('--dirty delegation ships unpushed commits + dirty edits, executes on remote-only checkout, and fetchThreadCheckpoint imports the multi-hop chain', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'glade-wt-dirty-e2e-'))
+  const srv = await makeUserHttpBoard()
+  try {
+    const bareOrigin = join(root, 'origin.git')
+    const callerRepo = join(root, 'caller-repo')
+    const workerRepo = join(root, 'worker-repo')
+    const reviewerRepo = join(root, 'reviewer-repo')
+    const gladeRoot = join(root, 'glade-root')
+    const configPath = join(root, 'targets.toml')
+
+    await execFile('git', ['init', '--bare', '-b', 'main', bareOrigin])
+    const originOid = await createSampleRepo(callerRepo)
+    await git(callerRepo, 'remote', 'add', 'origin', bareOrigin)
+    await git(callerRepo, 'push', '-u', 'origin', 'main')
+
+    // Worker and reviewer only have origin's pushed commit (originOid).
+    await execFile('git', [
+      '-c',
+      'core.autocrlf=false',
+      'clone',
+      bareOrigin,
+      workerRepo,
+    ])
+    await execFile('git', [
+      '-c',
+      'core.autocrlf=false',
+      'clone',
+      bareOrigin,
+      reviewerRepo,
+    ])
+
+    // Caller makes an unpushed local commit AND uncommitted tracked + untracked edits.
+    await writeFile(
+      join(callerRepo, 'unpushed.txt'),
+      'from local commit\n',
+      'utf8',
+    )
+    await git(callerRepo, 'add', 'unpushed.txt')
+    await git(callerRepo, 'commit', '-m', 'local unpushed commit')
+    await writeFile(
+      join(callerRepo, 'hello.txt'),
+      'line 1\ncaller dirty edit\n',
+      'utf8',
+    )
+    await writeFile(join(callerRepo, 'draft.txt'), 'untracked wip\n', 'utf8')
+    const callerStatusBefore = await git(callerRepo, 'status', '--porcelain')
+
+    await writeFile(
+      configPath,
+      [
+        '[targets.worker-wt]',
+        'backend = "claude"',
+        'domain = "personal"',
+        'model = "claude-test"',
+        '',
+        '[projects."example-org/*"]',
+        'allowed_domains = ["personal"]',
+        'prefer_domain = "personal"',
+        `workspace = ${JSON.stringify(callerRepo)}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const coordinator = createBoardCoordinator({
+      configPath,
+    })
+
+    // Refuses incompatible --workspace-mode with --dirty.
+    const refused = await coordinator.delegate({
+      project: 'example-org/sample',
+      colleague: 'worker-wt',
+      summary: 'Should refuse workspaceMode none with dirty',
+      workspaceMode: 'none',
+      dirty: true,
+      dirtyRepoPath: callerRepo,
+    })
+    assert.ok('status' in refused && refused.status === 'refused')
+    assert.equal(refused.code, 'invalid_workspace_mode')
+
+    // Delegate with --dirty: auto-resolves base to originOid, uploads bundle,
+    // sets workspaceMode="worktree", and leaves project.workspace unstamped.
+    const delegated = await coordinator.delegate({
+      project: 'example-org/sample',
+      colleague: 'worker-wt',
+      summary: 'Build on top of my local dirty edits',
+      dirty: true,
+      dirtyRepoPath: callerRepo,
+    })
+    assert.ok(!('status' in delegated), 'expected delegation to succeed')
+    assert.ok(delegated.inputCheckpoint)
+    assert.equal(delegated.inputCheckpoint.baseOid, originOid)
+    assert.deepEqual([...delegated.inputCheckpoint.files].sort(), [
+      'draft.txt',
+      'hello.txt',
+      'unpushed.txt',
+    ])
+    assert.equal(
+      await git(callerRepo, 'status', '--porcelain'),
+      callerStatusBefore,
+    )
+
+    const threadAfterDelegate = readCollaborationThread(
+      await srv.handle.readThread(delegated.threadId),
+    )
+    const assignment = threadAfterDelegate.assignments.at(-1)?.data
+    assert.ok(assignment)
+    assert.equal(assignment.project.workspaceMode, 'worktree')
+    assert.equal(assignment.project.revision, originOid)
+    assert.equal(assignment.project.workspace, undefined)
+    assert.equal(
+      assignment.project.inputCheckpoint?.commitOid,
+      delegated.inputCheckpoint.commitOid,
+    )
+
+    // Worker executes on workerRepo (which only has originOid), materializes
+    // caller's inbound checkpoint, edits on top of it, and exports verdict V.
+    const executor: DelegationExecutor = {
+      profile: 'worker-wt',
+      attested: {
+        host: 'claude',
+        machine: 'remote-worker',
+        accountPrincipal: 'test-user',
+        model: 'claude-test',
+        modelAttestation: 'per_turn',
+        capabilities: {
+          streaming: false,
+          steering: false,
+          liveSkillServing: false,
+        },
+      },
+      async executeTurn({
+        assignment: assigned,
+        attemptId,
+        downloadAttachment,
+        signal,
+      }) {
+        assert.ok(assigned.project.inputCheckpoint)
+        assert.ok(downloadAttachment)
+        const inputBytes = await downloadAttachment(
+          assigned.project.inputCheckpoint.attachmentId,
+        )
+        const mat = await materializeAttemptWorktree({
+          gladeRootDir: gladeRoot,
+          projectName: assigned.project.name,
+          sourceRepoPath: workerRepo,
+          attemptKey: attemptId,
+          revision: assigned.project.revision,
+          inputBundleBytes: inputBytes,
+          inputSha256: assigned.project.inputCheckpoint.sha256,
+          inputCommitOid: assigned.project.inputCheckpoint.commitOid,
+          signal,
+        })
+        assert.equal(
+          await readFile(join(mat.worktreeDir, 'unpushed.txt'), 'utf8'),
+          'from local commit\n',
+        )
+        assert.equal(
+          await readFile(join(mat.worktreeDir, 'draft.txt'), 'utf8'),
+          'untracked wip\n',
+        )
+        assert.equal(
+          await readFile(join(mat.worktreeDir, 'hello.txt'), 'utf8'),
+          'line 1\ncaller dirty edit\n',
+        )
+
+        await writeFile(
+          join(mat.worktreeDir, 'hello.txt'),
+          'line 1\ncaller dirty edit\nworker follow-up\n',
+          'utf8',
+        )
+        await writeFile(
+          join(mat.worktreeDir, 'worker-note.txt'),
+          'added by remote worker\n',
+          'utf8',
+        )
+        const checkpointExport = await exportWorktreeCheckpoint({
+          bareDir: mat.bareDir,
+          worktreeDir: mat.worktreeDir,
+          baseOid: mat.baseOid,
+          message: `worker checkpoint ${attemptId}`,
+          signal,
+        })
+        assert.ok(checkpointExport)
+        return {
+          outcome: 'completed_turn',
+          hasWrittenReply: true,
+          summary: 'Extended caller dirty edits in isolated worktree.',
+          checkpointExport,
+        }
+      },
+    }
+
+    const outcome = await runWorkerTask({
+      board: srv.handle,
+      taskId: delegated.threadId,
+      executor,
+    })
+    assert.equal(outcome.status, 'verdict_posted')
+
+    // Fetch on a clean third clone (reviewerRepo) that ONLY has originOid:
+    // fetchThreadCheckpoint must reconstruct and unbundle the ancestor chain
+    // (originOid -> callerSnapshot -> workerVerdict) automatically.
+    const fetched = await fetchThreadCheckpoint({
+      handle: srv.handle,
+      threadId: delegated.threadId,
+      repoPath: reviewerRepo,
+    })
+    assert.equal(fetched.round, 1)
+    assert.equal(
+      await readFile(join(reviewerRepo, 'hello.txt'), 'utf8'),
+      'line 1\n',
+    )
+    assert.equal(
+      await git(reviewerRepo, 'show', `${fetched.refName}:unpushed.txt`),
+      'from local commit',
+    )
+    assert.equal(
+      await git(reviewerRepo, 'show', `${fetched.refName}:draft.txt`),
+      'untracked wip',
+    )
+    assert.equal(
+      await git(reviewerRepo, 'show', `${fetched.refName}:hello.txt`),
+      'line 1\ncaller dirty edit\nworker follow-up',
+    )
+    assert.equal(
+      await git(reviewerRepo, 'show', `${fetched.refName}:worker-note.txt`),
+      'added by remote worker',
+    )
+
+    // Re-running fetchThreadCheckpoint is idempotent.
+    const refetched = await fetchThreadCheckpoint({
+      handle: srv.handle,
+      threadId: delegated.threadId,
+      repoPath: reviewerRepo,
+    })
+    assert.equal(refetched.checkpoint.commitOid, fetched.checkpoint.commitOid)
   } finally {
     await srv.close()
     await rm(root, {

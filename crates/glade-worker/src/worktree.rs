@@ -5,6 +5,7 @@
 //! - `worktree ensure-cache --project <p> --repo <path> (--cache-dir <dir> | --glade-root <dir>) [--json]`
 //! - `worktree materialize --project <p> --repo <path> (--attempt-dir <dir> | --glade-root <dir> --attempt-key <k>) [--base-commit <sha>] [--cache-dir <dir>] [--bundle-path <path> [--bundle-sha256 <hex>] [--snapshot-commit <sha>]] [--json]`
 //! - `worktree export --attempt-dir <dir> --base-commit <sha> --bundle-out <path> [--bare-dir <dir> | --project <p> (--cache-dir <dir> | --glade-root <dir>) [--repo <path>]] [--message <msg>] [--max-bytes <n>] [--json]`
+//! - `worktree snapshot --repo <path> --bundle-out <path> [--base-commit <sha>] [--tracked-only] [--message <msg>] [--max-bytes <n>] [--json]`
 //! - `worktree import --repo <path> --bundle-path <path> --snapshot-commit <sha> (--ref <name> | --branch <name>) [--bundle-sha256 <hex>] [--force] [--json]`
 //! - `worktree inspect-head --repo <path> [--json]`
 
@@ -123,8 +124,10 @@ fn default_glade_root() -> Result<PathBuf, String> {
                 .filter(|v| !v.is_empty())
                 .map(|p| PathBuf::from(p).join(".local").join("share"))
         });
-    base.map(|dir| dir.join("glade-board"))
-        .ok_or_else(|| "cannot resolve default cache directory; supply --cache-dir <dir> or --glade-root <dir>".into())
+    base.map(|dir| dir.join("glade-board")).ok_or_else(|| {
+        "cannot resolve default cache directory; supply --cache-dir <dir> or --glade-root <dir>"
+            .into()
+    })
 }
 
 fn resolve_bare_dir(
@@ -210,12 +213,7 @@ fn run_hardened_git(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        let preview = args
-            .iter()
-            .take(4)
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let preview = args.iter().take(4).copied().collect::<Vec<_>>().join(" ");
         let code = output
             .status
             .code()
@@ -267,7 +265,11 @@ pub fn ensure_bare_cache_clone(bare_dir: &Path, source_repo: &Path) -> Result<Pa
     let source_s = path_str(source_repo)?;
 
     if !bare_dir.is_dir() {
-        run_hardened_git(&["clone", "--bare", "--no-hardlinks", source_s, bare_s], None, &[])?;
+        run_hardened_git(
+            &["clone", "--bare", "--no-hardlinks", source_s, bare_s],
+            None,
+            &[],
+        )?;
     }
 
     // Refresh from local source checkout first, then from its origin remote if present.
@@ -360,8 +362,10 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
         }
         rev.to_owned()
     } else {
-        let oid = run_hardened_git(&["-C", source_s, "rev-parse", "HEAD"], None, &[])
-            .or_else(|_| run_hardened_git(&["--git-dir", bare_s, "rev-parse", "HEAD"], None, &[]))?;
+        let oid =
+            run_hardened_git(&["-C", source_s, "rev-parse", "HEAD"], None, &[]).or_else(|_| {
+                run_hardened_git(&["--git-dir", bare_s, "rev-parse", "HEAD"], None, &[])
+            })?;
         let has_target =
             run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", &oid], None, &[])
                 .unwrap_or_default();
@@ -393,10 +397,17 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
                 }
             }
             let bundle_s = path_str(bundle_path)?;
-            run_hardened_git(&["--git-dir", bare_s, "bundle", "unbundle", bundle_s], None, &[])?;
+            run_hardened_git(
+                &["--git-dir", bare_s, "bundle", "unbundle", bundle_s],
+                None,
+                &[],
+            )?;
             if let Some(snap_oid) = input.snapshot_commit {
-                let obj_type =
-                    run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", snap_oid], None, &[])?;
+                let obj_type = run_hardened_git(
+                    &["--git-dir", bare_s, "cat-file", "-t", snap_oid],
+                    None,
+                    &[],
+                )?;
                 if obj_type != "commit" {
                     return Err(format!(
                         "Inbound checkpoint commit \"{snap_oid}\" missing after unbundle."
@@ -421,7 +432,9 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
         let safe_prefix: String = safe.chars().take(32).collect();
         wt_root.join(safe_prefix)
     } else {
-        return Err("supply --attempt-dir <dir> (or --glade-root <dir> and --attempt-key <key>)".into());
+        return Err(
+            "supply --attempt-dir <dir> (or --glade-root <dir> and --attempt-key <key>)".into(),
+        );
     };
 
     remove_dir_with_retries(&worktree_dir)?;
@@ -487,7 +500,9 @@ pub struct ExportInput<'a> {
 ///
 /// Returns `changed = false` (and does not write a bundle) when the tree matches `base_commit`.
 /// Refuses blocked secret paths and bundles exceeding `max_bytes`.
-pub fn export_worktree_checkpoint(input: &ExportInput<'_>) -> Result<ExportedCheckpointMeta, String> {
+pub fn export_worktree_checkpoint(
+    input: &ExportInput<'_>,
+) -> Result<ExportedCheckpointMeta, String> {
     let bare_s = path_str(input.bare_dir)?;
     let wt_s = path_str(input.attempt_dir)?;
 
@@ -518,8 +533,11 @@ pub fn export_worktree_checkpoint(input: &ExportInput<'_>) -> Result<ExportedChe
         )?;
         let tree_oid = run_hardened_git(&["--git-dir", bare_s, "write-tree"], None, &git_env)?;
         let base_tree_ref = format!("{}^{{tree}}", input.base_commit);
-        let base_tree_oid =
-            run_hardened_git(&["--git-dir", bare_s, "rev-parse", &base_tree_ref], None, &git_env)?;
+        let base_tree_oid = run_hardened_git(
+            &["--git-dir", bare_s, "rev-parse", &base_tree_ref],
+            None,
+            &git_env,
+        )?;
 
         if tree_oid == base_tree_oid {
             return Ok(ExportedCheckpointMeta {
@@ -607,7 +625,14 @@ pub fn export_worktree_checkpoint(input: &ExportInput<'_>) -> Result<ExportedChe
             )?;
             let range = format!("{}..{tmp_ref}", input.base_commit);
             run_hardened_git(
-                &["--git-dir", bare_s, "bundle", "create", &tmp_bundle_s, &range],
+                &[
+                    "--git-dir",
+                    bare_s,
+                    "bundle",
+                    "create",
+                    &tmp_bundle_s,
+                    &range,
+                ],
                 None,
                 &git_env,
             )?;
@@ -671,6 +696,380 @@ pub fn export_worktree_checkpoint(input: &ExportInput<'_>) -> Result<ExportedChe
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LocalSnapshotMeta {
+    pub changed: bool,
+    pub base_oid: String,
+    pub head_oid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+    pub files: Vec<String>,
+    pub diffstat: String,
+}
+
+pub struct SnapshotInput<'a> {
+    pub repo: &'a Path,
+    pub base_commit: Option<&'a str>,
+    pub tracked_only: bool,
+    pub bundle_out: &'a Path,
+    pub message: &'a str,
+    pub max_bytes: usize,
+}
+
+fn resolve_snapshot_base_oid(
+    git_dir_s: &str,
+    head_oid: &str,
+    explicit_base: Option<&str>,
+) -> Result<String, String> {
+    if let Some(raw_base) = explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
+        let rev_expr = format!("{raw_base}^{{commit}}");
+        let base_oid = run_hardened_git(
+            &["--git-dir", git_dir_s, "rev-parse", "--verify", &rev_expr],
+            None,
+            &[],
+        )
+        .map_err(|e| format!("Invalid --base-commit \"{raw_base}\": {e}"))?;
+        run_hardened_git(
+            &[
+                "--git-dir",
+                git_dir_s,
+                "merge-base",
+                "--is-ancestor",
+                &base_oid,
+                head_oid,
+            ],
+            None,
+            &[],
+        )
+        .map_err(|_| {
+            format!("Base commit \"{base_oid}\" is not an ancestor of HEAD ({head_oid}).")
+        })?;
+        return Ok(base_oid);
+    }
+
+    // If HEAD is already reachable from any `refs/remotes/origin/*` ref, use HEAD
+    // directly so the thin bundle only carries uncommitted working-tree edits.
+    if let Ok(containing) = run_hardened_git(
+        &[
+            "--git-dir",
+            git_dir_s,
+            "for-each-ref",
+            "--contains",
+            head_oid,
+            "--format=%(refname)",
+            "refs/remotes/origin",
+        ],
+        None,
+        &[],
+    ) && !containing.trim().is_empty()
+    {
+        return Ok(head_oid.to_owned());
+    }
+
+    // Otherwise, find the nearest ancestor of HEAD present on `origin` so
+    // unpushed local commits travel cleanly inside the thin bundle too.
+    let mut candidate_refs: Vec<String> = Vec::new();
+    for preferred in [
+        "@{upstream}",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ] {
+        if let Ok(oid) = run_hardened_git(
+            &[
+                "--git-dir",
+                git_dir_s,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                preferred,
+            ],
+            None,
+            &[],
+        ) && !oid.is_empty()
+            && !candidate_refs.contains(&oid)
+        {
+            candidate_refs.push(oid);
+        }
+    }
+    if let Ok(origin_refs) = run_hardened_git(
+        &[
+            "--git-dir",
+            git_dir_s,
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/remotes/origin",
+        ],
+        None,
+        &[],
+    ) {
+        for line in origin_refs.lines() {
+            let oid = line.trim();
+            if !oid.is_empty() && !candidate_refs.iter().any(|existing| existing == oid) {
+                candidate_refs.push(oid.to_owned());
+            }
+        }
+    }
+
+    let mut best: Option<(usize, String)> = None;
+    for remote_oid in &candidate_refs {
+        let Ok(mb) = run_hardened_git(
+            &["--git-dir", git_dir_s, "merge-base", head_oid, remote_oid],
+            None,
+            &[],
+        ) else {
+            continue;
+        };
+        if mb.is_empty() {
+            continue;
+        }
+        let range = format!("{mb}..{head_oid}");
+        let distance = run_hardened_git(
+            &["--git-dir", git_dir_s, "rev-list", "--count", &range],
+            None,
+            &[],
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+        if best.as_ref().is_none_or(|(best_d, _)| distance < *best_d) {
+            best = Some((distance, mb));
+            if distance == 0 {
+                break;
+            }
+        }
+    }
+
+    Ok(best
+        .map(|(_, oid)| oid)
+        .unwrap_or_else(|| head_oid.to_owned()))
+}
+
+/// Snapshot uncommitted edits (and any unpushed local commits above `base_oid`)
+/// from a caller's local Git checkout or linked worktree using a temporary
+/// `GIT_INDEX_FILE` without modifying the caller's index or working tree.
+pub fn snapshot_local_worktree(input: &SnapshotInput<'_>) -> Result<LocalSnapshotMeta, String> {
+    let repo_s = path_str(input.repo)?;
+    let git_dir_s = run_hardened_git(
+        &["-C", repo_s, "rev-parse", "--absolute-git-dir"],
+        None,
+        &[],
+    )?;
+    let work_tree_s = run_hardened_git(&["-C", repo_s, "rev-parse", "--show-toplevel"], None, &[])?;
+    let head_oid = run_hardened_git(&["--git-dir", &git_dir_s, "rev-parse", "HEAD"], None, &[])?;
+    let base_oid = resolve_snapshot_base_oid(&git_dir_s, &head_oid, input.base_commit)?;
+
+    let tmp_id = next_tmp_id();
+    let tmp_index = env::temp_dir().join(format!("glade-snap-idx-{tmp_id}"));
+    let tmp_bundle = env::temp_dir().join(format!("glade-snap-{tmp_id}.bundle"));
+    let tmp_index_s = path_str(&tmp_index)?.to_owned();
+    let tmp_bundle_s = path_str(&tmp_bundle)?.to_owned();
+
+    let git_env: [(&str, &str); 5] = [
+        ("GIT_INDEX_FILE", &tmp_index_s),
+        ("GIT_AUTHOR_NAME", "glade-board"),
+        ("GIT_AUTHOR_EMAIL", "glade-board@local"),
+        ("GIT_COMMITTER_NAME", "glade-board"),
+        ("GIT_COMMITTER_EMAIL", "glade-board@local"),
+    ];
+
+    let result = (|| -> Result<LocalSnapshotMeta, String> {
+        run_hardened_git(
+            &["--git-dir", &git_dir_s, "read-tree", &head_oid],
+            None,
+            &git_env,
+        )?;
+        let add_flag = if input.tracked_only { "-u" } else { "-A" };
+        run_hardened_git(
+            &[
+                "--git-dir",
+                &git_dir_s,
+                "--work-tree",
+                &work_tree_s,
+                "add",
+                add_flag,
+            ],
+            None,
+            &git_env,
+        )?;
+        let tree_oid = run_hardened_git(&["--git-dir", &git_dir_s, "write-tree"], None, &git_env)?;
+        let head_tree_ref = format!("{head_oid}^{{tree}}");
+        let head_tree_oid = run_hardened_git(
+            &["--git-dir", &git_dir_s, "rev-parse", &head_tree_ref],
+            None,
+            &git_env,
+        )?;
+
+        let has_dirty_tree = tree_oid != head_tree_oid;
+        let has_unpushed_commits = head_oid != base_oid;
+        if !has_dirty_tree && !has_unpushed_commits {
+            return Ok(LocalSnapshotMeta {
+                changed: false,
+                base_oid,
+                head_oid,
+                commit_oid: None,
+                tree_oid: None,
+                sha256: None,
+                bundle_bytes: None,
+                bundle_path: None,
+                files: Vec::new(),
+                diffstat: String::new(),
+            });
+        }
+
+        let changed_raw = run_hardened_git(
+            &[
+                "--git-dir",
+                &git_dir_s,
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                &base_oid,
+                &tree_oid,
+            ],
+            None,
+            &git_env,
+        )?;
+        let files: Vec<String> = changed_raw
+            .split('\0')
+            .map(|f| f.trim().replace('\\', "/"))
+            .filter(|f| !f.is_empty())
+            .collect();
+
+        let blocked: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|p| is_blocked_secret_path(p))
+            .collect();
+        if !blocked.is_empty() {
+            return Err(format!(
+                "Refusing to snapshot checkpoint containing potential secret file(s): {}",
+                blocked.join(", ")
+            ));
+        }
+
+        let commit_oid = if has_dirty_tree {
+            run_hardened_git(
+                &[
+                    "--git-dir",
+                    &git_dir_s,
+                    "commit-tree",
+                    &tree_oid,
+                    "-p",
+                    &head_oid,
+                    "-m",
+                    input.message,
+                ],
+                None,
+                &git_env,
+            )?
+        } else {
+            head_oid.clone()
+        };
+
+        let tmp_ref = format!("refs/glade/tmp/{tmp_id}");
+        run_hardened_git(
+            &["--git-dir", &git_dir_s, "update-ref", &tmp_ref, &commit_oid],
+            None,
+            &git_env,
+        )?;
+
+        let bundle_res = (|| -> Result<LocalSnapshotMeta, String> {
+            let diffstat = run_hardened_git(
+                &[
+                    "--git-dir",
+                    &git_dir_s,
+                    "diff",
+                    "--stat",
+                    &base_oid,
+                    &commit_oid,
+                ],
+                None,
+                &git_env,
+            )?;
+            let range = format!("{base_oid}..{tmp_ref}");
+            run_hardened_git(
+                &[
+                    "--git-dir",
+                    &git_dir_s,
+                    "bundle",
+                    "create",
+                    &tmp_bundle_s,
+                    &range,
+                ],
+                None,
+                &git_env,
+            )?;
+            let bytes = fs::read(&tmp_bundle).map_err(|e| {
+                format!(
+                    "cannot read snapshot checkpoint bundle {}: {e}",
+                    tmp_bundle.display()
+                )
+            })?;
+            if bytes.len() > input.max_bytes {
+                return Err(format!(
+                    "Inbound checkpoint bundle ({} bytes) exceeds v1 4 MB attachment limit (max {} bytes).",
+                    bytes.len(),
+                    input.max_bytes
+                ));
+            }
+            let sha256 = sha256_hex(&bytes);
+            if let Some(parent) = input.bundle_out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            fs::write(input.bundle_out, &bytes).map_err(|e| {
+                format!(
+                    "cannot write snapshot checkpoint bundle to {}: {e}",
+                    input.bundle_out.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(input.bundle_out, fs::Permissions::from_mode(0o600));
+            }
+
+            Ok(LocalSnapshotMeta {
+                changed: true,
+                base_oid: base_oid.clone(),
+                head_oid: head_oid.clone(),
+                commit_oid: Some(commit_oid),
+                tree_oid: Some(tree_oid),
+                sha256: Some(sha256),
+                bundle_bytes: Some(bytes.len()),
+                bundle_path: Some(input.bundle_out.display().to_string()),
+                files,
+                diffstat,
+            })
+        })();
+
+        let _ = run_hardened_git(
+            &["--git-dir", &git_dir_s, "update-ref", "-d", &tmp_ref],
+            None,
+            &git_env,
+        );
+        bundle_res
+    })();
+
+    let _ = fs::remove_file(&tmp_index);
+    let _ = fs::remove_file(&tmp_bundle);
+    result
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportedCheckpoint {
     pub commit_oid: String,
     pub ref_name: String,
@@ -709,7 +1108,14 @@ pub fn import_checkpoint_bundle(input: &ImportInput<'_>) -> Result<ImportedCheck
 
     if !input.force {
         let existing = run_hardened_git(
-            &["-C", repo_s, "rev-parse", "--verify", "--quiet", input.ref_name],
+            &[
+                "-C",
+                repo_s,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                input.ref_name,
+            ],
             None,
             &[],
         );
@@ -772,26 +1178,22 @@ pub struct HeadInspection {
 /// Inspect a local Git checkout (`HEAD` OID, branch, root, origin, dirty flag).
 pub fn inspect_head(repo: &Path) -> Result<HeadInspection, String> {
     let repo_s = path_str(repo)?;
-    let repo_root = run_hardened_git(
-        &["-C", repo_s, "rev-parse", "--show-toplevel"],
+    let repo_root = run_hardened_git(&["-C", repo_s, "rev-parse", "--show-toplevel"], None, &[])?;
+    let head_oid = run_hardened_git(&["-C", repo_s, "rev-parse", "HEAD"], None, &[])?;
+    let branch = run_hardened_git(
+        &["-C", repo_s, "symbolic-ref", "--short", "HEAD"],
         None,
         &[],
-    )?;
-    let head_oid = run_hardened_git(&["-C", repo_s, "rev-parse", "HEAD"], None, &[])?;
-    let branch = run_hardened_git(&["-C", repo_s, "symbolic-ref", "--short", "HEAD"], None, &[])
-        .ok()
-        .filter(|s| !s.is_empty());
+    )
+    .ok()
+    .filter(|s| !s.is_empty());
     let origin_url = run_hardened_git(&["-C", repo_s, "remote", "get-url", "origin"], None, &[])
         .ok()
         .filter(|s| !s.is_empty());
     let project = origin_url
         .as_deref()
         .and_then(crate::config::parse_git_remote_project);
-    let porcelain = run_hardened_git(
-        &["-C", repo_s, "status", "--porcelain"],
-        None,
-        &[],
-    )?;
+    let porcelain = run_hardened_git(&["-C", repo_s, "status", "--porcelain"], None, &[])?;
     let dirty = !porcelain.is_empty();
 
     Ok(HeadInspection {
@@ -808,7 +1210,7 @@ pub fn inspect_head(repo: &Path) -> Result<HeadInspection, String> {
 pub fn run(args: &[String]) -> Result<String, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "Usage: glade-worker worktree <ensure-cache|materialize|export|import|inspect-head> [options]"
+            "Usage: glade-worker worktree <ensure-cache|materialize|export|snapshot|import|inspect-head> [options]"
                 .into(),
         );
     };
@@ -817,6 +1219,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
         "ensure-cache" => cmd_ensure_cache(rest),
         "materialize" => cmd_materialize(rest),
         "export" => cmd_export(rest),
+        "snapshot" => cmd_snapshot(rest),
         "import" => cmd_import(rest),
         "inspect-head" => cmd_inspect_head(rest),
         "--help" | "-h" | "help" => Ok(
@@ -824,6 +1227,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
              glade-worker worktree ensure-cache --project <p> --repo <path> (--cache-dir <dir> | --glade-root <dir>) [--json]\n\
              glade-worker worktree materialize --project <p> --repo <path> [--base-commit <sha>] (--attempt-dir <dir> | --glade-root <dir> --attempt-key <k>) [--cache-dir <dir>] [--bundle-path <path> [--bundle-sha256 <hex>] [--snapshot-commit <sha>]] [--json]\n\
              glade-worker worktree export --attempt-dir <dir> --base-commit <sha> --bundle-out <path> (--bare-dir <dir> | --project <p> (--cache-dir <dir> | --glade-root <dir>) [--repo <path>]) [--message <msg>] [--max-bytes <n>] [--json]\n\
+             glade-worker worktree snapshot --repo <path> --bundle-out <path> [--base-commit <sha>] [--tracked-only] [--message <msg>] [--max-bytes <n>] [--json]\n\
              glade-worker worktree import --repo <path> --bundle-path <path> --snapshot-commit <sha> (--ref <name> | --branch <name>) [--bundle-sha256 <hex>] [--force] [--json]\n\
              glade-worker worktree inspect-head --repo <path> [--json]"
                 .into(),
@@ -950,7 +1354,9 @@ fn cmd_materialize(args: &[String]) -> Result<String, String> {
                 i += 2;
             }
             "--snapshot-commit" => {
-                let val = args.get(i + 1).ok_or("--snapshot-commit requires a value")?;
+                let val = args
+                    .get(i + 1)
+                    .ok_or("--snapshot-commit requires a value")?;
                 snapshot_commit = Some(val.clone());
                 i += 2;
             }
@@ -1048,9 +1454,9 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
             }
             "--max-bytes" => {
                 let val = args.get(i + 1).ok_or("--max-bytes requires a value")?;
-                max_bytes = val
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --max-bytes \"{val}\": expected non-negative integer"))?;
+                max_bytes = val.parse::<usize>().map_err(|_| {
+                    format!("invalid --max-bytes \"{val}\": expected non-negative integer")
+                })?;
                 i += 2;
             }
             other => return Err(format!("unknown worktree export argument: {other}")),
@@ -1072,7 +1478,9 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
         }
         dir
     } else {
-        return Err("supply --bare-dir <dir> or --project <p> with --cache-dir/--glade-root".into());
+        return Err(
+            "supply --bare-dir <dir> or --project <p> with --cache-dir/--glade-root".into(),
+        );
     };
 
     let msg = message.as_deref().unwrap_or("glade-board checkpoint");
@@ -1088,6 +1496,80 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
     if json_output {
         serde_json::to_string_pretty(&result)
             .map_err(|e| format!("failed to serialize export result: {e}"))
+    } else {
+        Ok(result.commit_oid.unwrap_or_default())
+    }
+}
+
+fn cmd_snapshot(args: &[String]) -> Result<String, String> {
+    let mut repo: Option<PathBuf> = None;
+    let mut base_commit: Option<String> = None;
+    let mut tracked_only = false;
+    let mut bundle_out: Option<PathBuf> = None;
+    let mut message: Option<String> = None;
+    let mut max_bytes = MAX_CHECKPOINT_BUNDLE_BYTES;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--tracked-only" => {
+                tracked_only = true;
+                i += 1;
+            }
+            "--repo" => {
+                let val = args.get(i + 1).ok_or("--repo requires a value")?;
+                repo = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--base-commit" => {
+                let val = args.get(i + 1).ok_or("--base-commit requires a value")?;
+                base_commit = Some(val.clone());
+                i += 2;
+            }
+            "--bundle-out" => {
+                let val = args.get(i + 1).ok_or("--bundle-out requires a value")?;
+                bundle_out = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--message" => {
+                let val = args.get(i + 1).ok_or("--message requires a value")?;
+                message = Some(val.clone());
+                i += 2;
+            }
+            "--max-bytes" => {
+                let val = args.get(i + 1).ok_or("--max-bytes requires a value")?;
+                max_bytes = val.parse::<usize>().map_err(|_| {
+                    format!("invalid --max-bytes \"{val}\": expected non-negative integer")
+                })?;
+                i += 2;
+            }
+            other => return Err(format!("unknown worktree snapshot argument: {other}")),
+        }
+    }
+
+    let repo = repo.ok_or("--repo is required")?;
+    let bundle_out = bundle_out.ok_or("--bundle-out is required")?;
+    let msg = message
+        .as_deref()
+        .unwrap_or("glade-board inbound dirty checkpoint");
+
+    let result = snapshot_local_worktree(&SnapshotInput {
+        repo: &repo,
+        base_commit: base_commit.as_deref(),
+        tracked_only,
+        bundle_out: &bundle_out,
+        message: msg,
+        max_bytes,
+    })?;
+
+    if json_output {
+        serde_json::to_string_pretty(&result)
+            .map_err(|e| format!("failed to serialize snapshot result: {e}"))
     } else {
         Ok(result.commit_oid.unwrap_or_default())
     }
@@ -1130,7 +1612,9 @@ fn cmd_import(args: &[String]) -> Result<String, String> {
                 i += 2;
             }
             "--snapshot-commit" => {
-                let val = args.get(i + 1).ok_or("--snapshot-commit requires a value")?;
+                let val = args
+                    .get(i + 1)
+                    .ok_or("--snapshot-commit requires a value")?;
                 snapshot_commit = Some(val.clone());
                 i += 2;
             }
@@ -1256,7 +1740,10 @@ mod tests {
 
     #[test]
     fn slugify_project_normalizes_case_and_separators() {
-        assert_eq!(slugify_project("Example-Org/Sample.Repo"), "example-org-sample-repo");
+        assert_eq!(
+            slugify_project("Example-Org/Sample.Repo"),
+            "example-org-sample-repo"
+        );
         assert_eq!(slugify_project("glade_ai/board-1"), "glade_ai-board-1");
     }
 }
