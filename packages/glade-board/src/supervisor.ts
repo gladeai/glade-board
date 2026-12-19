@@ -12,7 +12,11 @@ import {
   postFleetUpdateStatus,
   type FleetUpdateDirective,
 } from './fleet.ts'
-import { createVercelBoardHandle, toBoardClaim } from './index.ts'
+import {
+  createVercelBoardHandle,
+  ensureCollaborationSchemas,
+  toBoardClaim,
+} from './index.ts'
 import { connectBoardAtUrl, resolveLocalBoardPaths } from './local.ts'
 import { readBoardProjectPolicies } from './policies.ts'
 import {
@@ -40,6 +44,7 @@ import {
 
 export const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
 export const DOCTOR_PROBE_TIMEOUT_MS = 30_000
+export const SESSION_RPC_POLL_INTERVAL_MS = 2_000
 
 export interface ActiveWorkerHandle {
   readonly configHash: string
@@ -146,6 +151,11 @@ export async function runSupervisedWorkers(
   const answeredSessionRequests = new Set<string>()
   let lastSessionDigest: string | undefined
   let lastSessionPublishedAtMs: number | undefined
+  let sessionSchemasEnsured = false
+  let sessionPresenceInFlight = false
+  let sessionRpcInFlight = false
+  let loggedSessionPresenceError = false
+  let loggedSessionRpcError = false
 
   const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
     await publishWorkerPresence(raw, {
@@ -420,16 +430,36 @@ export async function runSupervisedWorkers(
     null
   let fleetUpdateResult: RunSupervisedWorkersResult = {}
 
-  const pollSessions = async () => {
+  const ensureSessionSchemasOnce = async () => {
+    if (sessionSchemasEnsured) return
+    sessionSchemasEnsured = true
+    try {
+      await ensureCollaborationSchemas(raw)
+    } catch (err) {
+      // Retry on a subsequent poll if transient; never fail delegation workers.
+      sessionSchemasEnsured = false
+      if (!loggedSessionPresenceError) {
+        loggedSessionPresenceError = true
+        console.error(
+          `[glade-board] session schema registration failed (will retry): ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+  }
+
+  const pollSessionPresence = async () => {
     if (
       state.sessionShare === 'off' ||
+      sessionPresenceInFlight ||
       opts.once ||
       opts.signal.aborted ||
       opts.drainSignal?.aborted
     ) {
       return
     }
+    sessionPresenceInFlight = true
     try {
+      await ensureSessionSchemasOnce()
       const { sessions } = await sessionRegistry.listSessions({ limit: 40 })
       const published = await publishMachineSessionPresence(raw, {
         machineId,
@@ -439,18 +469,48 @@ export async function runSupervisedWorkers(
       })
       lastSessionDigest = published.digest
       lastSessionPublishedAtMs = published.publishedAtMs
-    } catch {
-      // Best-effort session presence; never fail delegation workers
+      loggedSessionPresenceError = false
+    } catch (err) {
+      if (!loggedSessionPresenceError) {
+        loggedSessionPresenceError = true
+        console.error(
+          `[glade-board] session presence publish failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    } finally {
+      sessionPresenceInFlight = false
     }
+  }
+
+  const pollSessionRpc = async () => {
+    if (
+      state.sessionShare === 'off' ||
+      sessionRpcInFlight ||
+      opts.once ||
+      opts.signal.aborted ||
+      opts.drainSignal?.aborted
+    ) {
+      return
+    }
+    sessionRpcInFlight = true
     try {
+      await ensureSessionSchemasOnce()
       await handlePendingSessionRpcRequests(raw, {
         machineId,
         share: state.sessionShare,
         registry: sessionRegistry,
         answeredRequestIds: answeredSessionRequests,
       })
-    } catch {
-      // Best-effort session RPC handling
+      loggedSessionRpcError = false
+    } catch (err) {
+      if (!loggedSessionRpcError) {
+        loggedSessionRpcError = true
+        console.error(
+          `[glade-board] session RPC poll failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    } finally {
+      sessionRpcInFlight = false
     }
   }
 
@@ -488,6 +548,7 @@ export async function runSupervisedWorkers(
 
   await reconcile(true)
   await checkFleetUpdates()
+  void pollSessionPresence()
 
   if (opts.once) {
     // Wait until all single-shot worker loops finish their first turn.
@@ -507,12 +568,15 @@ export async function runSupervisedWorkers(
     let settled = false
     let timer: ReturnType<typeof setInterval> | undefined
     let fleetTimer: ReturnType<typeof setInterval> | undefined
+    let sessionRpcTimer: ReturnType<typeof setInterval> | undefined
 
     const stopTimers = () => {
       if (timer) clearInterval(timer)
       if (fleetTimer) clearInterval(fleetTimer)
+      if (sessionRpcTimer) clearInterval(sessionRpcTimer)
       timer = undefined
       fleetTimer = undefined
+      sessionRpcTimer = undefined
     }
 
     const startTimers = () => {
@@ -531,8 +595,17 @@ export async function runSupervisedWorkers(
       const fleetPollMs = Math.min(reprobeIntervalMs, 15_000)
       fleetTimer = setInterval(() => {
         void checkFleetUpdates()
-        void pollSessions()
+        void pollSessionPresence()
       }, fleetPollMs)
+      // Poll `sessions/rpc` on a tighter cadence so remote transcript RPCs
+      // resolve comfortably inside DEFAULT_SESSION_RPC_TIMEOUT_MS (10s).
+      const rpcPollMs = Math.min(
+        reprobeIntervalMs,
+        SESSION_RPC_POLL_INTERVAL_MS,
+      )
+      sessionRpcTimer = setInterval(() => {
+        void pollSessionRpc()
+      }, rpcPollMs)
     }
 
     const finish = () => {
