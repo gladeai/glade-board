@@ -85,7 +85,7 @@ projects = ["agent-plugins"]
       assert.equal(refusedMissingLabel.status, 'refused')
       assert.equal(refusedMissingLabel.code, 'missing_origin_label')
 
-      // 2. MCP delegate with explicit provenance (GLADE_ORIGIN_HOST wins over model arg; raw origin spoof ignored)
+      // 2. MCP delegate with explicit provenance (GLADE_ORIGIN_HOST wins over model arg; raw origin spoof ignored; label normalized)
       const prevOriginHost = process.env.GLADE_ORIGIN_HOST
       process.env.GLADE_ORIGIN_HOST = 'antigravity'
       let delegated: { threadId: string; assignmentId: string }
@@ -96,7 +96,7 @@ projects = ["agent-plugins"]
             project: 'agent-plugins',
             colleague: 'claude-reviewer',
             summary: 'Check MCP + worker wiring',
-            originLabel: 'Testing MCP + worker wiring',
+            originLabel: '  Testing   MCP +\nworker wiring  ',
             originHost: 'spoofed-host',
             originSessionId: 'conv-mcp-1',
             origin: { kind: 'human', host: 'spoofed' },
@@ -190,37 +190,76 @@ projects = ["agent-plugins"]
       assert.equal(outcome.status, 'verdict_posted')
       assert.ok(outcome.verdictMessageId)
 
-      // 4a. MCP inspect with peek: true does NOT settle or record a receipt
-      const peeked = (await handleBoardMcpToolCall(
+      // 4a. MCP inspect refuses missing/invalid role
+      const invalidRole = (await handleBoardMcpToolCall(
         'board_inspect',
-        { threadId: delegated.threadId, peek: true },
+        { threadId: delegated.threadId },
+        { rootDir: tmpHome, configPath },
+      )) as { status?: string; code?: string }
+      assert.equal(invalidRole.status, 'refused')
+      assert.equal(invalidRole.code, 'invalid_role')
+
+      // 4b. MCP inspect with role: 'observer' does NOT settle or record a receipt
+      const observed = (await handleBoardMcpToolCall(
+        'board_inspect',
+        { threadId: delegated.threadId, role: 'observer' },
         { rootDir: tmpHome, configPath },
       )) as {
         taskState: { state: string; blockKind: string }
         receipts: unknown[]
         settledOnRead?: boolean
       }
-      assert.equal(peeked.taskState.state, 'blocked')
-      assert.equal(peeked.taskState.blockKind, 'awaiting_review')
-      assert.equal(peeked.receipts.length, 0)
-      assert.equal(peeked.settledOnRead, undefined)
+      assert.equal(observed.taskState.state, 'blocked')
+      assert.equal(observed.taskState.blockKind, 'awaiting_review')
+      assert.equal(observed.receipts.length, 0)
+      assert.equal(observed.settledOnRead, undefined)
 
-      // 4b. MCP inspect from a mismatched sessionId does NOT settle
+      // 4c. MCP inspect with role: 'owner' from a mismatched host returns settlementSkipped: 'host_mismatch'
+      process.env.GLADE_ORIGIN_HOST = 'codex'
+      try {
+        const hostMismatch = (await handleBoardMcpToolCall(
+          'board_inspect',
+          { threadId: delegated.threadId, role: 'owner' },
+          { rootDir: tmpHome, configPath },
+        )) as {
+          taskState: { state: string }
+          receipts: unknown[]
+          settlementSkipped?: string
+        }
+        assert.equal(hostMismatch.taskState.state, 'blocked')
+        assert.equal(hostMismatch.receipts.length, 0)
+        assert.equal(hostMismatch.settlementSkipped, 'host_mismatch')
+      } finally {
+        if (prevOriginHost === undefined) delete process.env.GLADE_ORIGIN_HOST
+        else process.env.GLADE_ORIGIN_HOST = prevOriginHost
+      }
+
+      // 4d. MCP inspect from a mismatched sessionId returns settlementSkipped: 'session_mismatch'
       const mismatched = (await handleBoardMcpToolCall(
         'board_inspect',
-        { threadId: delegated.threadId, sessionId: 'other-session-id' },
+        {
+          threadId: delegated.threadId,
+          role: 'owner',
+          sessionId: 'other-session-id',
+        },
         { rootDir: tmpHome, configPath },
       )) as {
         taskState: { state: string; blockKind: string }
         receipts: unknown[]
+        settlementSkipped?: string
       }
       assert.equal(mismatched.taskState.state, 'blocked')
       assert.equal(mismatched.receipts.length, 0)
+      assert.equal(mismatched.settlementSkipped, 'session_mismatch')
 
-      // 4c. MCP inspect by owner records glade.receipt@1 and settles to completed
+      // 4e. MCP inspect by owner records glade.receipt@1 and settles to completed
       const inspected = (await handleBoardMcpToolCall(
         'board_inspect',
-        { threadId: delegated.threadId, sessionId: 'conv-mcp-1' },
+        {
+          threadId: delegated.threadId,
+          role: 'owner',
+          sessionId: 'conv-mcp-1',
+        },
         { rootDir: tmpHome, configPath },
       )) as {
         taskState: { state: string; blockKind?: string }
@@ -243,21 +282,33 @@ projects = ["agent-plugins"]
       )
       assert.deepEqual(inspected.diagnostics, [])
 
-      // 5. MCP review -> needs_followup on a read-settled completed thread creates a linked Round 2 task
-      const followUp = (await handleBoardMcpToolCall(
-        'board_review',
-        {
-          threadId: delegated.threadId,
-          verdictMessageId: outcome.verdictMessageId,
-          decision: 'needs_followup',
-          notes: 'Dig deeper on edge cases.',
-          followUpSummary: 'Check Round 2 linked follow-up behavior.',
-        },
-        { rootDir: tmpHome, configPath },
-      )) as {
+      // 5. Cross-host MCP review -> needs_followup on a read-settled completed thread creates a linked Round 2 task
+      //    without forging Round 1's antigravity sessionId onto a codex host, and stamps glade.decision=needs_followup on Round 1.
+      process.env.GLADE_ORIGIN_HOST = 'codex'
+      let followUp: {
         status: string
         nextThreadId: string
         nextAssignmentId: string
+      }
+      try {
+        followUp = (await handleBoardMcpToolCall(
+          'board_review',
+          {
+            threadId: delegated.threadId,
+            verdictMessageId: outcome.verdictMessageId,
+            decision: 'needs_followup',
+            notes: 'Dig deeper on edge cases.',
+            followUpSummary: 'Check Round 2 linked follow-up behavior.',
+          },
+          { rootDir: tmpHome, configPath },
+        )) as {
+          status: string
+          nextThreadId: string
+          nextAssignmentId: string
+        }
+      } finally {
+        if (prevOriginHost === undefined) delete process.env.GLADE_ORIGIN_HOST
+        else process.env.GLADE_ORIGIN_HOST = prevOriginHost
       }
       assert.equal(followUp.status, 'continued')
       assert.ok(followUp.nextThreadId)
@@ -280,7 +331,8 @@ projects = ["agent-plugins"]
         /refusing forked assignment/i,
       )
 
-      // 5c. Linked Round 2 inherits provenance and exposes predecessorThreadId in board_list_threads
+      // 5c. Linked Round 2 inherits label, drops mismatched cross-host sessionId, exposes predecessorThreadId,
+      //     and Round 1 retains latestDecision: 'needs_followup' despite the cross-link reply.
       const openAfterFollowUp = (await handleBoardMcpToolCall(
         'board_list_threads',
         { project: 'agent-plugins', state: 'open' },
@@ -289,15 +341,16 @@ projects = ["agent-plugins"]
         threads: {
           threadId: string
           predecessorThreadId?: string
-          origin?: { label?: string; sessionId?: string }
+          origin?: { host?: string; label?: string; sessionId?: string }
         }[]
       }
       const round2Row = openAfterFollowUp.threads.find(
         (t) => t.threadId === followUp.nextThreadId,
       )
       assert.equal(round2Row?.predecessorThreadId, delegated.threadId)
+      assert.equal(round2Row?.origin?.host, 'codex')
       assert.equal(round2Row?.origin?.label, 'Testing MCP + worker wiring')
-      assert.equal(round2Row?.origin?.sessionId, 'conv-mcp-1')
+      assert.equal(round2Row?.origin?.sessionId, undefined)
 
       // 6. Second thread: settle on read, then post-read explicit rejection stamps glade.decision=rejected
       const outcome2 = await runWorkerTask({
@@ -309,7 +362,7 @@ projects = ["agent-plugins"]
       assert.equal(outcome2.status, 'verdict_posted')
       const inspected2 = (await handleBoardMcpToolCall(
         'board_inspect',
-        { threadId: overlap.threadId },
+        { threadId: overlap.threadId, role: 'owner' },
         { rootDir: tmpHome, configPath },
       )) as { taskState: { state: string }; settledOnRead?: boolean }
       assert.equal(inspected2.taskState.state, 'completed')
@@ -334,6 +387,10 @@ projects = ["agent-plugins"]
       )) as {
         threads: { threadId: string; latestDecision?: string }[]
       }
+      const r1CompletedRow = completedThreads.threads.find(
+        (t) => t.threadId === delegated.threadId,
+      )
+      assert.equal(r1CompletedRow?.latestDecision, 'needs_followup')
       const rejectedRow = completedThreads.threads.find(
         (t) => t.threadId === overlap.threadId,
       )

@@ -16,16 +16,19 @@ import {
   GLADE_REVIEW_SCHEMA,
   GLADE_VERDICT_SCHEMA,
   continueInLinkedTask,
+  continueOnThread,
   createAssignment,
   postDelivery,
   postVerdictAndHold,
   readCollaborationThread,
+  recordReviewAndSettle,
   settleConsumedThread,
   type AttestedWorker,
   type GladeAssignmentV1,
 } from '@gladeai/glade-board-protocol/collaboration'
 import { resolveCodexPredecessor } from '../src/codex-predecessor.ts'
 import { delegationProjector } from '../src/projector.ts'
+import { parseDelegateCliArgs } from '../src/setup.ts'
 
 function createMemoryBoard(): {
   readonly board: BoardHandle
@@ -155,9 +158,16 @@ function createMemoryBoard(): {
       async label(messageId, input) {
         const t = threads.get(messageId)
         if (!t) return
+        const nextLabels: Record<string, string> = {
+          ...t.root.labels,
+          ...input.set,
+        }
+        for (const k of input.unset ?? []) {
+          delete nextLabels[k]
+        }
         threads.set(messageId, {
           ...t,
-          root: { ...t.root, labels: { ...t.root.labels, ...input.set } },
+          root: { ...t.root, labels: nextLabels },
         })
       },
       block(schema, data) {
@@ -614,5 +624,175 @@ describe('RFC 0007 read-to-settle, convergence, projector, and cross-thread Code
     assert.equal(GLADE_VERDICT_SCHEMA, 'glade.verdict@1')
     assert.equal(GLADE_RECEIPT_SCHEMA, 'glade.receipt@1')
     assert.equal(GLADE_REVIEW_SCHEMA, 'glade.review@1')
+  })
+
+  it('settles an expired worker lease in ready state when a durable verdict is already posted', async () => {
+    const { board } = createMemoryBoard()
+    const assignment: GladeAssignmentV1 = {
+      assignmentId: 'assign-expired-lease',
+      origin: { kind: 'agent', host: 'antigravity', label: 'Expired lease' },
+      reviewer: 'coordinator',
+      project: { name: 'wycats/daily' },
+      target: { profile: 'work-astra', constraints: {} },
+      guidance: { artifactDigest: 'local', revision: 'v1' },
+      brief: { promptHash: 'sha256:exp', summary: 'Review' },
+      reviewPolicy: 'independent_review',
+    }
+    const root = await createAssignment(
+      board,
+      'delegation/wycats-daily',
+      assignment,
+    )
+    const worker = board.as('work-astra')
+    const claim = await worker.tasks.claim(root.id)
+    // Worker posts verdict then its lease expires back to `ready` still assigned to work-astra
+    const verdict = await worker.reply(root.id, {
+      text: worker.block(GLADE_VERDICT_SCHEMA, {
+        assignmentId: 'assign-expired-lease',
+        attemptId: 'att-1',
+        contributionId: 'contrib-1',
+        outcome: 'completed_turn',
+        hasWrittenReply: true,
+        summary: 'Finished right before lease expiry.',
+      }),
+    })
+    await claim.held.release()
+    assert.equal((await board.readThread(root.id)).task?.state, 'ready')
+
+    const settled = await settleConsumedThread(
+      board,
+      root.id,
+      {
+        assignmentId: 'assign-expired-lease',
+        verdictMessageId: verdict.id,
+        receipt: {
+          assignmentId: 'assign-expired-lease',
+          verdictMessageId: verdict.id,
+          consumedAt: new Date().toISOString(),
+        },
+      },
+      { coordinatorProfile: 'coordinator' },
+    )
+    assert.equal(settled.settled, true)
+    assert.equal(settled.thread.task?.state, 'completed')
+  })
+
+  it('recordReviewAndSettle uses refreshed task state after reply and stamps glade.decision, while continueOnThread unsets it', async () => {
+    const { board, threads } = createMemoryBoard()
+    const assignment: GladeAssignmentV1 = {
+      assignmentId: 'assign-race',
+      origin: { kind: 'agent', host: 'antigravity', label: 'Race test' },
+      reviewer: 'coordinator',
+      project: { name: 'wycats/daily' },
+      target: { profile: 'work-astra', constraints: {} },
+      guidance: { artifactDigest: 'local', revision: 'v1' },
+      brief: { promptHash: 'sha256:race', summary: 'Review' },
+      reviewPolicy: 'independent_review',
+    }
+    const root = await createAssignment(
+      board,
+      'delegation/wycats-daily',
+      assignment,
+    )
+    const worker = board.as('work-astra')
+    const claim = await worker.tasks.claim(root.id)
+    const verdict = await postVerdictAndHold(worker, claim.held, root.id, {
+      assignmentId: 'assign-race',
+      attemptId: 'att-1',
+      contributionId: 'contrib-1',
+      outcome: 'completed_turn',
+      hasWrittenReply: true,
+      summary: 'Reply.',
+    })
+
+    // Simulate concurrent completion landing during recordReviewAndSettle's board.reply()
+    const wrappedBoard: BoardHandle = {
+      ...board,
+      async reply(tid, input) {
+        const res = await board.reply(tid, input)
+        const t = threads.get(tid)!
+        threads.set(tid, {
+          ...t,
+          task: { ...t.task!, state: 'completed', blockKind: undefined },
+        })
+        return res
+      },
+    }
+
+    await recordReviewAndSettle(
+      wrappedBoard,
+      root.id,
+      {
+        assignmentId: 'assign-race',
+        contributionId: 'contrib-1',
+        verdictMessageId: verdict.id,
+        decision: 'rejected',
+        notes: 'Race rejection.',
+      },
+      { coordinatorProfile: 'coordinator' },
+    )
+    assert.equal(
+      threads.get(root.id)?.root.labels['glade.decision'],
+      'rejected',
+    )
+
+    // Verify continueOnThread unsets a stale glade.decision label
+    const root2 = await createAssignment(board, 'delegation/wycats-daily', {
+      ...assignment,
+      assignmentId: 'assign-r2-unset',
+    })
+    const claim2 = await worker.tasks.claim(root2.id)
+    const verdict2 = await postVerdictAndHold(worker, claim2.held, root2.id, {
+      assignmentId: 'assign-r2-unset',
+      attemptId: 'att-1',
+      contributionId: 'contrib-2',
+      outcome: 'completed_turn',
+      hasWrittenReply: true,
+      summary: 'Round 1.',
+    })
+    await board.label!(root2.id, { set: { 'glade.decision': 'rejected' } })
+    await continueOnThread(
+      board,
+      root2.id,
+      {
+        assignmentId: 'assign-r2-unset',
+        contributionId: 'contrib-2',
+        verdictMessageId: verdict2.id,
+        decision: 'needs_followup',
+        notes: 'Retry',
+      },
+      {
+        ...assignment,
+        assignmentId: 'assign-r2-next',
+        predecessor: { threadId: root2.id, contributionId: 'contrib-2' },
+      },
+    )
+    assert.equal(
+      threads.get(root2.id)?.root.labels['glade.decision'],
+      undefined,
+    )
+  })
+
+  it('parseDelegateCliArgs consumes provenance and reviewer value flags without leaking into positionals', () => {
+    const parsed = parseDelegateCliArgs(
+      [
+        '--reviewer',
+        'coordinator',
+        '--origin-kind',
+        'agent',
+        '--origin-host',
+        'codex',
+        '--origin-session',
+        'sess-1',
+        '--origin-label',
+        'Testing CLI flags',
+        'work-astra',
+        'Inspect diff',
+      ],
+      'wycats/daily',
+    )
+    assert.equal(parsed.colleague, 'work-astra')
+    assert.equal(parsed.summary, 'Inspect diff')
+    assert.equal(parsed.project, 'wycats/daily')
   })
 })

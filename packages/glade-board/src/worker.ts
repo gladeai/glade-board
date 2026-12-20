@@ -138,6 +138,11 @@ export async function sweepPersistedClaims(opts: {
               r.data.verdictMessageId === verdict.messageId,
           )
         ) {
+          const isClientPrincipal = Boolean(
+            postHoldView.assignments
+              .at(-1)
+              ?.by.principal.startsWith('board:client'),
+          )
           await settleConsumedThread(
             opts.board,
             claim.taskId,
@@ -146,9 +151,7 @@ export async function sweepPersistedClaims(opts: {
               verdictMessageId: verdict.messageId,
             },
             {
-              coordinatorProfile: opts.board.profile
-                ? 'coordinator'
-                : undefined,
+              coordinatorProfile: isClientPrincipal ? undefined : 'coordinator',
             },
           ).catch(() => undefined)
         }
@@ -373,11 +376,18 @@ export async function runWorkerTask(
               r.data.verdictMessageId === verdict.messageId,
           )
         ) {
+          const isClientPrincipal = Boolean(
+            postHoldView.assignments
+              .at(-1)
+              ?.by.principal.startsWith('board:client'),
+          )
           await settleConsumedThread(
             board,
             taskId,
             { assignmentId, verdictMessageId: verdict.messageId },
-            { coordinatorProfile: board.profile ? 'coordinator' : undefined },
+            {
+              coordinatorProfile: isClientPrincipal ? undefined : 'coordinator',
+            },
           )
         }
       } catch {

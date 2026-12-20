@@ -73,7 +73,7 @@ Without `--round`, `fetch` selects the latest verdict carrying a checkpoint (whi
 
 ## Publishing explicitly
 
-Accepting a review settles the board task without pushing to a remote repository. When you want a remote branch or pull request, publish the round you inspected:
+Accepting a review settles the board task without pushing to a remote repository. For agent-delegated (`reviewer: "coordinator"`) worktree tasks, MCP `board_inspect` with `role: "owner"` also settles the task on read while keeping the uploaded checkpoint bundle durable on the completed thread, so `glade-board fetch` and `glade-board publish` still work identically; use `reviewer: "human"` (the CLI default) when you want a patch held in `awaiting_review` until an explicit review. When you want a remote branch or pull request, publish the round you inspected:
 
 ```sh
 glade-board publish THREAD_ID --round 1 --repo . --branch fix/windows-paths --pr

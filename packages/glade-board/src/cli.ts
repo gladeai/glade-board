@@ -1100,7 +1100,7 @@ async function main(): Promise<void> {
         : parsed.summary
       if (!project || !colleague || !summary) {
         console.error(
-          'Usage: glade-board delegate [<target> "<summary>"] [--project <org/repo>] [--colleague <name>] [--summary <text> | --summary-file <path>] [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--dirty [--tracked-only] [--repo <path>]] [--machine <id>] [--json]',
+          'Usage: glade-board delegate [<target> "<summary>"] [--project <org/repo>] [--colleague <name>] [--summary <text> | --summary-file <path>] [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--dirty [--tracked-only] [--repo <path>]] [--machine <id>] [--reviewer human|coordinator] [--origin-kind human|agent] [--origin-host <host>] [--origin-session <id>] [--origin-label <text>] [--json]',
         )
         process.exit(1)
       }
@@ -1119,23 +1119,16 @@ async function main(): Promise<void> {
         )
         process.exit(1)
       }
-      const isInteractiveHuman = Boolean(
-        process.stdin.isTTY && process.stdout.isTTY,
-      )
       const reviewerRaw = flagValue(args, '--reviewer')
       const reviewer: 'coordinator' | 'human' =
-        reviewerRaw === 'human'
+        reviewerRaw === 'human' || reviewerRaw === undefined
           ? 'human'
           : reviewerRaw === 'coordinator'
             ? 'coordinator'
-            : reviewerRaw === undefined
-              ? isInteractiveHuman
-                ? 'human'
-                : 'coordinator'
-              : (() => {
-                  console.error('--reviewer must be "coordinator" or "human".')
-                  process.exit(1)
-                })()
+            : (() => {
+                console.error('--reviewer must be "coordinator" or "human".')
+                process.exit(1)
+              })()
       const originKindRaw = flagValue(args, '--origin-kind')
       const originKind: 'agent' | 'human' =
         originKindRaw === 'human'
@@ -1260,11 +1253,17 @@ async function main(): Promise<void> {
         const machine = view.progress.machine
           ? ` (${view.progress.machine})`
           : ''
+        const consumedSuffix =
+          view.receipts.length > 0 &&
+          view.reviews.length === 0 &&
+          view.progress.state === 'completed'
+            ? ' (consumed)'
+            : ''
         console.log(
-          `Thread ${view.threadId} · state=${view.progress.state}${machine}${elapsed}`,
+          `Thread ${view.threadId} · state=${view.progress.state}${consumedSuffix}${machine}${elapsed}`,
         )
         console.log(
-          `  Assignments: ${String(view.assignments.length)} · Deliveries: ${String(view.deliveries.length)} · Verdicts: ${String(view.verdicts.length)} · Reviews: ${String(view.reviews.length)}`,
+          `  Assignments: ${String(view.assignments.length)} · Deliveries: ${String(view.deliveries.length)} · Verdicts: ${String(view.verdicts.length)} · Receipts: ${String(view.receipts.length)} · Reviews: ${String(view.reviews.length)}`,
         )
         const latestVerdict = view.verdicts.at(-1)
         if (latestVerdict) {

@@ -1000,9 +1000,14 @@ export async function postVerdictAndHold(
           r.data.verdictMessageId === message.id,
       )
       if (hasReceipt) {
+        const isClientPrincipal = Boolean(
+          postHoldView.assignments
+            .at(-1)
+            ?.by.principal.startsWith('board:client'),
+        )
         const coordinatorProfile =
           opts?.coordinatorProfile ??
-          (board.profile ? 'coordinator' : undefined)
+          (isClientPrincipal ? undefined : 'coordinator')
         await settleConsumedThread(
           board,
           threadId,
@@ -1094,11 +1099,7 @@ export async function settleConsumedThread(
       ? board.as(targetProfile)
       : board
 
-  if (task.state === 'ready') {
-    if (!assigneeMatchesProfile(task.assignee, targetProfile)) {
-      return { settled: false, thread }
-    }
-  } else if (task.state !== 'blocked') {
+  if (task.state !== 'blocked' && task.state !== 'ready') {
     return { settled: false, thread }
   }
 
@@ -1106,6 +1107,13 @@ export async function settleConsumedThread(
     if (task.state === 'blocked') {
       await board.tasks.assign(threadId, targetProfile ?? null)
       await board.tasks.unblock(threadId)
+    } else if (
+      task.state === 'ready' &&
+      !assigneeMatchesProfile(task.assignee, targetProfile)
+    ) {
+      // Recover an expired worker lease after a durable verdict was already
+      // posted and receipted (RFC 0007): reassign to coordinator before claim.
+      await board.tasks.assign(threadId, targetProfile ?? null)
     }
 
     const claim = await claimHandle.tasks.claim(threadId)
@@ -1199,9 +1207,10 @@ export async function recordReviewAndSettle(
     text: block,
     idempotencyKey: `${valid.assignmentId}:${valid.verdictMessageId}:review`,
   })
-  const persistedReview = readCollaborationThread(
-    await board.readThread(threadId),
-  ).reviews.find((r) => r.data.verdictMessageId === valid.verdictMessageId)
+  const refreshedThread = await board.readThread(threadId)
+  const persistedReview = readCollaborationThread(refreshedThread).reviews.find(
+    (r) => r.data.verdictMessageId === valid.verdictMessageId,
+  )
   if (persistedReview && persistedReview.data.decision !== valid.decision) {
     throw new Error(
       `Verdict "${valid.verdictMessageId}" was already reviewed with decision "${persistedReview.data.decision}"; refusing conflicting decision "${valid.decision}".`,
@@ -1212,13 +1221,17 @@ export async function recordReviewAndSettle(
     return message
   }
 
-  const state = thread.task?.state
-  if (state === 'completed' || state === 'failed') {
-    if (state === 'completed' && valid.decision === 'rejected' && board.label) {
+  const stampDecisionLabel = async () => {
+    if (board.label) {
       await board
-        .label(threadId, { set: { 'glade.decision': 'rejected' } })
+        .label(threadId, { set: { 'glade.decision': valid.decision } })
         .catch(() => undefined)
     }
+  }
+
+  const state = refreshedThread.task?.state
+  if (state === 'completed' || state === 'failed') {
+    await stampDecisionLabel()
     return message
   }
 
@@ -1247,6 +1260,7 @@ export async function recordReviewAndSettle(
       truncateBoardReason(valid.notes || 'Rejected in review'),
     )
   }
+  await stampDecisionLabel()
   return message
 }
 
@@ -1319,6 +1333,11 @@ export async function continueOnThread(
     })
   }
   await board.tasks.assign(threadId, validNext.target.profile)
+  if (board.label) {
+    await board
+      .label(threadId, { unset: ['glade.decision'] })
+      .catch(() => undefined)
+  }
   const latest = await board.readThread(threadId)
   if (latest.task?.state === 'blocked') {
     await board.tasks.unblock(threadId)
@@ -1456,6 +1475,12 @@ export async function continueInLinkedTask(
       idempotencyKey: `${validReview.verdictMessageId}:${validNext.assignmentId}:continued`,
     })
     .catch(() => undefined)
+
+  if (board.label) {
+    await board
+      .label(threadId, { set: { 'glade.decision': 'needs_followup' } })
+      .catch(() => undefined)
+  }
 
   return { reviewMessage, assignmentMessage, nextThreadId }
 }

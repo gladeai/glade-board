@@ -546,6 +546,7 @@ export async function runSupervisedWorkers(
     )
   }
 
+  void ensureSessionSchemasOnce()
   await reconcile(true)
   await checkFleetUpdates()
   void pollSessionPresence()

@@ -206,7 +206,7 @@ export async function localBoardStatus(
 /**
  * Start (or reuse) the explicit singleton local `vb serve` instance on a fixed
  * port, wait until `/api/board` responds, persist `server.json` (`0600`), and
- * ensure the five `glade.*@1` schemas are registered.
+ * ensure the six `glade.*@1` schemas are registered.
  */
 export async function startLocalBoard(
   options: LocalBoardOptions = {},

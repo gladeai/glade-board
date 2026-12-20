@@ -131,8 +131,9 @@ const TOOL_DEFINITIONS = [
         },
         originLabel: {
           type: 'string',
+          maxLength: 140,
           description:
-            'Required concise human-readable description of what the calling session is trying to accomplish or why it is delegating (e.g. "Drafting wycats/daily design doc").',
+            'Required concise single-line human-readable description (max 140 chars) of what the calling session is trying to accomplish or why it is delegating (e.g. "Drafting wycats/daily design doc").',
         },
       },
     },
@@ -140,16 +141,17 @@ const TOOL_DEFINITIONS = [
   {
     name: 'board_inspect',
     description:
-      'Inspect a Board delegation thread, returning task state, attested deliveries, immutable verdicts, receipts, reviews, and diagnostics. For reviewer="coordinator" threads with a completed_turn verdict, reading records glade.receipt@1 and settles the task to completed unless peek=true is passed (or sessionId differs from origin.sessionId). Owners must NOT pass peek=true on threads they delegated; peek=true is strictly for bystanders, dashboards, and sibling agents observing someone else\'s thread.',
+      'Inspect a Board delegation thread, returning task state, attested deliveries, immutable verdicts, receipts, reviews, and diagnostics. Pass role="owner" if this session delegated the thread (harmless read while running; records glade.receipt@1 and settles to completed on the first read after a completed_turn verdict for reviewer="coordinator", unless blocked by a host or session mismatch). Pass role="observer" for bystanders, dashboards, or sibling agents inspecting someone else\'s thread.',
     inputSchema: {
       type: 'object',
-      required: ['threadId'],
+      required: ['threadId', 'role'],
       properties: {
         threadId: { type: 'string' },
-        peek: {
-          type: 'boolean',
+        role: {
+          type: 'string',
+          enum: ['owner', 'observer'],
           description:
-            "When true, read the thread without recording a receipt or initiating settlement. Strictly for bystanders, dashboards, and sibling agents observing another session's thread; owners must omit peek or pass false.",
+            'Factual caller relationship to this thread: "owner" if this session delegated the thread (safe on every poll while running; settles once a completed_turn verdict arrives), or "observer" if viewing another session\'s thread read-only.',
         },
         sessionId: {
           type: 'string',
@@ -243,23 +245,23 @@ export async function handleBoardMcpToolCall(
         args.reviewer === 'human' || args.reviewer === 'coordinator'
           ? args.reviewer
           : 'coordinator'
-      const originLabel =
-        typeof args.originLabel === 'string' && args.originLabel.trim()
-          ? args.originLabel.trim()
-          : undefined
-      if (!originLabel) {
+      const normalizedOriginLabel =
+        typeof args.originLabel === 'string'
+          ? args.originLabel.replace(/\s+/g, ' ').trim().slice(0, 140)
+          : ''
+      if (!normalizedOriginLabel) {
         return {
           status: 'refused',
           code: 'missing_origin_label',
           message: 'originLabel is required on MCP board_delegate.',
           remediation:
-            'Pass a concise originLabel describing what the calling session is trying to accomplish (for example, "Drafting wycats/daily design doc").',
+            'Pass a concise single-line originLabel (max 140 chars) describing what the calling session is trying to accomplish (for example, "Drafting wycats/daily design doc").',
         }
       }
       const originHost =
-        process.env.GLADE_ORIGIN_HOST?.trim() ||
+        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() ||
         (typeof args.originHost === 'string' && args.originHost.trim()
-          ? args.originHost.trim()
+          ? args.originHost.trim().toLowerCase()
           : undefined)
       const originSessionId =
         typeof args.originSessionId === 'string' && args.originSessionId.trim()
@@ -273,7 +275,7 @@ export async function handleBoardMcpToolCall(
           kind: 'agent',
           ...(originHost ? { host: originHost } : {}),
           ...(originSessionId ? { sessionId: originSessionId } : {}),
-          label: originLabel,
+          label: normalizedOriginLabel,
         },
         reviewer,
         workspace:
@@ -295,13 +297,25 @@ export async function handleBoardMcpToolCall(
     }
 
     case 'board_inspect': {
-      const host = process.env.GLADE_ORIGIN_HOST?.trim() || undefined
+      const role = args.role
+      if (role !== 'owner' && role !== 'observer') {
+        return {
+          status: 'refused',
+          code: 'invalid_role',
+          message:
+            'role ("owner" | "observer") is required on MCP board_inspect.',
+          remediation:
+            'Pass role="owner" if this session delegated the thread, or role="observer" if inspecting another session\'s thread read-only.',
+        }
+      }
+      const host =
+        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() || undefined
       const sessionId =
         (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
         process.env.GLADE_ORIGIN_SESSION_ID?.trim() ||
         undefined
       return coordinator.inspect(String(args.threadId ?? ''), {
-        settle: args.peek !== true,
+        settle: role === 'owner',
         convergeExistingReceipt: true,
         ...(host || sessionId
           ? {
@@ -315,10 +329,11 @@ export async function handleBoardMcpToolCall(
     }
 
     case 'board_review': {
-      const originHost = process.env.GLADE_ORIGIN_HOST?.trim() || undefined
+      const originHost =
+        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() || undefined
       const originLabel =
         typeof args.originLabel === 'string' && args.originLabel.trim()
-          ? args.originLabel.trim()
+          ? args.originLabel.replace(/\s+/g, ' ').trim().slice(0, 140)
           : undefined
       const originSessionId =
         typeof args.originSessionId === 'string' && args.originSessionId.trim()
@@ -359,7 +374,7 @@ export async function handleBoardMcpToolCall(
 }
 
 /**
- * Run a minimal stdio JSON-RPC 2.0 MCP server exposing the four Board
+ * Run a minimal stdio JSON-RPC 2.0 MCP server exposing the five Board
  * delegation tools to Antigravity, Codex, VS Code, or any MCP host.
  */
 export async function runBoardMcpServer(

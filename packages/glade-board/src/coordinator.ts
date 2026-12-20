@@ -16,7 +16,7 @@ import {
   type GladeReceiptConsumer,
 } from '@gladeai/glade-board-protocol/collaboration'
 import { runAgentDelegationDoctor, type DoctorReport } from './executor.ts'
-import { createVercelBoardHandle } from './index.ts'
+import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import {
   connectBoardAtUrl,
   localBoardStatus,
@@ -200,6 +200,7 @@ export interface ThreadProgressSnapshot {
 export interface InspectedThreadView extends CollaborationThreadView {
   readonly progress: ThreadProgressSnapshot
   readonly settledOnRead?: boolean | undefined
+  readonly settlementSkipped?: 'host_mismatch' | 'session_mismatch' | undefined
 }
 
 export interface BoardCoordinator {
@@ -336,10 +337,11 @@ export function createBoardCoordinator(
     ): Promise<InspectedThreadView> {
       const threadId = threadIdRaw.trim()
       if (!threadId) throw new Error('threadId is required.')
-      const { handle } = await connectBoard(options)
+      const { handle, raw } = await connectBoard(options)
       let thread = await handle.readThread(threadId)
       let view = readCollaborationThread(thread)
       let settledOnRead: boolean | undefined
+      let settlementSkipped: 'host_mismatch' | 'session_mismatch' | undefined
       const extraDiagnostics: CollaborationDiagnostic[] = []
 
       const initialAssignment = view.assignments.at(-1)?.data
@@ -362,16 +364,17 @@ export function createBoardCoordinator(
         )
       const coordinatorProfile = options.coordinatorProfile ?? 'coordinator'
       const taskState = view.taskState?.state
-      const isCoordinatorReady =
-        taskState === 'ready' &&
-        (!view.taskState?.assignee ||
-          view.taskState.assignee === coordinatorProfile ||
-          view.taskState.assignee.endsWith(`+${coordinatorProfile}`))
       const isSettleableState =
         (taskState === 'blocked' &&
           view.taskState?.blockKind === 'awaiting_review') ||
-        isCoordinatorReady ||
+        (taskState === 'ready' && Boolean(initialVerdict)) ||
         (taskState === 'claimed' && Boolean(initialVerdict))
+
+      const originHost = initialAssignment?.origin?.host?.trim().toLowerCase()
+      const callerHost = inspectOpts.consumer?.host?.trim().toLowerCase()
+      const hostMismatch = Boolean(
+        originHost && callerHost && originHost !== callerHost,
+      )
 
       const originSid = initialAssignment?.origin?.sessionId?.trim()
       const callerSid = inspectOpts.consumer?.sessionId?.trim()
@@ -385,8 +388,19 @@ export function createBoardCoordinator(
         initialVerdict.data.hasWrittenReply === true &&
         !hasAnyReview
 
+      if (
+        inspectOpts.settle === true &&
+        verdictEligible &&
+        isSettleableState &&
+        !hasMatchingReceipt
+      ) {
+        if (hostMismatch) settlementSkipped = 'host_mismatch'
+        else if (sessionMismatch) settlementSkipped = 'session_mismatch'
+      }
+
       const shouldWriteAndSettle =
         inspectOpts.settle === true &&
+        !hostMismatch &&
         !sessionMismatch &&
         verdictEligible &&
         isSettleableState
@@ -397,26 +411,26 @@ export function createBoardCoordinator(
         verdictEligible &&
         ((taskState === 'blocked' &&
           view.taskState?.blockKind === 'awaiting_review') ||
-          isCoordinatorReady)
+          taskState === 'ready')
 
       if (
         (shouldWriteAndSettle || shouldConvergeExisting) &&
         initialAssignment &&
         initialVerdict
       ) {
-        try {
-          const consumer: GladeReceiptConsumer | undefined =
-            inspectOpts.consumer?.host || inspectOpts.consumer?.sessionId
-              ? {
-                  ...(inspectOpts.consumer.host
-                    ? { host: inspectOpts.consumer.host }
-                    : {}),
-                  ...(inspectOpts.consumer.sessionId
-                    ? { sessionId: inspectOpts.consumer.sessionId }
-                    : {}),
-                }
-              : undefined
-          const settled = await settleConsumedThread(
+        const consumer: GladeReceiptConsumer | undefined =
+          inspectOpts.consumer?.host || inspectOpts.consumer?.sessionId
+            ? {
+                ...(inspectOpts.consumer.host
+                  ? { host: inspectOpts.consumer.host }
+                  : {}),
+                ...(inspectOpts.consumer.sessionId
+                  ? { sessionId: inspectOpts.consumer.sessionId }
+                  : {}),
+              }
+            : undefined
+        const runSettle = () =>
+          settleConsumedThread(
             handle,
             threadId,
             {
@@ -435,16 +449,35 @@ export function createBoardCoordinator(
             },
             { coordinatorProfile },
           )
+        try {
+          const settled = await runSettle()
           thread = settled.thread
           view = readCollaborationThread(thread)
           settledOnRead = settled.settled
         } catch (err) {
-          settledOnRead = false
-          extraDiagnostics.push({
-            messageId: initialVerdict.messageId,
-            code: 'settlement_error',
-            detail: `Read-to-settle failed (returning thread unread): ${err instanceof Error ? err.message : String(err)}`,
-          })
+          // One-shot lazy schema registration + retry for upgraded hosted Boards
+          // where glade.receipt@1 has not yet been registered.
+          let retried = false
+          if (shouldWriteAndSettle) {
+            try {
+              await ensureCollaborationSchemas(raw)
+              const settled = await runSettle()
+              thread = settled.thread
+              view = readCollaborationThread(thread)
+              settledOnRead = settled.settled
+              retried = true
+            } catch {
+              // Fall through to non-fatal diagnostic below.
+            }
+          }
+          if (!retried) {
+            settledOnRead = false
+            extraDiagnostics.push({
+              messageId: initialVerdict.messageId,
+              code: 'settlement_error',
+              detail: `Read-to-settle failed (returning thread unread): ${err instanceof Error ? err.message : String(err)}`,
+            })
+          }
         }
       }
 
@@ -482,6 +515,7 @@ export function createBoardCoordinator(
           ? { diagnostics: [...view.diagnostics, ...extraDiagnostics] }
           : {}),
         ...(settledOnRead !== undefined ? { settledOnRead } : {}),
+        ...(settlementSkipped ? { settlementSkipped } : {}),
         progress: {
           state: view.taskState?.state ?? 'unknown',
           ...(latestAssignment
@@ -829,6 +863,16 @@ export function createBoardCoordinator(
         if (currentState === 'completed') {
           const priorOrigin = reviewedAssignment.origin
           const callerOrigin = input.origin
+          const effectiveHost = callerOrigin?.host ?? priorOrigin?.host
+          const sameHost =
+            !effectiveHost ||
+            !priorOrigin?.host ||
+            effectiveHost.toLowerCase() === priorOrigin.host.toLowerCase()
+          const inheritedSessionId = sameHost
+            ? priorOrigin?.sessionId
+            : undefined
+          const effectiveSessionId =
+            callerOrigin?.sessionId ?? inheritedSessionId
           const mergedOrigin: AssignmentOrigin | undefined =
             callerOrigin || priorOrigin
               ? {
@@ -836,14 +880,9 @@ export function createBoardCoordinator(
                     callerOrigin?.kind === 'human'
                       ? 'human'
                       : (priorOrigin?.kind ?? callerOrigin?.kind ?? 'agent'),
-                  ...(callerOrigin?.host || priorOrigin?.host
-                    ? { host: callerOrigin?.host ?? priorOrigin?.host }
-                    : {}),
-                  ...(callerOrigin?.sessionId || priorOrigin?.sessionId
-                    ? {
-                        sessionId:
-                          callerOrigin?.sessionId ?? priorOrigin?.sessionId,
-                      }
+                  ...(effectiveHost ? { host: effectiveHost } : {}),
+                  ...(effectiveSessionId
+                    ? { sessionId: effectiveSessionId }
                     : {}),
                   ...(callerOrigin?.label || priorOrigin?.label
                     ? { label: callerOrigin?.label ?? priorOrigin?.label }
