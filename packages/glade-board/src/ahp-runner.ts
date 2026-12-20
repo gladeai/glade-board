@@ -1,7 +1,10 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { GladeAssignmentV1 } from '@gladeai/glade-board-protocol/collaboration'
+import type {
+  CollaborationThreadView,
+  GladeAssignmentV1,
+} from '@gladeai/glade-board-protocol/collaboration'
 import { resolveAbsoluteCliPath, runSubprocess } from './subprocess.ts'
 import type { ColleagueTarget, SavedAssignmentTarget } from './targets.ts'
 import type { TurnExecutionResult } from './worker.ts'
@@ -118,6 +121,11 @@ export async function runAhpColleagueTurn(opts: {
   readonly binaryPath: string
   readonly runsDir: string
   readonly runDir: string
+  readonly threadId?: string | undefined
+  readonly readThread?:
+    | ((threadId: string) => Promise<CollaborationThreadView>)
+    | undefined
+  readonly machine?: string | undefined
   readonly safeThread: string
   readonly safeAssignment: string
   readonly assignment: GladeAssignmentV1
@@ -134,6 +142,9 @@ export async function runAhpColleagueTurn(opts: {
     binaryPath,
     runsDir,
     runDir,
+    threadId,
+    readThread,
+    machine,
     safeThread,
     safeAssignment,
     assignment,
@@ -158,6 +169,109 @@ export async function runAhpColleagueTurn(opts: {
     }
   }
   const isContinuation = prevRef !== null
+  if (
+    isContinuation &&
+    assignment.predecessor &&
+    threadId &&
+    assignment.predecessor.threadId !== threadId
+  ) {
+    const previous = assignment.predecessor
+    if (!readThread) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary:
+          'Cross-thread AHP continuation requires readThread to verify predecessor thread (fail-closed).',
+        error: 'missing_predecessor_reader',
+      }
+    }
+    let predecessorThread: CollaborationThreadView
+    try {
+      predecessorThread = await readThread(previous.threadId)
+    } catch (err) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: `Failed to read AHP predecessor thread "${previous.threadId}": ${err instanceof Error ? err.message : String(err)}`,
+        error: 'predecessor_read_failed',
+      }
+    }
+    const matchingVerdicts = predecessorThread.verdicts.filter(
+      (v) => v.data.contributionId === previous.contributionId,
+    )
+    if (
+      predecessorThread.threadId !== previous.threadId ||
+      matchingVerdicts.length !== 1
+    ) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary:
+          'Missing or ambiguous AHP predecessor verdict on linked thread (fail-closed).',
+        error: 'invalid_predecessor_verdict',
+      }
+    }
+    const verdict = matchingVerdicts[0]!
+    const matchingAssignments = predecessorThread.assignments.filter(
+      (a) => a.data.assignmentId === verdict.data.assignmentId,
+    )
+    const matchingDeliveries = predecessorThread.deliveries.filter(
+      (d) =>
+        d.data.assignmentId === verdict.data.assignmentId &&
+        d.data.attemptId === verdict.data.attemptId &&
+        d.data.transportState === 'answered' &&
+        d.data.conversationRef === previous.conversationRef,
+    )
+    if (matchingAssignments.length !== 1 || matchingDeliveries.length !== 1) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary:
+          'Missing or ambiguous AHP predecessor assignment or answered delivery (fail-closed).',
+        error: 'invalid_predecessor_delivery',
+      }
+    }
+    const prior = matchingAssignments[0]!.data
+    const delivery = matchingDeliveries[0]!.data
+    const effectiveMachine = machine ?? delivery.attested.machine
+    if (
+      prior.project.name !== assignment.project.name ||
+      prior.project.workspaceMode !== assignment.project.workspaceMode ||
+      prior.project.workspace !== assignment.project.workspace ||
+      prior.target.profile !== assignment.target.profile ||
+      (effectiveMachine &&
+        assignment.target.constraints.machine &&
+        assignment.target.constraints.machine !== effectiveMachine) ||
+      (delivery.attested.machine &&
+        effectiveMachine &&
+        delivery.attested.machine !== effectiveMachine)
+    ) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary:
+          'AHP predecessor does not match project, workspace, profile, or pinned machine (fail-closed).',
+        error: 'predecessor_mismatch',
+      }
+    }
+    const hasBoundReview = predecessorThread.reviews.some(
+      ({ data }) =>
+        data.decision === 'needs_followup' &&
+        data.verdictMessageId === verdict.messageId &&
+        data.assignmentId === verdict.data.assignmentId &&
+        data.contributionId === previous.contributionId &&
+        data.successorAssignmentId === assignment.assignmentId,
+    )
+    if (!hasBoundReview) {
+      return {
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary:
+          'Cross-thread AHP continuation requires a needs_followup review on the predecessor thread bound to this successorAssignmentId (fail-closed).',
+        error: 'missing_successor_review',
+      }
+    }
+  }
   // Per-thread action store keyed by opaque threadKey (never leaks host absolute paths).
   const threadKey = prevRef?.threadKey ?? safeThread
   const actionStore = join(runsDir, 'threads', threadKey, 'ahp-action-store')

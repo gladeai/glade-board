@@ -167,6 +167,13 @@ export interface BoardHandle extends BoardReads {
   as(profile: string): BoardHandle
   post(channel: string, input: BoardMessageInput): Promise<BoardMessage>
   reply(threadId: string, input: BoardMessageInput): Promise<BoardMessage>
+  label?(
+    messageId: string,
+    input: {
+      readonly set?: Readonly<Record<string, string>> | undefined
+      readonly unset?: readonly string[] | undefined
+    },
+  ): Promise<void>
   upload?(
     input: BoardAttachmentUpload,
     opts?: { readonly signal?: AbortSignal | undefined },

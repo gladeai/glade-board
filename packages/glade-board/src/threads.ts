@@ -2,6 +2,7 @@ import type { Board as VercelBoard } from '@vercel/board'
 import type {
   AssignmentOrigin,
   AssignmentReviewer,
+  ReviewDecision,
 } from '@gladeai/glade-board-protocol/collaboration'
 
 export interface BoardThreadSummary {
@@ -14,6 +15,8 @@ export interface BoardThreadSummary {
   readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
   readonly origin?: AssignmentOrigin | undefined
   readonly reviewer?: AssignmentReviewer | undefined
+  readonly predecessorThreadId?: string | undefined
+  readonly latestDecision?: ReviewDecision | undefined
   readonly state: string
   readonly blockKind?: string | undefined
   readonly replies: number
@@ -60,6 +63,7 @@ function extractAssignmentMeta(msg: {
   readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
   readonly origin?: AssignmentOrigin | undefined
   readonly reviewer?: AssignmentReviewer | undefined
+  readonly predecessorThreadId?: string | undefined
 } {
   const blocks = Array.isArray(msg.blocks)
     ? (msg.blocks as readonly {
@@ -89,6 +93,9 @@ function extractAssignmentMeta(msg: {
         readonly target?: {
           readonly profile?: unknown
           readonly constraints?: { readonly machine?: unknown }
+        }
+        readonly predecessor?: {
+          readonly threadId?: unknown
         }
       }
       const origin: AssignmentOrigin | undefined =
@@ -121,6 +128,11 @@ function extractAssignmentMeta(msg: {
         data.project.workspace.trim()
           ? data.project.workspace.trim()
           : undefined
+      const predecessorThreadId =
+        typeof data.predecessor?.threadId === 'string' &&
+        data.predecessor.threadId.trim()
+          ? data.predecessor.threadId.trim()
+          : undefined
       return {
         projectName:
           typeof data.project?.name === 'string'
@@ -140,6 +152,7 @@ function extractAssignmentMeta(msg: {
             : undefined,
         ...(origin ? { origin } : {}),
         ...(reviewer ? { reviewer } : {}),
+        ...(predecessorThreadId ? { predecessorThreadId } : {}),
       }
     }
   }
@@ -165,6 +178,39 @@ function extractLatestDeliveryMachine(
         b.data as { readonly attested?: { readonly machine?: unknown } }
       ).attested?.machine
       if (typeof m === 'string' && m.length > 0) return m
+    }
+  }
+  return undefined
+}
+
+function parseReviewDecision(value: unknown): ReviewDecision | undefined {
+  return value === 'accepted' ||
+    value === 'rejected' ||
+    value === 'needs_followup'
+    ? value
+    : undefined
+}
+
+function extractLatestDecision(
+  labels: Readonly<Record<string, string>> | undefined,
+  last: { readonly blocks?: unknown } | null,
+): ReviewDecision | undefined {
+  const fromLabel = parseReviewDecision(labels?.['glade.decision'])
+  if (fromLabel) return fromLabel
+  if (!last || !Array.isArray(last.blocks)) return undefined
+  for (const b of last.blocks as readonly {
+    readonly schema?: unknown
+    readonly data?: unknown
+  }[]) {
+    if (
+      b.schema === 'glade.review' &&
+      typeof b.data === 'object' &&
+      b.data !== null
+    ) {
+      const decision = parseReviewDecision(
+        (b.data as { readonly decision?: unknown }).decision,
+      )
+      if (decision) return decision
     }
   }
   return undefined
@@ -281,6 +327,7 @@ export async function listBoardThreads(
         taskColleague && taskColleague !== 'coordinator'
           ? taskColleague
           : (meta.colleague ?? taskColleague)
+      const latestDecision = extractLatestDecision(msg.labels, entry.last)
       const updatedAt = latest.editedAt ?? latest.createdAt ?? msg.createdAt
 
       out.push({
@@ -293,6 +340,10 @@ export async function listBoardThreads(
         ...(meta.workspaceMode ? { workspaceMode: meta.workspaceMode } : {}),
         ...(meta.origin ? { origin: meta.origin } : {}),
         ...(meta.reviewer ? { reviewer: meta.reviewer } : {}),
+        ...(meta.predecessorThreadId
+          ? { predecessorThreadId: meta.predecessorThreadId }
+          : {}),
+        ...(latestDecision ? { latestDecision } : {}),
         state: task.state,
         ...(task.blocked?.kind ? { blockKind: task.blocked.kind } : {}),
         replies: entry.replies,

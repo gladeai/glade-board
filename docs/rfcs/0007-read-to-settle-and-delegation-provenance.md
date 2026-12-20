@@ -25,7 +25,7 @@ const view = await board_inspect({ threadId })
 After this RFC, delegations carry parent context from creation and settle automatically when the coordinator reads a completed verdict, while observers can read without settling and Round 2 follow-ups still work cleanly:
 
 ```ts
-// After: explicit provenance, read-to-settle consumption, opt-out peek for observers
+// After: explicit provenance, factual owner/observer role, read-to-settle consumption
 const { threadId } = await board_delegate({
   project: 'wycats/daily',
   colleague: 'work-astra',
@@ -34,11 +34,11 @@ const { threadId } = await board_delegate({
   originSessionId: '022fe743-69f9-4cd7-b780-dcdd39971c4e',
 })
 
-// Parent reads the completed_turn verdict -> records glade.receipt@1 and settles task
-const view = await board_inspect({ threadId })
+// Parent polls/reads as owner -> harmless while running; settles on first completed_turn read
+const view = await board_inspect({ threadId, role: 'owner' })
 
-// Bystander observers or sibling agents read without settling
-const snapshot = await board_inspect({ threadId, peek: true })
+// Bystander observers or sibling agents inspect read-only
+const snapshot = await board_inspect({ threadId, role: 'observer' })
 ```
 
 ## Motivation
@@ -61,9 +61,9 @@ The core mistake in treating every `awaiting_review` hold identically is conflat
 
 Workers should continue holding finished turns in `awaiting_review` rather than auto-completing on delivery. Keeping that hold means `awaiting_review` on a `reviewer: 'coordinator'` thread carries one sharp, actionable meaning: the colleague finished, and the parent agent has not yet come back to read the reply.
 
-Once the parent agent calls `board_inspect` on a `reviewer: 'coordinator'` thread whose latest verdict is a written `completed_turn`, reading *is* consumption. `board_inspect` records a `noSync` `glade.receipt@1` frame on the thread and converges the Board task to `completed` as part of returning the thread view (unless the caller passes `peek: true`). The parent no longer has to remember a second housekeeping RPC just to clear its own inbox.
+Once the parent agent calls `board_inspect({ threadId, role: 'owner' })` on a `reviewer: 'coordinator'` thread whose latest verdict is a written `completed_turn`, reading *is* consumption. `board_inspect` records a `noSync` `glade.receipt@1` frame on the thread and converges the Board task to `completed` as part of returning the thread view. Asking for the caller's factual relationship (`role: 'owner' | 'observer'`) rather than an action verb (`consume` vs `peek`) avoids both accidental bystander settlement on shared MCP servers and the polling trap where an owner polling a running thread reaches for `peek` and accidentally skips settlement once the verdict arrives. The parent no longer has to remember a second housekeeping RPC just to clear its own inbox.
 
-Explicit judgment stays gated everywhere it genuinely matters. Human-commissioned delegations (`reviewer: 'human'`), legacy threads where `reviewer` was omitted, and any abnormal outcome (`interrupted`, `failed`, `constraint_mismatch`, a verdict with no written reply, or a `needs_reconciliation` or `missing_workspace` hold) are never settled by `board_inspect`. Those cases still require an explicit `board_review` decision or operator action.
+Explicit judgment stays gated everywhere it genuinely matters. Human-commissioned delegations (`reviewer: 'human'`), legacy threads where `reviewer` was omitted, and any abnormal outcome (`interrupted`, `failed`, `constraint_mismatch`, a verdict with no written reply, or a `needs_reconciliation` or `missing_workspace` hold) are never settled by `board_inspect`. Those cases still require an explicit `board_review` decision or operator action. Coordinator-owned worktree delegations (`workspaceMode: 'worktree'`) *do* settle on `board_inspect({ role: 'owner' })` once a `completed_turn` verdict arrives—their thin Git bundle checkpoint remains durable and fetchable/publishable on the `completed` thread—while human-reviewed patches use `reviewer: 'human'` (or the CLI default) so they remain held until explicit review.
 
 ```mermaid
 flowchart LR
@@ -101,7 +101,7 @@ The Board records `origin: { kind: 'agent', host: 'antigravity', sessionId: '022
 
 #### Path 1: Ordinary consumption (happy path)
 
-A few minutes later, the Antigravity lead checks on `work-astra` with `board_inspect({ threadId })`. Because the thread is held in `awaiting_review`, `reviewer` is `'coordinator'`, the latest verdict is a written `completed_turn`, and `peek` defaults to `false`, `board_inspect` records `glade.receipt@1`, settles the Board task to `completed`, and returns the full `InspectedThreadView` (with `settledOnRead: true`). The lead incorporates `work-astra`'s notes directly into `docs/design.md` and answers the user. No cleanup RPC is needed, `board_list_threads({ state: 'open' })` no longer lists the thread, and Workbench never surfaces a stale **Needs attention** card.
+A few minutes later, the Antigravity lead checks on `work-astra` with `board_inspect({ threadId, role: 'owner' })`. While `work-astra` is still running (`claimed`), `role: 'owner'` is a harmless read; on the first call after `work-astra` posts a written `completed_turn` verdict (with matching `origin.host` and `origin.sessionId`), `board_inspect` records `glade.receipt@1`, settles the Board task to `completed`, and returns the full `InspectedThreadView` (with `settledOnRead: true`). The lead incorporates `work-astra`'s notes directly into `docs/design.md` and answers the user. No cleanup RPC is needed, `board_list_threads({ state: 'open' })` no longer lists the thread, and Workbench never surfaces a stale **Needs attention** card.
 
 #### Path 2: Immediate Round 2 follow-up
 
@@ -129,9 +129,9 @@ When the operator opens Workbench after the thread goes unread past the escalati
 
 Three boundaries protect against accidental settlement. First, operator UIs and CLI inspection do not call MCP `board_inspect`: Workbench reads threads via `handle.readThread()`, and the terminal CLI `glade-board inspect <threadId>` invokes `coordinator.inspect(threadId)` with settlement disabled (`settle: false`), so opening a thread in Workbench or a shell never steals a parent agent's read.
 
-Second, MCP observers such as fleet-monitoring coordinator skills or sibling agents inspecting someone else's thread call `board_inspect({ threadId, peek: true })`. The thread view is returned verbatim and the `awaiting_review` hold remains untouched for the owning parent. Even if an observer forgets `peek: true`, no data is ever lost: the immutable verdict stays on the thread and `board_inspect` still returns the full prose to the real parent when it comes back; the accidental read only clears the "unread" alert early.
+Second, MCP observers such as fleet-monitoring coordinator skills or sibling agents inspecting someone else's thread must declare `role: 'observer'` (`board_inspect({ threadId, role: 'observer' })`). Because `role` is required, an observer cannot settle a thread on autopilot by omitting a flag; and even if a cross-host or cross-session bystander mistakenly passes `role: 'owner'`, the `GLADE_ORIGIN_HOST` and `sessionId` mismatch guards keep the thread read-only and report `settlementSkipped: 'host_mismatch' | 'session_mismatch'` so an intentional cross-session handoff knows it stayed open and can close it explicitly via `board_review(decision: 'accepted')`. Even in the narrowest edge case where two sessions on the same host omit `sessionId` and one passes `role: 'owner'` on the other's thread, no data is ever lost: the immutable verdict stays on the thread and `board_inspect` still returns the full prose to the real parent when it comes back.
 
-Third, human-commissioned reviews and non-clean outcomes stay strictly gated. If the lead delegated with `reviewer: 'human'` so the user could inspect `work-astra`'s findings directly in Workbench, or if `work-astra` terminated with `outcome: 'interrupted'`, `'failed'`, `'constraint_mismatch'`, `hasWrittenReply: false`, or a `needs_reconciliation` hold, calling `board_inspect({ threadId })` (even with `peek: false`) never writes a receipt or settles the task.
+Third, human-commissioned reviews and non-clean outcomes stay strictly gated. If the lead delegated with `reviewer: 'human'` so the user could inspect `work-astra`'s findings directly in Workbench, or if `work-astra` terminated with `outcome: 'interrupted'`, `'failed'`, `'constraint_mismatch'`, `hasWrittenReply: false`, or a `needs_reconciliation` hold, calling `board_inspect({ threadId, role: 'owner' })` never writes a receipt or settles the task.
 
 ## Reference-Level Explanation
 
@@ -179,14 +179,15 @@ export interface InspectThreadOptions {
 export interface InspectedThreadView extends CollaborationThreadView {
   readonly progress: ThreadProgressSnapshot
   readonly settledOnRead?: boolean | undefined
+  readonly settlementSkipped?: 'host_mismatch' | 'session_mismatch' | undefined
 }
 ```
 
 `coordinator.inspect(threadId, opts)` invokes read-settlement if and only if all six fail-closed conditions hold:
 
-1. `opts?.settle === true` (supplied by MCP `board_inspect` when `args.peek !== true`, and never by `glade-board inspect` CLI or `handle.readThread()`). As a separate convergence rule, if a valid `glade.receipt@1` for the latest verdict already exists on the thread while the task is still `blocked` (`awaiting_review`) or `ready` assigned to the coordinator, *any* MCP `board_inspect` (even `peek: true`) may finish task settlement because consumption has already been durably recorded.
-2. No caller session mismatch: if both `latestAssignment.origin?.sessionId` and `opts?.consumer?.sessionId` are non-empty and differ, `coordinator.inspect()` treats the caller as a bystander and skips writing a new receipt or initiating settlement (still finishing convergence if a receipt already exists). When either session ID is absent—such as after an MCP server restart or from a host that does not expose a session ID—the `peek: true` convention governs.
-3. `view.taskState?.state` is `'blocked'` with `blockKind === 'awaiting_review'`, OR `'ready'` assigned to the coordinator profile (recovering from a partial-settlement crash after `assign` and `unblock`), OR `'claimed'` when the matching verdict reply is already present on the thread (handling a read arriving during `postVerdictAndHold`'s write-then-block window).
+1. `opts?.settle === true` (supplied by MCP `board_inspect` when `args.role === 'owner'`, and never by `glade-board inspect` CLI or `handle.readThread()`). As a separate convergence rule (`convergeExistingReceipt: true`), if a valid `glade.receipt@1` for the latest verdict already exists on the thread while the task is still `blocked` (`awaiting_review`) or `ready`, *any* MCP `board_inspect` (regardless of `role` or mismatch) finishes task settlement because consumption has already been durably recorded.
+2. No caller host or session mismatch: if both `latestAssignment.origin?.host` and `opts?.consumer?.host` are non-empty and differ (case-insensitive), or if both `latestAssignment.origin?.sessionId` and `opts?.consumer?.sessionId` are non-empty and differ, `coordinator.inspect()` treats the caller as a bystander, skips writing a new receipt or initiating settlement, and reports `settlementSkipped: 'host_mismatch' | 'session_mismatch'` on the returned view (still finishing convergence if a receipt already exists).
+3. `view.taskState?.state` is `'blocked'` with `blockKind === 'awaiting_review'`, OR `'ready'` when the matching verdict reply is already present (recovering either from a partial-settlement crash after `assign`/`unblock` or from an expired worker lease after a durable verdict was posted), OR `'claimed'` when the matching verdict reply is already present on the thread (handling a read arriving during `postVerdictAndHold`'s write-then-block window).
 4. The latest assignment on the thread (`latestAssignment = view.assignments.at(-1)?.data`) exists and explicitly specifies `latestAssignment.reviewer === 'coordinator'`. Using `reviewer === 'coordinator'` rather than introducing a new `reviewPolicy` enum value ensures older workers continue validating `glade.assignment@1` cleanly (`packages/glade-board/src/worker.ts`). Threads with `reviewer: 'human'` or `reviewer === undefined` (legacy pre-`reviewer` assignments) are never read-settled.
 5. The latest `glade.verdict@1` matching `latestAssignment.assignmentId` exists and has both `outcome === 'completed_turn'` and `hasWrittenReply === true`.
 6. No `glade.review@1` block of *any* decision (`accepted`, `rejected`, or `needs_followup`) already exists for that verdict, preventing settlement underneath a partially completed `needs_followup` continuation.
@@ -195,13 +196,14 @@ The resulting behavior across all combinations is summarized below:
 
 | Caller path | `reviewer` | Task state / `blockKind` | Latest verdict (`outcome`, `hasWrittenReply`) | Action on read |
 | --- | --- | --- | --- | --- |
-| MCP `board_inspect` (`peek: false` / omitted) | `'coordinator'` | `blocked` / `awaiting_review` | `'completed_turn'`, `true` | Write `glade.receipt@1`, settle to `completed` |
-| MCP `board_inspect` (`peek: false` / omitted) | `'coordinator'` | `ready` (assigned to coordinator) | `'completed_turn'`, `true` | Ensure `glade.receipt@1`, finish settling to `completed` |
-| MCP `board_inspect` (`peek: false` / omitted) | `'coordinator'` | `claimed` (verdict already posted) | `'completed_turn'`, `true` | Write `glade.receipt@1`; post-hold check converges to `completed` |
-| MCP `board_inspect` (`peek: true` or mismatched `sessionId`) | `'coordinator'` | Any (no existing receipt) | Any | Pure read; no receipt, no state change (finishes pending settlement only if a receipt already exists) |
-| MCP `board_inspect` (any `peek`) | `'human'` or omitted | Any | Any | Pure read; no receipt, no state change |
-| MCP `board_inspect` (any `peek`) | `'coordinator'` | `blocked` / `awaiting_review` | Non-`completed_turn` or `hasWrittenReply: false` | Pure read; no receipt, no state change |
-| MCP `board_inspect` (any `peek`) | `'coordinator'` | `blocked` / `needs_reconciliation` or `missing_workspace` | Any / none | Pure read; no receipt, no state change |
+| MCP `board_inspect` (`role: 'owner'`, no mismatch) | `'coordinator'` | `blocked` / `awaiting_review` | `'completed_turn'`, `true` | Write `glade.receipt@1`, settle to `completed` |
+| MCP `board_inspect` (`role: 'owner'`, no mismatch) | `'coordinator'` | `ready` (verdict already posted) | `'completed_turn'`, `true` | Ensure `glade.receipt@1`, reassign if needed, settle to `completed` |
+| MCP `board_inspect` (`role: 'owner'`, no mismatch) | `'coordinator'` | `claimed` (verdict already posted) | `'completed_turn'`, `true` | Write `glade.receipt@1`; post-hold check converges to `completed` |
+| MCP `board_inspect` (`role: 'owner'`, host or session mismatch) | `'coordinator'` | Any (no existing receipt) | Any | Pure read + `settlementSkipped`; finishes pending settlement only if a receipt already exists |
+| MCP `board_inspect` (`role: 'observer'`) | `'coordinator'` | Any (no existing receipt) | Any | Pure read; finishes pending settlement only if a receipt already exists |
+| MCP `board_inspect` (any `role`) | `'human'` or omitted | Any | Any | Pure read; no receipt, no state change |
+| MCP `board_inspect` (any `role`) | `'coordinator'` | `blocked` / `awaiting_review` | Non-`completed_turn` or `hasWrittenReply: false` | Pure read; no receipt, no state change |
+| MCP `board_inspect` (any `role`) | `'coordinator'` | `blocked` / `needs_reconciliation` or `missing_workspace` | Any / none | Pure read; no receipt, no state change |
 | CLI `glade-board inspect` / Workbench `readThread()` | Any | Any | Any | Pure read; no receipt, no state change |
 
 #### Convergent settlement helper (`settleConsumedThread`)
@@ -210,13 +212,13 @@ Settlement lives in `settleConsumedThread(board, threadId, receipt, opts)` in `p
 
 1. Post `glade.receipt@1` (`noSync: true`, `idempotencyKey: ${assignmentId}:${verdictMessageId}:receipt`) before mutating task state. Immediately re-read the thread after writing the receipt: if the task is now `blocked` (`awaiting_review`) or `ready` assigned to the coordinator, continue to step 2; if it is still `claimed`, stop and return `{ settled: false }` because the worker's write-then-read post-hold check will see this receipt after placing the hold and finish convergence.
 2. Derive `targetProfile = opts?.coordinatorProfile ?? board.profile` (matching `recordReviewAndSettle()` so in-process `board:client` handles with no bound profile assign `null` and do not fail profile resolution) and `claimHandle = targetProfile && targetProfile !== board.profile ? board.as(targetProfile) : board`.
-3. If the task is in `blocked`, reassign via `board.tasks.assign(threadId, targetProfile ?? null)` and call `board.tasks.unblock(threadId)`. If the task is already in `ready` assigned to `targetProfile` (recovery after a crash between `unblock` and `claim`), skip straight to claiming.
+3. If the task is in `blocked`, reassign via `board.tasks.assign(threadId, targetProfile ?? null)` and call `board.tasks.unblock(threadId)`. If the task is already in `ready` assigned to `targetProfile` (recovery after a crash between `unblock` and `claim`), skip straight to claiming; if it is in `ready` assigned to the worker profile (an expired lease after a durable verdict was already posted), reassign via `board.tasks.assign(threadId, targetProfile ?? null)` before claiming.
 4. Claim the task under `claimHandle.tasks.claim(threadId)`. Immediately inside the fenced claim, re-read the thread via `board.readThread(threadId)` and verify that `latestAssignment.assignmentId`, the target verdict, and the absence of any `glade.review@1` for that verdict still hold. If a newer Round 2 assignment or a `glade.review@1` appeared mid-race, call `claim.held.release()` and return `{ settled: false }` instead of completing a superseded round.
 5. Call `claim.held.complete('Consumed via board_inspect')` and return `{ settled: true }`.
 
 To keep `packages/protocol` strictly backend-agnostic (with no import of `@vercel/board`'s error classes), `settleConsumedThread()` wraps steps 3–5 in a single catch: on any error, it re-reads the thread once. If the fresh read shows `task?.state === 'completed'`, it returns `{ settled: false, thread: freshThread }` so concurrent `board_inspect` callers never fail on a race; otherwise it rethrows.
 
-Critically, **a settlement failure must never fail the read.** `coordinator.inspect()` wraps the entire `settleConsumedThread()` call in `try/catch`: if writing `glade.receipt@1` fails (for example, because `ensureCollaborationSchemas()` has not yet registered `glade.receipt@1` on a hosted Board) or a transient settlement error occurs, `coordinator.inspect()` still returns the full `InspectedThreadView` with `settledOnRead: false` and appends an explicit diagnostic explaining why settlement did not complete. When settlement succeeds, `coordinator.inspect()` re-reads the thread (or rebuilds `taskState` cleanly with `blockKind` and `blockReason` cleared) so the returned `InspectedThreadView` reports `taskState.state === 'completed'`, `progress.state === 'completed'`, the recorded `receipts` entry, and `settledOnRead: true`.
+Critically, **a settlement failure must never fail the read.** `supervisor.ts` registers `ensureCollaborationSchemas(raw)` best-effort unconditionally on startup (even when `sessions.share = 'off'`), and `coordinator.inspect()` wraps `settleConsumedThread()` with a one-shot lazy `ensureCollaborationSchemas(raw)` + retry if writing `glade.receipt@1` fails on an upgraded hosted Board. If settlement still fails after retry, `coordinator.inspect()` still returns the full `InspectedThreadView` with `settledOnRead: false` and appends a `settlement_error` diagnostic explaining why settlement did not complete. When settlement succeeds, `coordinator.inspect()` returns the refreshed `InspectedThreadView` reporting `taskState.state === 'completed'`, `progress.state === 'completed'`, the recorded `receipts` entry, and `settledOnRead: true`.
 
 #### Worker-side post-hold receipt check (`postVerdictAndHold`, `sweepPersistedClaims`, and `runWorkerTask`)
 
@@ -242,7 +244,7 @@ In `@vercel/board@0.86.1`, `finished(task)` includes `completed`, `failed`, and 
 
 #### Blocked threads (in-place continuation)
 
-When `view.taskState?.state === 'blocked'` (human-gated threads, `peek: true` reads, or failed/interrupted verdicts), `coordinator.review()` keeps the existing single-thread `continueOnThread()` flow with two hardening updates. First, `continueOnThread()` also stamps `successorAssignmentId: validNext.assignmentId` on its `glade.review@1` (`needs_followup`) block so that if a concurrent read-settle completes the task mid-flight and a retry transitions to the linked path, the existing review already binds `nextId` instead of rejecting the retry as a fork (if an in-place assignment reply had already landed before the conflict, Round 1 retains that benign phantom round sharing `nextId` while execution proceeds on the linked task). Second, to prevent `@vercel/board` `409 duplicate_id` collisions if an in-place reply key is ever reused as a root task key, `continueOnThread()` checks `view.assignments` for `validNext.assignmentId` before replying (protecting in-flight retries across upgrades) and uses `${validNext.assignmentId}:inplace` as the reply `idempotencyKey` while `createAssignment()` retains `valid.assignmentId`.
+When `view.taskState?.state === 'blocked'` (human-gated threads, `role: 'observer'` reads, or failed/interrupted verdicts), `coordinator.review()` keeps the existing single-thread `continueOnThread()` flow with three hardening updates. First, `continueOnThread()` also stamps `successorAssignmentId: validNext.assignmentId` on its `glade.review@1` (`needs_followup`) block so that if a concurrent read-settle completes the task mid-flight and a retry transitions to the linked path, the existing review already binds `nextId` instead of rejecting the retry as a fork (if an in-place assignment reply had already landed before the conflict, Round 1 retains that benign phantom round sharing `nextId` while execution proceeds on the linked task). Second, to prevent `@vercel/board` `409 duplicate_id` collisions if an in-place reply key is ever reused as a root task key, `continueOnThread()` checks `view.assignments` for `validNext.assignmentId` before replying (protecting in-flight retries across upgrades) and uses `${validNext.assignmentId}:inplace` as the reply `idempotencyKey` while `createAssignment()` retains `valid.assignmentId`. Third, `continueOnThread()` unsets any `glade.decision` hint label on `threadId` so Round 2 never carries a stale Round 1 decision label.
 
 #### Completed threads without prior review (linked follow-up task)
 
@@ -256,9 +258,9 @@ Implement `continueInLinkedTask(board, threadId, review, nextAssignment, opts)` 
 
 1. Compute a deterministic candidate `nextId` (`input.nextAssignmentId?.trim() || assign-followup-${sha256(verdictMessageId + ':' + nextPromptHash).slice(0, 16)}`) and include `successorAssignmentId: nextId` on the `GladeReviewV1` payload.
 2. Pre-check `view.reviews` on `threadId` before writing: if a review for `verdictMessageId` already exists with a conflicting decision (`accepted`/`rejected`) or a different `successorAssignmentId`, refuse immediately before hitting the wire. Otherwise post `glade.review@1` (`decision: 'needs_followup'`) on `threadId` with `idempotencyKey: ${verdict.data.assignmentId}:${verdictMessageId}:review`—wrapping the write so that if `@vercel/board` returns a `409 duplicate_id` conflict (thrown when the same key is sent with a different body), the helper re-reads `threadId` and inspects the persisted review. Re-read `threadId` to confirm the persisted review: if it has a conflicting decision or a different `successorAssignmentId`, throw and refuse the forked `followUpSummary` rather than spawning a second parallel task against the same runner directory or AHP session. If it persisted `needs_followup` with the matching `successorAssignmentId`, continue to steps 3–5 so retries after a mid-flight failure converge cleanly without duplicating Round 2.
-3. Resolve the target channel from `thread.root.channel` (falling back to `projectChannelName(reviewedAssignment.project.name)` if needed). Build the successor `GladeAssignmentV1` with `assignmentId: persistedSuccessorId`, inherited-or-updated provenance (using caller-supplied `originLabel` / `originSessionId` when provided, otherwise inheriting Round 1's `origin.label` and `origin.sessionId` so MCP `board_review` never creates an anonymous Round 2 orphan; overriding `origin.kind` and `reviewer` only when the caller is human, such as Workbench UI clicking Follow Up), updated `project.inputCheckpoint` when `workspaceMode === 'worktree'` and `verdict.data.checkpoint` exists, pinned `target.constraints.machine`, and `predecessor: { threadId, contributionId: verdict.data.contributionId, conversationRef: reviewedDelivery?.conversationRef }`.
+3. Resolve the target channel from `thread.root.channel` (falling back to `projectChannelName(reviewedAssignment.project.name)` if needed). Build the successor `GladeAssignmentV1` with `assignmentId: persistedSuccessorId`, inherited-or-updated provenance (using caller-supplied `originLabel` / `originSessionId` when provided, otherwise inheriting Round 1's `origin.label`—and inheriting Round 1's `origin.sessionId` *only* when the effective host matches Round 1's `origin.host` so cross-host follow-ups never forge a mismatched `SessionRef`; overriding `origin.kind` and `reviewer` only when the caller is human, such as Workbench UI clicking Follow Up), updated `project.inputCheckpoint` when `workspaceMode === 'worktree'` and `verdict.data.checkpoint` exists, pinned `target.constraints.machine`, and `predecessor: { threadId, contributionId: verdict.data.contributionId, conversationRef: reviewedDelivery?.conversationRef }`.
 4. Create the linked follow-up task via `createAssignment(board, channel, nextAssignment, createOpts)` (whose `idempotencyKey` is `nextAssignment.assignmentId`, deduplicating retries cleanly and preserving `labels: { 'glade.machine': pinnedMachine }` when pinned).
-5. Post a cross-link reply on `threadId` (`idempotencyKey: ${verdictMessageId}:${nextAssignment.assignmentId}:continued`) naming the successor `nextThreadId`.
+5. Post a cross-link reply on `threadId` (`idempotencyKey: ${verdictMessageId}:${nextAssignment.assignmentId}:continued`) naming the successor `nextThreadId`, and stamp `glade.decision=needs_followup` on `threadId` so `listBoardThreads()` retains `latestDecision: 'needs_followup'` even though the plain-text cross-link reply becomes `entry.last`.
 
 `ReviewResult` extends the `'continued'` variant with `nextThreadId` (equal to `threadId` for in-place continuations, or the newly created task's root message ID for linked continuations):
 
@@ -304,9 +306,9 @@ Third, update `fetchThreadCheckpoint()` (`packages/glade-board/src/checkpoint-cl
 
 ### Post-read explicit `board_review` (`accepted` or `rejected`)
 
-If a caller invokes `board_review(decision: 'accepted' | 'rejected')` on a thread that was already read-settled to `completed`, `recordReviewAndSettle()` (`packages/protocol/src/collaboration.ts`) validates the verdict and latest-round binding, rejects any conflicting review decision on the same verdict, writes the immutable `glade.review@1` block under `${assignmentId}:${verdictMessageId}:review`, and returns cleanly because `thread.task?.state` is already `'completed'`.
+If a caller invokes `board_review(decision: 'accepted' | 'rejected')` on a thread that was already read-settled to `completed`, `recordReviewAndSettle()` (`packages/protocol/src/collaboration.ts`) validates the verdict and latest-round binding, rejects any conflicting review decision on the same verdict, writes the immutable `glade.review@1` block under `${assignmentId}:${verdictMessageId}:review`, captures the refreshed `BoardThread` from its post-write read (avoiding stale `task.state` races), and returns cleanly because `refreshedThread.task?.state` is already `'completed'`.
 
-To keep post-read rejections visible in list queries without N+1 thread reads or waiting on an upstream `completed → failed` transition in `@vercel/board`, `BoardHandle` adds an optional `label?(messageId, { set })` method (backed by `board.label()` in `createVercelBoardHandle()`), and `recordReviewAndSettle()` stamps a `glade.decision=rejected` routing hint label on the root thread message whenever `decision === 'rejected'` on an already-`completed` thread (consistent with RFC 0003's labels-as-hints rule: the `glade.review@1` block remains authoritative, while the label lets `board.tasks.list(..., { latest: true })` project `latestDecision: 'rejected'` onto `BoardThreadSummary`). Starting corrective work after reading still uses `needs_followup`.
+To keep review decisions visible in list queries without N+1 thread reads or waiting on an upstream `completed → failed` transition in `@vercel/board`, `BoardHandle` adds an optional `label?(messageId, { set, unset })` method (backed by `board.label()` in `createVercelBoardHandle()`). `recordReviewAndSettle()` stamps `glade.decision=accepted` or `glade.decision=rejected` best-effort on the root thread message (and `continueInLinkedTask()` stamps `glade.decision=needs_followup`, while `continueOnThread()` unsets `glade.decision`). Consistent with RFC 0003's labels-as-hints rule, the `glade.review@1` block remains authoritative while the label lets `board.tasks.list(..., { latest: true })` cleanly distinguish three `completed` list states: `latestDecision: 'accepted'`, `'rejected'`, or `undefined` (consumed via receipt without explicit review). Starting corrective work after reading still uses `needs_followup`.
 
 ### Projector, thread listing, and CLI surfaces
 
@@ -317,49 +319,51 @@ To keep post-read rejections visible in list queries without N+1 thread reads or
 
 `delegationProjector` (`packages/glade-board/src/projector.ts`) tracks `glade.receipt@1` frames per assignment round. On the final non-empty section, if a `glade.receipt@1` exists for that round and the section's status is still `'awaiting review'` (meaning no explicit `glade.review@1` superseded it), the projector updates both `lastSection.status` and `latestOutcome` to `{ label: 'consumed', tone: 'ok' }`. When the root assignment carries `predecessor`, `delegationProjector` labels the opening section as a continuation round (for example, `'follow-up'`) and includes a `Predecessor` header fact referencing `predecessor.threadId`.
 
-In `packages/glade-board/src/cli.ts`:
+In `packages/glade-board/src/cli.ts` and `packages/glade-board/src/setup.ts`:
 
 - `glade-board review` prints `nextThreadId` alongside `reviewMessageId` in non-JSON output whenever `res.status === 'continued'` and `res.nextThreadId !== threadId`, so terminal callers immediately see which thread to inspect for Round 2.
-- `glade-board delegate` stamps `origin.kind: 'human'` and `reviewer: 'human'` by default **only when invoked from an interactive TTY** (`Boolean(process.stdin.isTTY && process.stdout.isTTY)`), where we are certain a human operator is running the command. Non-TTY shell invocations (automation scripts or agents shelling out to the CLI) retain the `origin.kind: 'agent'` and `reviewer: 'coordinator'` defaults unless `--reviewer human` or `--origin-kind human` is passed explicitly.
+- `glade-board inspect` prints `Receipts` alongside `Assignments`, `Deliveries`, `Verdicts`, and `Reviews`, and notes `(consumed)` on receipted completed threads.
+- `glade-board delegate` unconditionally defaults to `origin.kind: 'human'` and `reviewer: 'human'` (since `glade-board inspect` never auto-settles and piped terminal commands such as `--json | jq` should not flip to `coordinator`). Scripts or agents invoking the CLI can pass `--reviewer coordinator` explicitly, and `DELEGATE_VALUE_FLAGS` (`packages/glade-board/src/setup.ts`) includes `--reviewer`, `--origin-kind`, `--origin-host`, `--origin-session`, and `--origin-label`.
 
 ### MCP tool surface changes (`packages/glade-board/src/mcp.ts`)
 
 #### `board_inspect`
 
-Add an optional boolean property `peek` (default `false`) to `board_inspect`'s `inputSchema`:
+Require a factual `role` parameter (`'owner' | 'observer'`) alongside `threadId` in `board_inspect`'s `inputSchema`, plus optional `sessionId`:
 
 ```ts
 {
   name: 'board_inspect',
   description:
-    'Inspect a Board delegation thread, returning task state, attested deliveries, immutable verdicts, receipts, reviews, and diagnostics. For reviewer="coordinator" threads with a completed_turn verdict, reading records glade.receipt@1 and settles the task to completed unless peek=true is passed. Owners must NOT pass peek=true on threads they delegated; peek=true is strictly for bystanders, dashboards, and sibling agents observing someone else\'s thread.',
+    'Inspect a Board delegation thread, returning task state, attested deliveries, immutable verdicts, receipts, reviews, and diagnostics. Pass role="owner" if this session delegated the thread (harmless read while running; records glade.receipt@1 and settles to completed on the first read after a completed_turn verdict for reviewer="coordinator", unless blocked by a host or session mismatch). Pass role="observer" for bystanders, dashboards, or sibling agents inspecting someone else\'s thread.',
   inputSchema: {
     type: 'object',
-    required: ['threadId'],
+    required: ['threadId', 'role'],
     properties: {
       threadId: { type: 'string' },
-      peek: {
-        type: 'boolean',
+      role: {
+        type: 'string',
+        enum: ['owner', 'observer'],
         description:
-          'When true, read the thread without recording a receipt or settling it. Strictly for bystanders, dashboards, and sibling agents observing another session\'s thread; owners must omit peek or pass false.',
+          'Factual caller relationship to this thread: "owner" if this session delegated the thread (safe on every poll while running; settles once a completed_turn verdict arrives), or "observer" if viewing another session\'s thread read-only.',
       },
       sessionId: {
         type: 'string',
         description:
-          'Optional calling session identifier (SessionRef.nativeId) recorded on glade.receipt@1 for audit provenance.',
+          'Optional calling session identifier (SessionRef.nativeId) recorded on glade.receipt@1 for audit provenance and used to prevent accidental cross-session settlement.',
       },
     },
   },
 }
 ```
 
-In `handleBoardMcpToolCall`, `board_inspect` passes `{ settle: args.peek !== true, consumer }` to `coordinator.inspect()`, populating `consumer.host` from `process.env.GLADE_ORIGIN_HOST` (when set) and `consumer.sessionId` from `args.sessionId` (falling back to `process.env.GLADE_ORIGIN_SESSION_ID` when injected by a per-session host).
+In `handleBoardMcpToolCall`, `board_inspect` refuses missing or invalid `role` values (`{ status: 'refused', code: 'invalid_role', ... }`) and passes `{ settle: role === 'owner', convergeExistingReceipt: true, consumer }` to `coordinator.inspect()`, populating `consumer.host` from `process.env.GLADE_ORIGIN_HOST` (lowercased, when set) and `consumer.sessionId` from `args.sessionId` (falling back to `process.env.GLADE_ORIGIN_SESSION_ID` when injected by a per-session host).
 
 #### `board_delegate`
 
-MCP `board_delegate` enforces non-orphan provenance at the tool boundary. Add `'originLabel'` to `inputSchema.required` (`['project', 'colleague', 'summary', 'originLabel']`) and drop the `process.env.GLADE_ORIGIN_LABEL` fallback, which would defeat per-delegation intent with a static environment string. If `args.originLabel` is missing or whitespace-only, `handleBoardMcpToolCall` returns a structured `DelegateResult` refusal (`{ status: 'refused', code: 'missing_origin_label', message: 'originLabel is required on MCP board_delegate.', remediation: 'Pass a concise originLabel describing what the calling session is trying to accomplish (for example, "Drafting wycats/daily design doc").' }`).
+MCP `board_delegate` enforces non-orphan provenance at the tool boundary. Add `'originLabel'` (`maxLength: 140`) to `inputSchema.required` (`['project', 'colleague', 'summary', 'originLabel']`) and drop the `process.env.GLADE_ORIGIN_LABEL` fallback, which would defeat per-delegation intent with a static environment string. `handleBoardMcpToolCall` collapses internal whitespace/newlines and caps `originLabel` at 140 characters; if missing or blank after normalization, it returns a structured `DelegateResult` refusal (`{ status: 'refused', code: 'missing_origin_label', ... }`).
 
-Remove the undocumented raw `args.origin` object branch in `handleBoardMcpToolCall` (`packages/glade-board/src/mcp.ts`) so a model caller cannot spoof `origin: { kind: 'human' }` on an MCP call; MCP `board_delegate` always stamps `origin.kind = 'agent'`. Resolve `originHost` from `process.env.GLADE_ORIGIN_HOST?.trim()` first, falling back to `args.originHost?.trim()` only when the environment variable is unset so static host configuration takes precedence over model-supplied strings.
+Remove the undocumented raw `args.origin` object branch in `handleBoardMcpToolCall` (`packages/glade-board/src/mcp.ts`) so a model caller cannot spoof `origin: { kind: 'human' }` on an MCP call; MCP `board_delegate` always stamps `origin.kind = 'agent'`. Resolve `originHost` from `process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase()` first, falling back to `args.originHost?.trim().toLowerCase()` only when the environment variable is unset so static host configuration takes precedence over model-supplied strings.
 
 Align provenance identifiers with [RFC 0006](0006-session-providers-and-remoting.md): `origin.host` matches `SessionRef.host` (`'antigravity'`, `'codex'`, `'claude'`, `'workbench'`) and `origin.sessionId` matches `SessionRef.nativeId`. Strongly guide callers in `originSessionId`'s tool description to pass their harness conversation or thread ID whenever exposed in context, falling back to `process.env.GLADE_ORIGIN_SESSION_ID` only when a per-session host injects it.
 
@@ -393,7 +397,7 @@ TOML-configured hosts such as Codex stamp `GLADE_ORIGIN_HOST = "codex"` in `[mcp
 
 Read-to-settle gives MCP `board_inspect` at-most-once consumption semantics: if a parent agent calls `board_inspect` on one or more parallel delegations and crashes mid-turn before acting on the replies, those tasks are already `completed` and will not re-surface in `awaiting_review`. In practice, the seconds-long window between inspecting and finishing a turn is orders of magnitude narrower than the hours-long false alarms caused by forgotten cleanup calls, and the immutable verdicts remain readable on the Board thread.
 
-Making `board_inspect` mutate state by default also means a bystander agent or diagnostic script calling `board_inspect` over MCP without `peek: true` can clear an unread hold before the true parent returns. While no data is lost (the parent still gets the full verdict when it calls `board_inspect`), the unread-by-parent escalation signal is prematurely cleared for that thread.
+Making `board_inspect` settle on `role: 'owner'` also means a same-host bystander agent that falsely passes `role: 'owner'` without a `sessionId` can clear an unread hold before the true parent returns (cross-host bystanders are blocked by `GLADE_ORIGIN_HOST`). While no data is lost (the parent still gets the full verdict when it calls `board_inspect`), the unread-by-parent escalation signal is prematurely cleared for that thread.
 
 Adding `glade.receipt@1` to `COLLABORATION_BOARD_SCHEMAS` requires `ensureCollaborationSchemas()` to run once on existing Boards before the first receipt write (with `board_inspect` degrading gracefully to returning the view plus a diagnostic if schema registration has not yet run), older `readCollaborationThread()` clients will surface a benign `invalid_block` (`unknown_frame`) diagnostic until upgraded, and unupgraded workers will not run the post-hold receipt check during a mixed-version rollout (leaving the brief verdict-to-hold timing window open until workers update).
 
@@ -419,7 +423,7 @@ What tips the decision against auto-complete is parent failure. Delegated collea
 
 Keeping `board_inspect` strictly read-only and adding a dedicated `board_collect` (read-and-settle) or `board_ack` (lightweight settle) tool preserves HTTP GET purity on `board_inspect` and eliminates accidental bystander settlement.
 
-In practice, splitting read and settle into two tools loses to the same turn-completion gravity that broke `board_review(decision: 'accepted')`. With `board_ack`, agents call `board_inspect`, absorb the prose, and move on without calling `board_ack`. With `board_collect` alongside `board_inspect`, models routinely reach for the familiar `board_inspect` unless prompts police the choice on every turn. Putting settlement on the default read path aligns the protocol with the single call the parent must already make to use the reply, reserving `peek: true` for the rarer observer role.
+In practice, splitting read and settle into two tools loses to the same turn-completion gravity that broke `board_review(decision: 'accepted')`. With `board_ack`, agents call `board_inspect`, absorb the prose, and move on without calling `board_ack`. With `board_collect` alongside `board_inspect` (or an action-oriented `mode: 'consume' | 'peek'` parameter), models routinely reach for the passive read verb while polling a running thread and accidentally read the finished verdict without settling. Asking the factual question `role: 'owner' | 'observer'` on `board_inspect` aligns the protocol with the single call the parent must already make while keeping bystander reads explicit.
 
 ### Prompting agents harder to call `board_review(decision: 'accepted')`
 
@@ -441,7 +445,7 @@ Read-to-settle consumption mirrors AMQP `autoAck=true` and at-most-once message 
 
 ### Live Workbench UX for post-read rejections and linked continuations
 
-The four protocol design questions raised during review are now settled in the specification above: MCP `board_inspect` uses the `peek: true` convention plus a `sessionId` mismatch guard when both IDs are present; `originLabel` is enforced strictly on day one at the MCP boundary; post-read `rejected` remains audit-only with a `glade.decision=rejected` hint label projected onto `BoardThreadSummary.latestDecision`; and `glade-board delegate` defaults to `human` only on an interactive TTY.
+The protocol design questions raised during review are now settled in the specification above: MCP `board_inspect` requires factual `role: 'owner' | 'observer'` plus `GLADE_ORIGIN_HOST` and `sessionId` mismatch guards (`settlementSkipped`); `originLabel` is enforced strictly on day one (single-line, max 140 chars); review decisions stamp `glade.decision` hint labels across `accepted`, `rejected`, and `needs_followup` (unset on in-place `continueOnThread`); `glade-board delegate` CLI defaults unconditionally to `human`; and coordinator-owned worktree delegations settle on `board_inspect` while keeping their checkpoint bundles durable and fetchable.
 
 One experiential question remains to validate in live use once Stage 2 is running in Workbench: whether displaying a read-settled thread that was later annotated `glade.decision=rejected` alongside ordinary `completed` delegations in project history feels clear enough in practice, or whether Workbench should give post-read rejections a distinct badge or follow-up affordance after observing real threads.
 

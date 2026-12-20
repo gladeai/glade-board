@@ -12,6 +12,7 @@ import {
   postDelivery,
   postVerdictAndHold,
   readCollaborationThread,
+  settleConsumedThread,
   type AttestedWorker,
   type CollaborationThreadView,
   type GladeAssignmentV1,
@@ -117,6 +118,43 @@ export async function sweepPersistedClaims(opts: {
             kind: 'awaiting_review',
           })
           .catch(() => undefined)
+        // Write-then-read handshake (RFC 0007): check if a receipt already landed.
+        const postHoldView = readCollaborationThread(
+          await workerHandle.readThread(claim.taskId),
+        )
+        const assignment = postHoldView.assignments.find(
+          (a) => a.data.assignmentId === claim.assignmentId,
+        )?.data
+        const verdict = [...postHoldView.verdicts]
+          .reverse()
+          .find((v) => v.data.assignmentId === claim.assignmentId)
+        if (
+          assignment?.reviewer === 'coordinator' &&
+          verdict?.data.outcome === 'completed_turn' &&
+          verdict.data.hasWrittenReply &&
+          postHoldView.receipts.some(
+            (r) =>
+              r.data.assignmentId === claim.assignmentId &&
+              r.data.verdictMessageId === verdict.messageId,
+          )
+        ) {
+          const isClientPrincipal = Boolean(
+            postHoldView.assignments
+              .at(-1)
+              ?.by.principal.startsWith('board:client'),
+          )
+          await settleConsumedThread(
+            opts.board,
+            claim.taskId,
+            {
+              assignmentId: claim.assignmentId,
+              verdictMessageId: verdict.messageId,
+            },
+            {
+              coordinatorProfile: isClientPrincipal ? undefined : 'coordinator',
+            },
+          ).catch(() => undefined)
+        }
       } else if (
         !readiness.allowed &&
         readiness.reason === 'uncertain_delivery'
@@ -193,6 +231,9 @@ export interface DelegationExecutor {
     readonly attemptId: string
     readonly downloadAttachment?:
       | ((attachmentId: string) => Promise<Uint8Array>)
+      | undefined
+    readonly readThread?:
+      | ((threadId: string) => Promise<CollaborationThreadView>)
       | undefined
     readonly signal: AbortSignal
   }): Promise<TurnExecutionResult>
@@ -317,6 +358,41 @@ export async function runWorkerTask(
           kind: 'awaiting_review',
         })
         .catch(() => held!.release().catch(() => undefined))
+      // Write-then-read handshake (RFC 0007): converge if a receipt already landed.
+      try {
+        const postHoldView = readCollaborationThread(
+          await workerHandle.readThread(taskId),
+        )
+        const verdict = [...postHoldView.verdicts]
+          .reverse()
+          .find((v) => v.data.assignmentId === assignmentId)
+        if (
+          latestAssignment.reviewer === 'coordinator' &&
+          verdict?.data.outcome === 'completed_turn' &&
+          verdict.data.hasWrittenReply &&
+          postHoldView.receipts.some(
+            (r) =>
+              r.data.assignmentId === assignmentId &&
+              r.data.verdictMessageId === verdict.messageId,
+          )
+        ) {
+          const isClientPrincipal = Boolean(
+            postHoldView.assignments
+              .at(-1)
+              ?.by.principal.startsWith('board:client'),
+          )
+          await settleConsumedThread(
+            board,
+            taskId,
+            { assignmentId, verdictMessageId: verdict.messageId },
+            {
+              coordinatorProfile: isClientPrincipal ? undefined : 'coordinator',
+            },
+          )
+        }
+      } catch {
+        // Best-effort convergence; hold repair is already complete.
+      }
     } else {
       await held!
         .block(
@@ -570,6 +646,8 @@ export async function runWorkerTask(
       downloadAttachment: workerHandle.download
         ? (attachmentId: string) => workerHandle.download!(attachmentId)
         : undefined,
+      readThread: async (id: string) =>
+        readCollaborationThread(await workerHandle.readThread(id)),
       signal: controller.signal,
     })
   } catch (err) {

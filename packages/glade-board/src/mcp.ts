@@ -61,7 +61,7 @@ const TOOL_DEFINITIONS = [
       'Create a delegated assignment task on the Board (resolving short aliases against project domain policy, recording intent before dispatch) and return immediately so the caller can move on.',
     inputSchema: {
       type: 'object',
-      required: ['project', 'colleague', 'summary'],
+      required: ['project', 'colleague', 'summary', 'originLabel'],
       properties: {
         project: {
           type: 'string',
@@ -117,21 +117,23 @@ const TOOL_DEFINITIONS = [
           type: 'string',
           enum: ['coordinator', 'human'],
           description:
-            'Who is expected to judge the verdict. Defaults to "coordinator" for MCP agent callers (the spawning agent reads and settles via board_review); pass "human" when commissioning work specifically for the user to review in Workbench Inbox.',
+            'Who is expected to judge the verdict. Defaults to "coordinator" for MCP agent callers (settling automatically when the parent inspects a completed_turn verdict via board_inspect); pass "human" when commissioning work specifically for the user to review in Workbench Inbox.',
         },
         originHost: {
           type: 'string',
           description:
-            'Optional calling host label for provenance (e.g. "antigravity", "codex", "claude", "workbench").',
+            'Optional calling host identifier matching SessionRef.host (e.g. "antigravity", "codex", "claude", "workbench"). Overridden by GLADE_ORIGIN_HOST when configured.',
         },
         originSessionId: {
           type: 'string',
           description:
-            'Optional calling conversation or lead-chat ID for provenance.',
+            'Optional calling conversation or thread ID matching SessionRef.nativeId (e.g. Antigravity Conversation ID or Codex thread ID). Pass whenever exposed in context so operator UIs can nest this delegation under its parent workstream.',
         },
         originLabel: {
           type: 'string',
-          description: 'Optional human-readable label for the calling session.',
+          maxLength: 140,
+          description:
+            'Required concise single-line human-readable description (max 140 chars) of what the calling session is trying to accomplish or why it is delegating (e.g. "Drafting wycats/daily design doc").',
         },
       },
     },
@@ -139,19 +141,30 @@ const TOOL_DEFINITIONS = [
   {
     name: 'board_inspect',
     description:
-      'Inspect a Board delegation thread, returning task state, attested deliveries, immutable verdicts, reviews, and diagnostics.',
+      'Inspect a Board delegation thread, returning task state, attested deliveries, immutable verdicts, receipts, reviews, and diagnostics. Pass role="owner" if this session delegated the thread (harmless read while running; records glade.receipt@1 and settles to completed on the first read after a completed_turn verdict for reviewer="coordinator", unless blocked by a host or session mismatch). Pass role="observer" for bystanders, dashboards, or sibling agents inspecting someone else\'s thread.',
     inputSchema: {
       type: 'object',
-      required: ['threadId'],
+      required: ['threadId', 'role'],
       properties: {
         threadId: { type: 'string' },
+        role: {
+          type: 'string',
+          enum: ['owner', 'observer'],
+          description:
+            'Factual caller relationship to this thread: "owner" if this session delegated the thread (safe on every poll while running; settles once a completed_turn verdict arrives), or "observer" if viewing another session\'s thread read-only.',
+        },
+        sessionId: {
+          type: 'string',
+          description:
+            'Optional calling session identifier (SessionRef.nativeId) recorded on glade.receipt@1 for audit provenance and used to prevent accidental cross-session settlement.',
+        },
       },
     },
   },
   {
     name: 'board_review',
     description:
-      'Record an independent coordinator review bound to a specific verdict message (accepted, rejected, or needs_followup with a Round 2 brief). Coordinator agents MUST call board_review(decision: "accepted" | "rejected") once they have read and incorporated a sub-delegation verdict so the task does not remain dangling in awaiting_review.',
+      'Record an explicit review bound to a specific verdict message (accepted, rejected, or needs_followup with a Round 2 brief). Use for reviewer="human" delegations, failure triage, post-read audit rejections, or launching a Round 2 continuation. Note: needs_followup on an already completed/read-settled thread creates a linked follow-up task and returns nextThreadId to inspect for Round 2.',
     inputSchema: {
       type: 'object',
       required: ['threadId', 'verdictMessageId', 'decision', 'notes'],
@@ -166,6 +179,16 @@ const TOOL_DEFINITIONS = [
         followUpSummary: {
           type: 'string',
           description: 'Required when decision is needs_followup',
+        },
+        originLabel: {
+          type: 'string',
+          description:
+            'Optional provenance label override for linked Round 2 follow-ups (inherits Round 1 label when omitted).',
+        },
+        originSessionId: {
+          type: 'string',
+          description:
+            'Optional calling session ID (SessionRef.nativeId) override for linked Round 2 follow-ups (inherits Round 1 sessionId when omitted).',
         },
       },
     },
@@ -222,42 +245,37 @@ export async function handleBoardMcpToolCall(
         args.reviewer === 'human' || args.reviewer === 'coordinator'
           ? args.reviewer
           : 'coordinator'
-      const rawOrigin =
-        typeof args.origin === 'object' && args.origin !== null
-          ? (args.origin as Record<string, unknown>)
-          : null
-      const originKind =
-        rawOrigin?.kind === 'human' || rawOrigin?.kind === 'agent'
-          ? rawOrigin.kind
-          : 'agent'
+      const normalizedOriginLabel =
+        typeof args.originLabel === 'string'
+          ? args.originLabel.replace(/\s+/g, ' ').trim().slice(0, 140)
+          : ''
+      if (!normalizedOriginLabel) {
+        return {
+          status: 'refused',
+          code: 'missing_origin_label',
+          message: 'originLabel is required on MCP board_delegate.',
+          remediation:
+            'Pass a concise single-line originLabel (max 140 chars) describing what the calling session is trying to accomplish (for example, "Drafting wycats/daily design doc").',
+        }
+      }
       const originHost =
-        typeof rawOrigin?.host === 'string' && rawOrigin.host.trim()
-          ? rawOrigin.host.trim()
-          : typeof args.originHost === 'string' && args.originHost.trim()
-            ? args.originHost.trim()
-            : process.env.GLADE_ORIGIN_HOST?.trim() || undefined
+        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() ||
+        (typeof args.originHost === 'string' && args.originHost.trim()
+          ? args.originHost.trim().toLowerCase()
+          : undefined)
       const originSessionId =
-        typeof rawOrigin?.sessionId === 'string' && rawOrigin.sessionId.trim()
-          ? rawOrigin.sessionId.trim()
-          : typeof args.originSessionId === 'string' &&
-              args.originSessionId.trim()
-            ? args.originSessionId.trim()
-            : process.env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
-      const originLabel =
-        typeof rawOrigin?.label === 'string' && rawOrigin.label.trim()
-          ? rawOrigin.label.trim()
-          : typeof args.originLabel === 'string' && args.originLabel.trim()
-            ? args.originLabel.trim()
-            : process.env.GLADE_ORIGIN_LABEL?.trim() || undefined
+        typeof args.originSessionId === 'string' && args.originSessionId.trim()
+          ? args.originSessionId.trim()
+          : process.env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
       return coordinator.delegate({
         project: String(args.project ?? ''),
         colleague: String(args.colleague ?? ''),
         summary: String(args.summary ?? ''),
         origin: {
-          kind: originKind,
+          kind: 'agent',
           ...(originHost ? { host: originHost } : {}),
           ...(originSessionId ? { sessionId: originSessionId } : {}),
-          ...(originLabel ? { label: originLabel } : {}),
+          label: normalizedOriginLabel,
         },
         reviewer,
         workspace:
@@ -279,10 +297,48 @@ export async function handleBoardMcpToolCall(
     }
 
     case 'board_inspect': {
-      return coordinator.inspect(String(args.threadId ?? ''))
+      const role = args.role
+      if (role !== 'owner' && role !== 'observer') {
+        return {
+          status: 'refused',
+          code: 'invalid_role',
+          message:
+            'role ("owner" | "observer") is required on MCP board_inspect.',
+          remediation:
+            'Pass role="owner" if this session delegated the thread, or role="observer" if inspecting another session\'s thread read-only.',
+        }
+      }
+      const host =
+        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() || undefined
+      const sessionId =
+        (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
+        process.env.GLADE_ORIGIN_SESSION_ID?.trim() ||
+        undefined
+      return coordinator.inspect(String(args.threadId ?? ''), {
+        settle: role === 'owner',
+        convergeExistingReceipt: true,
+        ...(host || sessionId
+          ? {
+              consumer: {
+                ...(host ? { host } : {}),
+                ...(sessionId ? { sessionId } : {}),
+              },
+            }
+          : {}),
+      })
     }
 
     case 'board_review': {
+      const originHost =
+        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() || undefined
+      const originLabel =
+        typeof args.originLabel === 'string' && args.originLabel.trim()
+          ? args.originLabel.replace(/\s+/g, ' ').trim().slice(0, 140)
+          : undefined
+      const originSessionId =
+        typeof args.originSessionId === 'string' && args.originSessionId.trim()
+          ? args.originSessionId.trim()
+          : process.env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
       return coordinator.review({
         threadId: String(args.threadId ?? ''),
         verdictMessageId: String(args.verdictMessageId ?? ''),
@@ -299,6 +355,16 @@ export async function handleBoardMcpToolCall(
           typeof args.nextAssignmentId === 'string'
             ? args.nextAssignmentId
             : undefined,
+        ...(originHost || originLabel || originSessionId
+          ? {
+              origin: {
+                kind: 'agent',
+                ...(originHost ? { host: originHost } : {}),
+                ...(originSessionId ? { sessionId: originSessionId } : {}),
+                ...(originLabel ? { label: originLabel } : {}),
+              },
+            }
+          : {}),
       })
     }
 
@@ -308,7 +374,7 @@ export async function handleBoardMcpToolCall(
 }
 
 /**
- * Run a minimal stdio JSON-RPC 2.0 MCP server exposing the four Board
+ * Run a minimal stdio JSON-RPC 2.0 MCP server exposing the five Board
  * delegation tools to Antigravity, Codex, VS Code, or any MCP host.
  */
 export async function runBoardMcpServer(

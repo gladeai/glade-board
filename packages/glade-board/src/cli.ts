@@ -1100,7 +1100,7 @@ async function main(): Promise<void> {
         : parsed.summary
       if (!project || !colleague || !summary) {
         console.error(
-          'Usage: glade-board delegate [<target> "<summary>"] [--project <org/repo>] [--colleague <name>] [--summary <text> | --summary-file <path>] [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--dirty [--tracked-only] [--repo <path>]] [--machine <id>] [--json]',
+          'Usage: glade-board delegate [<target> "<summary>"] [--project <org/repo>] [--colleague <name>] [--summary <text> | --summary-file <path>] [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--dirty [--tracked-only] [--repo <path>]] [--machine <id>] [--reviewer human|coordinator] [--origin-kind human|agent] [--origin-host <host>] [--origin-session <id>] [--origin-label <text>] [--json]',
         )
         process.exit(1)
       }
@@ -1121,9 +1121,9 @@ async function main(): Promise<void> {
       }
       const reviewerRaw = flagValue(args, '--reviewer')
       const reviewer: 'coordinator' | 'human' =
-        reviewerRaw === 'human'
+        reviewerRaw === 'human' || reviewerRaw === undefined
           ? 'human'
-          : reviewerRaw === 'coordinator' || reviewerRaw === undefined
+          : reviewerRaw === 'coordinator'
             ? 'coordinator'
             : (() => {
                 console.error('--reviewer must be "coordinator" or "human".')
@@ -1133,14 +1133,16 @@ async function main(): Promise<void> {
       const originKind: 'agent' | 'human' =
         originKindRaw === 'human'
           ? 'human'
-          : originKindRaw === 'agent' || originKindRaw === undefined
-            ? reviewer === 'human'
-              ? 'human'
-              : 'agent'
-            : (() => {
-                console.error('--origin-kind must be "agent" or "human".')
-                process.exit(1)
-              })()
+          : originKindRaw === 'agent'
+            ? 'agent'
+            : originKindRaw === undefined
+              ? reviewer === 'human'
+                ? 'human'
+                : 'agent'
+              : (() => {
+                  console.error('--origin-kind must be "agent" or "human".')
+                  process.exit(1)
+                })()
       const originHost =
         flagValue(args, '--origin-host') ??
         process.env.GLADE_ORIGIN_HOST?.trim() ??
@@ -1251,11 +1253,17 @@ async function main(): Promise<void> {
         const machine = view.progress.machine
           ? ` (${view.progress.machine})`
           : ''
+        const consumedSuffix =
+          view.receipts.length > 0 &&
+          view.reviews.length === 0 &&
+          view.progress.state === 'completed'
+            ? ' (consumed)'
+            : ''
         console.log(
-          `Thread ${view.threadId} · state=${view.progress.state}${machine}${elapsed}`,
+          `Thread ${view.threadId} · state=${view.progress.state}${consumedSuffix}${machine}${elapsed}`,
         )
         console.log(
-          `  Assignments: ${String(view.assignments.length)} · Deliveries: ${String(view.deliveries.length)} · Verdicts: ${String(view.verdicts.length)} · Reviews: ${String(view.reviews.length)}`,
+          `  Assignments: ${String(view.assignments.length)} · Deliveries: ${String(view.deliveries.length)} · Verdicts: ${String(view.verdicts.length)} · Receipts: ${String(view.receipts.length)} · Reviews: ${String(view.reviews.length)}`,
         )
         const latestVerdict = view.verdicts.at(-1)
         if (latestVerdict) {
@@ -1297,6 +1305,10 @@ async function main(): Promise<void> {
       })
       if (args.includes('--json')) {
         console.log(JSON.stringify(res, null, 2))
+      } else if (res.status === 'continued' && res.nextThreadId !== threadId) {
+        console.log(
+          `Review recorded: ${res.status} (${res.reviewMessageId}) -> follow-up thread ${res.nextThreadId}`,
+        )
       } else {
         console.log(`Review recorded: ${res.status} (${res.reviewMessageId})`)
       }
