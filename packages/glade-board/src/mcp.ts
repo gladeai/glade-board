@@ -407,7 +407,7 @@ export async function runBoardMcpServer(
             capabilities: { tools: {} },
             serverInfo: {
               name: '@gladeai/glade-board',
-              version: '0.3.0',
+              version: '0.4.0',
             },
           },
         })
