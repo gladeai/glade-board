@@ -35,26 +35,40 @@ export async function resolveCodexPredecessor(
   }
   const [, assignmentId, attemptId] = match
   if (
-    !thread ||
-    thread.threadId !== threadId ||
-    previous.threadId !== threadId ||
+    !previous ||
     assignmentId === assignment.assignmentId ||
     !worker.machine ||
     assignment.target.constraints.machine !== worker.machine
   ) {
     throw new Error(
+      'Codex continuation requires a valid predecessor and pinned machine.',
+    )
+  }
+
+  const isCrossThread = previous.threadId !== threadId
+  let predecessorThread = thread
+  if (isCrossThread) {
+    if (!request.readThread) {
+      throw new Error(
+        'Cross-thread Codex continuation requires readThread to verify predecessor thread.',
+      )
+    }
+    predecessorThread = await request.readThread(previous.threadId)
+  }
+  if (!predecessorThread || predecessorThread.threadId !== previous.threadId) {
+    throw new Error(
       'Codex continuation requires the original Board thread and pinned machine.',
     )
   }
 
-  const assignments = thread.assignments.filter(
+  const assignments = predecessorThread.assignments.filter(
     (a) => a.data.assignmentId === assignmentId,
   )
-  const verdicts = thread.verdicts.filter(
+  const verdicts = predecessorThread.verdicts.filter(
     (v) =>
       v.data.assignmentId === assignmentId && v.data.attemptId === attemptId,
   )
-  const deliveries = thread.deliveries.filter(
+  const deliveries = predecessorThread.deliveries.filter(
     (d) =>
       d.data.assignmentId === assignmentId &&
       d.data.attemptId === attemptId &&
@@ -88,9 +102,23 @@ export async function resolveCodexPredecessor(
     )
   }
   const reviewedFailure = verdict.data.outcome === 'failed'
-  if (
+  if (isCrossThread) {
+    const hasBoundReview = predecessorThread.reviews.some(
+      ({ data }) =>
+        data.decision === 'needs_followup' &&
+        data.verdictMessageId === verdict.messageId &&
+        data.assignmentId === assignmentId &&
+        data.contributionId === previous.contributionId &&
+        data.successorAssignmentId === assignment.assignmentId,
+    )
+    if (!hasBoundReview) {
+      throw new Error(
+        'Cross-thread Codex continuation requires a needs_followup review on the predecessor thread bound to this successorAssignmentId.',
+      )
+    }
+  } else if (
     reviewedFailure &&
-    !thread.reviews.some(
+    !predecessorThread.reviews.some(
       ({ data }) =>
         data.decision === 'needs_followup' &&
         data.verdictMessageId === verdict.messageId &&

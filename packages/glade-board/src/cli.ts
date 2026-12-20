@@ -1119,28 +1119,37 @@ async function main(): Promise<void> {
         )
         process.exit(1)
       }
+      const isInteractiveHuman = Boolean(
+        process.stdin.isTTY && process.stdout.isTTY,
+      )
       const reviewerRaw = flagValue(args, '--reviewer')
       const reviewer: 'coordinator' | 'human' =
         reviewerRaw === 'human'
           ? 'human'
-          : reviewerRaw === 'coordinator' || reviewerRaw === undefined
+          : reviewerRaw === 'coordinator'
             ? 'coordinator'
-            : (() => {
-                console.error('--reviewer must be "coordinator" or "human".')
-                process.exit(1)
-              })()
+            : reviewerRaw === undefined
+              ? isInteractiveHuman
+                ? 'human'
+                : 'coordinator'
+              : (() => {
+                  console.error('--reviewer must be "coordinator" or "human".')
+                  process.exit(1)
+                })()
       const originKindRaw = flagValue(args, '--origin-kind')
       const originKind: 'agent' | 'human' =
         originKindRaw === 'human'
           ? 'human'
-          : originKindRaw === 'agent' || originKindRaw === undefined
-            ? reviewer === 'human'
-              ? 'human'
-              : 'agent'
-            : (() => {
-                console.error('--origin-kind must be "agent" or "human".')
-                process.exit(1)
-              })()
+          : originKindRaw === 'agent'
+            ? 'agent'
+            : originKindRaw === undefined
+              ? reviewer === 'human'
+                ? 'human'
+                : 'agent'
+              : (() => {
+                  console.error('--origin-kind must be "agent" or "human".')
+                  process.exit(1)
+                })()
       const originHost =
         flagValue(args, '--origin-host') ??
         process.env.GLADE_ORIGIN_HOST?.trim() ??
@@ -1297,6 +1306,10 @@ async function main(): Promise<void> {
       })
       if (args.includes('--json')) {
         console.log(JSON.stringify(res, null, 2))
+      } else if (res.status === 'continued' && res.nextThreadId !== threadId) {
+        console.log(
+          `Review recorded: ${res.status} (${res.reviewMessageId}) -> follow-up thread ${res.nextThreadId}`,
+        )
       } else {
         console.log(`Review recorded: ${res.status} (${res.reviewMessageId})`)
       }

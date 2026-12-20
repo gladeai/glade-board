@@ -112,6 +112,7 @@ if (prompt.startsWith('refuse')) {
       },
     ],
     deliveries: [{ ...record, data: delivery }],
+    receipts: [],
     reviews: [],
     steers: [],
     diagnostics: [],

@@ -285,6 +285,18 @@ export function createVercelBoardHandle(
       })
       return toMessage(res)
     },
+    async label(
+      messageId: string,
+      input: {
+        readonly set?: Readonly<Record<string, string>> | undefined
+        readonly unset?: readonly string[] | undefined
+      },
+    ): Promise<void> {
+      await board.label(messageId, {
+        ...(input.set ? { set: { ...input.set } } : {}),
+        ...(input.unset ? { unset: [...input.unset] } : {}),
+      })
+    },
     async upload(
       input: BoardAttachmentUpload,
       opts?: { readonly signal?: AbortSignal | undefined },

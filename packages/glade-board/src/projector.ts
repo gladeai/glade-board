@@ -98,20 +98,27 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
 
   const projectObj = rootAssign.project as Record<string, unknown> | undefined
   const targetObj = rootAssign.target as Record<string, unknown> | undefined
+  const predecessorObj = rootAssign.predecessor as
+    | Record<string, unknown>
+    | undefined
   const projectName = asString(projectObj?.name)
   const colleague = asString(targetObj?.profile)
+  const predecessorThreadId = asString(predecessorObj?.threadId)
   const rootAssignId = asString(rootAssign.assignmentId) ?? 'round-1'
 
   const sections: ThreadSection[] = []
   const byAssign = new Map<string, ThreadSection>()
+  const receiptSections = new Set<string>()
   const ungrouped: MessageView[] = []
   const diagnostics: ProjectedDiagnostic[] = []
 
   let roundNum = 1
   const makeRound = (assignmentId: string): ThreadSection => {
+    const label =
+      roundNum === 1 && predecessorThreadId ? 'follow-up' : `round ${roundNum}`
     const sec: ThreadSection = {
       id: `assign:${assignmentId}`,
-      label: `round ${roundNum}`,
+      label,
       token: shortId(assignmentId),
       summary: '',
       visible: [],
@@ -136,6 +143,7 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
     const assign = findBlock(reply, 'glade.assignment')
     const delivery = findBlock(reply, 'glade.delivery')
     const verdict = findBlock(reply, 'glade.verdict')
+    const receipt = findBlock(reply, 'glade.receipt')
     const review = findBlock(reply, 'glade.review')
 
     if (assign) {
@@ -148,8 +156,16 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
     const refAssignId =
       asString(delivery?.assignmentId) ??
       asString(verdict?.assignmentId) ??
+      asString(receipt?.assignmentId) ??
       asString(review?.assignmentId)
     const target = (refAssignId ? byAssign.get(refAssignId) : null) ?? current
+
+    if (receipt) {
+      receiptSections.add(target.id)
+      if (reply.noSync) target.notes.push(reply)
+      else target.visible.push(reply)
+      continue
+    }
 
     if (delivery) {
       const attested = delivery.attested as Record<string, unknown> | undefined
@@ -211,6 +227,17 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
   )
   if (nonEmptySections.length === 0) return null
 
+  const lastSection = nonEmptySections.at(-1)
+  if (
+    lastSection &&
+    receiptSections.has(lastSection.id) &&
+    lastSection.status?.label === 'awaiting review'
+  ) {
+    const consumed = { label: 'consumed', tone: 'ok' as const }
+    lastSection.status = consumed
+    latestOutcome = consumed
+  }
+
   const facts: ProjectedFact[] = []
   if (colleague) facts.push({ label: 'Colleague', value: colleague })
   if (latestModel) {
@@ -222,6 +249,9 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
     })
   }
   if (projectName) facts.push({ label: 'Project', value: projectName })
+  if (predecessorThreadId) {
+    facts.push({ label: 'Predecessor', value: predecessorThreadId })
+  }
   if (latestOutcome) {
     facts.push({
       label: 'Status',

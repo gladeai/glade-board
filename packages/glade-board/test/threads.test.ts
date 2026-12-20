@@ -21,7 +21,7 @@ describe('listBoardThreads', () => {
                     createdAt: '2026-12-19T01:00:00.000Z',
                     task: {
                       state: 'completed',
-                      for: 'user:wycats+coordinator',
+                      for: 'user:example+coordinator',
                     },
                     blocks: [
                       {
@@ -29,7 +29,7 @@ describe('listBoardThreads', () => {
                         data: {
                           project: {
                             name: 'gladeai/workbench',
-                            workspace: '/Users/wycats/Code/workbench',
+                            workspace: '/srv/repos/workbench',
                             workspaceMode: 'required',
                           },
                           target: {
@@ -60,7 +60,7 @@ describe('listBoardThreads', () => {
                     createdAt: '2026-12-19T03:00:00.000Z',
                     task: {
                       state: 'claimed',
-                      for: 'user:wycats+work-fable',
+                      for: 'user:example+work-fable',
                     },
                     blocks: [
                       {
@@ -68,7 +68,7 @@ describe('listBoardThreads', () => {
                         data: {
                           project: {
                             name: 'gladeai/workbench',
-                            workspace: '/Users/wycats/Code/workbench',
+                            workspace: '/srv/repos/workbench',
                           },
                           target: {
                             profile: 'work-astra',
@@ -101,12 +101,12 @@ describe('listBoardThreads', () => {
     const settled = threads.find((t) => t.threadId === 'msg-settled')
     assert.ok(settled)
     assert.equal(settled.colleague, 'work-astra')
-    assert.equal(settled.workspace, '/Users/wycats/Code/workbench')
+    assert.equal(settled.workspace, '/srv/repos/workbench')
     assert.equal(settled.machine, 'mac:mbp')
 
     const active = threads.find((t) => t.threadId === 'msg-active')
     assert.ok(active)
     assert.equal(active.colleague, 'work-fable')
-    assert.equal(active.workspace, '/Users/wycats/Code/workbench')
+    assert.equal(active.workspace, '/srv/repos/workbench')
   })
 })

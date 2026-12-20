@@ -1,15 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { BoardAttachment } from '@gladeai/glade-board-protocol/board'
 import {
+  continueInLinkedTask,
   continueOnThread,
   createAssignment,
   readCollaborationThread,
   recordReviewAndSettle,
+  settleConsumedThread,
   type AssignmentOrigin,
   type AssignmentReviewer,
+  type CollaborationDiagnostic,
   type CollaborationThreadView,
   type GladeAssignmentV1,
   type GladeCheckpointRef,
+  type GladeReceiptConsumer,
 } from '@gladeai/glade-board-protocol/collaboration'
 import { runAgentDelegationDoctor, type DoctorReport } from './executor.ts'
 import { createVercelBoardHandle } from './index.ts'
@@ -144,12 +148,23 @@ export interface ReviewInput {
    * Optional caller-stable idempotency ID for Round N follow-up assignments.
    */
   readonly nextAssignmentId?: string | undefined
+  /**
+   * Optional provenance override for linked follow-up tasks (when omitted,
+   * Round 2 inherits Round 1's label and sessionId).
+   */
+  readonly origin?: AssignmentOrigin | undefined
+  /**
+   * Optional reviewer override for linked follow-up tasks (e.g. `'human'` when
+   * initiated by a human operator in Workbench).
+   */
+  readonly reviewer?: AssignmentReviewer | undefined
 }
 
 export type ReviewResult =
   | {
       readonly status: 'continued'
       readonly reviewMessageId: string
+      readonly nextThreadId: string
       readonly nextAssignmentId: string
       readonly assignmentMessageId: string
     }
@@ -157,6 +172,20 @@ export type ReviewResult =
       readonly status: 'accepted' | 'rejected'
       readonly reviewMessageId: string
     }
+
+export interface InspectThreadOptions {
+  /**
+   * When true, write `glade.receipt@1` and settle an eligible
+   * `reviewer: 'coordinator'` thread on read (RFC 0007). Defaults to false.
+   */
+  readonly settle?: boolean | undefined
+  /**
+   * When true, finish converging a thread that already carries a matching
+   * `glade.receipt@1` even if `settle` is false (e.g. MCP `peek: true`).
+   */
+  readonly convergeExistingReceipt?: boolean | undefined
+  readonly consumer?: GladeReceiptConsumer | undefined
+}
 
 export interface ThreadProgressSnapshot {
   readonly state: string
@@ -170,6 +199,7 @@ export interface ThreadProgressSnapshot {
 
 export interface InspectedThreadView extends CollaborationThreadView {
   readonly progress: ThreadProgressSnapshot
+  readonly settledOnRead?: boolean | undefined
 }
 
 export interface BoardCoordinator {
@@ -177,7 +207,10 @@ export interface BoardCoordinator {
     readonly project?: string | undefined
   }): Promise<ColleagueDirectory>
   listThreads(query?: ListBoardThreadsOptions): Promise<ThreadDirectory>
-  inspect(threadId: string): Promise<InspectedThreadView>
+  inspect(
+    threadId: string,
+    opts?: InspectThreadOptions,
+  ): Promise<InspectedThreadView>
   delegate(input: DelegateInput): Promise<DelegateResult>
   review(input: ReviewInput): Promise<ReviewResult>
 }
@@ -297,12 +330,124 @@ export function createBoardCoordinator(
       }
     },
 
-    async inspect(threadIdRaw: string): Promise<InspectedThreadView> {
+    async inspect(
+      threadIdRaw: string,
+      inspectOpts: InspectThreadOptions = {},
+    ): Promise<InspectedThreadView> {
       const threadId = threadIdRaw.trim()
       if (!threadId) throw new Error('threadId is required.')
       const { handle } = await connectBoard(options)
-      const thread = await handle.readThread(threadId)
-      const view = readCollaborationThread(thread)
+      let thread = await handle.readThread(threadId)
+      let view = readCollaborationThread(thread)
+      let settledOnRead: boolean | undefined
+      const extraDiagnostics: CollaborationDiagnostic[] = []
+
+      const initialAssignment = view.assignments.at(-1)?.data
+      const initialVerdict = initialAssignment
+        ? [...view.verdicts]
+            .reverse()
+            .find((v) => v.data.assignmentId === initialAssignment.assignmentId)
+        : undefined
+      const hasMatchingReceipt =
+        Boolean(initialAssignment && initialVerdict) &&
+        view.receipts.some(
+          (r) =>
+            r.data.assignmentId === initialAssignment!.assignmentId &&
+            r.data.verdictMessageId === initialVerdict!.messageId,
+        )
+      const hasAnyReview =
+        Boolean(initialVerdict) &&
+        view.reviews.some(
+          (r) => r.data.verdictMessageId === initialVerdict!.messageId,
+        )
+      const coordinatorProfile = options.coordinatorProfile ?? 'coordinator'
+      const taskState = view.taskState?.state
+      const isCoordinatorReady =
+        taskState === 'ready' &&
+        (!view.taskState?.assignee ||
+          view.taskState.assignee === coordinatorProfile ||
+          view.taskState.assignee.endsWith(`+${coordinatorProfile}`))
+      const isSettleableState =
+        (taskState === 'blocked' &&
+          view.taskState?.blockKind === 'awaiting_review') ||
+        isCoordinatorReady ||
+        (taskState === 'claimed' && Boolean(initialVerdict))
+
+      const originSid = initialAssignment?.origin?.sessionId?.trim()
+      const callerSid = inspectOpts.consumer?.sessionId?.trim()
+      const sessionMismatch = Boolean(
+        originSid && callerSid && originSid !== callerSid,
+      )
+
+      const verdictEligible =
+        initialAssignment?.reviewer === 'coordinator' &&
+        initialVerdict?.data.outcome === 'completed_turn' &&
+        initialVerdict.data.hasWrittenReply === true &&
+        !hasAnyReview
+
+      const shouldWriteAndSettle =
+        inspectOpts.settle === true &&
+        !sessionMismatch &&
+        verdictEligible &&
+        isSettleableState
+      const shouldConvergeExisting =
+        !shouldWriteAndSettle &&
+        inspectOpts.convergeExistingReceipt === true &&
+        hasMatchingReceipt &&
+        verdictEligible &&
+        ((taskState === 'blocked' &&
+          view.taskState?.blockKind === 'awaiting_review') ||
+          isCoordinatorReady)
+
+      if (
+        (shouldWriteAndSettle || shouldConvergeExisting) &&
+        initialAssignment &&
+        initialVerdict
+      ) {
+        try {
+          const consumer: GladeReceiptConsumer | undefined =
+            inspectOpts.consumer?.host || inspectOpts.consumer?.sessionId
+              ? {
+                  ...(inspectOpts.consumer.host
+                    ? { host: inspectOpts.consumer.host }
+                    : {}),
+                  ...(inspectOpts.consumer.sessionId
+                    ? { sessionId: inspectOpts.consumer.sessionId }
+                    : {}),
+                }
+              : undefined
+          const settled = await settleConsumedThread(
+            handle,
+            threadId,
+            {
+              assignmentId: initialAssignment.assignmentId,
+              verdictMessageId: initialVerdict.messageId,
+              ...(shouldWriteAndSettle
+                ? {
+                    receipt: {
+                      assignmentId: initialAssignment.assignmentId,
+                      verdictMessageId: initialVerdict.messageId,
+                      consumedAt: new Date().toISOString(),
+                      ...(consumer ? { consumer } : {}),
+                    },
+                  }
+                : {}),
+            },
+            { coordinatorProfile },
+          )
+          thread = settled.thread
+          view = readCollaborationThread(thread)
+          settledOnRead = settled.settled
+        } catch (err) {
+          settledOnRead = false
+          extraDiagnostics.push({
+            messageId: initialVerdict.messageId,
+            code: 'settlement_error',
+            detail: `Read-to-settle failed (returning thread unread): ${err instanceof Error ? err.message : String(err)}`,
+          })
+        }
+      }
+
       const latestAssignment = view.assignments.at(-1)?.data
       const latestDelivery = latestAssignment
         ? [...view.deliveries]
@@ -333,6 +478,10 @@ export function createBoardCoordinator(
           : undefined
       return {
         ...view,
+        ...(extraDiagnostics.length > 0
+          ? { diagnostics: [...view.diagnostics, ...extraDiagnostics] }
+          : {}),
+        ...(settledOnRead !== undefined ? { settledOnRead } : {}),
         progress: {
           state: view.taskState?.state ?? 'unknown',
           ...(latestAssignment
@@ -604,7 +753,8 @@ export function createBoardCoordinator(
         throw new Error('threadId and verdictMessageId are required.')
       }
       const { handle } = await connectBoard(options)
-      const view = readCollaborationThread(await handle.readThread(threadId))
+      let thread = await handle.readThread(threadId)
+      let view = readCollaborationThread(thread)
       const verdict = view.verdicts.find(
         (v) => v.messageId === verdictMessageId,
       )
@@ -639,6 +789,133 @@ export function createBoardCoordinator(
           .slice(0, 16)
         const nextId =
           input.nextAssignmentId?.trim() || `assign-followup-${stableSuffix}`
+        const coordinatorProfile = options.coordinatorProfile ?? 'coordinator'
+
+        // Recover a stuck partial read-settlement in `ready` before branching.
+        if (
+          view.taskState?.state === 'ready' &&
+          view.receipts.some(
+            (r) =>
+              r.data.assignmentId === verdict.data.assignmentId &&
+              r.data.verdictMessageId === verdictMessageId,
+          )
+        ) {
+          const settled = await settleConsumedThread(
+            handle,
+            threadId,
+            {
+              assignmentId: verdict.data.assignmentId,
+              verdictMessageId,
+            },
+            { coordinatorProfile },
+          )
+          thread = settled.thread
+          view = readCollaborationThread(thread)
+        }
+
+        const currentState = view.taskState?.state
+        const reviewedDelivery = [...view.deliveries]
+          .reverse()
+          .find(
+            (d) =>
+              d.data.assignmentId === verdict.data.assignmentId &&
+              d.data.attemptId === verdict.data.attemptId &&
+              d.data.conversationRef !== undefined,
+          )?.data
+        const pinnedMachine =
+          reviewedDelivery?.attested.machine ??
+          reviewedAssignment.target.constraints.machine
+
+        if (currentState === 'completed') {
+          const priorOrigin = reviewedAssignment.origin
+          const callerOrigin = input.origin
+          const mergedOrigin: AssignmentOrigin | undefined =
+            callerOrigin || priorOrigin
+              ? {
+                  kind:
+                    callerOrigin?.kind === 'human'
+                      ? 'human'
+                      : (priorOrigin?.kind ?? callerOrigin?.kind ?? 'agent'),
+                  ...(callerOrigin?.host || priorOrigin?.host
+                    ? { host: callerOrigin?.host ?? priorOrigin?.host }
+                    : {}),
+                  ...(callerOrigin?.sessionId || priorOrigin?.sessionId
+                    ? {
+                        sessionId:
+                          callerOrigin?.sessionId ?? priorOrigin?.sessionId,
+                      }
+                    : {}),
+                  ...(callerOrigin?.label || priorOrigin?.label
+                    ? { label: callerOrigin?.label ?? priorOrigin?.label }
+                    : {}),
+                }
+              : undefined
+          const mergedReviewer: AssignmentReviewer | undefined =
+            input.reviewer === 'human' || callerOrigin?.kind === 'human'
+              ? 'human'
+              : (input.reviewer ?? reviewedAssignment.reviewer)
+
+          const result = await continueInLinkedTask(
+            handle,
+            threadId,
+            {
+              assignmentId: verdict.data.assignmentId,
+              contributionId: verdict.data.contributionId,
+              verdictMessageId,
+              decision: 'needs_followup',
+              notes,
+              successorAssignmentId: nextId,
+            },
+            {
+              ...reviewedAssignment,
+              assignmentId: nextId,
+              ...(mergedOrigin ? { origin: mergedOrigin } : {}),
+              ...(mergedReviewer ? { reviewer: mergedReviewer } : {}),
+              project: {
+                ...reviewedAssignment.project,
+                ...(reviewedAssignment.project.workspaceMode === 'worktree' &&
+                verdict.data.checkpoint
+                  ? { inputCheckpoint: verdict.data.checkpoint }
+                  : {}),
+              },
+              target: {
+                ...reviewedAssignment.target,
+                constraints: {
+                  ...reviewedAssignment.target.constraints,
+                  ...(pinnedMachine ? { machine: pinnedMachine } : {}),
+                },
+              },
+              brief: { promptHash: nextPromptHash, summary: followUpSummary },
+              predecessor: {
+                threadId,
+                contributionId: verdict.data.contributionId,
+                conversationRef: reviewedDelivery?.conversationRef,
+              },
+            },
+            {
+              channel:
+                thread.root.channel ||
+                projectChannelName(reviewedAssignment.project.name),
+              ...(pinnedMachine
+                ? { labels: { 'glade.machine': pinnedMachine } }
+                : {}),
+            },
+          )
+          return {
+            status: 'continued',
+            reviewMessageId: result.reviewMessage.id,
+            nextThreadId: result.nextThreadId,
+            nextAssignmentId: nextId,
+            assignmentMessageId: result.assignmentMessage.id,
+          }
+        }
+
+        if (currentState !== 'blocked') {
+          throw new Error(
+            `Cannot request follow-up on thread "${threadId}" while task is in state "${currentState ?? 'unknown'}".`,
+          )
+        }
+
         const existingSuccessor = view.assignments.find(
           (a) => a.data.assignmentId === nextId,
         )
@@ -661,21 +938,12 @@ export function createBoardCoordinator(
           return {
             status: 'continued',
             reviewMessageId: existingReview.messageId,
+            nextThreadId: threadId,
             nextAssignmentId: nextId,
             assignmentMessageId: existingSuccessor.messageId,
           }
         }
-        const reviewedDelivery = [...view.deliveries]
-          .reverse()
-          .find(
-            (d) =>
-              d.data.assignmentId === verdict.data.assignmentId &&
-              d.data.attemptId === verdict.data.attemptId &&
-              d.data.conversationRef !== undefined,
-          )?.data
-        const pinnedMachine =
-          reviewedDelivery?.attested.machine ??
-          reviewedAssignment.target.constraints.machine
+
         const result = await continueOnThread(
           handle,
           threadId,
@@ -685,6 +953,7 @@ export function createBoardCoordinator(
             verdictMessageId,
             decision: 'needs_followup',
             notes,
+            successorAssignmentId: nextId,
           },
           {
             ...reviewedAssignment,
@@ -714,6 +983,7 @@ export function createBoardCoordinator(
         return {
           status: 'continued',
           reviewMessageId: result.reviewMessage.id,
+          nextThreadId: threadId,
           nextAssignmentId: nextId,
           assignmentMessageId: result.assignmentMessage.id,
         }

@@ -185,8 +185,8 @@ describe('defineProtocol (RFC 0004 prototype)', () => {
       }),
     )
 
-    // Verify gladeDelegationProtocol also generates its 5 schemas cleanly
-    assert.equal(protocolBoardSchemas(gladeDelegationProtocol).length, 5)
+    // Verify gladeDelegationProtocol also generates its 6 schemas cleanly (including glade.receipt@1)
+    assert.equal(protocolBoardSchemas(gladeDelegationProtocol).length, 6)
   })
 
   it('reduces multi-commit threads resiliently and surfaces role/version/invalid diagnostics', () => {

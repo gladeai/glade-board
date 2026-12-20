@@ -18,6 +18,7 @@ import {
 export const GLADE_ASSIGNMENT_SCHEMA = 'glade.assignment@1' as const
 export const GLADE_DELIVERY_SCHEMA = 'glade.delivery@1' as const
 export const GLADE_VERDICT_SCHEMA = 'glade.verdict@1' as const
+export const GLADE_RECEIPT_SCHEMA = 'glade.receipt@1' as const
 export const GLADE_REVIEW_SCHEMA = 'glade.review@1' as const
 export const GLADE_STEER_SCHEMA = 'glade.steer@1' as const
 
@@ -133,6 +134,18 @@ export interface GladeVerdictV1 {
   readonly error?: string | undefined
 }
 
+export interface GladeReceiptConsumer {
+  readonly host?: string | undefined
+  readonly sessionId?: string | undefined
+}
+
+export interface GladeReceiptV1 {
+  readonly assignmentId: string
+  readonly verdictMessageId: string
+  readonly consumedAt: string
+  readonly consumer?: GladeReceiptConsumer | undefined
+}
+
 export type ReviewDecision = 'accepted' | 'rejected' | 'needs_followup'
 
 export interface GladeReviewV1 {
@@ -141,6 +154,7 @@ export interface GladeReviewV1 {
   readonly verdictMessageId: string
   readonly decision: ReviewDecision
   readonly notes: string
+  readonly successorAssignmentId?: string | undefined
 }
 
 export interface GladeSteerV1 {
@@ -490,6 +504,23 @@ const verdictBuilt = createBlockSchema<GladeVerdictV1>({
   },
 })
 
+const receiptBuilt = createBlockSchema<GladeReceiptV1>({
+  type: 'object',
+  required: ['assignmentId', 'verdictMessageId', 'consumedAt'],
+  properties: {
+    assignmentId: nonEmptyString,
+    verdictMessageId: nonEmptyString,
+    consumedAt: nonEmptyString,
+    consumer: {
+      type: 'object',
+      properties: {
+        host: anyString,
+        sessionId: anyString,
+      },
+    },
+  },
+})
+
 const reviewBuilt = createBlockSchema<GladeReviewV1>({
   type: 'object',
   required: [
@@ -508,6 +539,7 @@ const reviewBuilt = createBlockSchema<GladeReviewV1>({
       values: ['accepted', 'rejected', 'needs_followup'],
     },
     notes: anyString,
+    successorAssignmentId: nonEmptyString,
   },
 })
 
@@ -524,6 +556,7 @@ const steerBuilt = createBlockSchema<GladeSteerV1>({
 export const gladeAssignmentV1Schema = assignmentBuilt.schema
 export const gladeDeliveryV1Schema = deliveryBuilt.schema
 export const gladeVerdictV1Schema = verdictBuilt.schema
+export const gladeReceiptV1Schema = receiptBuilt.schema
 export const gladeReviewV1Schema = reviewBuilt.schema
 export const gladeSteerV1Schema = steerBuilt.schema
 
@@ -552,6 +585,12 @@ export const gladeDelegationProtocol = defineProtocol({
         'Immutable terminal verdict from a delegated colleague turn.',
       schema: gladeVerdictV1Schema,
     },
+    receipt: {
+      description:
+        'Coordinator read-to-settle consumption receipt bound to a verdict.',
+      noSync: true,
+      schema: gladeReceiptV1Schema,
+    },
     review: {
       description:
         'Coordinator independent review bound to a specific verdict message.',
@@ -567,6 +606,7 @@ export const gladeDelegationProtocol = defineProtocol({
     assignments: [] as RecordedBlock<GladeAssignmentV1>[],
     deliveries: [] as RecordedBlock<GladeDeliveryV1>[],
     verdicts: [] as RecordedBlock<GladeVerdictV1>[],
+    receipts: [] as RecordedBlock<GladeReceiptV1>[],
     reviews: [] as RecordedBlock<GladeReviewV1>[],
     steers: [] as RecordedBlock<GladeSteerV1>[],
   }),
@@ -591,6 +631,11 @@ export const gladeDelegationProtocol = defineProtocol({
         return {
           ...state,
           verdicts: [...state.verdicts, { ...entry, data: frame.data }],
+        }
+      case 'receipt':
+        return {
+          ...state,
+          receipts: [...state.receipts, { ...entry, data: frame.data }],
         }
       case 'review':
         return {
@@ -851,6 +896,7 @@ export async function postVerdictAndHold(
   opts?: {
     readonly holdReason?: string | undefined
     readonly attachments?: readonly BoardAttachment[] | undefined
+    readonly coordinatorProfile?: string | undefined
   },
 ): Promise<BoardMessage> {
   const valid = await parseSchema(gladeVerdictV1Schema, verdict)
@@ -935,7 +981,162 @@ export async function postVerdictAndHold(
     ),
     { kind: 'awaiting_review' },
   )
+
+  // Write-then-read handshake (RFC 0007): after placing the hold, re-read to
+  // check if a polling parent already recorded a glade.receipt@1 during the
+  // verdict-to-hold gap, and converge to completed if so.
+  if (
+    assignment?.data.reviewer === 'coordinator' &&
+    valid.outcome === 'completed_turn' &&
+    valid.hasWrittenReply
+  ) {
+    try {
+      const postHoldView = readCollaborationThread(
+        await board.readThread(threadId),
+      )
+      const hasReceipt = postHoldView.receipts.some(
+        (r) =>
+          r.data.assignmentId === valid.assignmentId &&
+          r.data.verdictMessageId === message.id,
+      )
+      if (hasReceipt) {
+        const coordinatorProfile =
+          opts?.coordinatorProfile ??
+          (board.profile ? 'coordinator' : undefined)
+        await settleConsumedThread(
+          board,
+          threadId,
+          { assignmentId: valid.assignmentId, verdictMessageId: message.id },
+          { coordinatorProfile },
+        )
+      }
+    } catch {
+      // Best-effort convergence; verdict and awaiting_review hold are durable.
+    }
+  }
   return message
+}
+
+export interface SettleConsumedResult {
+  readonly settled: boolean
+  readonly thread: BoardThread
+}
+
+function assigneeMatchesProfile(
+  assignee: string | undefined,
+  profile: string | undefined,
+): boolean {
+  if (!assignee) return true
+  if (!profile) return false
+  return assignee === profile || assignee.endsWith(`+${profile}`)
+}
+
+/**
+ * Record an optional `glade.receipt@1` (`noSync: true`) consumption frame and
+ * converge a coordinator-owned thread to `completed` race-free (RFC 0007).
+ *
+ * Write-then-read safe: posts `glade.receipt@1` first, re-reads thread state,
+ * handles both `blocked(awaiting_review)` and stuck `ready` coordinator tasks,
+ * re-checks inside the fenced claim before completing (releasing if a Round 2
+ * assignment or explicit review appeared mid-race), and tolerates concurrent
+ * settlement races backend-agnostically.
+ */
+export async function settleConsumedThread(
+  board: BoardHandle,
+  threadId: string,
+  target: {
+    readonly assignmentId: string
+    readonly verdictMessageId: string
+    readonly receipt?: GladeReceiptV1 | undefined
+  },
+  opts?: { readonly coordinatorProfile?: string | undefined },
+): Promise<SettleConsumedResult> {
+  if (target.receipt) {
+    const validReceipt = await parseSchema(gladeReceiptV1Schema, target.receipt)
+    const before = readCollaborationThread(await board.readThread(threadId))
+    const alreadyRecorded = before.receipts.some(
+      (r) =>
+        r.data.assignmentId === validReceipt.assignmentId &&
+        r.data.verdictMessageId === validReceipt.verdictMessageId,
+    )
+    if (!alreadyRecorded) {
+      const block = board.block(GLADE_RECEIPT_SCHEMA, validReceipt)
+      await board.reply(threadId, {
+        text: block,
+        noSync: true,
+        idempotencyKey: `${validReceipt.assignmentId}:${validReceipt.verdictMessageId}:receipt`,
+      })
+    }
+  }
+
+  const thread = await board.readThread(threadId)
+  const view = readCollaborationThread(thread)
+  const hasReceipt = view.receipts.some(
+    (r) =>
+      r.data.assignmentId === target.assignmentId &&
+      r.data.verdictMessageId === target.verdictMessageId,
+  )
+  if (!hasReceipt) {
+    return { settled: false, thread }
+  }
+
+  const task = thread.task
+  if (!task || task.state === 'completed' || task.state === 'claimed') {
+    return { settled: false, thread }
+  }
+  if (task.state === 'blocked' && task.blockKind !== 'awaiting_review') {
+    return { settled: false, thread }
+  }
+
+  const targetProfile = opts?.coordinatorProfile ?? board.profile
+  const claimHandle =
+    targetProfile && targetProfile !== board.profile
+      ? board.as(targetProfile)
+      : board
+
+  if (task.state === 'ready') {
+    if (!assigneeMatchesProfile(task.assignee, targetProfile)) {
+      return { settled: false, thread }
+    }
+  } else if (task.state !== 'blocked') {
+    return { settled: false, thread }
+  }
+
+  try {
+    if (task.state === 'blocked') {
+      await board.tasks.assign(threadId, targetProfile ?? null)
+      await board.tasks.unblock(threadId)
+    }
+
+    const claim = await claimHandle.tasks.claim(threadId)
+    const checkThread = await board.readThread(threadId)
+    const checkView = readCollaborationThread(checkThread)
+    const latestAssign = checkView.assignments.at(-1)?.data
+    const latestVerdict = [...checkView.verdicts]
+      .reverse()
+      .find((v) => v.data.assignmentId === target.assignmentId)
+    const hasReview = checkView.reviews.some(
+      (r) => r.data.verdictMessageId === target.verdictMessageId,
+    )
+    if (
+      latestAssign?.assignmentId !== target.assignmentId ||
+      latestVerdict?.messageId !== target.verdictMessageId ||
+      hasReview
+    ) {
+      await claim.held.release()
+      return { settled: false, thread: checkThread }
+    }
+
+    await claim.held.complete('Consumed via board_inspect')
+    const finalThread = await board.readThread(threadId)
+    return { settled: true, thread: finalThread }
+  } catch (err) {
+    const freshThread = await board.readThread(threadId).catch(() => null)
+    if (freshThread?.task?.state === 'completed') {
+      return { settled: false, thread: freshThread }
+    }
+    throw err
+  }
 }
 
 /**
@@ -1013,6 +1214,11 @@ export async function recordReviewAndSettle(
 
   const state = thread.task?.state
   if (state === 'completed' || state === 'failed') {
+    if (state === 'completed' && valid.decision === 'rejected' && board.label) {
+      await board
+        .label(threadId, { set: { 'glade.decision': 'rejected' } })
+        .catch(() => undefined)
+    }
     return message
   }
 
@@ -1054,11 +1260,15 @@ export async function continueOnThread(
   readonly reviewMessage: BoardMessage
   readonly assignmentMessage: BoardMessage
 }> {
-  const validReview = await parseSchema(gladeReviewV1Schema, review)
+  const validNext = await parseSchema(gladeAssignmentV1Schema, nextAssignment)
+  const validReview = await parseSchema(gladeReviewV1Schema, {
+    ...review,
+    successorAssignmentId:
+      review.successorAssignmentId ?? validNext.assignmentId,
+  })
   if (validReview.decision !== 'needs_followup') {
     throw new Error('continueOnThread requires decision "needs_followup".')
   }
-  const validNext = await parseSchema(gladeAssignmentV1Schema, nextAssignment)
   if (!validNext.predecessor) {
     throw new Error('Continuation assignment must include predecessor.')
   }
@@ -1073,16 +1283,41 @@ export async function continueOnThread(
       `Verdict "${validReview.verdictMessageId}" was already reviewed with decision "${existingReview.data.decision}"; refusing conflicting "needs_followup".`,
     )
   }
+  if (
+    existingReview &&
+    existingReview.data.successorAssignmentId &&
+    existingReview.data.successorAssignmentId !== validNext.assignmentId
+  ) {
+    throw new Error(
+      `Verdict "${validReview.verdictMessageId}" already has follow-up successor "${existingReview.data.successorAssignmentId}"; refusing forked assignment "${validNext.assignmentId}".`,
+    )
+  }
 
   const reviewMessage = await board.reply(threadId, {
     text: board.block(GLADE_REVIEW_SCHEMA, validReview),
     idempotencyKey: `${validReview.assignmentId}:${validReview.verdictMessageId}:review`,
   })
   const headline = opts?.headline ?? validNext.brief.summary
-  const assignmentMessage = await board.reply(threadId, {
-    text: `${headline}\n\n${board.block(GLADE_ASSIGNMENT_SCHEMA, validNext)}`,
-    idempotencyKey: validNext.assignmentId,
-  })
+  const existingAssignment = existingView.assignments.find(
+    (a) => a.data.assignmentId === validNext.assignmentId,
+  )
+  let assignmentMessage: BoardMessage
+  if (existingAssignment) {
+    const existingMsg = latestBefore.replies.find(
+      (m) => m.id === existingAssignment.messageId,
+    )
+    assignmentMessage =
+      existingMsg ??
+      (await board.reply(threadId, {
+        text: `${headline}\n\n${board.block(GLADE_ASSIGNMENT_SCHEMA, validNext)}`,
+        idempotencyKey: `${validNext.assignmentId}:inplace`,
+      }))
+  } else {
+    assignmentMessage = await board.reply(threadId, {
+      text: `${headline}\n\n${board.block(GLADE_ASSIGNMENT_SCHEMA, validNext)}`,
+      idempotencyKey: `${validNext.assignmentId}:inplace`,
+    })
+  }
   await board.tasks.assign(threadId, validNext.target.profile)
   const latest = await board.readThread(threadId)
   if (latest.task?.state === 'blocked') {
@@ -1090,6 +1325,139 @@ export async function continueOnThread(
   }
 
   return { reviewMessage, assignmentMessage }
+}
+
+/**
+ * Continue work from an unreviewed `completed` thread (such as a read-settled
+ * coordinator thread) by recording a `successorAssignmentId`-bound
+ * `glade.review@1` (`needs_followup`) on the original thread, creating a linked
+ * successor task on the project channel, and posting a cross-link reply.
+ *
+ * Refuses conflicting reviews or forked follow-up summaries that produce a
+ * different `successorAssignmentId` for the same verdict.
+ */
+export async function continueInLinkedTask(
+  board: BoardHandle,
+  threadId: string,
+  review: GladeReviewV1 & { readonly decision: 'needs_followup' },
+  nextAssignment: GladeAssignmentV1,
+  opts?: {
+    readonly channel?: string | undefined
+    readonly headline?: string | undefined
+    readonly labels?: Readonly<Record<string, string>> | undefined
+    readonly attachments?: readonly BoardAttachment[] | undefined
+  },
+): Promise<{
+  readonly reviewMessage: BoardMessage
+  readonly assignmentMessage: BoardMessage
+  readonly nextThreadId: string
+}> {
+  const validNext = await parseSchema(gladeAssignmentV1Schema, nextAssignment)
+  if (!validNext.predecessor) {
+    throw new Error('Continuation assignment must include predecessor.')
+  }
+  const validReview = await parseSchema(gladeReviewV1Schema, {
+    ...review,
+    successorAssignmentId:
+      review.successorAssignmentId ?? validNext.assignmentId,
+  })
+  if (validReview.decision !== 'needs_followup') {
+    throw new Error('continueInLinkedTask requires decision "needs_followup".')
+  }
+
+  const latestBefore = await board.readThread(threadId)
+  const existingView = readCollaborationThread(latestBefore)
+  const existingReview = existingView.reviews.find(
+    (r) => r.data.verdictMessageId === validReview.verdictMessageId,
+  )
+  if (existingReview && existingReview.data.decision !== 'needs_followup') {
+    throw new Error(
+      `Verdict "${validReview.verdictMessageId}" was already reviewed with decision "${existingReview.data.decision}"; refusing conflicting "needs_followup".`,
+    )
+  }
+  if (
+    existingReview &&
+    existingReview.data.successorAssignmentId &&
+    existingReview.data.successorAssignmentId !== validNext.assignmentId
+  ) {
+    throw new Error(
+      `Verdict "${validReview.verdictMessageId}" already has follow-up successor "${existingReview.data.successorAssignmentId}"; refusing forked assignment "${validNext.assignmentId}".`,
+    )
+  }
+
+  let reviewMessage: BoardMessage | undefined
+  try {
+    reviewMessage = await board.reply(threadId, {
+      text: board.block(GLADE_REVIEW_SCHEMA, validReview),
+      idempotencyKey: `${validReview.assignmentId}:${validReview.verdictMessageId}:review`,
+    })
+  } catch (err) {
+    const afterErr = await board.readThread(threadId)
+    const persisted = readCollaborationThread(afterErr).reviews.find(
+      (r) => r.data.verdictMessageId === validReview.verdictMessageId,
+    )
+    if (!persisted) throw err
+    if (persisted.data.decision !== 'needs_followup') {
+      throw new Error(
+        `Verdict "${validReview.verdictMessageId}" was already reviewed with decision "${persisted.data.decision}"; refusing conflicting "needs_followup".`,
+      )
+    }
+    if (
+      persisted.data.successorAssignmentId &&
+      persisted.data.successorAssignmentId !== validNext.assignmentId
+    ) {
+      throw new Error(
+        `Verdict "${validReview.verdictMessageId}" already has follow-up successor "${persisted.data.successorAssignmentId}"; refusing forked assignment "${validNext.assignmentId}".`,
+      )
+    }
+    reviewMessage = afterErr.replies.find((m) => m.id === persisted.messageId)
+  }
+
+  const afterReview = await board.readThread(threadId)
+  const persistedReview = readCollaborationThread(afterReview).reviews.find(
+    (r) => r.data.verdictMessageId === validReview.verdictMessageId,
+  )
+  if (persistedReview && persistedReview.data.decision !== 'needs_followup') {
+    throw new Error(
+      `Verdict "${validReview.verdictMessageId}" was already reviewed with decision "${persistedReview.data.decision}"; refusing conflicting "needs_followup".`,
+    )
+  }
+  if (
+    persistedReview?.data.successorAssignmentId &&
+    persistedReview.data.successorAssignmentId !== validNext.assignmentId
+  ) {
+    throw new Error(
+      `Verdict "${validReview.verdictMessageId}" already has follow-up successor "${persistedReview.data.successorAssignmentId}"; refusing forked assignment "${validNext.assignmentId}".`,
+    )
+  }
+  if (!reviewMessage) {
+    const found = persistedReview
+      ? afterReview.replies.find((m) => m.id === persistedReview.messageId)
+      : undefined
+    if (!found) {
+      throw new Error(
+        `Failed to resolve persisted review message for verdict "${validReview.verdictMessageId}".`,
+      )
+    }
+    reviewMessage = found
+  }
+
+  const channel = opts?.channel?.trim() || latestBefore.root.channel
+  const assignmentMessage = await createAssignment(board, channel, validNext, {
+    headline: opts?.headline ?? validNext.brief.summary,
+    labels: opts?.labels,
+    attachments: opts?.attachments,
+  })
+  const nextThreadId = assignmentMessage.id
+
+  await board
+    .reply(threadId, {
+      text: `Continued in follow-up thread ${nextThreadId} (${validNext.assignmentId}).`,
+      idempotencyKey: `${validReview.verdictMessageId}:${validNext.assignmentId}:continued`,
+    })
+    .catch(() => undefined)
+
+  return { reviewMessage, assignmentMessage, nextThreadId }
 }
 
 // --- Pure thread reader with explicit diagnostics --------------------------
@@ -1115,6 +1483,7 @@ export interface CollaborationDiagnostic {
     | 'unsupported_version'
     | 'dangling_review'
     | 'self_review'
+    | 'settlement_error'
   readonly detail: string
 }
 
@@ -1124,6 +1493,7 @@ export interface CollaborationThreadView {
   readonly assignments: readonly RecordedBlock<GladeAssignmentV1>[]
   readonly deliveries: readonly RecordedBlock<GladeDeliveryV1>[]
   readonly verdicts: readonly RecordedBlock<GladeVerdictV1>[]
+  readonly receipts: readonly RecordedBlock<GladeReceiptV1>[]
   readonly reviews: readonly RecordedBlock<GladeReviewV1>[]
   readonly steers: readonly RecordedBlock<GladeSteerV1>[]
   readonly diagnostics: readonly CollaborationDiagnostic[]
@@ -1234,6 +1604,7 @@ export function readCollaborationThread(
   const assignments = attachBody(reduced.state.assignments)
   const deliveries = attachBody(reduced.state.deliveries)
   const verdicts = attachBody(reduced.state.verdicts)
+  const receipts = attachBody(reduced.state.receipts)
   const reviews = attachBody(reduced.state.reviews)
   const steers = attachBody(reduced.state.steers)
   const verdictById = new Map(verdicts.map((v) => [v.messageId, v]))
@@ -1260,6 +1631,7 @@ export function readCollaborationThread(
     assignments,
     deliveries,
     verdicts,
+    receipts,
     reviews,
     steers,
     diagnostics,
