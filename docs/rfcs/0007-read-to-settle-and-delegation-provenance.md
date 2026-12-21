@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: available
 ---
 
 # RFC 0007: Read-to-Settle Consumption and Delegation Provenance

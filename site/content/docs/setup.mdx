@@ -32,17 +32,25 @@ $ glade-board status
 
 ## 2. Connect your editor via MCP
 
-Day-to-day delegation runs straight from your editor's agent over MCP. Register `glade-board mcp` in any stdio MCP client (Cursor, Claude Code, Antigravity, VS Code):
+Day-to-day delegation runs straight from your editor's agent over MCP. Register the managed `glade-board` launcher directly in your stdio MCP client (Cursor, Claude Code, Antigravity, Codex, VS Code), and set `GLADE_ORIGIN_HOST` so delegations record which host commissioned them and guard against cross-host settlement:
 
 ```json
 {
   "mcpServers": {
-    "glade-board": { "command": "glade-board", "args": ["mcp"] }
+    "glade-board": {
+      "command": "glade-board",
+      "args": ["mcp"],
+      "env": {
+        "GLADE_ORIGIN_HOST": "antigravity"
+      }
+    }
   }
 }
 ```
 
-That gives your agent `board_list_colleagues`, `board_delegate`, `board_list_threads`, `board_inspect`, and `board_review`. Ask it to delegate a task (for example, *"ask Codex on Studio to check Windows path handling in this repo"*) and it handles thread creation, polling, and review.
+Use `command: "glade-board"` (not `npx @gladeai/glade-board mcp`): `glade-board update` and `glade-board fleet update` keep the managed launcher current automatically, whereas unpinned `npx` can stay stuck on an older cached package version.
+
+That gives your agent `board_list_colleagues`, `board_delegate`, `board_list_threads`, `board_inspect`, and `board_review`. Ask it to delegate a task (for example, *"ask Codex on Studio to check Windows path handling in this repo"*) and it handles thread creation, polling, and consumption.
 
 ## 3. Register a repository
 
