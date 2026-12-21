@@ -17,6 +17,13 @@ Once `glade-board mcp` is connected to your editor, your coordinator agent drive
 
 Git writes (`fetch`, `publish`) and hold overrides (`unblock`) stay on the CLI so nothing touches your local refs or pushes to GitHub without an explicit command.
 
+## Who reviews
+
+Every delegation carries both **caller provenance** (`origin.kind`: `human` or `agent`) and a **reviewer** (`human` or `coordinator`):
+
+- **Coordinator-reviewed (`reviewer: "coordinator"`):** Default for MCP `board_delegate` and agent-invoked CLI delegations. Calling `board_inspect({ threadId, role: "owner" })` — or `glade-board inspect THREAD_ID --role owner` — records `glade.receipt@1` and settles a clean `completed_turn` verdict on read so routine sub-delegations stay out of your human Inbox.
+- **Human-reviewed (`reviewer: "human"`):** Default for interactive terminal runs (`stdin` and `stderr` are TTYs, preserving `--json | jq`). Tasks remain held at `awaiting_review` until explicitly accepted, rejected, or followed up. Non-interactive scripts with no harness environment must declare intent explicitly (`--origin-kind human --reviewer human` or `--origin-kind agent --origin-label "..."`).
+
 ## CLI equivalents (terminal & scripts)
 
 Everything in the review loop also has a direct CLI command for quick checks, scripts, or inspecting threads outside an editor.
@@ -42,6 +49,7 @@ Read a thread in the terminal, or run `glade-board inspect` with no arguments to
 
 ```sh
 glade-board inspect THREAD_ID
+glade-board inspect THREAD_ID --role owner
 glade-board inspect THREAD_ID --json
 ```
 

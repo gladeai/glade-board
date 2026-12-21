@@ -68,7 +68,9 @@ pub(crate) fn collect_scrubbed_os_keys() -> Vec<OsString> {
 
 /// Remove every scrubbed variable from `cmd` (preserving non-UTF-8 unrelated
 /// variables and returning the UTF-8 names of variables that were present and
-/// removed for intent/audit receipts).
+/// removed for intent/audit receipts), and stamp `GLADE_ORIGIN_KIND=agent` so
+/// any nested `glade-board delegate` CLI calls from a worker cannot default to
+/// human-commissioned review.
 pub(crate) fn scrub_command(cmd: &mut Command) -> Vec<String> {
     let keys = collect_scrubbed_os_keys();
     let mut stripped = Vec::with_capacity(keys.len());
@@ -78,6 +80,7 @@ pub(crate) fn scrub_command(cmd: &mut Command) -> Vec<String> {
             stripped.push(s.to_owned());
         }
     }
+    cmd.env("GLADE_ORIGIN_KIND", "agent");
     stripped.sort();
     stripped
 }
@@ -103,6 +106,7 @@ where
             kept.insert(k, v);
         }
     }
+    kept.insert("GLADE_ORIGIN_KIND".to_string(), "agent".to_string());
     stripped.sort();
     (kept, stripped)
 }
@@ -167,11 +171,16 @@ mod tests {
             ("AGY_LLM_GATEWAY_URL".to_string(), "https://gw".to_string()),
             ("ANTHROPIC_API_KEY".to_string(), "sk-ant".to_string()),
             ("CODEX_HOME".to_string(), "/tmp/codex".to_string()),
+            ("GLADE_ORIGIN_KIND".to_string(), "human".to_string()),
         ];
         let (kept, stripped) = sanitize_pairs(input);
         assert_eq!(kept.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert_eq!(kept.get("CODEX_HOME").map(String::as_str), Some("/tmp/codex"));
-        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            kept.get("GLADE_ORIGIN_KIND").map(String::as_str),
+            Some("agent")
+        );
+        assert_eq!(kept.len(), 3);
         assert_eq!(
             stripped,
             vec!["AGY_LLM_GATEWAY_URL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]

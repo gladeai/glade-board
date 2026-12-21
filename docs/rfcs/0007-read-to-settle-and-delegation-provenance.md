@@ -322,8 +322,15 @@ To keep review decisions visible in list queries without N+1 thread reads or wai
 In `packages/glade-board/src/cli.ts` and `packages/glade-board/src/setup.ts`:
 
 - `glade-board review` prints `nextThreadId` alongside `reviewMessageId` in non-JSON output whenever `res.status === 'continued'` and `res.nextThreadId !== threadId`, so terminal callers immediately see which thread to inspect for Round 2.
-- `glade-board inspect` prints `Receipts` alongside `Assignments`, `Deliveries`, `Verdicts`, and `Reviews`, and notes `(consumed)` on receipted completed threads.
-- `glade-board delegate` unconditionally defaults to `origin.kind: 'human'` and `reviewer: 'human'` (since `glade-board inspect` never auto-settles and piped terminal commands such as `--json | jq` should not flip to `coordinator`). Scripts or agents invoking the CLI can pass `--reviewer coordinator` explicitly, and `DELEGATE_VALUE_FLAGS` (`packages/glade-board/src/setup.ts`) includes `--reviewer`, `--origin-kind`, `--origin-host`, `--origin-session`, and `--origin-label`.
+- `glade-board inspect <threadId> [--role owner|observer]` prints `Receipts` alongside `Assignments`, `Deliveries`, `Verdicts`, and `Reviews`, notes `(consumed)` on receipted completed threads, and defaults to `--role observer` (read-only). Passing `--role owner` enables read-to-settle for coordinator-reviewed threads using the resolved host and session identity.
+- `glade-board delegate` resolves caller provenance (`origin.kind`) from evidence first via the shared pure resolver (`packages/glade-board/src/provenance.ts`) and then derives `reviewer` (`human` for humans, `coordinator` for agents unless overridden via `--reviewer`):
+  1. `GLADE_ORIGIN_KIND=agent|human` (workers always inject `GLADE_ORIGIN_KIND=agent` in their sanitized execution environment).
+  2. `--origin-kind` (`human` is refused when agent session or harness evidence is present).
+  3. `--origin-session` or `GLADE_ORIGIN_SESSION_ID` -> `agent`.
+  4. Known coding-agent harness environment variable (`ANTIGRAVITY_AGENT`/`ANTIGRAVITY_CONVERSATION_ID`, `CLAUDECODE`/`CLAUDE_CODE_ENTRYPOINT`, `CODEX_THREAD_ID`, `GITHUB_COPILOT_CLI`/`COPILOT_CLI`) -> `agent` (inferring canonical host ID and session ID where available).
+  5. Both `stdin` and `stderr` are TTYs (`stdout` is ignored so piped human commands like `--json | jq` stay `human`/`human`) -> `human`.
+  6. Otherwise (unrecognized non-TTY caller) -> fail closed with exit code 2 and print the exact flags required (`--origin-kind human --reviewer human` or `--origin-kind agent --origin-label "..."`).
+- Unknown flags passed to `glade-board delegate` (such as `--reviwer coordinator`) fail closed instead of silently falling back to default review semantics, and agent CLI callers must supply `--origin-label` (max 140 chars), matching MCP `board_delegate`. Precedence matches MCP across both surfaces (`GLADE_ORIGIN_HOST` beats `--origin-host`, normalized with `claude` aliasing to `claude-code`; `--origin-session` beats `GLADE_ORIGIN_SESSION_ID`).
 
 ### MCP tool surface changes (`packages/glade-board/src/mcp.ts`)
 

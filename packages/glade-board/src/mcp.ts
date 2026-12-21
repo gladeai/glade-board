@@ -1,4 +1,10 @@
 import { cancellationOrigin } from './cancel.ts'
+import {
+  CANONICAL_HOST_IDS,
+  normalizeOriginHost,
+  resolveDelegationProvenance,
+  resolveInspectConsumer,
+} from './provenance.ts'
 import { MAX_CANCEL_REASON } from '@gladeai/glade-board-protocol/collaboration'
 import { createInterface } from 'node:readline'
 import {
@@ -131,8 +137,7 @@ const TOOL_DEFINITIONS = [
         },
         originHost: {
           type: 'string',
-          description:
-            'Optional calling host identifier matching SessionRef.host (e.g. "antigravity", "codex", "claude", "workbench"). Overridden by GLADE_ORIGIN_HOST when configured.',
+          description: `Optional calling host identifier matching SessionRef.host (${CANONICAL_HOST_IDS.map((h) => `"${h}"`).join(', ')}; "claude" aliases to "claude-code"). Overridden by GLADE_ORIGIN_HOST when configured.`,
         },
         originSessionId: {
           type: 'string',
@@ -286,43 +291,36 @@ export async function handleBoardMcpToolCall(
         args.workspaceMode === 'worktree'
           ? args.workspaceMode
           : undefined
-      const reviewer =
-        args.reviewer === 'human' || args.reviewer === 'coordinator'
-          ? args.reviewer
-          : 'coordinator'
-      const normalizedOriginLabel =
-        typeof args.originLabel === 'string'
-          ? args.originLabel.replace(/\s+/g, ' ').trim().slice(0, 140)
-          : ''
-      if (!normalizedOriginLabel) {
+      const provenance = resolveDelegationProvenance({
+        surface: 'mcp',
+        flags: {
+          reviewer:
+            typeof args.reviewer === 'string' ? args.reviewer : undefined,
+          originHost:
+            typeof args.originHost === 'string' ? args.originHost : undefined,
+          originSessionId:
+            typeof args.originSessionId === 'string'
+              ? args.originSessionId
+              : undefined,
+          originLabel:
+            typeof args.originLabel === 'string' ? args.originLabel : undefined,
+        },
+        env: process.env,
+      })
+      if (!provenance.ok) {
         return {
           status: 'refused',
-          code: 'missing_origin_label',
-          message: 'originLabel is required on MCP board_delegate.',
-          remediation:
-            'Pass a concise single-line originLabel (max 140 chars) describing what the calling session is trying to accomplish (for example, "Drafting wycats/daily design doc").',
+          code: provenance.code,
+          message: provenance.message,
+          remediation: provenance.remediation,
         }
       }
-      const originHost =
-        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() ||
-        (typeof args.originHost === 'string' && args.originHost.trim()
-          ? args.originHost.trim().toLowerCase()
-          : undefined)
-      const originSessionId =
-        typeof args.originSessionId === 'string' && args.originSessionId.trim()
-          ? args.originSessionId.trim()
-          : process.env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
       return coordinator.delegate({
         project: String(args.project ?? ''),
         colleague: String(args.colleague ?? ''),
         summary: String(args.summary ?? ''),
-        origin: {
-          kind: 'agent',
-          ...(originHost ? { host: originHost } : {}),
-          ...(originSessionId ? { sessionId: originSessionId } : {}),
-          label: normalizedOriginLabel,
-        },
-        reviewer,
+        origin: provenance.origin,
+        reviewer: provenance.reviewer,
         workspace:
           typeof args.workspace === 'string' ? args.workspace : undefined,
         workspaceMode,
@@ -371,12 +369,11 @@ export async function handleBoardMcpToolCall(
             'Pass role="owner" if this session delegated the thread, or role="observer" if inspecting another session\'s thread read-only.',
         }
       }
-      const host =
-        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() || undefined
-      const sessionId =
-        (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
-        process.env.GLADE_ORIGIN_SESSION_ID?.trim() ||
-        undefined
+      const consumer = resolveInspectConsumer({
+        env: process.env,
+        sessionId:
+          typeof args.sessionId === 'string' ? args.sessionId : undefined,
+      })
       return coordinator.inspect(String(args.threadId ?? ''), {
         settle: role === 'owner',
         full: args.full === true,
@@ -385,20 +382,12 @@ export async function handleBoardMcpToolCall(
             ? args.maxVerdictChars
             : undefined,
         convergeExistingReceipt: true,
-        ...(host || sessionId
-          ? {
-              consumer: {
-                ...(host ? { host } : {}),
-                ...(sessionId ? { sessionId } : {}),
-              },
-            }
-          : {}),
+        ...(consumer ? { consumer } : {}),
       })
     }
 
     case 'board_review': {
-      const originHost =
-        process.env.GLADE_ORIGIN_HOST?.trim().toLowerCase() || undefined
+      const originHost = normalizeOriginHost(process.env.GLADE_ORIGIN_HOST)
       const originLabel =
         typeof args.originLabel === 'string' && args.originLabel.trim()
           ? args.originLabel.replace(/\s+/g, ' ').trim().slice(0, 140)

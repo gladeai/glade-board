@@ -52,6 +52,10 @@
       "types": "./dist/mcp.d.ts",
       "default": "./dist/mcp.js"
     },
+    "./provenance": {
+      "types": "./dist/provenance.d.ts",
+      "default": "./dist/provenance.js"
+    },
     "./presence": {
       "types": "./dist/presence.d.ts",
       "default": "./dist/presence.js"
