@@ -591,20 +591,48 @@ export function createBoardCoordinator(
         resolvedDomain = selection.domain
       }
 
-      // When local targets.toml is absent (pure remote caller), preserve
-      // explicit remote target names while refusing unresolved role aliases
-      // that no live worker advertises (fail-closed).
-      if (missingLocalConfig) {
+      if (!/^[a-zA-Z0-9._-]+$/.test(resolvedColleague)) {
+        return {
+          status: 'refused',
+          code: 'unknown_colleague',
+          message: `Invalid colleague target name "${resolvedColleague}". Target names may only contain letters, numbers, ".", "_", and "-".`,
+          remediation:
+            'Pass a colleague target profile name or alias (e.g. personal-claude, work-astra), not a repository slug or free-form label. Call board_list_colleagues to inspect available targets.',
+        }
+      }
+
+      // When local targets.toml is absent (pure remote caller), or when the
+      // requested explicit target is not in local targets.toml (e.g. typo or
+      // remote-only target), validate against live Board worker presence
+      // (fail-closed whenever live presence is published).
+      const isLocalTarget = Boolean(
+        localConfig?.targets.some((t) => t.name === resolvedColleague),
+      )
+      if (missingLocalConfig || !isLocalTarget) {
         const liveWorkers = await readWorkerPresence(raw).catch(() => [])
         const knownTargets = new Set(
           liveWorkers.flatMap((w) => w.targets.map((t) => t.name)),
         )
         if (knownTargets.size > 0 && !knownTargets.has(resolvedColleague)) {
+          if (missingLocalConfig) {
+            return {
+              status: 'refused',
+              code: 'unknown_alias',
+              message: `No local targets.toml found and "${resolvedColleague}" does not match any live Board worker target (refusing to forward an unresolved alias).`,
+              remediation: `Pass an explicit live target name (${[...knownTargets].sort().join(', ')}) or initialize local config with: glade-board setup`,
+            }
+          }
+          const available = [
+            ...new Set([
+              ...(localConfig?.targets.map((t) => t.name) ?? []),
+              ...knownTargets,
+            ]),
+          ].sort()
           return {
             status: 'refused',
-            code: 'unknown_alias',
-            message: `No local targets.toml found and "${resolvedColleague}" does not match any live Board worker target (refusing to forward an unresolved alias).`,
-            remediation: `Pass an explicit live target name (${[...knownTargets].sort().join(', ')}) or initialize local config with: npx -y @gladeai/glade-board setup`,
+            code: 'unknown_colleague',
+            message: `Colleague "${resolvedColleague}" is not defined in local targets.toml and does not match any live Board worker target.`,
+            remediation: `Pass a configured or live target name (${available.join(', ')}) or add [targets.${resolvedColleague}] to targets.toml.`,
           }
         }
       }

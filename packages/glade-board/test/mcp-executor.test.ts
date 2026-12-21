@@ -6,8 +6,13 @@ import { describe, it } from 'node:test'
 import { board as createVercelBoard } from '@vercel/board'
 import { createAgentDelegationExecutor } from '../src/executor.ts'
 import { createVercelBoardHandle } from '../src/index.ts'
-import { startLocalBoard, stopLocalBoard } from '../src/local.ts'
+import {
+  connectBoardAtUrl,
+  startLocalBoard,
+  stopLocalBoard,
+} from '../src/local.ts'
 import { handleBoardMcpToolCall } from '../src/mcp.ts'
+import { publishWorkerPresence } from '../src/presence.ts'
 import { createFileClaimStore, runWorkerTask } from '../src/worker.ts'
 
 describe('MCP caller + agent-delegation executor end-to-end on live vb serve', () => {
@@ -395,6 +400,102 @@ projects = ["agent-plugins"]
         (t) => t.threadId === overlap.threadId,
       )
       assert.equal(rejectedRow?.latestDecision, 'rejected')
+    } finally {
+      await stopLocalBoard({ rootDir: tmpHome })
+      if (prevBoardUrl === undefined) delete process.env.BOARD_URL
+      else process.env.BOARD_URL = prevBoardUrl
+      await rm(tmpHome, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      })
+    }
+  })
+
+  it('refuses invalid or unknown colleagues fail-closed while allowing live remote targets', async () => {
+    const tmpHome = await mkdtemp(
+      join(tmpdir(), 'glade-board-unknown-colleague-'),
+    )
+    const port = 4700 + Math.floor(Math.random() * 400)
+    const prevBoardUrl = process.env.BOARD_URL
+    delete process.env.BOARD_URL
+
+    try {
+      const configPath = join(tmpHome, 'targets.toml')
+      await writeFile(
+        configPath,
+        `[targets.local-claude]
+backend = "claude"
+domain = "personal"
+model = "claude-test"
+`,
+      )
+
+      const state = await startLocalBoard({ rootDir: tmpHome, port })
+      const raw = connectBoardAtUrl(state.url).raw
+
+      // 1. Repo slug or whitespace passed as colleague is refused unconditionally,
+      //    even before any live worker presence is published.
+      const refusedSlug = (await handleBoardMcpToolCall(
+        'board_delegate',
+        {
+          project: 'example-org/sample',
+          colleague: 'example-org/sample',
+          summary: 'Accidental repo slug as colleague',
+          originLabel: 'Testing invalid colleague slug guard',
+        },
+        { rootDir: tmpHome, configPath },
+      )) as { status?: string; code?: string }
+      assert.equal(refusedSlug.status, 'refused')
+      assert.equal(refusedSlug.code, 'unknown_colleague')
+
+      // Publish live worker presence advertising local-claude + a remote-only target.
+      await publishWorkerPresence(raw, {
+        schemaVersion: 1,
+        machineId: 'win:REMOTE-BOX',
+        platform: 'win32',
+        updatedAt: new Date().toISOString(),
+        targets: [
+          {
+            name: 'remote-astra',
+            backend: 'codex',
+            ready: true,
+            status: 'ready',
+            model: 'gpt-test',
+          },
+        ],
+      })
+
+      // 2. Typo / unconfigured target not present in local targets.toml OR live presence is refused.
+      const refusedTypo = (await handleBoardMcpToolCall(
+        'board_delegate',
+        {
+          project: 'example-org/sample',
+          colleague: 'nonexistent-colleague',
+          summary: 'Typo target should be refused',
+          originLabel: 'Testing unknown colleague presence guard',
+        },
+        { rootDir: tmpHome, configPath },
+      )) as { status?: string; code?: string; remediation?: string }
+      assert.equal(refusedTypo.status, 'refused')
+      assert.equal(refusedTypo.code, 'unknown_colleague')
+      assert.match(refusedTypo.remediation ?? '', /local-claude/)
+      assert.match(refusedTypo.remediation ?? '', /remote-astra/)
+
+      // 3. Explicit remote-only target advertised by a live worker still succeeds.
+      const delegatedRemote = (await handleBoardMcpToolCall(
+        'board_delegate',
+        {
+          project: 'example-org/sample',
+          colleague: 'remote-astra',
+          summary: 'Delegate to remote-only worker target',
+          originLabel: 'Testing live remote-only target',
+        },
+        { rootDir: tmpHome, configPath },
+      )) as { threadId?: string; colleague?: string }
+      assert.ok(delegatedRemote.threadId)
+      assert.equal(delegatedRemote.colleague, 'remote-astra')
     } finally {
       await stopLocalBoard({ rootDir: tmpHome })
       if (prevBoardUrl === undefined) delete process.env.BOARD_URL
