@@ -5,7 +5,6 @@ import type {
   HeldTask,
   MessageView,
   TaskView,
-  ThreadView,
 } from '@vercel/board'
 import {
   formatBoardBlock,
@@ -25,7 +24,11 @@ import {
   type BoardThread,
   type HeldBoardTask,
 } from '@gladeai/glade-board-protocol/board'
-import { COLLABORATION_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/collaboration'
+import {
+  COLLABORATION_BOARD_SCHEMAS,
+  assertNotCanceling,
+  readCollaborationThread,
+} from '@gladeai/glade-board-protocol/collaboration'
 import { SESSION_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/sessions'
 
 function toAuthor(message: MessageView): BoardAuthor {
@@ -113,7 +116,10 @@ function toTaskState(
   }
 }
 
-function toThread(view: ThreadView): BoardThread {
+export function toThread(view: {
+  message: MessageView
+  replies: readonly MessageView[]
+}): BoardThread {
   const rootView = view.message
   return {
     root: toMessage(rootView),
@@ -172,7 +178,7 @@ export function toBoardClaim(claimed: ClaimedTask): BoardClaim {
 }
 
 /**
- * Register all six `glade.*@1` collaboration schemas on a `@vercel/board`
+ * Register all seven `glade.*@1` collaboration schemas on a `@vercel/board`
  * instance. Idempotent: schemas already registered under the same
  * `name@version` are left untouched (since `@vercel/board` schema versions are
  * immutable and additive optional fields are accepted by open-object `@1`
@@ -417,6 +423,9 @@ export function createVercelBoardHandle(
         )
       },
       async unblock(taskId: string): Promise<void> {
+        assertNotCanceling(
+          readCollaborationThread(toThread(await board.thread(taskId))),
+        )
         await board.tasks.unblock(taskId)
       },
       async assign(taskId: string, nextProfile: string | null): Promise<void> {

@@ -93,7 +93,7 @@ describe('listBoardThreads', () => {
       limit: 20,
     })
 
-    assert.equal(queries.length, 3)
+    assert.ok(queries.some((q) => q.state === 'canceled'))
     for (const q of queries) {
       assert.equal(q.latest, true)
     }

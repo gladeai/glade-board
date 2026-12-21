@@ -114,6 +114,7 @@ if (prompt.startsWith('refuse')) {
     deliveries: [{ ...record, data: delivery }],
     receipts: [],
     reviews: [],
+    cancellations: [],
     steers: [],
     diagnostics: [],
   }

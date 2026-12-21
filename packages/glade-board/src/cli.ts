@@ -9,6 +9,7 @@ import {
   fetchThreadCheckpoint,
   publishThreadCheckpoint,
 } from './checkpoint-cli.ts'
+import { cancellationOrigin } from './cancel.ts'
 import { createBoardCoordinator } from './coordinator.ts'
 import { runAgentDelegationDoctor } from './executor.ts'
 import {
@@ -203,6 +204,7 @@ Commands:
   delegate [<target> "<summary>"] [--project <p>] [--colleague <c>] [--summary <text>|--summary-file <path>] [--workspace-mode required|none|worktree] [--dirty [--tracked-only]] [--machine <id>] [--json]
                                                                   Create a delegated assignment on the Board from the CLI (infers --project from Git origin; --dirty attaches uncommitted edits as a thin Git bundle)
   inspect [<threadId>] [--json | --port <port> --host <host>]     Inspect a delegation thread in the terminal, or serve the projected web inspector UI when no threadId is given
+  cancel <threadId> --assignment-id <id> --reason <text> [--json]  Cancel an outstanding delegation from its originating coordinator session
   review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]
                                                                   Record an independent coordinator review on a Board verdict
   unblock <threadId> [--dir <home>] [--config <path>]             Unblock a held Board delegation task (e.g. after resolving a missing_workspace hold)
@@ -1273,6 +1275,25 @@ async function main(): Promise<void> {
           console.log(latestVerdict.body ?? latestVerdict.data.summary)
         }
       }
+      break
+    }
+    case 'cancel': {
+      const threadId = args[1]
+      const assignmentId = flagValue(args, '--assignment-id')
+      const reason = flagValue(args, '--reason')
+      if (!threadId || threadId.startsWith('--') || !assignmentId || !reason)
+        throw new Error(
+          'Usage: glade-board cancel <threadId> --assignment-id <id> --reason <text> [--json]',
+        )
+      const result = await createBoardCoordinator({
+        rootDir,
+        configPath,
+      }).cancel({ threadId, assignmentId, reason, ...cancellationOrigin() })
+      console.log(
+        args.includes('--json')
+          ? JSON.stringify(result, null, 2)
+          : `Canceled ${threadId} (${result.cancelMessageId}): ${result.reason}`,
+      )
       break
     }
     case 'review': {

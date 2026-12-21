@@ -15,6 +15,16 @@ import {
   type HeldBoardTask,
 } from './board.ts'
 
+import {
+  MAX_CANCEL_REASON,
+  decideConsumption,
+  decideDispatch,
+  selectCurrentRound,
+  assertNotCanceling,
+} from './round.ts'
+export * from './round.ts'
+
+export const GLADE_CANCEL_SCHEMA = 'glade.cancel@1' as const
 export const GLADE_ASSIGNMENT_SCHEMA = 'glade.assignment@1' as const
 export const GLADE_DELIVERY_SCHEMA = 'glade.delivery@1' as const
 export const GLADE_VERDICT_SCHEMA = 'glade.verdict@1' as const
@@ -122,6 +132,14 @@ export type VerdictOutcome =
   | 'failed'
   | 'constraint_mismatch'
 
+export interface GladeVerdictAttachment {
+  readonly id: string
+  readonly name: string
+  readonly size: number
+  readonly sha256: string
+  readonly totalChars: number
+}
+
 export interface GladeVerdictV1 {
   readonly assignmentId: string
   readonly attemptId: string
@@ -131,6 +149,7 @@ export interface GladeVerdictV1 {
   readonly summary: string
   readonly artifactRefs?: readonly string[] | undefined
   readonly checkpoint?: GladeCheckpointRef | undefined
+  readonly verdictAttachment?: GladeVerdictAttachment | undefined
   readonly error?: string | undefined
 }
 
@@ -157,6 +176,21 @@ export interface GladeReviewV1 {
   readonly successorAssignmentId?: string | undefined
 }
 
+export interface GladeCancelV1 {
+  readonly assignmentId: string
+  readonly reason: string
+  readonly requestedAt: string
+  readonly coordinator: { readonly host: string; readonly sessionId: string }
+  readonly previousState: 'ready' | 'blocked'
+  readonly previousBlockKind?:
+    | 'missing_workspace'
+    | 'needs_reconciliation'
+    | 'awaiting_review'
+    | undefined
+  readonly verdictMessageId?: string | undefined
+  readonly attemptId?: string | undefined
+}
+
 export interface GladeSteerV1 {
   readonly steerId: string
   readonly payloadHash: string
@@ -168,7 +202,9 @@ export interface GladeSteerV1 {
 type FieldSpec =
   | { readonly type: 'string'; readonly minLength?: number | undefined }
   | { readonly type: 'boolean' }
+  | { readonly type: 'positiveInteger' }
   | { readonly type: 'enum'; readonly values: readonly string[] }
+  | { readonly type: 'cancelReason' }
   | { readonly type: 'stringArray' }
   | {
       readonly type: 'object'
@@ -193,8 +229,12 @@ function toJsonSchema(spec: FieldSpec): Record<string, unknown> {
         : { type: 'string' }
     case 'boolean':
       return { type: 'boolean' }
+    case 'positiveInteger':
+      return { type: 'integer', minimum: 1 }
     case 'enum':
       return { type: 'string', enum: [...spec.values] }
+    case 'cancelReason':
+      return { type: 'string', minLength: 1, maxLength: MAX_CANCEL_REASON }
     case 'stringArray':
       return { type: 'array', items: { type: 'string' } }
     case 'object': {
@@ -238,10 +278,32 @@ function validateSpec(
         issues.push({ message: 'Expected a boolean.', path })
       }
       return
+    case 'positiveInteger':
+      if (
+        typeof value !== 'number' ||
+        !Number.isSafeInteger(value) ||
+        value < 1
+      ) {
+        issues.push({ message: 'Expected a positive integer.', path })
+      }
+      return
     case 'enum':
       if (typeof value !== 'string' || !spec.values.includes(value)) {
         issues.push({
           message: `Expected one of ${spec.values.join(', ')}.`,
+          path,
+        })
+      }
+      return
+    case 'cancelReason':
+      if (
+        typeof value !== 'string' ||
+        !value ||
+        value.trim() !== value ||
+        value.length > MAX_CANCEL_REASON
+      ) {
+        issues.push({
+          message: `Expected trimmed reason of 1–${MAX_CANCEL_REASON} characters.`,
           path,
         })
       }
@@ -500,6 +562,17 @@ const verdictBuilt = createBlockSchema<GladeVerdictV1>({
     summary: anyString,
     artifactRefs: { type: 'stringArray' },
     checkpoint: checkpointRefSpec,
+    verdictAttachment: {
+      type: 'object',
+      required: ['id', 'name', 'size', 'sha256', 'totalChars'],
+      properties: {
+        id: nonEmptyString,
+        name: nonEmptyString,
+        size: { type: 'positiveInteger' },
+        sha256: nonEmptyString,
+        totalChars: { type: 'positiveInteger' },
+      },
+    },
     error: anyString,
   },
 })
@@ -542,6 +615,35 @@ const reviewBuilt = createBlockSchema<GladeReviewV1>({
     successorAssignmentId: nonEmptyString,
   },
 })
+
+const cancelBuilt = createBlockSchema<GladeCancelV1>({
+  type: 'object',
+  required: [
+    'assignmentId',
+    'reason',
+    'requestedAt',
+    'coordinator',
+    'previousState',
+  ],
+  properties: {
+    assignmentId: nonEmptyString,
+    reason: { type: 'cancelReason' },
+    requestedAt: nonEmptyString,
+    coordinator: {
+      type: 'object',
+      required: ['host', 'sessionId'],
+      properties: { host: nonEmptyString, sessionId: nonEmptyString },
+    },
+    previousState: { type: 'enum', values: ['ready', 'blocked'] },
+    previousBlockKind: {
+      type: 'enum',
+      values: ['missing_workspace', 'needs_reconciliation', 'awaiting_review'],
+    },
+    verdictMessageId: nonEmptyString,
+    attemptId: nonEmptyString,
+  },
+})
+export const gladeCancelV1Schema = cancelBuilt.schema
 
 const steerBuilt = createBlockSchema<GladeSteerV1>({
   type: 'object',
@@ -596,6 +698,12 @@ export const gladeDelegationProtocol = defineProtocol({
         'Coordinator independent review bound to a specific verdict message.',
       schema: gladeReviewV1Schema,
     },
+    cancel: {
+      description:
+        'Coordinator cancellation of an outstanding delegation round.',
+      noSync: true,
+      schema: gladeCancelV1Schema,
+    },
     steer: {
       description: 'Idempotent mid-turn steering request.',
       noSync: true,
@@ -608,6 +716,7 @@ export const gladeDelegationProtocol = defineProtocol({
     verdicts: [] as RecordedBlock<GladeVerdictV1>[],
     receipts: [] as RecordedBlock<GladeReceiptV1>[],
     reviews: [] as RecordedBlock<GladeReviewV1>[],
+    cancellations: [] as RecordedBlock<GladeCancelV1>[],
     steers: [] as RecordedBlock<GladeSteerV1>[],
   }),
   reduce(state, frame) {
@@ -641,6 +750,14 @@ export const gladeDelegationProtocol = defineProtocol({
         return {
           ...state,
           reviews: [...state.reviews, { ...entry, data: frame.data }],
+        }
+      case 'cancel':
+        return {
+          ...state,
+          cancellations: [
+            ...state.cancellations,
+            { ...entry, data: frame.data },
+          ],
         }
       case 'steer':
         return {
@@ -765,32 +882,21 @@ export function canDispatchAssignment(
   view: CollaborationThreadView,
   assignmentId: string,
 ): DispatchReadiness {
-  const verdict = view.verdicts.find(
-    (v) => v.data.assignmentId === assignmentId,
-  )
-  if (verdict) {
-    return {
-      allowed: false,
-      reason: 'already_settled',
-      attemptId: verdict.data.attemptId,
-    }
-  }
-  const latestByAttempt = new Map<string, TransportState>()
-  for (const d of view.deliveries) {
-    if (d.data.assignmentId === assignmentId) {
-      latestByAttempt.set(d.data.attemptId, d.data.transportState)
-    }
-  }
-  for (const [attemptId, state] of latestByAttempt) {
-    if (
-      state === 'started' ||
-      state === 'sent_unanswered' ||
-      state === 'answered'
-    ) {
-      return { allowed: false, reason: 'uncertain_delivery', attemptId }
-    }
-  }
-  return { allowed: true }
+  const decision = decideDispatch({
+    verdict: view.verdicts.find((v) => v.data.assignmentId === assignmentId),
+    deliveries: view.deliveries.filter(
+      (d) => d.data.assignmentId === assignmentId,
+    ),
+  })
+  return decision.allowed
+    ? decision
+    : {
+        ...decision,
+        reason:
+          decision.reason === 'verdict_recorded'
+            ? 'already_settled'
+            : decision.reason,
+      }
 }
 
 // --- Board-mediated protocol operations (idempotent, fenced, thread-verified) ---
@@ -834,19 +940,34 @@ export async function postDelivery(
 }
 
 const BOARD_MESSAGE_MAX_CHARS = 10_000
+export const VERDICT_ATTACHMENT_MAX_BYTES = 2 * 1024 * 1024
 
-/**
- * Post an immutable `glade.verdict@1` (with deterministic idempotency key) and
- * settle or hold the claimed task via its explicit fenced `HeldBoardTask`.
- *
- * Follows the Board authoring convention ("the message body is for the reader,
- * the block is for the next program"): renders the colleague's Markdown prose
- * as the message body, keeps the `glade.verdict@1` block compact, and bounds
- * total message text under `@vercel/board`'s 10,000-character limit.
- *
- * Reads `reviewPolicy` from the thread's `glade.assignment@1` block rather than
- * trusting a caller-supplied flag.
- */
+async function uploadVerdict(board: BoardHandle, body: string) {
+  if (!board.upload || body.length > VERDICT_ATTACHMENT_MAX_BYTES) return
+  const data = new TextEncoder().encode(body)
+  if (data.byteLength > VERDICT_ATTACHMENT_MAX_BYTES) return
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', data)
+    const sha256 = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('')
+    const attachment = await board.upload({
+      name: 'verdict.md',
+      contentType: 'text/markdown',
+      data,
+    })
+    const { id, name, size } = attachment
+    if (!id || name !== 'verdict.md' || size !== data.byteLength) return
+    return {
+      attachment,
+      ref: { id, name, size, sha256, totalChars: body.length },
+    }
+  } catch {
+    // An unavailable attachment store must not prevent terminal delivery.
+    return
+  }
+}
+
 /**
  * Inspect Markdown text for an unclosed top-level fenced code block
  * (CommonMark: at most 0–3 leading spaces before ``` or ~~~; 4+ spaces is an
@@ -888,6 +1009,12 @@ function truncateBoardReason(text: string, max = 980): string {
   return `${trimmed.slice(0, max - 3)}...`
 }
 
+/**
+ * Post an immutable `glade.verdict@1` with a deterministic idempotency key,
+ * then settle or hold the claim according to the assignment's reviewPolicy.
+ * Replies over Board's message limit carry a preview and, when possible, a
+ * digest-bound Markdown attachment alongside any checkpoint.
+ */
 export async function postVerdictAndHold(
   board: BoardHandle,
   held: HeldBoardTask,
@@ -906,27 +1033,38 @@ export async function postVerdictAndHold(
   )
   const reviewPolicy = assignment?.data.reviewPolicy ?? 'independent_review'
 
-  // Keep a concise summary inside the structured block while putting full
-  // Markdown prose in the message body, respecting Board's 10,000-char limit.
+  const long = valid.summary.length > BOARD_MESSAGE_MAX_CHARS
+  const spill =
+    long && !valid.verdictAttachment
+      ? await uploadVerdict(board, valid.summary)
+      : undefined
+  const attachments = spill
+    ? [...(opts?.attachments ?? []), spill.attachment]
+    : opts?.attachments
   const fullBody = valid.summary.trim()
-  const compactBlockSummary =
-    fullBody.length > 400 ? `${fullBody.slice(0, 397)}...` : fullBody
-  const compactVerdict: GladeVerdictV1 =
-    fullBody.length > 400 ? { ...valid, summary: compactBlockSummary } : valid
+  const compactBlockSummary = truncateBoardReason(fullBody, 400)
+  const compactVerdict: GladeVerdictV1 = {
+    ...valid,
+    summary: compactBlockSummary,
+    ...(spill ? { verdictAttachment: spill.ref } : {}),
+  }
   const block = board.block(GLADE_VERDICT_SCHEMA, compactVerdict)
 
   let text: string
-  if (fullBody.length === 0) {
+  if (fullBody.length === 0 && !long) {
     text = block
   } else {
     const budget = BOARD_MESSAGE_MAX_CHARS - block.length - 4
-    const suffix = '\n\n*(truncated to fit Board 10,000-char message limit)*'
+    const suffix = compactVerdict.verdictAttachment
+      ? '\n\n*(Preview; full reply attached as verdict.md.)*'
+      : '\n\n*(truncated to fit Board 10,000-char message limit)*'
     let bodyText: string
-    const fullCloser = closingFenceForUnclosedBlock(fullBody)
-    if (fullBody.length + fullCloser.length <= budget) {
+    const fullCloser = long ? '' : closingFenceForUnclosedBlock(fullBody)
+    if (!long && fullBody.length + fullCloser.length <= budget) {
       bodyText = `${fullBody}${fullCloser}`
     } else {
       let sliceLen = Math.max(0, budget - suffix.length - 16)
+      if (long) sliceLen = Math.min(sliceLen, 1_200)
       let sliced = fullBody.slice(0, sliceLen).trimEnd()
       let closer = closingFenceForUnclosedBlock(sliced)
       while (
@@ -945,9 +1083,7 @@ export async function postVerdictAndHold(
   const message = await board.reply(threadId, {
     text,
     idempotencyKey: `${valid.assignmentId}:${valid.attemptId}:verdict:${valid.contributionId}`,
-    ...(opts?.attachments && opts.attachments.length > 0
-      ? { attachments: opts.attachments }
-      : {}),
+    ...(attachments?.length ? { attachments } : {}),
   })
 
   // Verify the Board actually parsed the top-level glade.verdict@1 block
@@ -990,36 +1126,47 @@ export async function postVerdictAndHold(
     valid.outcome === 'completed_turn' &&
     valid.hasWrittenReply
   ) {
-    try {
-      const postHoldView = readCollaborationThread(
-        await board.readThread(threadId),
-      )
-      const hasReceipt = postHoldView.receipts.some(
-        (r) =>
-          r.data.assignmentId === valid.assignmentId &&
-          r.data.verdictMessageId === message.id,
-      )
-      if (hasReceipt) {
-        const isClientPrincipal = Boolean(
-          postHoldView.assignments
-            .at(-1)
-            ?.by.principal.startsWith('board:client'),
-        )
-        const coordinatorProfile =
-          opts?.coordinatorProfile ??
-          (isClientPrincipal ? undefined : 'coordinator')
-        await settleConsumedThread(
-          board,
-          threadId,
-          { assignmentId: valid.assignmentId, verdictMessageId: message.id },
-          { coordinatorProfile },
-        )
-      }
-    } catch {
-      // Best-effort convergence; verdict and awaiting_review hold are durable.
-    }
+    await convergeAfterHold(
+      board,
+      threadId,
+      valid.assignmentId,
+      opts?.coordinatorProfile,
+    )
   }
   return message
+}
+
+/** Re-read after the hold so a receipt written while claimed is never stranded. */
+export async function convergeAfterHold(
+  board: BoardHandle,
+  threadId: string,
+  assignmentId: string,
+  profile?: string,
+) {
+  try {
+    const round = selectCurrentRound(
+      readCollaborationThread(await board.readThread(threadId)),
+    )
+    if (
+      round.assignment?.data.assignmentId !== assignmentId ||
+      !round.verdict ||
+      decideConsumption(round) !== 'converge'
+    )
+      return
+    const coordinatorProfile =
+      profile ??
+      (round.assignment.by.principal.startsWith('board:client')
+        ? undefined
+        : 'coordinator')
+    await settleConsumedThread(
+      board,
+      threadId,
+      { assignmentId, verdictMessageId: round.verdict.messageId },
+      { coordinatorProfile },
+    )
+  } catch {
+    // Best-effort convergence; the verdict and hold are already durable.
+  }
 }
 
 export interface SettleConsumedResult {
@@ -1056,52 +1203,37 @@ export async function settleConsumedThread(
   },
   opts?: { readonly coordinatorProfile?: string | undefined },
 ): Promise<SettleConsumedResult> {
-  if (target.receipt) {
-    const validReceipt = await parseSchema(gladeReceiptV1Schema, target.receipt)
-    const before = readCollaborationThread(await board.readThread(threadId))
-    const alreadyRecorded = before.receipts.some(
-      (r) =>
-        r.data.assignmentId === validReceipt.assignmentId &&
-        r.data.verdictMessageId === validReceipt.verdictMessageId,
+  const consumption = (snapshot: BoardThread) => {
+    const round = selectCurrentRound(readCollaborationThread(snapshot))
+    return round.assignment?.data.assignmentId === target.assignmentId &&
+      round.verdict?.messageId === target.verdictMessageId
+      ? decideConsumption(round)
+      : 'ineligible'
+  }
+  let thread = await board.readThread(threadId)
+  if (target.receipt && consumption(thread) === 'record') {
+    const receipt = await parseSchema(gladeReceiptV1Schema, target.receipt)
+    if (
+      receipt.assignmentId !== target.assignmentId ||
+      receipt.verdictMessageId !== target.verdictMessageId
     )
-    if (!alreadyRecorded) {
-      const block = board.block(GLADE_RECEIPT_SCHEMA, validReceipt)
-      await board.reply(threadId, {
-        text: block,
-        noSync: true,
-        idempotencyKey: `${validReceipt.assignmentId}:${validReceipt.verdictMessageId}:receipt`,
-      })
-    }
+      throw new Error('Receipt does not match target verdict.')
+    await board.reply(threadId, {
+      text: board.block(GLADE_RECEIPT_SCHEMA, receipt),
+      noSync: true,
+      idempotencyKey: `${receipt.assignmentId}:${receipt.verdictMessageId}:receipt`,
+    })
+    thread = await board.readThread(threadId)
   }
-
-  const thread = await board.readThread(threadId)
-  const view = readCollaborationThread(thread)
-  const hasReceipt = view.receipts.some(
-    (r) =>
-      r.data.assignmentId === target.assignmentId &&
-      r.data.verdictMessageId === target.verdictMessageId,
-  )
-  if (!hasReceipt) {
-    return { settled: false, thread }
-  }
-
   const task = thread.task
-  if (!task || task.state === 'completed' || task.state === 'claimed') {
+  if (!task || consumption(thread) !== 'converge')
     return { settled: false, thread }
-  }
-  if (task.state === 'blocked' && task.blockKind !== 'awaiting_review') {
-    return { settled: false, thread }
-  }
 
   const targetProfile = opts?.coordinatorProfile ?? board.profile
   const claimHandle =
     targetProfile && targetProfile !== board.profile
       ? board.as(targetProfile)
       : board
-
-  if (task.state !== 'blocked' && task.state !== 'ready') {
-    return { settled: false, thread }
-  }
 
   try {
     if (task.state === 'blocked') {
@@ -1118,19 +1250,7 @@ export async function settleConsumedThread(
 
     const claim = await claimHandle.tasks.claim(threadId)
     const checkThread = await board.readThread(threadId)
-    const checkView = readCollaborationThread(checkThread)
-    const latestAssign = checkView.assignments.at(-1)?.data
-    const latestVerdict = [...checkView.verdicts]
-      .reverse()
-      .find((v) => v.data.assignmentId === target.assignmentId)
-    const hasReview = checkView.reviews.some(
-      (r) => r.data.verdictMessageId === target.verdictMessageId,
-    )
-    if (
-      latestAssign?.assignmentId !== target.assignmentId ||
-      latestVerdict?.messageId !== target.verdictMessageId ||
-      hasReview
-    ) {
+    if (consumption(checkThread) !== 'wait') {
       await claim.held.release()
       return { settled: false, thread: checkThread }
     }
@@ -1164,6 +1284,7 @@ export async function recordReviewAndSettle(
   const valid = await parseSchema(gladeReviewV1Schema, review)
   const thread = await board.readThread(threadId)
   const view = readCollaborationThread(thread)
+  assertNotCanceling(view)
   const verdict = view.verdicts.find(
     (v) => v.messageId === valid.verdictMessageId,
   )
@@ -1208,7 +1329,9 @@ export async function recordReviewAndSettle(
     idempotencyKey: `${valid.assignmentId}:${valid.verdictMessageId}:review`,
   })
   const refreshedThread = await board.readThread(threadId)
-  const persistedReview = readCollaborationThread(refreshedThread).reviews.find(
+  const refreshed = readCollaborationThread(refreshedThread)
+  assertNotCanceling(refreshed)
+  const persistedReview = refreshed.reviews.find(
     (r) => r.data.verdictMessageId === valid.verdictMessageId,
   )
   if (persistedReview && persistedReview.data.decision !== valid.decision) {
@@ -1289,6 +1412,7 @@ export async function continueOnThread(
 
   const latestBefore = await board.readThread(threadId)
   const existingView = readCollaborationThread(latestBefore)
+  assertNotCanceling(existingView)
   const existingReview = existingView.reviews.find(
     (r) => r.data.verdictMessageId === validReview.verdictMessageId,
   )
@@ -1311,6 +1435,7 @@ export async function continueOnThread(
     text: board.block(GLADE_REVIEW_SCHEMA, validReview),
     idempotencyKey: `${validReview.assignmentId}:${validReview.verdictMessageId}:review`,
   })
+  assertNotCanceling(readCollaborationThread(await board.readThread(threadId)))
   const headline = opts?.headline ?? validNext.brief.summary
   const existingAssignment = existingView.assignments.find(
     (a) => a.data.assignmentId === validNext.assignmentId,
@@ -1339,6 +1464,7 @@ export async function continueOnThread(
       .catch(() => undefined)
   }
   const latest = await board.readThread(threadId)
+  assertNotCanceling(readCollaborationThread(latest))
   if (latest.task?.state === 'blocked') {
     await board.tasks.unblock(threadId)
   }
@@ -1386,6 +1512,7 @@ export async function continueInLinkedTask(
 
   const latestBefore = await board.readThread(threadId)
   const existingView = readCollaborationThread(latestBefore)
+  assertNotCanceling(existingView)
   const existingReview = existingView.reviews.find(
     (r) => r.data.verdictMessageId === validReview.verdictMessageId,
   )
@@ -1496,7 +1623,8 @@ export interface RecordedBlock<T> {
    * Full Markdown prose body of the Board message (stripped of trailing
    * `glade.*@1` protocol blocks) when present. Especially important on
    * `verdicts`, where `data.summary` is capped at 400 characters while the
-   * message body carries up to 10,000 characters of the colleague's reply.
+   * message body carries the reply or a preview. Coordinator inspection can
+   * replace a preview with the verified `verdictAttachment` text.
    */
   readonly body?: string | undefined
 }
@@ -1509,6 +1637,8 @@ export interface CollaborationDiagnostic {
     | 'dangling_review'
     | 'self_review'
     | 'settlement_error'
+    | 'cancellation_pending'
+    | 'verdict_attachment_error'
   readonly detail: string
 }
 
@@ -1520,6 +1650,7 @@ export interface CollaborationThreadView {
   readonly verdicts: readonly RecordedBlock<GladeVerdictV1>[]
   readonly receipts: readonly RecordedBlock<GladeReceiptV1>[]
   readonly reviews: readonly RecordedBlock<GladeReviewV1>[]
+  readonly cancellations: readonly RecordedBlock<GladeCancelV1>[]
   readonly steers: readonly RecordedBlock<GladeSteerV1>[]
   readonly diagnostics: readonly CollaborationDiagnostic[]
 }
@@ -1658,6 +1789,7 @@ export function readCollaborationThread(
     verdicts,
     receipts,
     reviews,
+    cancellations: attachBody(reduced.state.cancellations),
     steers,
     diagnostics,
   }
