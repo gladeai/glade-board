@@ -90,7 +90,7 @@ Next: [Delegating & Reviewing](/docs/workflows) for the full review and multi-ro
 
 ## Customizing `targets.toml`
 
-`setup` creates a starter `targets.toml` under `~/.config/glade-board/` (or `~/.config/agent-delegation/` if migrated) on macOS/Linux, or `%APPDATA%\glade-board\` on Windows, with standard work and personal colleagues plus role aliases like `reviewer`. Edit it to change models, add profiles, or point at a specific VS Code profile:
+`setup` creates a starter `targets.toml` under `~/.config/agent-delegation/` on macOS/Linux (honoring `XDG_CONFIG_HOME`), or `%APPDATA%\agent-delegation\` on Windows, with standard work and personal colleagues plus role aliases like `reviewer`. Edit it to change models, add profiles, or point at a specific VS Code profile:
 
 ```toml
 [targets.personal-codex]
@@ -115,7 +115,20 @@ workspace = "/projects/app"
 | `google` | Antigravity is installed and signed in, and the configured model is available. |
 | `codex` | `codex` is signed in with access to the model. On Windows, put `codex.exe` ahead of `.cmd` shims (`where.exe codex`) and see [Windows Codex](/docs/architecture#windows-codex). |
 
-Keep `targets.toml` local and out of Git. Pass `--config <path>` or set `GLADE_BOARD_CONFIG` to override its location.
+Keep `targets.toml` local and out of Git. Pass `--config <path>` or set `AGENT_DELEGATION_CONFIG` to override its location.
+
+### Host provenance identifiers
+
+When wiring `glade-board mcp` into an editor or agent harness, set `GLADE_ORIGIN_HOST` to the canonical provider host ID so delegated threads nest cleanly under their parent session:
+
+| Canonical host ID | Harness |
+| --- | --- |
+| `antigravity` | Antigravity |
+| `claude-code` | Claude Code (`claude` is accepted as an alias) |
+| `codex` | OpenAI Codex |
+| `copilot` | GitHub Copilot CLI |
+
+Worker subprocesses automatically run with `GLADE_ORIGIN_KIND=agent` in their sanitized environment so nested CLI delegations cannot silently default to human review.
 
 ## Updating
 

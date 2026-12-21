@@ -303,33 +303,86 @@ export interface ParsedDelegateArgs {
   readonly summaryFile?: string | undefined
 }
 
-const DELEGATE_VALUE_FLAGS = new Set([
-  '--project',
-  '--colleague',
-  '--summary',
-  '--summary-file',
-  '--workspace',
-  '--workspace-mode',
-  '--revision',
-  '--repo',
-  '--machine',
-  '--host',
-  '--model',
-  '--account',
-  '--assignment-id',
-  '--reviewer',
-  '--origin-kind',
-  '--origin-host',
-  '--origin-session',
-  '--origin-label',
-  '--dir',
-  '--config',
-  '--binary',
-])
+export interface DelegateFlagSpec {
+  readonly flag: string
+  readonly takesValue: boolean
+  readonly usage: string
+}
+
+export const DELEGATE_FLAG_SPECS: readonly DelegateFlagSpec[] = [
+  { flag: '--project', takesValue: true, usage: '[--project <org/repo>]' },
+  { flag: '--colleague', takesValue: true, usage: '[--colleague <name>]' },
+  { flag: '--summary', takesValue: true, usage: '[--summary <text>]' },
+  {
+    flag: '--summary-file',
+    takesValue: true,
+    usage: '[--summary-file <path>]',
+  },
+  { flag: '--workspace', takesValue: true, usage: '[--workspace <path>]' },
+  {
+    flag: '--workspace-mode',
+    takesValue: true,
+    usage: '[--workspace-mode required|none|worktree]',
+  },
+  { flag: '--revision', takesValue: true, usage: '[--revision <oid>]' },
+  { flag: '--dirty', takesValue: false, usage: '[--dirty]' },
+  { flag: '--tracked-only', takesValue: false, usage: '[--tracked-only]' },
+  { flag: '--repo', takesValue: true, usage: '[--repo <path>]' },
+  { flag: '--machine', takesValue: true, usage: '[--machine <id>]' },
+  { flag: '--host', takesValue: true, usage: '[--host <host>]' },
+  { flag: '--model', takesValue: true, usage: '[--model <model>]' },
+  { flag: '--account', takesValue: true, usage: '[--account <account>]' },
+  {
+    flag: '--assignment-id',
+    takesValue: true,
+    usage: '[--assignment-id <id>]',
+  },
+  {
+    flag: '--reviewer',
+    takesValue: true,
+    usage: '[--reviewer human|coordinator]',
+  },
+  {
+    flag: '--origin-kind',
+    takesValue: true,
+    usage: '[--origin-kind human|agent]',
+  },
+  { flag: '--origin-host', takesValue: true, usage: '[--origin-host <host>]' },
+  {
+    flag: '--origin-session',
+    takesValue: true,
+    usage: '[--origin-session <id>]',
+  },
+  {
+    flag: '--origin-label',
+    takesValue: true,
+    usage: '[--origin-label <text>]',
+  },
+  { flag: '--dir', takesValue: true, usage: '[--dir <home>]' },
+  { flag: '--config', takesValue: true, usage: '[--config <path>]' },
+  { flag: '--binary', takesValue: true, usage: '[--binary <path>]' },
+  { flag: '--json', takesValue: false, usage: '[--json]' },
+] as const
+
+const DELEGATE_VALUE_FLAGS = new Set(
+  DELEGATE_FLAG_SPECS.filter((s) => s.takesValue).map((s) => s.flag),
+)
+
+const DELEGATE_BOOLEAN_FLAGS = new Set(
+  DELEGATE_FLAG_SPECS.filter((s) => !s.takesValue).map((s) => s.flag),
+)
+
+/** Render canonical `glade-board delegate` usage from the single flag spec. */
+export function formatDelegateUsage(): string {
+  const flagList = DELEGATE_FLAG_SPECS.map((s) => s.usage).join(' ')
+  return `glade-board delegate [<target> "<summary>"] ${flagList}`
+}
 
 /**
  * Parse `glade-board delegate` arguments, supporting both explicit flags and
  * concise positional shorthand (`glade-board delegate <target> "<summary>"`).
+ * Rejects unknown `--*` flags fail-closed so typos like `--reviwer` cannot
+ * silently alter review or provenance defaults.
  */
 export function parseDelegateCliArgs(
   subArgs: readonly string[],
@@ -355,7 +408,12 @@ export function parseDelegateCliArgs(
       i += 1
       continue
     }
-    if (arg.startsWith('--')) continue
+    if (DELEGATE_BOOLEAN_FLAGS.has(arg)) continue
+    if (arg.startsWith('--')) {
+      throw new Error(
+        `Unknown flag "${arg}" for "glade-board delegate". Usage: ${formatDelegateUsage()}`,
+      )
+    }
     positionals.push(arg)
   }
 

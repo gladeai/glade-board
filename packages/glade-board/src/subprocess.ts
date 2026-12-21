@@ -45,6 +45,7 @@ export function sanitizedEnv(): NodeJS.ProcessEnv {
       env[key] = value
     }
   }
+  env.GLADE_ORIGIN_KIND = 'agent'
   return env
 }
 

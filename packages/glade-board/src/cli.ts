@@ -60,12 +60,17 @@ import {
   addProjectPolicy,
   alignTargetsToml,
   detectGitProject,
+  formatDelegateUsage,
   initTargetsToml,
   parseDelegateCliArgs,
   resolveProjectAddArgs,
   seedBoardProjectPolicies,
   setBoardConnection,
 } from './setup.ts'
+import {
+  resolveDelegationProvenance,
+  resolveInspectConsumer,
+} from './provenance.ts'
 import { runSupervisedWorkers } from './supervisor.ts'
 import { friendlyMachineLabel, renderBoardSummary } from './ui.ts'
 import { resolveGladeWorkerBinary } from './worker-bin.ts'
@@ -201,9 +206,10 @@ Commands:
                                                                   Register the current Git repo (or pattern) in targets.toml; inherits synced Board billing rules on additional machines
   targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
   worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
-  delegate [<target> "<summary>"] [--project <p>] [--colleague <c>] [--summary <text>|--summary-file <path>] [--workspace-mode required|none|worktree] [--dirty [--tracked-only]] [--machine <id>] [--json]
-                                                                  Create a delegated assignment on the Board from the CLI (infers --project from Git origin; --dirty attaches uncommitted edits as a thin Git bundle)
-  inspect [<threadId>] [--json | --port <port> --host <host>]     Inspect a delegation thread in the terminal, or serve the projected web inspector UI when no threadId is given
+  ${formatDelegateUsage().replace(/^glade-board /, '')}
+                                                                  Create a delegated assignment on the Board from the CLI (infers --project from Git origin; resolves provenance from env/flags/TTY; --dirty attaches uncommitted edits as a thin Git bundle)
+  inspect [<threadId>] [--role owner|observer] [--json | --port <port> --host <host>]
+                                                                  Inspect a delegation thread in the terminal (--role owner settles completed coordinator-reviewed verdicts), or serve the projected web inspector UI when no threadId is given
   cancel <threadId> --assignment-id <id> --reason <text> [--json]  Cancel an outstanding delegation from its originating coordinator session
   review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]
                                                                   Record an independent coordinator review on a Board verdict
@@ -1101,9 +1107,7 @@ async function main(): Promise<void> {
         ? await readFile(parsed.summaryFile, 'utf8')
         : parsed.summary
       if (!project || !colleague || !summary) {
-        console.error(
-          'Usage: glade-board delegate [<target> "<summary>"] [--project <org/repo>] [--colleague <name>] [--summary <text> | --summary-file <path>] [--workspace <path>] [--workspace-mode required|none|worktree] [--revision <oid>] [--dirty [--tracked-only] [--repo <path>]] [--machine <id>] [--reviewer human|coordinator] [--origin-kind human|agent] [--origin-host <host>] [--origin-session <id>] [--origin-label <text>] [--json]',
-        )
+        console.error(`Usage: ${formatDelegateUsage()}`)
         process.exit(1)
       }
       const dirty = args.includes('--dirty')
@@ -1121,55 +1125,51 @@ async function main(): Promise<void> {
         )
         process.exit(1)
       }
-      const reviewerRaw = flagValue(args, '--reviewer')
-      const reviewer: 'coordinator' | 'human' =
-        reviewerRaw === 'human' || reviewerRaw === undefined
-          ? 'human'
-          : reviewerRaw === 'coordinator'
-            ? 'coordinator'
-            : (() => {
-                console.error('--reviewer must be "coordinator" or "human".')
-                process.exit(1)
-              })()
-      const originKindRaw = flagValue(args, '--origin-kind')
-      const originKind: 'agent' | 'human' =
-        originKindRaw === 'human'
-          ? 'human'
-          : originKindRaw === 'agent'
-            ? 'agent'
-            : originKindRaw === undefined
-              ? reviewer === 'human'
-                ? 'human'
-                : 'agent'
-              : (() => {
-                  console.error('--origin-kind must be "agent" or "human".')
-                  process.exit(1)
-                })()
-      const originHost =
-        flagValue(args, '--origin-host') ??
-        process.env.GLADE_ORIGIN_HOST?.trim() ??
-        undefined
-      const originSessionId =
-        flagValue(args, '--origin-session') ??
-        process.env.GLADE_ORIGIN_SESSION_ID?.trim() ??
-        undefined
-      const originLabel =
-        flagValue(args, '--origin-label') ??
-        process.env.GLADE_ORIGIN_LABEL?.trim() ??
-        undefined
+      const provenance = resolveDelegationProvenance({
+        surface: 'cli',
+        flags: {
+          reviewer: flagValue(args, '--reviewer'),
+          originKind: flagValue(args, '--origin-kind'),
+          originHost: flagValue(args, '--origin-host'),
+          originSessionId: flagValue(args, '--origin-session'),
+          originLabel: flagValue(args, '--origin-label'),
+        },
+        env: process.env,
+        tty: {
+          stdin: Boolean(process.stdin.isTTY),
+          stderr: Boolean(process.stderr.isTTY),
+        },
+      })
+      if (!provenance.ok) {
+        if (args.includes('--json')) {
+          console.log(
+            JSON.stringify(
+              {
+                status: 'refused',
+                code: provenance.code,
+                message: provenance.message,
+                remediation: provenance.remediation,
+              },
+              null,
+              2,
+            ),
+          )
+        } else {
+          console.error(`Refused (${provenance.code}): ${provenance.message}`)
+          for (const line of provenance.remediation.split('\n')) {
+            console.error(`  ${line}`)
+          }
+        }
+        process.exit(provenance.exitCode)
+      }
 
       const coord = createBoardCoordinator({ rootDir, configPath })
       const res = await coord.delegate({
         project,
         colleague,
         summary,
-        origin: {
-          kind: originKind,
-          ...(originHost ? { host: originHost } : {}),
-          ...(originSessionId ? { sessionId: originSessionId } : {}),
-          ...(originLabel ? { label: originLabel } : {}),
-        },
-        reviewer,
+        origin: provenance.origin,
+        reviewer: provenance.reviewer,
         workspace: flagValue(args, '--workspace'),
         workspaceMode,
         revision: flagValue(args, '--revision'),
@@ -1183,16 +1183,37 @@ async function main(): Promise<void> {
         assignmentId: flagValue(args, '--assignment-id'),
       })
       if (args.includes('--json')) {
-        console.log(JSON.stringify(res, null, 2))
+        console.log(
+          JSON.stringify(
+            'status' in res
+              ? res
+              : {
+                  ...res,
+                  origin: provenance.origin,
+                  reviewer: provenance.reviewer,
+                },
+            null,
+            2,
+          ),
+        )
         if ('status' in res) process.exit(1)
       } else if ('status' in res) {
         console.error(`Refused (${res.code}): ${res.message}`)
         console.error(`  ${res.remediation}`)
         process.exit(1)
       } else {
+        const originSummary = [
+          provenance.origin.kind,
+          provenance.origin.host ? `(${provenance.origin.host})` : undefined,
+        ]
+          .filter(Boolean)
+          .join(' ')
         console.log(`Delegated thread ${res.threadId} -> ${res.colleague}`)
         console.log(`  Assignment: ${res.assignmentId}`)
         console.log(`  Channel:    ${res.channel}`)
+        console.log(
+          `  Provenance: ${originSummary} · reviewer=${provenance.reviewer}`,
+        )
         if (res.inputCheckpoint) {
           console.log(
             `  Checkpoint: ${res.inputCheckpoint.commitOid.slice(0, 12)} (${String(res.inputCheckpoint.files.length)} file${res.inputCheckpoint.files.length === 1 ? '' : 's'}, base ${res.inputCheckpoint.baseOid.slice(0, 12)})`,
@@ -1243,8 +1264,30 @@ async function main(): Promise<void> {
         await running.close()
         break
       }
+      const roleRaw = flagValue(args, '--role')
+      const role: 'owner' | 'observer' =
+        roleRaw === undefined || roleRaw === 'observer'
+          ? 'observer'
+          : roleRaw === 'owner'
+            ? 'owner'
+            : (() => {
+                console.error('--role must be "owner" or "observer".')
+                process.exit(2)
+              })()
+      const consumer =
+        role === 'owner'
+          ? resolveInspectConsumer({
+              env: process.env,
+              originHost: flagValue(args, '--origin-host'),
+              sessionId: flagValue(args, '--origin-session'),
+            })
+          : undefined
       const coord = createBoardCoordinator({ rootDir, configPath })
-      const view = await coord.inspect(threadId)
+      const view = await coord.inspect(threadId, {
+        settle: role === 'owner',
+        convergeExistingReceipt: role === 'owner',
+        ...(consumer ? { consumer } : {}),
+      })
       if (args.includes('--json')) {
         console.log(JSON.stringify(view, null, 2))
       } else {
