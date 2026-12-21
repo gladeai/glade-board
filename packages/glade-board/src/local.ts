@@ -261,8 +261,15 @@ export async function startLocalBoard(
   let ready = false
   while (Date.now() < deadline) {
     if (await isBoardReachable(url, 500)) {
-      ready = true
-      break
+      try {
+        // Confirm the local vb serve token file has finished flushing before
+        // issuing authenticated schema calls (avoids a startup race on Windows).
+        await connectBoardAtUrl(url).raw.me()
+        ready = true
+        break
+      } catch {
+        // Token file not yet readable; keep polling within the startup budget.
+      }
     }
     await new Promise((r) => setTimeout(r, 150))
   }
