@@ -3,7 +3,7 @@ title: Protocol Reference
 description: Wire schemas for glade.*@1 delegation and fleet frames, task states, and pure thread reduction.
 ---
 
-Delegation threads are defined in [RFC 0003](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0003-board-mediation-and-delegation.md), and the versioned framing and reduction model is defined in [RFC 0004](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0004-board-protocols.md). [▲ board](https://vercel.com/docs/board) owns the underlying task state machine; the protocol gives each message in the thread a typed, server-validated meaning.
+Delegation threads are defined in [RFC 0003](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0003-board-mediation-and-delegation.md), the versioned framing and reduction model in [RFC 0004](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0004-board-protocols.md), and read-to-settle consumption and delegation provenance in [RFC 0007](https://github.com/gladeai/glade-board/blob/main/docs/rfcs/0007-read-to-settle-and-delegation-provenance.md). [▲ board](https://vercel.com/docs/board) owns the underlying task state machine; the protocol gives each message in the thread a typed, server-validated meaning.
 
 ## Framing and identifiers
 
@@ -63,9 +63,13 @@ Terminal worker reply binding `assignmentId`, `attemptId`, and `contributionId` 
 
 Both `verdict.checkpoint` and `assignment.project.inputCheckpoint` use the same reference shape (`attachmentId`, `baseOid`, `commitOid`, `sha256`, `files`, plus optional `treeOid` and `diffstat`), pointing at the attached thin Git bundle.
 
+## `glade.receipt@1`
+
+Posted as a `noSync` reply when the owning coordinator consumes a `completed_turn` verdict via MCP `board_inspect({ role: "owner" })`. Carries `assignmentId`, `verdictMessageId`, `consumedAt`, `consumer` (`{ kind, host?, sessionId? }`), and `mode` (`"read"`). Keyed per verdict so concurrent reads are idempotent; once written, both the inspector and the worker converge the task to `completed`.
+
 ## `glade.review@1`
 
-Coordinator decision binding `assignmentId`, `contributionId`, `verdictMessageId`, `decision` (`accepted` | `rejected` | `needs_followup`), and `notes`. Keyed per verdict message ID so conflicting reviews cannot race. Only a `completed_turn` on the latest round can be accepted.
+Coordinator decision binding `assignmentId`, `contributionId`, `verdictMessageId`, `decision` (`accepted` | `rejected` | `needs_followup`), and `notes`, plus optional `successorAssignmentId` for multi-round continuations (in-place or linked follow-up tasks after read-settlement). Keyed per verdict message ID so conflicting reviews cannot race. Only a `completed_turn` on the latest round can be accepted.
 
 ## `glade.steer@1`
 
@@ -96,8 +100,9 @@ Interactive session remoting frames live in the owner-scoped `sessions/*` namesp
 | Missing checkout or uncertain delivery | Released if another worker can take it, or `blocked` (`missing_workspace` / `needs_reconciliation`) |
 | Pinned constraint fails preflight | `constraint_mismatch` verdict → `failed` |
 | Turn finishes under `independent_review` | `blocked` (`awaiting_review`); downstream tasks keep waiting |
-| `needs_followup` review | Review + Round N assignment appended, target assigned, task unblocked for a fresh claim |
-| `accepted` or `rejected` review | Coordinator takes ownership, unblocks, claims, and settles as `completed` or `failed` |
+| Owner calls MCP `board_inspect({ role: "owner" })` on a coordinator `completed_turn` | `glade.receipt@1` recorded; task converges to `completed` |
+| `needs_followup` review | Review + Round N assignment appended (or linked follow-up task created if already completed), target assigned, task unblocked for a fresh claim |
+| `accepted` or `rejected` review | Coordinator takes ownership, unblocks, claims, and settles as `completed` or `failed` (post-read `rejected` records `glade.review@1` and `glade.decision=rejected` on the completed thread) |
 
 ## Pure thread reduction
 

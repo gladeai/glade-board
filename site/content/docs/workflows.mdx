@@ -11,9 +11,9 @@ One **thread** follows a task across all of its review rounds. Each round adds a
 Once `glade-board mcp` is connected to your editor, your coordinator agent drives the whole loop through five tools:
 
 1. **`board_list_colleagues`** — checks which machines and colleagues are currently ready, plus any open threads already touching the project.
-2. **`board_delegate`** — posts a brief (`project`, `colleague`, `summary`, optional `workspaceMode: "worktree"` and `machine` pin) and returns a thread ID immediately so you can keep working.
-3. **`board_list_threads` / `board_inspect`** — reads live delivery progress, the colleague's written reply, and any attached Git checkpoint metadata.
-4. **`board_review`** — records `accepted`, `rejected`, or `needs_followup` against a specific `verdictMessageId`.
+2. **`board_delegate`** — posts a brief (`project`, `colleague`, `summary`, a concise `originLabel` naming what the calling session is doing, plus optional `workspaceMode: "worktree"` and `machine` pin) and returns a thread ID immediately so you can keep working.
+3. **`board_list_threads` / `board_inspect`** — reads live delivery progress, the colleague's written reply, and any attached Git checkpoint metadata. `board_inspect` requires `role: "owner"` (which consumes and settles a finished coordinator-owned `completed_turn` verdict on read via `glade.receipt@1`, guarded by `GLADE_ORIGIN_HOST` and optional `sessionId`) or `role: "observer"` (a pure peek that never settles another session's thread).
+4. **`board_review`** — records `rejected` or `needs_followup` (including linked follow-up rounds after a read-settled thread), or explicitly settles `reviewer: "human"` threads (`accepted`, `rejected`, or `needs_followup`) against a specific `verdictMessageId`.
 
 Git writes (`fetch`, `publish`) and hold overrides (`unblock`) stay on the CLI so nothing touches your local refs or pushes to GitHub without an explicit command.
 
