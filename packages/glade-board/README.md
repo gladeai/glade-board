@@ -6,6 +6,31 @@ Projects the runtime-portable `BoardHandle` contract onto hosted Vercel Board, l
 
 Each release of `@gladeai/glade-board` ships its matching `glade-worker` native Rust binary via lockstep platform-specific `optionalDependencies` (`@gladeai/glade-board-darwin-arm64`, `@gladeai/glade-board-darwin-x64`, `@gladeai/glade-board-linux-x64`, `@gladeai/glade-board-win32-x64`, `@gladeai/glade-board-win32-arm64`) — no postinstall scripts and no runtime binary downloads.
 
+## Canceling a delegation
+
+```sh
+glade-board cancel <threadId> --assignment-id <id> --reason "Superseded by a new plan" --json
+```
+
+Run this from the originating agent session. The CLI uses `GLADE_ORIGIN_HOST`
+and the first set of `GLADE_ORIGIN_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`,
+or `CODEX_THREAD_ID`. The MCP tool `board_cancel` takes `threadId`, `assignmentId`
+and `reason`; supply `originHost` and `originSessionId` when not bound by the
+environment. Environment values take precedence. This is a cooperative guard:
+the host matches case-insensitively, while the session and Board author must match exactly.
+
+Cancellation is for unclaimed, outstanding coordinator work, including missing
+workspaces, uncertain delivery and failed worker turns. It does not interrupt a
+claim or reject a verdict. Use a nonempty reason (at most 900 characters after
+trimming). If `board_inspect` reports `cancellation_pending`, retry with the
+same assignment and reason rather than unblocking. A completed cancellation
+appears in `board_list_threads` with `state: "canceled"` or `state: "recent"`.
+
+`board_inspect` also returns verified long verdicts in `verdicts[].body` up to
+64,000 characters each. Set `maxVerdictChars` to adjust that limit or `full: true`
+to read an entire attached verdict (up to 2 MiB). A download or integrity failure
+leaves the inline preview in place with a diagnostic.
+
 ## The managed install
 
 `glade-board setup` is usually run through `npx`, so the CLI it starts lives in

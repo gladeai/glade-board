@@ -1,3 +1,9 @@
+import {
+  selectCurrentRound,
+  deriveDisposition,
+  readCollaborationThread,
+} from '@gladeai/glade-board-protocol/collaboration'
+import { toThread } from './index.ts'
 import type { MessageView } from '@vercel/board'
 
 /**
@@ -57,7 +63,7 @@ function findBlock(
 ): Record<string, unknown> | null {
   const blocks = (msg as { readonly blocks?: readonly RawBlock[] }).blocks
   if (!Array.isArray(blocks)) return null
-  const found = blocks.find((b) => b.schema === schema)
+  const found = blocks.find((b) => b.schema === schema && b.version === 1)
   return found && typeof found.data === 'object' && found.data !== null
     ? found.data
     : null
@@ -108,7 +114,12 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
 
   const sections: ThreadSection[] = []
   const byAssign = new Map<string, ThreadSection>()
-  const receiptSections = new Set<string>()
+  const round = selectCurrentRound(
+    readCollaborationThread(toThread({ message: root, replies })),
+  )
+  const disposition = deriveDisposition(round)
+  const verdictIds = new Map<string, string>()
+  const receipts = new Map<string, string>()
   const ungrouped: MessageView[] = []
   const diagnostics: ProjectedDiagnostic[] = []
 
@@ -134,17 +145,13 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
   let current = makeRound(rootAssignId)
   let latestModel: string | null = null
   let latestReasoning: string | null = null
-  let latestOutcome: {
-    readonly label: string
-    readonly tone: ProjectionTone
-  } | null = null
-
   for (const reply of replies) {
     const assign = findBlock(reply, 'glade.assignment')
     const delivery = findBlock(reply, 'glade.delivery')
     const verdict = findBlock(reply, 'glade.verdict')
     const receipt = findBlock(reply, 'glade.receipt')
     const review = findBlock(reply, 'glade.review')
+    const cancel = findBlock(reply, 'glade.cancel')
 
     if (assign) {
       const nextId = asString(assign.assignmentId) ?? `round-${roundNum}`
@@ -157,11 +164,22 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
       asString(delivery?.assignmentId) ??
       asString(verdict?.assignmentId) ??
       asString(receipt?.assignmentId) ??
-      asString(review?.assignmentId)
-    const target = (refAssignId ? byAssign.get(refAssignId) : null) ?? current
+      asString(review?.assignmentId) ??
+      asString(cancel?.assignmentId)
+    const target = refAssignId ? byAssign.get(refAssignId) : current
+    if (!target) {
+      ungrouped.push(reply)
+      continue
+    }
+    if (cancel) {
+      target.notes.push(reply)
+      continue
+    }
 
     if (receipt) {
-      receiptSections.add(target.id)
+      const verdictId = asString(receipt.verdictMessageId)
+      if (verdictId && verdictId === verdictIds.get(target.id))
+        receipts.set(target.id, verdictId)
       if (reply.noSync) target.notes.push(reply)
       else target.visible.push(reply)
       continue
@@ -182,11 +200,14 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
       target.visible.push(reply)
       const outcome = asString(verdict.outcome) ?? 'done'
       const tone = toneForOutcome(outcome)
-      if (!target.status) {
-        const label = outcome === 'completed_turn' ? 'awaiting review' : outcome
-        target.status = { label, tone }
-        latestOutcome = { label, tone }
-      }
+      verdictIds.set(target.id, reply.id)
+      const label =
+        outcome === 'completed_turn'
+          ? 'awaiting review'
+          : outcome === 'failed'
+            ? 'Worker failed'
+            : outcome
+      target.status = { label, tone }
       if (outcome === 'failed' || outcome === 'interrupted') {
         const err =
           asString(verdict.error) ?? asString(verdict.summary) ?? outcome
@@ -207,11 +228,17 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
     if (review) {
       target.visible.push(reply)
       const decision = asString(review.decision)
-      if (decision) {
+      if (
+        decision &&
+        (refAssignId === round.assignment?.data.assignmentId && round.verdict
+          ? round.review?.messageId === reply.id
+          : !review.verdictMessageId ||
+            review.verdictMessageId === verdictIds.get(target.id))
+      ) {
         const tone = toneForDecision(decision)
-        const label = decision.replaceAll('_', ' ')
+        const label =
+          decision === 'rejected' ? 'Rejected' : decision.replaceAll('_', ' ')
         target.status = { label, tone }
-        latestOutcome = { label, tone }
         const notes = asString(review.notes)
         if (notes) target.summary = notes.slice(0, 80)
       }
@@ -222,21 +249,39 @@ export const delegationProjector: ThreadProjector = ({ root, replies }) => {
     else target.visible.push(reply)
   }
 
+  if (
+    disposition === 'canceled_by_coordinator' ||
+    disposition === 'canceled_externally' ||
+    disposition === 'cancellation_pending'
+  ) {
+    const label =
+      disposition === 'canceled_by_coordinator'
+        ? 'Canceled by coordinator'
+        : disposition === 'canceled_externally'
+          ? 'Canceled externally'
+          : 'Cancellation pending'
+    current.status = { label, tone: 'warn' }
+    const detail = round.cancellationReason
+    if (detail)
+      diagnostics.push({
+        messageId: round.cancellation?.messageId ?? root.id,
+        detail,
+        tone: 'warn',
+      })
+  } else if (
+    current.status?.label === 'awaiting review' &&
+    (round.verdict
+      ? disposition === 'consumed'
+      : receipts.has(current.id) &&
+        receipts.get(current.id) === verdictIds.get(current.id))
+  ) {
+    current.status = { label: 'consumed', tone: 'ok' }
+  }
+  const latestOutcome = current.status
   const nonEmptySections = sections.filter(
-    (s) => s.visible.length > 0 || s.notes.length > 0,
+    (s) => s.status || s.visible.length > 0 || s.notes.length > 0,
   )
   if (nonEmptySections.length === 0) return null
-
-  const lastSection = nonEmptySections.at(-1)
-  if (
-    lastSection &&
-    receiptSections.has(lastSection.id) &&
-    lastSection.status?.label === 'awaiting review'
-  ) {
-    const consumed = { label: 'consumed', tone: 'ok' as const }
-    lastSection.status = consumed
-    latestOutcome = consumed
-  }
 
   const facts: ProjectedFact[] = []
   if (colleague) facts.push({ label: 'Colleague', value: colleague })

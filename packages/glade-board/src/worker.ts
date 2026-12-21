@@ -5,14 +5,17 @@ import type {
   BoardClaim,
   BoardClaimProof,
   BoardHandle,
+  HeldBoardTask,
 } from '@gladeai/glade-board-protocol/board'
 import {
-  canDispatchAssignment,
+  decideDispatch,
+  decideRecovery,
+  selectCurrentRound,
   checkTargetConstraints,
   postDelivery,
   postVerdictAndHold,
   readCollaborationThread,
-  settleConsumedThread,
+  convergeAfterHold,
   type AttestedWorker,
   type CollaborationThreadView,
   type GladeAssignmentV1,
@@ -86,6 +89,23 @@ export function createFileClaimStore(dir: string): ClaimStore {
   }
 }
 
+async function recoverClaim(
+  board: BoardHandle,
+  held: HeldBoardTask,
+  view: CollaborationThreadView,
+  assignmentId: string,
+) {
+  const action = decideRecovery(selectCurrentRound(view), assignmentId)
+  if (action === 'release') return held.release()
+  const reason =
+    action === 'awaiting_review'
+      ? 'Recovered verdict; ready for independent review.'
+      : 'Previous attempt left uncertain delivery; requires explicit reconciliation.'
+  await held.block(reason, { kind: action })
+  if (action === 'awaiting_review')
+    await convergeAfterHold(board, view.threadId, assignmentId)
+}
+
 /**
  * Reconcile any persisted claims left on disk after a previous worker crash.
  * If the previous lease is still valid on the Board, repairs missing holds
@@ -111,63 +131,7 @@ export async function sweepPersistedClaims(opts: {
     try {
       const thread = await workerHandle.readThread(claim.taskId)
       const view = readCollaborationThread(thread)
-      const readiness = canDispatchAssignment(view, claim.assignmentId)
-      if (!readiness.allowed && readiness.reason === 'already_settled') {
-        await held
-          .block('Recovered verdict after worker restart; ready for review.', {
-            kind: 'awaiting_review',
-          })
-          .catch(() => undefined)
-        // Write-then-read handshake (RFC 0007): check if a receipt already landed.
-        const postHoldView = readCollaborationThread(
-          await workerHandle.readThread(claim.taskId),
-        )
-        const assignment = postHoldView.assignments.find(
-          (a) => a.data.assignmentId === claim.assignmentId,
-        )?.data
-        const verdict = [...postHoldView.verdicts]
-          .reverse()
-          .find((v) => v.data.assignmentId === claim.assignmentId)
-        if (
-          assignment?.reviewer === 'coordinator' &&
-          verdict?.data.outcome === 'completed_turn' &&
-          verdict.data.hasWrittenReply &&
-          postHoldView.receipts.some(
-            (r) =>
-              r.data.assignmentId === claim.assignmentId &&
-              r.data.verdictMessageId === verdict.messageId,
-          )
-        ) {
-          const isClientPrincipal = Boolean(
-            postHoldView.assignments
-              .at(-1)
-              ?.by.principal.startsWith('board:client'),
-          )
-          await settleConsumedThread(
-            opts.board,
-            claim.taskId,
-            {
-              assignmentId: claim.assignmentId,
-              verdictMessageId: verdict.messageId,
-            },
-            {
-              coordinatorProfile: isClientPrincipal ? undefined : 'coordinator',
-            },
-          ).catch(() => undefined)
-        }
-      } else if (
-        !readiness.allowed &&
-        readiness.reason === 'uncertain_delivery'
-      ) {
-        await held
-          .block(
-            'Worker restarted with uncertain delivery; requires explicit reconciliation.',
-            { kind: 'needs_reconciliation' },
-          )
-          .catch(() => undefined)
-      } else {
-        await held.release().catch(() => undefined)
-      }
+      await recoverClaim(opts.board, held, view, claim.assignmentId)
     } catch {
       // ignore unreachable thread or expired lease
     }
@@ -271,7 +235,7 @@ export interface RunWorkerTaskOutcome {
 /**
  * Claim and execute a single delegated Board task fail-closed:
  * 1. Claim under a fenced lease and persist `{ epoch, token }` if a ClaimStore is supplied.
- * 2. Read the latest `glade.assignment@1` block and enforce `replay: 'never'` (`canDispatchAssignment`).
+ * 2. Read the latest `glade.assignment@1` block and enforce `replay: 'never'` (`decideDispatch`).
  * 3. Check `allowedProjects` and `checkTargetConstraints` fail-closed before dispatching.
  * 4. Post `--no-sync` `glade.delivery@1` (`started` -> `answered` or `sent_unanswered`),
  *    renew the lease while running, post immutable `glade.verdict@1`, and hold (`awaiting_review`).
@@ -322,7 +286,8 @@ export async function runWorkerTask(
 
   const thread = await workerHandle.readThread(taskId)
   const view = readCollaborationThread(thread)
-  const latestAssignment = view.assignments.at(-1)?.data
+  const round = selectCurrentRound(view)
+  const latestAssignment = round.assignment?.data
   if (!latestAssignment) {
     await held!.release()
     await claimStore?.remove(taskId, executor.profile)
@@ -330,6 +295,16 @@ export async function runWorkerTask(
   }
 
   const assignmentId = latestAssignment.assignmentId
+  if (persistedProof && persistedProof.assignmentId !== assignmentId) {
+    await held!.release().catch(() => undefined)
+    await claimStore?.remove(taskId, executor.profile)
+    return {
+      taskId,
+      assignmentId,
+      attemptId: persistedProof.attemptId,
+      status: 'lease_lost',
+    }
+  }
   const attemptId =
     persistedProof?.attemptId ??
     options.attemptId ??
@@ -348,70 +323,33 @@ export async function runWorkerTask(
   }
 
   // Enforce replay: 'never' before invoking any harness.
-  const readiness = canDispatchAssignment(view, assignmentId)
-  if (!readiness.allowed) {
-    if (readiness.reason === 'already_settled') {
-      // Repair missing hold if a previous worker posted the verdict then crashed
-      // before calling held.block(), preventing a claim -> release -> reclaim loop.
-      await held!
-        .block('Verdict already posted; holding for independent review.', {
-          kind: 'awaiting_review',
-        })
-        .catch(() => held!.release().catch(() => undefined))
-      // Write-then-read handshake (RFC 0007): converge if a receipt already landed.
-      try {
-        const postHoldView = readCollaborationThread(
-          await workerHandle.readThread(taskId),
-        )
-        const verdict = [...postHoldView.verdicts]
-          .reverse()
-          .find((v) => v.data.assignmentId === assignmentId)
-        if (
-          latestAssignment.reviewer === 'coordinator' &&
-          verdict?.data.outcome === 'completed_turn' &&
-          verdict.data.hasWrittenReply &&
-          postHoldView.receipts.some(
-            (r) =>
-              r.data.assignmentId === assignmentId &&
-              r.data.verdictMessageId === verdict.messageId,
-          )
-        ) {
-          const isClientPrincipal = Boolean(
-            postHoldView.assignments
-              .at(-1)
-              ?.by.principal.startsWith('board:client'),
-          )
-          await settleConsumedThread(
-            board,
-            taskId,
-            { assignmentId, verdictMessageId: verdict.messageId },
-            {
-              coordinatorProfile: isClientPrincipal ? undefined : 'coordinator',
-            },
-          )
-        }
-      } catch {
-        // Best-effort convergence; hold repair is already complete.
-      }
-    } else {
-      await held!
-        .block(
-          'Previous attempt left uncertain delivery; requires explicit reconciliation.',
-          { kind: 'needs_reconciliation' },
-        )
-        .catch(() => held!.release().catch(() => undefined))
-    }
+  const checkReplay = async (
+    snapshot: CollaborationThreadView,
+  ): Promise<RunWorkerTaskOutcome | undefined> => {
+    const current = selectCurrentRound(snapshot)
+    const readiness = decideDispatch(current)
+    if (
+      current.assignment?.data.assignmentId === assignmentId &&
+      !current.cancellation &&
+      readiness.allowed
+    )
+      return
+    await recoverClaim(board, held!, snapshot, assignmentId).catch(() =>
+      held!.release().catch(() => undefined),
+    )
     await claimStore?.remove(taskId, executor.profile)
     return {
       taskId,
       assignmentId,
-      attemptId: readiness.attemptId,
+      attemptId: readiness.allowed ? attemptId : readiness.attemptId,
       status:
-        readiness.reason === 'uncertain_delivery'
+        !readiness.allowed && readiness.reason === 'uncertain_delivery'
           ? 'skipped_uncertain'
           : 'skipped_settled',
     }
   }
+  const skipped = await checkReplay(view)
+  if (skipped) return skipped
 
   // If the assignment explicitly pins another machine (e.g. Round 2 continuation
   // affinity or explicit cross-machine targeting), release the claim cleanly
@@ -570,19 +508,8 @@ export async function runWorkerTask(
   const freshView = readCollaborationThread(
     await workerHandle.readThread(taskId),
   )
-  const freshReadiness = canDispatchAssignment(freshView, assignmentId)
-  if (!freshReadiness.allowed) {
-    await claimStore?.remove(taskId, executor.profile)
-    return {
-      taskId,
-      assignmentId,
-      attemptId: freshReadiness.attemptId,
-      status:
-        freshReadiness.reason === 'uncertain_delivery'
-          ? 'skipped_uncertain'
-          : 'skipped_settled',
-    }
-  }
+  const freshSkipped = await checkReplay(freshView)
+  if (freshSkipped) return freshSkipped
 
   // Record delivery start before invoking harness, then re-verify lease
   // ownership immediately after the write so a lease that expired during

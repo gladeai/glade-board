@@ -1,3 +1,5 @@
+import { cancellationOrigin } from './cancel.ts'
+import { MAX_CANCEL_REASON } from '@gladeai/glade-board-protocol/collaboration'
 import { createInterface } from 'node:readline'
 import {
   createBoardCoordinator,
@@ -43,9 +45,17 @@ const TOOL_DEFINITIONS = [
         },
         state: {
           type: 'string',
-          enum: ['active', 'open', 'recent', 'completed', 'failed', 'all'],
+          enum: [
+            'active',
+            'open',
+            'recent',
+            'completed',
+            'failed',
+            'canceled',
+            'all',
+          ],
           description:
-            'Lifecycle filter: "active" (claimed/ready), "open" (default: active + awaiting_review), "recent" (open + recent completed/failed), "completed", "failed", or "all"',
+            'Lifecycle filter: "active" (claimed/ready), "open" (default: active + awaiting_review), "recent" (open + recent completed/failed/canceled), "completed", "failed", "canceled", or "all"',
         },
         limit: {
           type: 'number',
@@ -139,14 +149,48 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: 'board_cancel',
+    description:
+      'Cancel an outstanding assignment from its originating coordinator session. Does not stop an active claim or record a review. Retry with the same reason.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['threadId', 'assignmentId', 'reason'],
+      properties: {
+        threadId: { type: 'string' },
+        assignmentId: { type: 'string' },
+        reason: { type: 'string', minLength: 1, maxLength: MAX_CANCEL_REASON },
+        originHost: {
+          type: 'string',
+          description: 'Required unless GLADE_ORIGIN_HOST is set.',
+        },
+        originSessionId: {
+          type: 'string',
+          description: 'Required unless bound by the host environment.',
+        },
+      },
+    },
+  },
+  {
     name: 'board_inspect',
     description:
-      'Inspect a Board delegation thread, returning task state, attested deliveries, immutable verdicts, receipts, reviews, and diagnostics. Pass role="owner" if this session delegated the thread (harmless read while running; records glade.receipt@1 and settles to completed on the first read after a completed_turn verdict for reviewer="coordinator", unless blocked by a host or session mismatch). Pass role="observer" for bystanders, dashboards, or sibling agents inspecting someone else\'s thread.',
+      'Inspect a Board delegation thread, returning task state, attested deliveries, immutable verdicts, receipts, reviews, cancellations, disposition, cancellation reason and diagnostics. Pass role="owner" if this session delegated the thread (harmless read while running; records glade.receipt@1 and settles to completed on the first read after a completed_turn verdict for reviewer="coordinator", unless blocked by a host or session mismatch). Pass role="observer" for bystanders, dashboards, or sibling agents inspecting someone else\'s thread.',
     inputSchema: {
       type: 'object',
       required: ['threadId', 'role'],
       properties: {
         threadId: { type: 'string' },
+        full: {
+          type: 'boolean',
+          description:
+            'Return complete verified verdict attachments (up to 2 MiB each).',
+        },
+        maxVerdictChars: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'Character budget per verdict (default 64000; full overrides).',
+        },
         role: {
           type: 'string',
           enum: ['owner', 'observer'],
@@ -224,6 +268,7 @@ export async function handleBoardMcpToolCall(
         stateArg === 'recent' ||
         stateArg === 'completed' ||
         stateArg === 'failed' ||
+        stateArg === 'canceled' ||
         stateArg === 'all'
           ? stateArg
           : 'open'
@@ -296,6 +341,24 @@ export async function handleBoardMcpToolCall(
       })
     }
 
+    case 'board_cancel': {
+      if (
+        'force' in args ||
+        typeof args.threadId !== 'string' ||
+        typeof args.assignmentId !== 'string' ||
+        typeof args.reason !== 'string'
+      )
+        throw new Error(
+          'board_cancel requires threadId, assignmentId and reason; force is not supported.',
+        )
+      return coordinator.cancel({
+        threadId: args.threadId,
+        assignmentId: args.assignmentId,
+        reason: args.reason,
+        ...cancellationOrigin(args),
+      })
+    }
+
     case 'board_inspect': {
       const role = args.role
       if (role !== 'owner' && role !== 'observer') {
@@ -316,6 +379,11 @@ export async function handleBoardMcpToolCall(
         undefined
       return coordinator.inspect(String(args.threadId ?? ''), {
         settle: role === 'owner',
+        full: args.full === true,
+        maxVerdictChars:
+          typeof args.maxVerdictChars === 'number'
+            ? args.maxVerdictChars
+            : undefined,
         convergeExistingReceipt: true,
         ...(host || sessionId
           ? {
@@ -374,7 +442,7 @@ export async function handleBoardMcpToolCall(
 }
 
 /**
- * Run a minimal stdio JSON-RPC 2.0 MCP server exposing the five Board
+ * Run a minimal stdio JSON-RPC 2.0 MCP server exposing the six Board
  * delegation tools to Antigravity, Codex, VS Code, or any MCP host.
  */
 export async function runBoardMcpServer(

@@ -1,12 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { BoardAttachment } from '@gladeai/glade-board-protocol/board'
+import type {
+  BoardAttachment,
+  BoardHandle,
+  BoardThread,
+} from '@gladeai/glade-board-protocol/board'
 import {
+  assertNotCanceling,
+  decideConsumption,
+  deriveDisposition,
+  selectCurrentRound,
   continueInLinkedTask,
   continueOnThread,
   createAssignment,
   readCollaborationThread,
   recordReviewAndSettle,
   settleConsumedThread,
+  VERDICT_ATTACHMENT_MAX_BYTES,
   type AssignmentOrigin,
   type AssignmentReviewer,
   type CollaborationDiagnostic,
@@ -15,6 +24,8 @@ import {
   type GladeCheckpointRef,
   type GladeReceiptConsumer,
 } from '@gladeai/glade-board-protocol/collaboration'
+import { cancelRound, type CancelInput, type CancelResult } from './cancel.ts'
+export type { CancelInput, CancelResult } from './cancel.ts'
 import { runAgentDelegationDoctor, type DoctorReport } from './executor.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import {
@@ -174,6 +185,10 @@ export type ReviewResult =
     }
 
 export interface InspectThreadOptions {
+  /** Return entire verified verdict bodies, overriding maxVerdictChars. */
+  readonly full?: boolean | undefined
+  /** Maximum characters per verdict body; defaults to 64,000. */
+  readonly maxVerdictChars?: number | undefined
   /**
    * When true, write `glade.receipt@1` and settle an eligible
    * `reviewer: 'coordinator'` thread on read (RFC 0007). Defaults to false.
@@ -198,6 +213,8 @@ export interface ThreadProgressSnapshot {
 }
 
 export interface InspectedThreadView extends CollaborationThreadView {
+  readonly disposition: ReturnType<typeof deriveDisposition>
+  readonly cancellationReason?: string | undefined
   readonly progress: ThreadProgressSnapshot
   readonly settledOnRead?: boolean | undefined
   readonly settlementSkipped?: 'host_mismatch' | 'session_mismatch' | undefined
@@ -213,7 +230,75 @@ export interface BoardCoordinator {
     opts?: InspectThreadOptions,
   ): Promise<InspectedThreadView>
   delegate(input: DelegateInput): Promise<DelegateResult>
+  cancel(input: CancelInput): Promise<CancelResult>
   review(input: ReviewInput): Promise<ReviewResult>
+}
+
+async function inspectVerdicts(
+  board: BoardHandle,
+  thread: BoardThread,
+  verdicts: CollaborationThreadView['verdicts'],
+  limit: number,
+  diagnostics: CollaborationDiagnostic[],
+): Promise<CollaborationThreadView['verdicts']> {
+  const messages = new Map(
+    [thread.root, ...thread.replies].map((msg) => [msg.id, msg]),
+  )
+  const inspected = []
+  for (const verdict of verdicts) {
+    const ref = verdict.data.verdictAttachment
+    let body = verdict.body
+    if (ref) {
+      // Only follow a reference to a Markdown attachment on this very message.
+      const attachment = messages
+        .get(verdict.messageId)
+        ?.attachments?.find((a) => a.id === ref.id)
+      try {
+        if (
+          !board.download ||
+          !attachment ||
+          ref.name !== 'verdict.md' ||
+          attachment.name !== ref.name ||
+          attachment.contentType !== 'text/markdown' ||
+          attachment.size !== ref.size ||
+          ref.size > VERDICT_ATTACHMENT_MAX_BYTES
+        ) {
+          throw new Error('Attachment unavailable or invalid.')
+        }
+        const bytes = await board.download(ref.id)
+        if (
+          bytes.byteLength !== ref.size ||
+          createHash('sha256').update(bytes).digest('hex') !== ref.sha256
+        ) {
+          throw new Error('Attachment integrity mismatch.')
+        }
+        const text = new TextDecoder('utf-8', {
+          fatal: true,
+          ignoreBOM: true,
+        }).decode(bytes)
+        if (text.length !== ref.totalChars)
+          throw new Error('Character count mismatch.')
+        body = text
+      } catch {
+        diagnostics.push({
+          messageId: verdict.messageId,
+          code: 'verdict_attachment_error',
+          detail:
+            'Could not download or verify verdict.md (size, SHA-256, UTF-8); showing inline preview.',
+        })
+      }
+    }
+    if (body && body.length > limit) {
+      const note =
+        '\n\n*(truncated; inspect with full: true for the entire verdict)*'
+      const suffix = limit > note.length ? note : ''
+      body =
+        body.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/, '') +
+        suffix
+    }
+    inspected.push(body === verdict.body ? verdict : { ...verdict, body })
+  }
+  return inspected
 }
 
 async function connectBoard(options: BoardCoordinatorOptions) {
@@ -337,6 +422,12 @@ export function createBoardCoordinator(
     ): Promise<InspectedThreadView> {
       const threadId = threadIdRaw.trim()
       if (!threadId) throw new Error('threadId is required.')
+      const verdictLimit = inspectOpts.full
+        ? VERDICT_ATTACHMENT_MAX_BYTES
+        : (inspectOpts.maxVerdictChars ?? 64_000)
+      if (!Number.isSafeInteger(verdictLimit) || verdictLimit < 1) {
+        throw new Error('maxVerdictChars must be a positive integer.')
+      }
       const { handle, raw } = await connectBoard(options)
       let thread = await handle.readThread(threadId)
       let view = readCollaborationThread(thread)
@@ -344,32 +435,11 @@ export function createBoardCoordinator(
       let settlementSkipped: 'host_mismatch' | 'session_mismatch' | undefined
       const extraDiagnostics: CollaborationDiagnostic[] = []
 
-      const initialAssignment = view.assignments.at(-1)?.data
-      const initialVerdict = initialAssignment
-        ? [...view.verdicts]
-            .reverse()
-            .find((v) => v.data.assignmentId === initialAssignment.assignmentId)
-        : undefined
-      const hasMatchingReceipt =
-        Boolean(initialAssignment && initialVerdict) &&
-        view.receipts.some(
-          (r) =>
-            r.data.assignmentId === initialAssignment!.assignmentId &&
-            r.data.verdictMessageId === initialVerdict!.messageId,
-        )
-      const hasAnyReview =
-        Boolean(initialVerdict) &&
-        view.reviews.some(
-          (r) => r.data.verdictMessageId === initialVerdict!.messageId,
-        )
+      const initial = selectCurrentRound(view)
+      const initialAssignment = initial.assignment?.data
+      const initialVerdict = initial.verdict
+      const consumption = decideConsumption(initial)
       const coordinatorProfile = options.coordinatorProfile ?? 'coordinator'
-      const taskState = view.taskState?.state
-      const isSettleableState =
-        (taskState === 'blocked' &&
-          view.taskState?.blockKind === 'awaiting_review') ||
-        (taskState === 'ready' && Boolean(initialVerdict)) ||
-        (taskState === 'claimed' && Boolean(initialVerdict))
-
       const originHost = initialAssignment?.origin?.host?.trim().toLowerCase()
       const callerHost = inspectOpts.consumer?.host?.trim().toLowerCase()
       const hostMismatch = Boolean(
@@ -382,36 +452,17 @@ export function createBoardCoordinator(
         originSid && callerSid && originSid !== callerSid,
       )
 
-      const verdictEligible =
-        initialAssignment?.reviewer === 'coordinator' &&
-        initialVerdict?.data.outcome === 'completed_turn' &&
-        initialVerdict.data.hasWrittenReply === true &&
-        !hasAnyReview
-
-      if (
-        inspectOpts.settle === true &&
-        verdictEligible &&
-        isSettleableState &&
-        !hasMatchingReceipt
-      ) {
+      if (inspectOpts.settle && consumption === 'record') {
         if (hostMismatch) settlementSkipped = 'host_mismatch'
         else if (sessionMismatch) settlementSkipped = 'session_mismatch'
       }
-
       const shouldWriteAndSettle =
-        inspectOpts.settle === true &&
+        inspectOpts.settle &&
         !hostMismatch &&
         !sessionMismatch &&
-        verdictEligible &&
-        isSettleableState
+        consumption !== 'ineligible'
       const shouldConvergeExisting =
-        !shouldWriteAndSettle &&
-        inspectOpts.convergeExistingReceipt === true &&
-        hasMatchingReceipt &&
-        verdictEligible &&
-        ((taskState === 'blocked' &&
-          view.taskState?.blockKind === 'awaiting_review') ||
-          taskState === 'ready')
+        inspectOpts.convergeExistingReceipt && consumption === 'converge'
 
       if (
         (shouldWriteAndSettle || shouldConvergeExisting) &&
@@ -481,24 +532,26 @@ export function createBoardCoordinator(
         }
       }
 
-      const latestAssignment = view.assignments.at(-1)?.data
-      const latestDelivery = latestAssignment
-        ? [...view.deliveries]
-            .reverse()
-            .find((d) => d.data.assignmentId === latestAssignment.assignmentId)
-            ?.data
-        : view.deliveries.at(-1)?.data
-      const startedDelivery =
-        latestAssignment && latestDelivery
-          ? [...view.deliveries]
-              .reverse()
-              .find(
-                (d) =>
-                  d.data.assignmentId === latestAssignment.assignmentId &&
-                  d.data.attemptId === latestDelivery.attemptId &&
-                  d.data.transportState === 'started',
-              )?.data
-          : undefined
+      const current = selectCurrentRound(view)
+      const disposition = deriveDisposition(current)
+      const { cancellationReason } = current
+      if (disposition === 'cancellation_pending')
+        extraDiagnostics.push({
+          messageId:
+            current.cancellation?.messageId ??
+            current.assignment?.messageId ??
+            threadId,
+          code: 'cancellation_pending',
+          detail:
+            'Cancellation pending; retry with the same assignment and reason to confirm Board cancellation.',
+        })
+      const latestAssignment = current.assignment?.data
+      const latestDelivery = current.deliveries.at(-1)?.data
+      const startedDelivery = current.deliveries.findLast(
+        (d) =>
+          d.data.attemptId === latestDelivery?.attemptId &&
+          d.data.transportState === 'started',
+      )?.data
       const startedMs = startedDelivery
         ? Date.parse(startedDelivery.observedAt)
         : Number.NaN
@@ -511,6 +564,15 @@ export function createBoardCoordinator(
           : undefined
       return {
         ...view,
+        disposition,
+        ...(cancellationReason ? { cancellationReason } : {}),
+        verdicts: await inspectVerdicts(
+          handle,
+          thread,
+          view.verdicts,
+          verdictLimit,
+          extraDiagnostics,
+        ),
         ...(extraDiagnostics.length > 0
           ? { diagnostics: [...view.diagnostics, ...extraDiagnostics] }
           : {}),
@@ -807,6 +869,19 @@ export function createBoardCoordinator(
       }
     },
 
+    async cancel(input: CancelInput): Promise<CancelResult> {
+      const { handle, raw } = await connectBoard(options)
+      const me = await raw.me()
+      if (!me.principal || !me.actor || me.profile)
+        throw new Error('Cancellation requires an authenticated Board owner.')
+      await ensureCollaborationSchemas(raw)
+      return cancelRound(
+        handle,
+        { principal: me.principal, actor: me.actor },
+        input,
+      )
+    },
+
     async review(input: ReviewInput): Promise<ReviewResult> {
       const threadId = input.threadId.trim()
       const verdictMessageId = input.verdictMessageId.trim()
@@ -817,6 +892,7 @@ export function createBoardCoordinator(
       const { handle } = await connectBoard(options)
       let thread = await handle.readThread(threadId)
       let view = readCollaborationThread(thread)
+      assertNotCanceling(view)
       const verdict = view.verdicts.find(
         (v) => v.messageId === verdictMessageId,
       )
@@ -999,6 +1075,7 @@ export function createBoardCoordinator(
             existingSuccessor.data.target.profile,
           )
           const latest = await handle.readThread(threadId)
+          assertNotCanceling(readCollaborationThread(latest))
           if (latest.task?.state === 'blocked') {
             await handle.tasks.unblock(threadId)
           }

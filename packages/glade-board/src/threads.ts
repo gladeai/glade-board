@@ -32,8 +32,8 @@ export interface ListBoardThreadsOptions {
    * Filter by lifecycle bucket:
    * - `'active'`: only `claimed` and `ready` tasks currently running or queued
    * - `'open'`: all non-settled tasks (`ready`, `claimed`, `blocked`, `waiting`)
-   * - `'recent'`: open tasks plus recent `completed` and `failed` tasks
-   * - `'completed'` | `'failed'` | `'all'`
+   * - `'recent'`: open tasks plus recent `completed`, `failed`, and `canceled` tasks
+   * - `'completed'` | `'failed'` | `'canceled'` | `'all'`
    */
   readonly state?:
     | 'active'
@@ -41,6 +41,7 @@ export interface ListBoardThreadsOptions {
     | 'recent'
     | 'completed'
     | 'failed'
+    | 'canceled'
     | 'all'
     | undefined
   readonly limit?: number | undefined
@@ -274,6 +275,12 @@ export async function listBoardThreads(
         channel,
         state: 'completed',
         limit: Math.min(limit, 15),
+        latest: true,
+      }),
+      board.tasks.list({
+        channel,
+        state: 'canceled',
+        limit: Math.min(limit, 10),
         latest: true,
       }),
       board.tasks.list({
