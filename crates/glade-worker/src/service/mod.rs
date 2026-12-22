@@ -265,6 +265,32 @@ fn default_worker_bin() -> String {
         .unwrap_or_else(|_| "glade-worker".to_string())
 }
 
+/// Prefer the Windows GUI-subsystem `glade-boardw.exe` wrapper when present so
+/// Task Scheduler launches the background supervisor without opening a visible
+/// blank console window. Prefers the stable outer launcher directory first so
+/// future upgrades replace `glade-boardw.exe` in place without re-registering
+/// the scheduled task.
+fn default_windows_worker_bin(launcher_path: Option<&str>, root_dir: &Path) -> String {
+    let mut candidates = Vec::new();
+    if let Some(launcher) = launcher_path.filter(|s| !s.is_empty())
+        && let Some(dir) = Path::new(launcher).parent()
+    {
+        candidates.push(dir.join("glade-boardw.exe"));
+    }
+    candidates.push(root_dir.join("bin").join("glade-boardw.exe"));
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("glade-boardw.exe"));
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return candidate.to_string_lossy().to_string();
+        }
+    }
+    default_worker_bin()
+}
+
 fn take_flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
     let val = args
         .get(*index + 1)
@@ -439,10 +465,13 @@ fn run_install(args: &[String]) -> Result<String, String> {
             let startup_dir = flags
                 .startup_dir
                 .unwrap_or_else(|| windows::default_startup_dir(&home_dir));
+            let worker_bin = flags
+                .worker_bin
+                .unwrap_or_else(|| default_windows_worker_bin(launcher_path.as_deref(), &root_dir));
             windows::install_windows_service(&windows::WindowsInstallRequest {
                 root_dir,
                 startup_dir,
-                worker_bin: flags.worker_bin.unwrap_or_else(default_worker_bin),
+                worker_bin,
                 launcher_path,
                 config_path,
                 remote: flags.remote,
@@ -590,10 +619,13 @@ fn run_restart(args: &[String]) -> Result<String, String> {
             let startup_dir = flags
                 .startup_dir
                 .unwrap_or_else(|| windows::default_startup_dir(&home_dir));
+            let worker_bin = flags
+                .worker_bin
+                .unwrap_or_else(|| default_windows_worker_bin(launcher_path.as_deref(), &root_dir));
             windows::restart_windows_service(&windows::WindowsInstallRequest {
                 root_dir,
                 startup_dir,
-                worker_bin: flags.worker_bin.unwrap_or_else(default_worker_bin),
+                worker_bin,
                 launcher_path,
                 config_path,
                 remote: flags.remote,
@@ -947,5 +979,49 @@ exit 0
         assert!(log.contains("run 2 args=up --remote"));
         assert!(log.contains("exited with code 75 (fleet update restart)"));
         assert!(log.contains("run 3 args=up --remote"));
+    }
+
+    #[test]
+    fn parse_launchctl_print_ignores_nested_endpoint_state_lines() {
+        let sample = "\
+gui/501/com.gladeai.glade-board = {
+\tactive count = 1
+\tpath = /tmp/example/Library/LaunchAgents/com.gladeai.glade-board.plist
+\ttype = LaunchAgent
+\tstate = running
+\tpid = 85101
+\tendpoints = {
+\t\tstate = active
+\t\tstate = active
+\t}
+\tjob state = running
+}
+";
+        assert_eq!(macos::parse_launchctl_print(sample), (true, Some(85101)));
+
+        let stopped = "\
+gui/501/com.gladeai.glade-board = {
+\tstate = waiting
+\tendpoints = {
+\t\tstate = active
+\t}
+}
+";
+        assert_eq!(macos::parse_launchctl_print(stopped), (false, None));
+    }
+
+    #[test]
+    fn default_windows_worker_bin_prefers_outer_glade_boardw_exe() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("glade-board");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let launcher = bin_dir.join("glade-board.exe");
+        let headless = bin_dir.join("glade-boardw.exe");
+        fs::write(&launcher, b"cli").unwrap();
+        fs::write(&headless, b"gui").unwrap();
+
+        let resolved = default_windows_worker_bin(Some(&launcher.to_string_lossy()), &root);
+        assert_eq!(PathBuf::from(resolved), headless);
     }
 }

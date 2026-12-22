@@ -458,6 +458,7 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2)
   const platformKey = flagValue(args, '--platform')
   const binaryArg = flagValue(args, '--binary')
+  const headlessBinaryArg = flagValue(args, '--headless-binary')
   const outDirArg = flagValue(args, '--out-dir')
   const nodeVersion = flagValue(args, '--node-version') ?? DEFAULT_NODE_VERSION
   const nodeBinaryOverride = flagValue(args, '--node-binary')
@@ -466,7 +467,7 @@ async function main(): Promise<void> {
 
   if (!platformKey || !binaryArg || !outDirArg) {
     console.error(
-      'Usage: node scripts/build-release-archive.ts --platform <darwin-arm64|darwin-x64|linux-x64|win32-x64|win32-arm64> --binary <path> --out-dir <dir> [--version <x.y.z>] [--node-version <x.y.z>] [--node-binary <path>] [--cache-dir <dir>]',
+      'Usage: node scripts/build-release-archive.ts --platform <darwin-arm64|darwin-x64|linux-x64|win32-x64|win32-arm64> --binary <path> --out-dir <dir> [--headless-binary <path>] [--version <x.y.z>] [--node-version <x.y.z>] [--node-binary <path>] [--cache-dir <dir>]',
     )
     process.exit(1)
   }
@@ -531,11 +532,22 @@ async function main(): Promise<void> {
     await mkdir(stageBinDir, { recursive: true })
     await mkdir(stageRuntimeDir, { recursive: true })
 
-    // 1. Native outer glade-board binary
+    // 1. Native outer glade-board binary (+ Windows GUI-subsystem glade-boardw.exe)
     const stagedBoardBin = join(stageBinDir, spec.boardBin)
     await copyFile(binaryPath, stagedBoardBin)
     if (!spec.isWindows && process.platform !== 'win32') {
       await chmod(stagedBoardBin, 0o755)
+    }
+    if (spec.isWindows) {
+      const headlessCandidate = headlessBinaryArg
+        ? resolve(headlessBinaryArg)
+        : join(dirname(binaryPath), 'glade-boardw.exe')
+      if (!existsSync(headlessCandidate)) {
+        throw new Error(
+          `Windows headless supervisor binary glade-boardw.exe not found at ${headlessCandidate}`,
+        )
+      }
+      await copyFile(headlessCandidate, join(stageBinDir, 'glade-boardw.exe'))
     }
 
     // 2. Unmodified official Node.js binary

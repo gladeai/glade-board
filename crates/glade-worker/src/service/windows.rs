@@ -146,7 +146,7 @@ pub fn build_windows_restart_script() -> String {
         r#"if ((Get-ScheduledTask -TaskName {name}).State -in 'Running', 'Queued') {{
   Stop-ScheduledTask -TaskName {name}
 }}
-Get-CimInstance Win32_Process -Filter "Name = 'glade-board.exe' OR Name = 'glade-worker.exe'" | Where-Object {{ $_.CommandLine -match 'service\s+run-supervisor' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+Get-CimInstance Win32_Process -Filter "Name = 'glade-boardw.exe' OR Name = 'glade-board.exe' OR Name = 'glade-worker.exe'" | Where-Object {{ $_.CommandLine -match 'service\s+run-supervisor' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
 Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object {{ $_.CommandLine -match 'glade-board|agent-plugins-board' -and $_.CommandLine -match '(?:^|\s)"?up"?(?:\s|$)' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
 Start-ScheduledTask -TaskName {name}
 foreach ($attempt in 1..10) {{
@@ -168,7 +168,7 @@ if ($null -ne $task) {{
   }}
   Unregister-ScheduledTask -TaskName {name} -Confirm:$false -ErrorAction SilentlyContinue
 }}
-Get-CimInstance Win32_Process -Filter "Name = 'glade-board.exe' OR Name = 'glade-worker.exe'" | Where-Object {{ $_.CommandLine -match 'service\s+run-supervisor' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+Get-CimInstance Win32_Process -Filter "Name = 'glade-boardw.exe' OR Name = 'glade-board.exe' OR Name = 'glade-worker.exe'" | Where-Object {{ $_.CommandLine -match 'service\s+run-supervisor' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
 Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object {{ $_.CommandLine -match 'glade-board|agent-plugins-board' -and $_.CommandLine -match '(?:^|\s)"?up"?(?:\s|$)' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
 if ($null -ne $task) {{ 'uninstalled' }} else {{ 'absent' }}"#
     )

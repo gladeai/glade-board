@@ -1,4 +1,4 @@
 [workspace]
-members = ["crates/glade-worker"]
+members = ["crates/glade-worker", "crates/glade-boardw"]
 resolver = "3"
 

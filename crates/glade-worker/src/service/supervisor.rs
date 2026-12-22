@@ -134,6 +134,7 @@ fn build_child_command(opts: &RunSupervisorOptions) -> Command {
 
     cmd.current_dir(&opts.root_dir);
     cmd.env("GLADE_BOARD_HOME", &opts.root_dir);
+    cmd.env("GLADE_BOARD_HEADLESS", "1");
     if let Some(launcher) = opts.launcher_path.as_deref().filter(|s| !s.is_empty()) {
         cmd.env("GLADE_BOARD_LAUNCHER", launcher);
     }

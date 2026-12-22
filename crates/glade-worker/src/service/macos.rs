@@ -500,16 +500,35 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse_launchctl_print(output: &str) -> (bool, Option<u32>) {
-    let mut running = false;
+pub(crate) fn parse_launchctl_print(output: &str) -> (bool, Option<u32>) {
+    let mut top_state: Option<&str> = None;
+    let mut job_state: Option<&str> = None;
     let mut pid = None;
     for line in output.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("state = ") {
-            running = trimmed["state = ".len()..].trim() == "running";
-        } else if let Some(rest) = trimmed.strip_prefix("pid = ") {
+        // `launchctl print` prints a top-level `\tstate = running` (or `\tjob state = running`)
+        // followed later by nested `\t\tstate = active` entries inside endpoints/properties.
+        // Only record the top-level service state so nested blocks never overwrite it.
+        if top_state.is_none()
+            && line.starts_with('\t')
+            && !line.starts_with("\t\t")
+            && let Some(rest) = trimmed.strip_prefix("state = ")
+        {
+            top_state = Some(rest.trim());
+        } else if job_state.is_none()
+            && let Some(rest) = trimmed.strip_prefix("job state = ")
+        {
+            job_state = Some(rest.trim());
+        } else if pid.is_none()
+            && let Some(rest) = trimmed.strip_prefix("pid = ")
+        {
             pid = rest.trim().parse::<u32>().ok();
         }
     }
-    (running, pid)
+    let state = top_state.or(job_state).or_else(|| {
+        output
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("state = ").map(str::trim))
+    });
+    (state == Some("running"), pid)
 }

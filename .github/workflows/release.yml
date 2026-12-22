@@ -117,6 +117,14 @@ jobs:
             ls -lh "$BIN"
             mkdir -p "artifacts/glade-board-$platform"
             cp "$BIN" "artifacts/glade-board-$platform/$bin_name"
+            if [ "${{ matrix.os_group }}" = "win32" ]; then
+              echo "==> Building $platform ($target) headless glade-boardw.exe"
+              cargo build --release --locked --target "$target" -p glade-boardw --bin glade-boardw
+              WBIN="target/$target/release/glade-boardw.exe"
+              test -f "$WBIN"
+              ls -lh "$WBIN"
+              cp "$WBIN" "artifacts/glade-board-$platform/glade-boardw.exe"
+            fi
           done <<'EOF'
           ${{ matrix.builds }}
           EOF
@@ -188,8 +196,8 @@ jobs:
           node scripts/build-release-archive.ts --platform darwin-arm64 --binary artifacts/binaries/glade-board-darwin-arm64/glade-board --version "$VERSION" --out-dir "$OUT_DIR"
           node scripts/build-release-archive.ts --platform darwin-x64 --binary artifacts/binaries/glade-board-darwin-x64/glade-board --version "$VERSION" --out-dir "$OUT_DIR"
           node scripts/build-release-archive.ts --platform linux-x64 --binary artifacts/binaries/glade-board-linux-x64/glade-board --version "$VERSION" --out-dir "$OUT_DIR"
-          node scripts/build-release-archive.ts --platform win32-x64 --binary artifacts/binaries/glade-board-win32-x64/glade-board.exe --version "$VERSION" --out-dir "$OUT_DIR"
-          node scripts/build-release-archive.ts --platform win32-arm64 --binary artifacts/binaries/glade-board-win32-arm64/glade-board.exe --version "$VERSION" --out-dir "$OUT_DIR"
+          node scripts/build-release-archive.ts --platform win32-x64 --binary artifacts/binaries/glade-board-win32-x64/glade-board.exe --headless-binary artifacts/binaries/glade-board-win32-x64/glade-boardw.exe --version "$VERSION" --out-dir "$OUT_DIR"
+          node scripts/build-release-archive.ts --platform win32-arm64 --binary artifacts/binaries/glade-board-win32-arm64/glade-board.exe --headless-binary artifacts/binaries/glade-board-win32-arm64/glade-boardw.exe --version "$VERSION" --out-dir "$OUT_DIR"
           ls -lh "$OUT_DIR"
           cat "$OUT_DIR/SHA256SUMS"
 
