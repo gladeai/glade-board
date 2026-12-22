@@ -67,7 +67,11 @@ jobs:
       matrix:
         include:
           - os_group: darwin
-            runner: macos-latest
+            # Temporarily pinned off `macos-latest` (`macos-26`) due to GitHub hosted
+            # macOS arm64 queue exhaustion (15m acquisition timeouts). Switch back to
+            # `macos-latest` once hosted macOS capacity stabilizes (`macos-15` is
+            # scheduled for deprecation Aug 2, 2027 / retirement Nov 29, 2027).
+            runner: macos-15
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             builds: |
               darwin-arm64 aarch64-apple-darwin glade-board
