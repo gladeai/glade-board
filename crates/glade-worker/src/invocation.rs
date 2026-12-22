@@ -52,6 +52,12 @@ pub enum Invocation {
     Worktree {
         args: Vec<String>,
     },
+    Service {
+        args: Vec<String>,
+    },
+    Sessions {
+        args: Vec<String>,
+    },
     Version,
 }
 

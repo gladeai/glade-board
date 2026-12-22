@@ -1,41 +1,5 @@
 export * from '@gladeai/glade-board-protocol/sessions'
 export {
-  IncrementalJsonlStore,
-  type IncrementalParser,
-  type IndexedTurn,
-} from './sessions/jsonl-tail.ts'
-export {
-  isInsideRoot,
-  parseGitHubSlugFromOriginUrl,
-  resolveGitRepoSlugFromDir,
-} from './sessions/paths.ts'
-export {
-  cleanAntigravityUserInput,
-  createAntigravityProvider,
-  hasPendingAskQuestionInTail,
-  parseAntigravityTranscriptJsonl,
-  parseAntigravityUserInput,
-  parseAntigravityWorkspaceUris,
-  type AntigravityProviderOptions,
-} from './sessions/antigravity.ts'
-export {
-  createClaudeCodeProvider,
-  inspectClaudeCodeTailStatus,
-  parseClaudeCodeJsonl,
-  type ClaudeCodeProviderOptions,
-} from './sessions/claude-code.ts'
-export {
-  createCodexProvider,
-  parseCodexRolloutJsonl,
-  type CodexProviderOptions,
-} from './sessions/codex.ts'
-export {
-  createCopilotProvider,
-  inspectCopilotTailStatus,
-  parseCopilotEventsJsonl,
-  type CopilotProviderOptions,
-} from './sessions/copilot.ts'
-export {
   createBoardSessionBridge,
   createSessionRegistry,
   DEFAULT_SESSION_PRESENCE_TTL_MS,
@@ -44,8 +8,13 @@ export {
   publishMachineSessionPresence,
   scrubSecretsFromText,
   scrubTranscriptPage,
+  watchSessions,
   type BoardSessionBridgeOptions,
   type CreateSessionRegistryOptions,
+  type LocalSessionProviderName,
+  type LocalSessionsWorkerOptions,
   type RemoteSessionBridge,
   type ServeSessionRpcOptions,
+  type SessionWatchEvent,
+  type WatchSessionsOptions,
 } from './sessions/registry.ts'

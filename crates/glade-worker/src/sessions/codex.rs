@@ -1,0 +1,889 @@
+use super::{
+    jsonl::{IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta},
+    paths::{
+        is_inside_root, is_noise_cwd, parse_github_slug_from_origin_url, path_basename,
+        resolve_git_repo_slug_from_dir,
+    },
+    sqlite_watermark::{
+        SqliteScanDelta, SqliteWatermark, is_sqlite_locked_error, open_readonly, probe_db_files,
+        query_data_version,
+    },
+    types::{
+        DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, DiagnosticCode, ListSessionsOptions,
+        LocalSessionMetadata, LocalSessionSummary, LocalTranscriptPage, ProviderDiagnostic,
+        ReadTranscriptOptions, SessionCapabilities, SessionStatus, TranscriptResult,
+        TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta, WorkStepKind,
+        WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
+        truncate_with_ellipsis,
+    },
+};
+use crate::service::user_home_dir;
+use rusqlite::params;
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+fn find_newest_codex_state_db(codex_dir: &Path) -> Option<PathBuf> {
+    if !codex_dir.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(codex_dir).ok()?;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Some(rest) = name_str.strip_prefix("state_") else {
+            continue;
+        };
+        let Some(digits) = rest.strip_suffix(".sqlite") else {
+            continue;
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(num) = digits.parse::<u64>() else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_n, _)| num > *best_n) {
+            best = Some((num, entry.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn is_codex_injected_preamble(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("# AGENTS.md instructions")
+        || trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<permissions instructions>")
+        || trimmed.starts_with("<INSTRUCTIONS>")
+}
+
+fn extract_codex_cmd_label(raw_input: &str) -> Option<String> {
+    let idx = raw_input.find("cmd:")?;
+    let rest = raw_input[idx + "cmd:".len()..].trim_start();
+    let after_quote = rest.strip_prefix('"')?;
+    let close = after_quote.find('"')?;
+    let cmd = &after_quote[..close];
+    if cmd.is_empty() || cmd.chars().count() > 90 {
+        return None;
+    }
+    Some(cmd.to_string())
+}
+
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+struct PendingCodexWork {
+    byte_offset: u64,
+    id: String,
+    started_at: String,
+    last_at: String,
+    steps: Vec<WorkStepSummary>,
+}
+
+pub struct CodexParserState {
+    turns: Vec<IndexedTurn>,
+    pending: Option<PendingCodexWork>,
+}
+
+fn materialize_codex_work(
+    pending: &PendingCodexWork,
+    final_status: TurnStatus,
+    ended_at: Option<&str>,
+) -> IndexedTurn {
+    let n = pending.steps.len();
+    let headline = format!("Ran {n} tool step{}", if n == 1 { "" } else { "s" });
+    let end = if final_status == TurnStatus::Running {
+        None
+    } else {
+        Some(ended_at.unwrap_or(&pending.last_at).to_string())
+    };
+    let tail_steps = if pending.steps.len() > 24 {
+        pending.steps[pending.steps.len() - 24..].to_vec()
+    } else {
+        pending.steps.clone()
+    };
+
+    IndexedTurn {
+        byte_offset: pending.byte_offset,
+        turn: TranscriptTurn {
+            id: format!("work-{}", pending.id),
+            role: TranscriptTurnRole::Work,
+            author: "Codex".to_string(),
+            at: pending.started_at.clone(),
+            text: headline.clone(),
+            status: Some(final_status),
+            work: Some(WorkBlockMeta {
+                headline,
+                started_at: pending.started_at.clone(),
+                ended_at: end,
+                step_count: n,
+                steps: tail_steps,
+                checklist: None,
+            }),
+            question: None,
+            segments: None,
+            meta: None,
+        },
+    }
+}
+
+fn flush_codex_work(state: &mut CodexParserState, final_status: TurnStatus, ended_at: Option<&str>) {
+    if let Some(pending) = state.pending.take()
+        && !pending.steps.is_empty()
+    {
+        state
+            .turns
+            .push(materialize_codex_work(&pending, final_status, ended_at));
+    }
+}
+
+pub struct CodexParser;
+
+impl IncrementalParser for CodexParser {
+    type State = CodexParserState;
+
+    fn create_state(&self) -> Self::State {
+        CodexParserState {
+            turns: Vec::new(),
+            pending: None,
+        }
+    }
+
+    fn feed_line(&self, state: &mut Self::State, line: &str, byte_offset: u64) {
+        if !line.starts_with('{') {
+            return;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let at = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| epoch_ms_to_iso(0));
+        let Some(payload) = entry.get("payload").and_then(Value::as_object) else {
+            return;
+        };
+        let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+
+        if ty == "response_item" && payload_type == "message" {
+            let role_str = payload.get("role").and_then(Value::as_str).unwrap_or("");
+            let role = match role_str {
+                "user" => TranscriptTurnRole::User,
+                "assistant" => TranscriptTurnRole::Assistant,
+                _ => return,
+            };
+            let parts = payload
+                .get("content")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut chunks = Vec::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(Value::as_str).map(str::trim)
+                    && !t.is_empty()
+                {
+                    chunks.push(t);
+                }
+            }
+            let body = chunks.join("\n\n").trim().to_string();
+            if body.is_empty() {
+                return;
+            }
+            if role == TranscriptTurnRole::User && is_codex_injected_preamble(&body) {
+                return;
+            }
+
+            flush_codex_work(state, TurnStatus::Completed, Some(&at));
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("codex-b-{byte_offset}"));
+            state.turns.push(IndexedTurn {
+                byte_offset,
+                turn: TranscriptTurn {
+                    id,
+                    role,
+                    author: if role == TranscriptTurnRole::User {
+                        "You".to_string()
+                    } else {
+                        "Codex".to_string()
+                    },
+                    at,
+                    text: body,
+                    status: None,
+                    work: None,
+                    question: None,
+                    segments: None,
+                    meta: None,
+                },
+            });
+        } else if ty == "response_item"
+            && (payload_type == "custom_tool_call" || payload_type == "function_call")
+        {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let raw_input = payload
+                .get("input")
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("arguments").and_then(Value::as_str))
+                .unwrap_or("");
+            let label = match extract_codex_cmd_label(raw_input) {
+                Some(cmd) => format!("$ {cmd}"),
+                None => format!("Called {name}"),
+            };
+            let pending = state.pending.get_or_insert_with(|| PendingCodexWork {
+                byte_offset,
+                id: format!("codex-work-b-{byte_offset}"),
+                started_at: at.clone(),
+                last_at: at.clone(),
+                steps: Vec::new(),
+            });
+            pending.last_at = at.clone();
+            pending.steps.push(WorkStepSummary {
+                id: format!("tool-b-{byte_offset}"),
+                kind: if name == "exec" {
+                    WorkStepKind::Command
+                } else {
+                    WorkStepKind::Tool
+                },
+                label,
+                detail: None,
+                at,
+            });
+        } else if ty == "event_msg" && payload_type == "turn_aborted" {
+            flush_codex_work(state, TurnStatus::Completed, Some(&at));
+            let reason = payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Turn interrupted");
+            state.turns.push(IndexedTurn {
+                byte_offset,
+                turn: TranscriptTurn {
+                    id: format!("aborted-b-{byte_offset}"),
+                    role: TranscriptTurnRole::System,
+                    author: "Codex".to_string(),
+                    at,
+                    text: reason.to_string(),
+                    status: Some(TurnStatus::Failed),
+                    work: None,
+                    question: None,
+                    segments: None,
+                    meta: None,
+                },
+            });
+        }
+    }
+
+    fn snapshot(&self, state: &Self::State, is_running: bool) -> Vec<IndexedTurn> {
+        let mut out = state.turns.clone();
+        if let Some(pending) = &state.pending
+            && !pending.steps.is_empty()
+        {
+            out.push(materialize_codex_work(
+                pending,
+                if is_running {
+                    TurnStatus::Running
+                } else {
+                    TurnStatus::Completed
+                },
+                None,
+            ));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedCodexRow {
+    id: String,
+    title: String,
+    name: String,
+    preview: String,
+    source: String,
+    cwd: Option<String>,
+    git_origin_url: Option<String>,
+    updated_at: i64,
+    created_at: i64,
+    rollout_path: Option<String>,
+}
+
+pub struct CodexProvider {
+    pub codex_dir: PathBuf,
+    pub sessions_dir: PathBuf,
+    pub exclude_ids: HashSet<String>,
+    store: IncrementalJsonlStore<CodexParser>,
+    watermark: Option<SqliteWatermark>,
+    row_cache: HashMap<String, CachedCodexRow>,
+}
+
+impl CodexProvider {
+    pub fn new(codex_dir: Option<PathBuf>, exclude_ids: HashSet<String>) -> Self {
+        let resolved_dir = codex_dir
+            .or_else(|| {
+                env::var("CODEX_HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| user_home_dir().join(".codex"));
+        let sessions_dir = resolved_dir.join("sessions");
+        Self {
+            codex_dir: resolved_dir,
+            sessions_dir,
+            exclude_ids,
+            store: IncrementalJsonlStore::new(CodexParser),
+            watermark: None,
+            row_cache: HashMap::new(),
+        }
+    }
+
+    pub fn watermark(&self) -> Option<&SqliteWatermark> {
+        self.watermark.as_ref()
+    }
+
+    pub fn restore_watermark(&mut self, wm: Option<SqliteWatermark>) {
+        self.watermark = wm;
+    }
+
+    pub fn watch_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if self.codex_dir.exists() {
+            paths.push(self.codex_dir.clone());
+        }
+        paths
+    }
+
+    fn is_noise_row(&self, row: &CachedCodexRow) -> bool {
+        if self.exclude_ids.contains(&row.id) {
+            return true;
+        }
+        if row.source == "exec" || row.source.contains("subagent") {
+            return true;
+        }
+        is_noise_cwd(row.cwd.as_deref())
+    }
+
+    fn refresh_sqlite_cache(&mut self) -> Result<(), ProviderDiagnostic> {
+        let Some(db_path) = find_newest_codex_state_db(&self.codex_dir) else {
+            self.row_cache.clear();
+            self.watermark = None;
+            return Ok(());
+        };
+        let Some(probe) = probe_db_files(&db_path) else {
+            self.row_cache.clear();
+            self.watermark = None;
+            return Ok(());
+        };
+
+        if let Some(wm) = &self.watermark
+            && wm.matches_probe(&probe)
+            && !self.row_cache.is_empty()
+        {
+            return Ok(());
+        }
+
+        let conn = open_readonly(&db_path).map_err(|e| ProviderDiagnostic {
+            source: "local:codex".to_string(),
+            code: if is_sqlite_locked_error(&e) {
+                DiagnosticCode::Locked
+            } else {
+                DiagnosticCode::Error
+            },
+            message: e.to_string(),
+        })?;
+        let data_version = query_data_version(&conn);
+
+        if let Some(wm) = &self.watermark
+            && wm.same_db_file(&probe)
+            && wm.data_version.is_some()
+            && wm.data_version == data_version
+            && !self.row_cache.is_empty()
+        {
+            self.watermark = Some(SqliteWatermark::from_probe(
+                &probe,
+                data_version,
+                wm.max_updated_at.clone(),
+            ));
+            return Ok(());
+        }
+
+        let can_incremental = self
+            .watermark
+            .as_ref()
+            .is_some_and(|wm| wm.same_db_file(&probe) && wm.max_updated_at.is_some())
+            && !self.row_cache.is_empty();
+
+        if can_incremental {
+            let max_sec = self
+                .watermark
+                .as_ref()
+                .and_then(|wm| wm.max_updated_at.as_deref())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+
+            let mut active_ids = HashSet::new();
+            if let Ok(mut id_stmt) = conn.prepare("SELECT id FROM threads WHERE archived = 0")
+                && let Ok(id_rows) = id_stmt.query_map([], |row| row.get::<_, String>(0))
+            {
+                for id in id_rows.flatten() {
+                    active_ids.insert(id);
+                }
+                self.row_cache.retain(|k, _| active_ids.contains(k));
+            }
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, name, preview, source, cwd, git_origin_url, updated_at, created_at, rollout_path
+                     FROM threads
+                     WHERE archived = 0 AND updated_at >= ?1
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(|e| ProviderDiagnostic {
+                    source: "local:codex".to_string(),
+                    code: DiagnosticCode::Error,
+                    message: e.to_string(),
+                })?;
+            let rows = stmt
+                .query_map(params![max_sec], map_codex_row)
+                .map_err(|e| ProviderDiagnostic {
+                    source: "local:codex".to_string(),
+                    code: DiagnosticCode::Error,
+                    message: e.to_string(),
+                })?;
+            for row in rows.flatten() {
+                self.row_cache.insert(row.id.clone(), row);
+            }
+        } else {
+            self.row_cache.clear();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, name, preview, source, cwd, git_origin_url, updated_at, created_at, rollout_path
+                     FROM threads
+                     WHERE archived = 0
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(|e| ProviderDiagnostic {
+                    source: "local:codex".to_string(),
+                    code: DiagnosticCode::Error,
+                    message: e.to_string(),
+                })?;
+            let rows = stmt
+                .query_map([], map_codex_row)
+                .map_err(|e| ProviderDiagnostic {
+                    source: "local:codex".to_string(),
+                    code: DiagnosticCode::Error,
+                    message: e.to_string(),
+                })?;
+            for row in rows.flatten() {
+                self.row_cache.insert(row.id.clone(), row);
+            }
+        }
+
+        let max_updated = self
+            .row_cache
+            .values()
+            .map(|r| r.updated_at)
+            .max()
+            .map(|s| s.to_string());
+        self.watermark = Some(SqliteWatermark::from_probe(&probe, data_version, max_updated));
+        Ok(())
+    }
+
+    pub fn list_sessions(
+        &mut self,
+        opts: &ListSessionsOptions,
+    ) -> Result<Vec<LocalSessionSummary>, ProviderDiagnostic> {
+        self.refresh_sqlite_cache()?;
+        if self.row_cache.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = opts.now_ms.unwrap_or_else(now_ms);
+        let cutoff_sec = (now - opts.max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS)) / 1000;
+        let limit = opts.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+
+        let mut rows: Vec<&CachedCodexRow> = self
+            .row_cache
+            .values()
+            .filter(|r| r.updated_at >= cutoff_sec)
+            .collect();
+        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        let mut out = Vec::new();
+        for row in rows {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(summary) = self.build_summary(row) {
+                out.push(summary);
+            }
+        }
+        Ok(out)
+    }
+
+    fn build_summary(&self, row: &CachedCodexRow) -> Option<LocalSessionSummary> {
+        let native_id = row.id.trim();
+        if native_id.is_empty() || !is_safe_id(native_id, true) || self.is_noise_row(row) {
+            return None;
+        }
+
+        let updated_at = epoch_ms_to_iso(row.updated_at.saturating_mul(1000));
+        let created_at = (row.created_at > 0)
+            .then(|| epoch_ms_to_iso(row.created_at.saturating_mul(1000)));
+
+        let project = row
+            .git_origin_url
+            .as_deref()
+            .and_then(parse_github_slug_from_origin_url)
+            .or_else(|| row.cwd.as_deref().and_then(resolve_git_repo_slug_from_dir))
+            .or_else(|| row.cwd.as_deref().map(path_basename))
+            .unwrap_or_else(|| "Codex".to_string());
+
+        let raw_title = if !row.name.trim().is_empty() {
+            row.name.trim()
+        } else if !row.title.trim().is_empty() {
+            row.title.trim()
+        } else if !row.preview.trim().is_empty() {
+            row.preview.trim()
+        } else {
+            native_id
+        };
+        let title = truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
+
+        Some(LocalSessionSummary {
+            host: "codex".to_string(),
+            native_id: native_id.to_string(),
+            host_label: "Codex".to_string(),
+            title,
+            project: Some(project),
+            status: SessionStatus::Idle,
+            status_detail: None,
+            updated_at,
+            created_at,
+            model: None,
+            summary: None,
+            capabilities: SessionCapabilities::READ_ONLY_LOCAL,
+            local: Some(LocalSessionMetadata {
+                cwd: row.cwd.clone(),
+                workspace_paths: row.cwd.as_ref().map(|c| vec![c.clone()]),
+                native_href: Some(format!(
+                    "codex://threads/{}",
+                    encode_uri_component(native_id)
+                )),
+            }),
+        })
+    }
+
+    pub fn scan_delta(
+        &mut self,
+        opts: &ListSessionsOptions,
+        known_ids: &HashSet<String>,
+    ) -> Result<SqliteScanDelta<LocalSessionSummary>, ProviderDiagnostic> {
+        let Some(db_path) = find_newest_codex_state_db(&self.codex_dir) else {
+            self.row_cache.clear();
+            self.watermark = None;
+            return Ok(SqliteScanDelta::Full(Vec::new()));
+        };
+        let Some(probe) = probe_db_files(&db_path) else {
+            self.row_cache.clear();
+            self.watermark = None;
+            return Ok(SqliteScanDelta::Full(Vec::new()));
+        };
+
+        if let Some(wm) = &self.watermark
+            && wm.matches_probe(&probe)
+        {
+            return Ok(SqliteScanDelta::Unchanged);
+        }
+
+        let Some(prev_wm) = self.watermark.clone() else {
+            return Ok(SqliteScanDelta::Full(self.list_sessions(opts)?));
+        };
+        if !prev_wm.same_db_file(&probe) {
+            return Ok(SqliteScanDelta::Full(self.list_sessions(opts)?));
+        }
+        let Some(max_sec) = prev_wm
+            .max_updated_at
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+        else {
+            return Ok(SqliteScanDelta::Full(self.list_sessions(opts)?));
+        };
+
+        let conn = open_readonly(&db_path).map_err(|e| ProviderDiagnostic {
+            source: "local:codex".to_string(),
+            code: if is_sqlite_locked_error(&e) {
+                DiagnosticCode::Locked
+            } else {
+                DiagnosticCode::Error
+            },
+            message: e.to_string(),
+        })?;
+        let data_version = query_data_version(&conn);
+
+        let mut active_ids = HashSet::new();
+        if let Ok(mut id_stmt) = conn.prepare("SELECT id FROM threads WHERE archived = 0")
+            && let Ok(id_rows) = id_stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for id in id_rows.flatten() {
+                active_ids.insert(id);
+            }
+        }
+        let removed_ids: Vec<String> = known_ids
+            .iter()
+            .filter(|id| !active_ids.contains(*id))
+            .cloned()
+            .collect();
+        self.row_cache.retain(|k, _| active_ids.contains(k));
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, name, preview, source, cwd, git_origin_url, updated_at, created_at, rollout_path
+                 FROM threads
+                 WHERE archived = 0 AND updated_at >= ?1
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| ProviderDiagnostic {
+                source: "local:codex".to_string(),
+                code: DiagnosticCode::Error,
+                message: e.to_string(),
+            })?;
+        let rows: Vec<CachedCodexRow> = stmt
+            .query_map(params![max_sec], map_codex_row)
+            .map_err(|e| ProviderDiagnostic {
+                source: "local:codex".to_string(),
+                code: DiagnosticCode::Error,
+                message: e.to_string(),
+            })?
+            .flatten()
+            .collect();
+
+        let rows_read = rows.len();
+        let now = opts.now_ms.unwrap_or_else(now_ms);
+        let cutoff_sec = (now - opts.max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS)) / 1000;
+        let mut new_max = max_sec;
+        let mut upserted = Vec::new();
+        for row in rows {
+            if row.updated_at > new_max {
+                new_max = row.updated_at;
+            }
+            if row.updated_at >= cutoff_sec
+                && let Some(summary) = self.build_summary(&row)
+            {
+                upserted.push(summary);
+            }
+            self.row_cache.insert(row.id.clone(), row);
+        }
+
+        self.watermark = Some(SqliteWatermark::from_probe(
+            &probe,
+            data_version,
+            Some(new_max.to_string()),
+        ));
+        Ok(SqliteScanDelta::Incremental {
+            upserted,
+            removed_ids,
+            rows_read,
+        })
+    }
+
+    pub fn transcript_path(&self, native_id: &str) -> Result<Option<PathBuf>, String> {
+        if !is_safe_id(native_id, true) {
+            return Ok(None);
+        }
+        let rollout_path = if let Some(row) = self.row_cache.get(native_id) {
+            row.rollout_path.clone()
+        } else {
+            let Some(db_path) = find_newest_codex_state_db(&self.codex_dir) else {
+                return Ok(None);
+            };
+            let conn = open_readonly(&db_path).map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT rollout_path FROM threads WHERE id = ?1 LIMIT 1",
+                params![native_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        };
+        let Some(rollout) = rollout_path else {
+            return Ok(None);
+        };
+        let Some(authorized) = is_inside_root(&self.sessions_dir, Path::new(&rollout)) else {
+            return Ok(None);
+        };
+        Ok(authorized.is_file().then_some(authorized))
+    }
+
+    pub fn read_transcript(
+        &mut self,
+        native_id: &str,
+        opts: &ReadTranscriptOptions,
+    ) -> TranscriptResult<LocalTranscriptPage> {
+        let authorized = match self.transcript_path(native_id) {
+            Ok(Some(p)) => p,
+            Ok(None) => return TranscriptResult::NotFound,
+            Err(reason) => return TranscriptResult::Error { reason },
+        };
+        self.store
+            .read_page(&authorized, "codex", native_id, false, opts)
+    }
+
+    pub fn read_transcript_delta(
+        &self,
+        native_id: &str,
+        prev_cursor: Option<&JsonlCursor>,
+    ) -> Option<JsonlDelta> {
+        let authorized = self.transcript_path(native_id).ok()??;
+        self.store.read_delta(&authorized, prev_cursor, false).ok()
+    }
+}
+
+fn map_codex_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedCodexRow> {
+    let cwd = row
+        .get::<_, Option<String>>(5)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let git_origin_url = row
+        .get::<_, Option<String>>(6)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let rollout_path = row
+        .get::<_, Option<String>>(9)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(CachedCodexRow {
+        id: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+        title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        name: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        preview: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        source: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        cwd,
+        git_origin_url,
+        updated_at: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+        created_at: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+        rollout_path,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn codex_filters_preambles_and_discovers_newest_state_db() {
+        let dir = tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let rollout_path = sessions_dir.join("rollout-1.jsonl");
+        fs::write(
+            &rollout_path,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({
+                    "type": "response_item",
+                    "timestamp": "2026-12-17T00:00:00Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "text": "# AGENTS.md instructions\nignore me" }]
+                    }
+                }),
+                json!({
+                    "type": "response_item",
+                    "timestamp": "2026-12-17T00:00:01Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "text": "Ship it" }]
+                    }
+                }),
+                json!({
+                    "type": "response_item",
+                    "timestamp": "2026-12-17T00:00:02Z",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "input": "cmd: \"cargo test\""
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let db_path = dir.path().join("state_3.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                name TEXT,
+                preview TEXT,
+                source TEXT,
+                cwd TEXT,
+                git_origin_url TEXT,
+                updated_at INTEGER,
+                created_at INTEGER,
+                archived INTEGER,
+                rollout_path TEXT
+            );",
+        )
+        .unwrap();
+        let now_sec = now_ms() / 1000;
+        conn.execute(
+            "INSERT INTO threads VALUES ('thr-1', 'Port sessions', '', '', 'cli', '/tmp/repo', 'https://github.com/gladeai/glade-board.git', ?1, ?1, 0, ?2)",
+            params![now_sec, rollout_path.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES ('thr-noise', 'Exec noise', '', '', 'exec', '/tmp/repo', '', ?1, ?1, 0, ?2)",
+            params![now_sec, rollout_path.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut provider = CodexProvider::new(Some(dir.path().to_path_buf()), HashSet::new());
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].native_id, "thr-1");
+        assert_eq!(listed[0].project.as_deref(), Some("gladeai/glade-board"));
+
+        let res = provider.read_transcript("thr-1", &ReadTranscriptOptions::default());
+        let TranscriptResult::Ok { page } = res else {
+            panic!("expected ok");
+        };
+        assert_eq!(page.turns.len(), 2);
+        assert_eq!(page.turns[0].text, "Ship it");
+        assert_eq!(page.turns[1].role, TranscriptTurnRole::Work);
+        assert_eq!(page.turns[1].work.as_ref().unwrap().steps[0].label, "$ cargo test");
+    }
+}

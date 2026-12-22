@@ -20,6 +20,7 @@ import {
 } from '../src/service.ts'
 import { initTargetsToml, seedBoardProjectPolicies } from '../src/setup.ts'
 import { loadTargetsConfig, resolveColleagueViaWorker } from '../src/targets.ts'
+import { resolveGladeWorkerBinary } from '../src/worker-bin.ts'
 
 async function fixture(t: TestContext) {
   const rootDir = await mkdtemp(join(tmpdir(), "Board's test & "))
@@ -27,7 +28,7 @@ async function fixture(t: TestContext) {
   return { rootDir, startupDir: join(rootDir, 'Startup'), remote: true }
 }
 
-it('migrates the Startup launcher to a limited, interactive task and restarts the supervisor', async (t) => {
+it('migrates the Startup launcher to a limited, interactive task backed by native glade-worker run-supervisor', async (t) => {
   const opts = await fixture(t)
   const legacy = join(opts.startupDir, 'glade-board.vbs')
   await mkdir(opts.startupDir)
@@ -43,23 +44,29 @@ it('migrates the Startup launcher to a limited, interactive task and restarts th
   )
   assert.equal(service.label, 'Scheduled Task running')
   await assert.rejects(access(legacy), { code: 'ENOENT' })
-  const launcher = join(opts.rootDir, 'supervisor.vbs')
-  const vbs = await readFile(launcher, 'utf16le')
-  assert.ok(vbs.includes(`env("AGENT_DELEGATION_CONFIG") = "${configPath}"`))
-  assert.ok(vbs.includes(`WshShell.CurrentDirectory = "${opts.rootDir}"`))
-  assert.match(
-    vbs,
-    /exitCode = WshShell\.Run\("cmd\.exe .* up --remote >> ""supervisor\.log"" 2>&1", 0, True\)/,
-  )
-  assert.ok(vbs.includes('Loop While exitCode = 75'))
-  assert.ok(vbs.includes('WScript.Quit exitCode'))
+  await assert.rejects(access(join(opts.rootDir, 'supervisor.vbs')), {
+    code: 'ENOENT',
+  })
+
+  const manifest = JSON.parse(
+    await readFile(join(opts.rootDir, 'service.json'), 'utf8'),
+  ) as {
+    version: number
+    kind: string
+    rootDir: string
+    configPath?: string
+    remote: boolean
+  }
+  assert.equal(manifest.version, 2)
+  assert.equal(manifest.kind, 'native-supervisor')
+  assert.equal(manifest.rootDir, opts.rootDir)
+  assert.equal(manifest.configPath, configPath)
+  assert.equal(manifest.remote, true)
+
   assert.equal(scripts.length, 2)
   const [registration, restart] = scripts as [string, string]
-  assert.ok(
-    registration.includes(
-      `-Execute 'wscript.exe' -Argument '"${launcher.replaceAll("'", "''")}"'`,
-    ),
-  )
+  assert.ok(registration.includes('service run-supervisor'))
+  assert.ok(!registration.includes('wscript.exe'))
   for (const setting of [
     '$user = "$env:USERDOMAIN\\$env:USERNAME"',
     '-AtLogOn -User $user',
@@ -72,11 +79,11 @@ it('migrates the Startup launcher to a limited, interactive task and restarts th
     assert.ok(registration.includes(setting), setting)
   assert.match(
     restart,
-    /Stop-ScheduledTask.*Get-CimInstance.*node\.exe.*glade-board\|agent-plugins-board.*up.*Stop-Process.*Start-ScheduledTask.*Get-ScheduledTask/s,
+    /Stop-ScheduledTask.*Get-CimInstance.*glade-worker\.exe.*run-supervisor.*Stop-Process.*Start-ScheduledTask.*Get-ScheduledTask/s,
   )
 })
 
-it('writes a Windows launcher using GLADE_BOARD_LAUNCHER when launcherPath is provided and migrates legacy npx VBS on restart', async (t) => {
+it('migrates legacy npx-based service.json onto launcherPath on restart and skips migration thereafter', async (t) => {
   const opts = await fixture(t)
   const managedLauncher = join(opts.rootDir, 'bin', 'glade-board.cmd')
   const scripts: string[] = []
@@ -84,15 +91,14 @@ it('writes a Windows launcher using GLADE_BOARD_LAUNCHER when launcherPath is pr
     scripts.push(script)
     return 'Running'
   }
-  // 1. Seed a legacy npx-based supervisor.vbs first.
+  // 1. Install native supervisor without a launcherPath first.
   await installWindowsBoardService(opts, runPs)
-  const legacyVbs = await readFile(
-    join(opts.rootDir, 'supervisor.vbs'),
-    'utf16le',
-  )
-  assert.match(legacyVbs, /npx -y @gladeai\/glade-board up --remote/)
+  const initialManifest = JSON.parse(
+    await readFile(join(opts.rootDir, 'service.json'), 'utf8'),
+  ) as { launcherPath?: string }
+  assert.equal(initialManifest.launcherPath, undefined)
 
-  // 2. restartBoardService with launcherPath should migrate supervisor.vbs and restart.
+  // 2. restartBoardService with launcherPath should migrate service.json and re-register task.
   scripts.length = 0
   const restarted = await restartBoardService({
     rootDir: opts.rootDir,
@@ -102,19 +108,11 @@ it('writes a Windows launcher using GLADE_BOARD_LAUNCHER when launcherPath is pr
   })
   assert.equal(restarted.restarted, true)
   assert.equal(restarted.migrated, true)
-  const migratedVbs = await readFile(
-    join(opts.rootDir, 'supervisor.vbs'),
-    'utf16le',
-  )
-  assert.ok(
-    migratedVbs.includes(`env("GLADE_BOARD_LAUNCHER") = "${managedLauncher}"`),
-  )
-  assert.match(
-    migratedVbs,
-    /exitCode = WshShell\.Run\("cmd\.exe \/d \/c call ""%GLADE_BOARD_LAUNCHER%"" up --remote >> ""supervisor\.log"" 2>&1", 0, True\)/,
-  )
-  assert.ok(migratedVbs.includes('Loop While exitCode = 75'))
-  assert.ok(migratedVbs.includes('WScript.Quit exitCode'))
+  const migratedManifest = JSON.parse(
+    await readFile(join(opts.rootDir, 'service.json'), 'utf8'),
+  ) as { launcherPath?: string; remote: boolean }
+  assert.equal(migratedManifest.launcherPath, managedLauncher)
+  assert.equal(migratedManifest.remote, true)
   assert.equal(scripts.length, 2, 'migration registers + restarts task')
 
   // 3. Subsequent restartBoardService calls only restart without re-registering.
@@ -131,12 +129,11 @@ it('writes a Windows launcher using GLADE_BOARD_LAUNCHER when launcherPath is pr
   assert.match(scripts[0]!, /Start-ScheduledTask/)
 })
 
-it('migrates a single-shot managed supervisor.vbs onto the exit-75 restart loop while preserving launcher and config', async (t) => {
+it('migrates a legacy single-shot supervisor.vbs onto native service.json while preserving launcher and config', async (t) => {
   const opts = await fixture(t)
   const managedLauncher = join(opts.rootDir, 'bin', 'glade-board.cmd')
   const configPath = join(opts.rootDir, 'targets.toml')
   const vbsPath = join(opts.rootDir, 'supervisor.vbs')
-  // Seed a pre-fix single-shot managed supervisor.vbs (no Loop While exitCode = 75).
   await writeFile(
     vbsPath,
     Buffer.from(
@@ -166,20 +163,54 @@ it('migrates a single-shot managed supervisor.vbs onto the exit-75 restart loop 
   })
   assert.equal(migrated.restarted, true)
   assert.equal(migrated.migrated, true)
-  assert.equal(scripts.length, 2, 'migrates single-shot VBS and restarts task')
+  assert.equal(scripts.length, 2, 'migrates legacy VBS and restarts task')
+  await assert.rejects(access(vbsPath), { code: 'ENOENT' })
 
-  const updatedVbs = await readFile(vbsPath, 'utf16le')
-  assert.ok(
-    updatedVbs.includes(`env("GLADE_BOARD_LAUNCHER") = "${managedLauncher}"`),
-  )
-  assert.ok(
-    updatedVbs.includes(`env("AGENT_DELEGATION_CONFIG") = "${configPath}"`),
-  )
-  assert.ok(updatedVbs.includes('Loop While exitCode = 75'))
-  assert.ok(updatedVbs.includes('WScript.Quit exitCode'))
+  const manifest = JSON.parse(
+    await readFile(join(opts.rootDir, 'service.json'), 'utf8'),
+  ) as {
+    version: number
+    kind: string
+    launcherPath?: string
+    configPath?: string
+    remote: boolean
+  }
+  assert.equal(manifest.version, 2)
+  assert.equal(manifest.kind, 'native-supervisor')
+  assert.equal(manifest.launcherPath, managedLauncher)
+  assert.equal(manifest.configPath, configPath)
+  assert.equal(manifest.remote, true)
 })
 
-it('installs a logging Startup fallback for next logon when registration is denied', async (t) => {
+it('warns when the Windows launcher directory is persisted in user PATH but missing from the current process PATH', async (t) => {
+  const opts = await fixture(t)
+  const launcherPath = join(opts.rootDir, 'bin', 'glade-board.cmd')
+  const launcherDir = join(opts.rootDir, 'bin')
+  const service = await installWindowsBoardService(
+    {
+      ...opts,
+      launcherPath,
+      processPath: 'C:\\Windows\\System32',
+      userPath: `C:\\Tools;${launcherDir}`,
+    },
+    async () => 'Running',
+  )
+  assert.match(service.warning ?? '', /persisted user PATH/)
+  assert.match(service.warning ?? '', /missing from this terminal's PATH/)
+
+  const clean = await installWindowsBoardService(
+    {
+      ...opts,
+      launcherPath,
+      processPath: `C:\\Windows\\System32;${launcherDir}`,
+      userPath: `C:\\Tools;${launcherDir}`,
+    },
+    async () => 'Running',
+  )
+  assert.equal(clean.warning, undefined)
+})
+
+it('installs a native Startup .cmd fallback for next logon when registration is denied', async (t) => {
   const opts = await fixture(t)
   let calls = 0
   const service = await installWindowsBoardService(
@@ -195,151 +226,65 @@ it('installs a logging Startup fallback for next logon when registration is deni
     /Startup folder fallback installed for next logon/,
   )
   assert.match(service.note!, /Access denied/)
-  assert.equal(service.location, join(opts.startupDir, 'glade-board.vbs'))
-  const launcher = await readFile(service.location, 'utf16le')
-  assert.match(
-    launcher,
-    /up --with-workers >> ""supervisor\.log"" 2>&1", 0, True/,
-  )
+  assert.equal(service.location, join(opts.startupDir, 'glade-board.cmd'))
+  const fallback = await readFile(service.location, 'utf8')
+  assert.match(fallback, /service run-supervisor.*--with-workers/)
 })
 
 it(
-  'propagates the supervisor exit code through WSH and appends both output streams',
+  'relaunches the managed launcher on crash and fleet restart code 75 via native run-supervisor',
   { skip: process.platform !== 'win32' },
   async (t) => {
     const opts = await fixture(t)
-    await installWindowsBoardService(opts, async () => 'Ready')
-    const systemRoot = process.env.SystemRoot!
-    const system32 = join(systemRoot, 'System32')
-    const wscript = join(system32, 'wscript.exe')
-    const log = join(opts.rootDir, 'supervisor.log')
-    // cmd finds this fixture in the launcher's working directory.
-    await writeFile(
-      join(opts.rootDir, 'npx.cmd'),
-      '@echo off\r\necho %*\r\necho supervisor failed 1>&2\r\nexit /b 19\r\n',
-    )
-    await writeFile(log, 'prior run\r\n')
-    await assert.rejects(
-      promisify(execFile)(
-        wscript,
-        ['//B', '//NoLogo', join(opts.rootDir, 'supervisor.vbs')],
-        {
-          timeout: 10000,
-          env: {
-            SystemRoot: systemRoot,
-            Path: `${opts.rootDir};${system32}`,
-            PATHEXT: '.EXE;.CMD',
-          },
-        },
-      ),
-      { code: 19 },
-    )
-    assert.deepEqual(
-      (await readFile(log, 'utf8'))
-        .trimEnd()
-        .split(/\r?\n/)
-        .map((line) => line.trimEnd()),
-      ['prior run', '-y @gladeai/glade-board up --remote', 'supervisor failed'],
-    )
-  },
-)
-
-it(
-  'propagates the supervisor exit code through WSH and appends both output streams via managed launcher',
-  { skip: process.platform !== 'win32' },
-  async (t) => {
-    const opts = await fixture(t)
+    const workerBin = await resolveGladeWorkerBinary()
     const managedDir = join(opts.rootDir, 'bin')
     const managedLauncher = join(managedDir, 'glade-board.cmd')
-    await mkdir(managedDir, { recursive: true })
-    await writeFile(
-      managedLauncher,
-      '@echo off\r\necho %*\r\necho managed failed 1>&2\r\nexit /b 23\r\n',
-    )
-    await installWindowsBoardService(
-      { ...opts, launcherPath: managedLauncher },
-      async () => 'Ready',
-    )
-    const systemRoot = process.env.SystemRoot!
-    const system32 = join(systemRoot, 'System32')
-    const wscript = join(system32, 'wscript.exe')
+    const counter = join(opts.rootDir, 'runs.txt')
     const log = join(opts.rootDir, 'supervisor.log')
-    await writeFile(log, 'prior managed run\r\n')
-    await assert.rejects(
-      promisify(execFile)(
-        wscript,
-        ['//B', '//NoLogo', join(opts.rootDir, 'supervisor.vbs')],
-        {
-          timeout: 10000,
-          env: {
-            SystemRoot: systemRoot,
-            Path: system32,
-            PATHEXT: '.EXE;.CMD',
-          },
-        },
-      ),
-      { code: 23 },
-    )
-    assert.deepEqual(
-      (await readFile(log, 'utf8'))
-        .trimEnd()
-        .split(/\r?\n/)
-        .map((line) => line.trimEnd()),
-      ['prior managed run', 'up --remote', 'managed failed'],
-    )
-  },
-)
-
-it(
-  'relaunches the managed launcher inside supervisor.vbs when it exits with fleet restart code 75',
-  { skip: process.platform !== 'win32' },
-  async (t) => {
-    const opts = await fixture(t)
-    const managedDir = join(opts.rootDir, 'bin')
-    const managedLauncher = join(managedDir, 'glade-board.cmd')
-    const marker = join(opts.rootDir, 'restarted.flag')
     await mkdir(managedDir, { recursive: true })
     await writeFile(
       managedLauncher,
       [
         '@echo off',
-        `if exist "${marker}" goto second`,
-        `echo first > "${marker}"`,
-        'echo run 1 exiting 75',
-        'exit /b 75',
-        ':second',
-        'echo run 2 succeeded',
+        `if not exist "${counter}" (`,
+        `  echo 1 > "${counter}"`,
+        '  echo run 1 crashing',
+        '  exit /b 19',
+        ')',
+        `findstr /c:"2" "${counter}" >nul`,
+        'if errorlevel 1 (',
+        `  echo 2 >> "${counter}"`,
+        '  echo run 2 exiting 75',
+        '  exit /b 75',
+        ')',
+        'echo run 3 succeeded',
         'exit /b 0',
         '',
       ].join('\r\n'),
     )
-    await installWindowsBoardService(
-      { ...opts, launcherPath: managedLauncher },
-      async () => 'Ready',
-    )
-    const systemRoot = process.env.SystemRoot!
-    const system32 = join(systemRoot, 'System32')
-    const wscript = join(system32, 'wscript.exe')
-    const log = join(opts.rootDir, 'supervisor.log')
     await promisify(execFile)(
-      wscript,
-      ['//B', '//NoLogo', join(opts.rootDir, 'supervisor.vbs')],
-      {
-        timeout: 15000,
-        env: {
-          SystemRoot: systemRoot,
-          Path: system32,
-          PATHEXT: '.EXE;.CMD',
-        },
-      },
+      workerBin,
+      [
+        'service',
+        'run-supervisor',
+        '--dir',
+        opts.rootDir,
+        '--launcher',
+        managedLauncher,
+        '--remote',
+        '--restart-delay-ms',
+        '50',
+        '--update-delay-ms',
+        '50',
+        '--max-restarts',
+        '5',
+      ],
+      { timeout: 15000, windowsHide: true },
     )
-    assert.deepEqual(
-      (await readFile(log, 'utf8'))
-        .trimEnd()
-        .split(/\r?\n/)
-        .map((line) => line.trimEnd()),
-      ['run 1 exiting 75', 'run 2 succeeded'],
-    )
+    const logText = await readFile(log, 'utf8')
+    assert.match(logText, /run 1 crashing/)
+    assert.match(logText, /run 2 exiting 75/)
+    assert.match(logText, /run 3 succeeded/)
   },
 )
 
@@ -355,7 +300,7 @@ it('reports the observed task state and surfaces restart failures after registra
     }),
     /Cannot start task/,
   )
-  await assert.rejects(access(join(opts.startupDir, 'glade-board.vbs')), {
+  await assert.rejects(access(join(opts.startupDir, 'glade-board.cmd')), {
     code: 'ENOENT',
   })
 })
