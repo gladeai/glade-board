@@ -56,6 +56,21 @@ import {
 export const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
 export const DOCTOR_PROBE_TIMEOUT_MS = 30_000
 export const SESSION_RPC_FALLBACK_INTERVAL_MS = 60_000
+/**
+ * Consecutive unready `glade-worker doctor` probes required before draining a
+ * previously healthy active worker (except explicit `provider_unconfigured`,
+ * which drains immediately). Avoids tearing down all workers on a single
+ * transient probe flake.
+ */
+export const DOCTOR_UNREADY_DRAIN_THRESHOLD = 3
+
+function logInfo(message: string): void {
+  console.log(`${new Date().toISOString()} ${message}`)
+}
+
+function logError(message: string): void {
+  console.error(`${new Date().toISOString()} ${message}`)
+}
 
 export interface ActiveWorkerHandle {
   readonly configHash: string
@@ -85,6 +100,12 @@ export interface RunSupervisedWorkersOptions {
   readonly skipDoctor?: boolean | undefined
   readonly reprobeIntervalMs?: number | undefined
   readonly doctorTimeoutMs?: number | undefined
+  /**
+   * Consecutive unready doctor probes required before draining an active
+   * worker (defaults to `DOCTOR_UNREADY_DRAIN_THRESHOLD = 3`; explicit
+   * `provider_unconfigured` and removed targets still drain immediately).
+   */
+  readonly unreadyDrainThreshold?: number | undefined
   /**
    * Slow safety fallback timer for `sessions/rpc` in case an SSE stream drops
    * before reconnecting. Defaults to `SESSION_RPC_FALLBACK_INTERVAL_MS` (60s).
@@ -165,8 +186,14 @@ export async function runSupervisedWorkers(
   const reprobeIntervalMs =
     opts.reprobeIntervalMs ?? SUPERVISOR_REPROBE_INTERVAL_MS
   const doctorTimeoutMs = opts.doctorTimeoutMs ?? DOCTOR_PROBE_TIMEOUT_MS
+  const unreadyDrainThreshold = Math.max(
+    1,
+    opts.unreadyDrainThreshold ?? DOCTOR_UNREADY_DRAIN_THRESHOLD,
+  )
 
   const activeWorkers = new Map<string, ActiveWorkerHandle>()
+  const consecutiveUnreadyCounts = new Map<string, number>()
+  const lastReadyHealth = new Map<string, DoctorTargetHealth>()
   const state: ReconcileSupervisorState = {
     sessionShare: 'off',
     doctorTargets: [],
@@ -276,9 +303,11 @@ export async function runSupervisedWorkers(
     }
 
     const onProviderDegraded = (reason: string, remediation: string) => {
-      console.error(
+      logError(
         `[glade-board] target "${target.name}" marked degraded (${reason}): ${remediation}`,
       )
+      consecutiveUnreadyCounts.delete(target.name)
+      lastReadyHealth.delete(target.name)
       entry.drain()
       state.doctorTargets = state.doctorTargets.map((d) =>
         d.name === target.name
@@ -306,7 +335,7 @@ export async function runSupervisedWorkers(
           onProviderDegraded,
         })
 
-    console.log(
+    logInfo(
       `[glade-board] started worker "${target.name}" on ${opts.boardUrl} as ${machineId}`,
     )
 
@@ -329,7 +358,7 @@ export async function runSupervisedWorkers(
             backoffMs = 1000
             const existingClaim = toBoardClaim(next)
             const taskId = existingClaim.taskId
-            console.log(
+            logInfo(
               `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
             )
             const outcome = await runWorkerTask({
@@ -340,8 +369,11 @@ export async function runSupervisedWorkers(
               claimStore,
               signal: runCtrl.signal,
             })
-            console.log(
-              `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'})`,
+            const reasonSuffix = outcome.leaseLossReason
+              ? `; reason: ${outcome.leaseLossReason}`
+              : ''
+            logInfo(
+              `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'}${reasonSuffix})`,
             )
             if (outcome.status === 'skipped_wrong_machine') {
               // Back off briefly so the intended machine wins the next claim.
@@ -356,7 +388,7 @@ export async function runSupervisedWorkers(
             if (opts.signal.aborted || draining) break
             // Isolate per-worker failures so one claim_lost or transient network
             // error never crashes sibling workers.
-            console.error(
+            logError(
               `[glade-board worker:${executor.profile}] error (backing off ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
             )
             await new Promise((r) => setTimeout(r, backoffMs))
@@ -381,7 +413,7 @@ export async function runSupervisedWorkers(
       try {
         config = await loadConfig(opts.configPath)
       } catch (err) {
-        console.error(
+        logError(
           `[glade-board] failed to load targets.toml during reconcile: ${err instanceof Error ? err.message : String(err)}`,
         )
         return
@@ -429,7 +461,7 @@ export async function runSupervisedWorkers(
           signal: doctorCtrl.signal,
         })
         if (report.configError) {
-          console.error(
+          logError(
             `[glade-board] doctor reported configError (fail-closed): ${report.configError}`,
           )
         } else {
@@ -439,7 +471,7 @@ export async function runSupervisedWorkers(
         }
       } catch (err) {
         if (!isShuttingDown()) {
-          console.error(
+          logError(
             `[glade-board] doctor check failed: ${err instanceof Error ? err.message : String(err)}`,
           )
         }
@@ -465,37 +497,80 @@ export async function runSupervisedWorkers(
         return
       }
 
-      state.doctorTargets = nextDoctorTargets
-      await publishPresence(state.doctorTargets)
-      if (isShuttingDown()) return
-
-      const healthByName = new Map(state.doctorTargets.map((t) => [t.name, t]))
-      const readyNames = new Set<string>()
+      const selectedNames = new Set(selectedTargets.map((t) => t.name))
+      const healthByName = new Map(nextDoctorTargets.map((t) => [t.name, t]))
+      const keepActiveNames = new Set<string>()
+      const preservedHealth = new Map<string, DoctorTargetHealth>()
 
       for (const target of selectedTargets) {
         if (isShuttingDown()) return
         const h = healthByName.get(target.name)
         if (h?.ready) {
-          readyNames.add(target.name)
+          consecutiveUnreadyCounts.delete(target.name)
+          lastReadyHealth.set(target.name, h)
+          keepActiveNames.add(target.name)
           startWorkerLoop(target)
+        } else if (activeWorkers.has(target.name)) {
+          const reason = h?.reason ?? 'missing_doctor_record'
+          const remediation = h?.remediation ? ` (${h.remediation})` : ''
+          if (reason === 'provider_unconfigured') {
+            consecutiveUnreadyCounts.delete(target.name)
+            lastReadyHealth.delete(target.name)
+            // Will be drained immediately below.
+          } else {
+            const count = (consecutiveUnreadyCounts.get(target.name) ?? 0) + 1
+            consecutiveUnreadyCounts.set(target.name, count)
+            if (count < unreadyDrainThreshold) {
+              keepActiveNames.add(target.name)
+              const prior = lastReadyHealth.get(target.name)
+              if (prior) preservedHealth.set(target.name, prior)
+              logInfo(
+                `[glade-board] target "${target.name}" reported unready (${String(count)}/${String(unreadyDrainThreshold)}; reason=${reason})${remediation} — keeping active worker alive`,
+              )
+            }
+          }
         } else if (initial) {
-          console.log(
+          logInfo(
             `[glade-board] skipping unready target "${target.name}": ${h?.reason ?? 'missing_doctor_record'} (${h?.remediation ?? ''})`,
           )
         }
       }
 
-      // Drain workers whose target became degraded or was removed from targets.toml
-      // without aborting an in-flight turn mid-execution.
+      // Drain workers whose target was removed from targets.toml or crossed the
+      // unready threshold without aborting an in-flight turn mid-execution.
       for (const [name, entry] of activeWorkers.entries()) {
-        if (!readyNames.has(name)) {
-          console.log(
-            `[glade-board] draining worker "${name}" (no longer ready in doctor)`,
+        if (!keepActiveNames.has(name)) {
+          const h = healthByName.get(name)
+          const reason = !selectedNames.has(name)
+            ? 'removed from targets.toml'
+            : (h?.reason ?? 'missing_doctor_record')
+          const remediation =
+            selectedNames.has(name) && h?.remediation
+              ? ` (${h.remediation})`
+              : ''
+          const count = consecutiveUnreadyCounts.get(name)
+          const countNote =
+            count && count > 1
+              ? ` after ${String(count)} consecutive unready probes`
+              : ''
+          logInfo(
+            `[glade-board] draining worker "${name}" (${reason}${countNote})${remediation}`,
           )
+          consecutiveUnreadyCounts.delete(name)
+          lastReadyHealth.delete(name)
           entry.drain()
           activeWorkers.delete(name)
         }
       }
+
+      const nextTargetNames = new Set(nextDoctorTargets.map((t) => t.name))
+      state.doctorTargets = [
+        ...nextDoctorTargets.map((t) => preservedHealth.get(t.name) ?? t),
+        ...[...preservedHealth.entries()]
+          .filter(([name]) => !nextTargetNames.has(name))
+          .map(([, health]) => health),
+      ]
+      await publishPresence(state.doctorTargets)
     })()
     reconcilePromise = run
     try {
@@ -518,7 +593,7 @@ export async function runSupervisedWorkers(
       sessionSchemasEnsured = false
       if (!loggedSessionPresenceError) {
         loggedSessionPresenceError = true
-        console.error(
+        logError(
           `[glade-board] session schema registration failed (will retry): ${err instanceof Error ? err.message : String(err)}`,
         )
       }
@@ -561,7 +636,7 @@ export async function runSupervisedWorkers(
     } catch (err) {
       if (!loggedSessionPresenceError) {
         loggedSessionPresenceError = true
-        console.error(
+        logError(
           `[glade-board] session presence publish failed: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
@@ -638,7 +713,7 @@ export async function runSupervisedWorkers(
             if (ctrl.signal.aborted || !canRunSessionPresence()) break
             if (!loggedSessionPresenceError) {
               loggedSessionPresenceError = true
-              console.error(
+              logError(
                 `[glade-board] session watch stream failed (reconnecting in ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
               )
             }
@@ -685,7 +760,7 @@ export async function runSupervisedWorkers(
     } catch (err) {
       if (!loggedSessionPresenceError) {
         loggedSessionPresenceError = true
-        console.error(
+        logError(
           `[glade-board] session presence publish failed: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
@@ -725,7 +800,7 @@ export async function runSupervisedWorkers(
     } catch (err) {
       if (!loggedSessionRpcError) {
         loggedSessionRpcError = true
-        console.error(
+        logError(
           `[glade-board] session RPC poll failed: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
@@ -782,7 +857,7 @@ export async function runSupervisedWorkers(
         if (!ctrl.signal.aborted && !opts.signal.aborted) {
           if (!loggedSessionRpcError) {
             loggedSessionRpcError = true
-            console.error(
+            logError(
               `[glade-board] session RPC SSE stream ended (safety timer remains active): ${err instanceof Error ? err.message : String(err)}`,
             )
           }
@@ -814,7 +889,7 @@ export async function runSupervisedWorkers(
     }).catch(() => null)
     if (!directive) return
     pendingFleetUpdate = directive
-    console.log(
+    logInfo(
       `[glade-board] authorized fleet update ${directive.data.updateId}: ${opts.boardVersion ?? 'unknown'} -> ${directive.data.targetVersion}`,
     )
     triggerFleetDrain?.(directive)
@@ -822,7 +897,7 @@ export async function runSupervisedWorkers(
 
   const swept = await sweepPersistedClaims({ board: handle, claimStore })
   if (swept > 0) {
-    console.log(
+    logInfo(
       `[glade-board] reconciled ${String(swept)} persisted claim(s) from previous run`,
     )
   }
@@ -835,7 +910,7 @@ export async function runSupervisedWorkers(
     })
       .then((res) => {
         if (res.updated) {
-          console.log(`[glade-board] ${res.detail}`)
+          logInfo(`[glade-board] ${res.detail}`)
         }
       })
       .catch(() => undefined)
@@ -930,7 +1005,7 @@ export async function runSupervisedWorkers(
         const pending = [...activeWorkers.values()]
         if (!loggedDrain) {
           loggedDrain = true
-          console.log(
+          logInfo(
             `[glade-board] draining ${String(pending.length)} worker(s) cleanly before exit...`,
           )
         }
@@ -992,7 +1067,7 @@ export async function runSupervisedWorkers(
         // Update failed cleanly (status reply already posted). Resume normal
         // supervision instead of crashing the daemon; the updateId is already
         // recorded so we will not retry it in a tight loop.
-        console.error(
+        logError(
           `[glade-board] fleet update ${directive.data.updateId} failed: ${applied.error ?? 'unknown error'}`,
         )
         pendingFleetUpdate = null

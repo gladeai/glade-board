@@ -500,6 +500,7 @@ export async function runAhpColleagueTurn(opts: {
         outcome: 'interrupted',
         hasWrittenReply: false,
         summary: 'AHP launch aborted while in flight; delivery is uncertain.',
+        retainWorktree: true,
       }
     }
     let parsedStatus: string | undefined
@@ -559,6 +560,7 @@ export async function runAhpColleagueTurn(opts: {
       hasWrittenReply: false,
       summary: 'AHP action launch failed with uncertain dispatch state.',
       error: errText,
+      retainWorktree: signal.aborted ? true : undefined,
     }
   }
 
@@ -804,13 +806,53 @@ export async function runAhpColleagueTurn(opts: {
     await sleepWithAbort(3000, signal)
   }
 
+  // Determine whether the detached AHP owner is still running before returning
+  // so the executor does not delete an isolated worktree out from under a live
+  // background turn. Uses a fresh short timeout instead of the aborted `signal`.
+  let ownerConfirmedStopped = false
+  try {
+    const statusRes = await runSubprocess(
+      binaryPath,
+      ['action', 'status', actionStore, statusReqPath],
+      { cwd: workspace, env, signal: AbortSignal.timeout(5_000) },
+    )
+    if (statusRes.code === 0 && statusRes.stdout.trim()) {
+      const parsedStatus = JSON.parse(statusRes.stdout) as {
+        readonly owner?: { readonly state?: string }
+      }
+      const ownerState = parsedStatus.owner?.state
+      if (ownerState === 'stopped' || ownerState === 'needs-recovery') {
+        ownerConfirmedStopped = true
+        // If we stopped polling because the deadline expired (not caller abort),
+        // check `action result` one last time in case a terminal result landed.
+        if (!signal.aborted) {
+          const finalCheck = await runSubprocess(
+            binaryPath,
+            ['action', 'result', actionStore, resultReqPath],
+            { cwd: workspace, env, signal: AbortSignal.timeout(5_000) },
+          )
+          if (finalCheck.code === 0 && finalCheck.stdout.trim()) {
+            const outcome = parseActionResult(finalCheck.stdout)
+            if (outcome) return outcome
+          }
+        }
+      }
+    }
+  } catch {
+    // Conservatively assume detached owner may still be running.
+  }
+
   return {
     kind: 'uncertain',
     outcome: 'interrupted',
     hasWrittenReply: false,
-    summary:
-      'AHP colleague turn outcome remains uncertain after polling expired; detached owner may still finish (requires reconciliation).',
+    summary: signal.aborted
+      ? ownerConfirmedStopped
+        ? 'AHP colleague turn aborted after detached owner stopped without a retained terminal result.'
+        : 'AHP colleague turn aborted while detached owner is still running; worktree retained for reconciliation.'
+      : 'AHP colleague turn outcome remains uncertain after polling expired; detached owner may still finish (requires reconciliation).',
     conversationRef: serializedConversationRef,
+    retainWorktree: !ownerConfirmedStopped,
   }
 }
 

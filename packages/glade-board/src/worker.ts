@@ -97,6 +97,106 @@ function truncateRecoveryReason(text: string, max = 980): string {
 }
 
 /**
+ * Format a lease-renewal error with class name, HTTP status, and error code so
+ * logs clearly distinguish transient transport failures (502/fetch failed)
+ * from definitive claim loss (`409 claim_lost`).
+ */
+export function formatLeaseError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const rec = err as {
+      readonly name?: unknown
+      readonly status?: unknown
+      readonly code?: unknown
+      readonly message?: unknown
+    }
+    const name =
+      typeof rec.name === 'string' && rec.name.length > 0 ? rec.name : 'Error'
+    const meta: string[] = []
+    if (typeof rec.status === 'number')
+      meta.push(`status=${String(rec.status)}`)
+    if (typeof rec.code === 'string' && rec.code.length > 0) {
+      meta.push(`code=${rec.code}`)
+    }
+    const msg =
+      typeof rec.message === 'string' && rec.message.length > 0
+        ? rec.message
+        : String(err)
+    return meta.length > 0
+      ? `${name}(${meta.join(', ')}): ${msg}`
+      : `${name}: ${msg}`
+  }
+  return String(err)
+}
+
+/**
+ * Distinguish definitive claim/lease loss (where another worker may own the
+ * task and this worker MUST abort immediately) from transient transport / 5xx
+ * / timeout errors (where the server-side lease is still valid until its
+ * granted `expiresAt` and renewal should retry while safety margin remains).
+ */
+export function isDefinitiveLeaseLossError(err: unknown): boolean {
+  if (err && typeof err === 'object') {
+    const rec = err as {
+      readonly status?: unknown
+      readonly code?: unknown
+      readonly message?: unknown
+    }
+    if (typeof rec.code === 'string') {
+      const code = rec.code.toLowerCase()
+      if (code === 'claim_lost' || code === 'not_found' || code === 'gone') {
+        return true
+      }
+      if (
+        code === 'unreachable' ||
+        code === 'timeout' ||
+        code === 'renew_timeout' ||
+        code === 'rate_limited' ||
+        code === 'econnreset' ||
+        code === 'etimedout' ||
+        code === 'enotfound' ||
+        code === 'eai_again' ||
+        code.startsWith('und_err_')
+      ) {
+        return false
+      }
+    }
+    if (typeof rec.status === 'number') {
+      if (
+        rec.status === 409 ||
+        rec.status === 404 ||
+        rec.status === 410 ||
+        rec.status === 401 ||
+        rec.status === 403
+      ) {
+        return true
+      }
+      if (rec.status >= 500 || rec.status === 429 || rec.status === 408) {
+        return false
+      }
+    }
+    if (typeof rec.message === 'string') {
+      if (
+        /\bclaim_lost\b|lease\s+(?:expired|lost|not\s+held)|claim\s+(?:expired|lost|conflict)/i.test(
+          rec.message,
+        )
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export interface LeaseRenewalTimings {
+  readonly renewIntervalMs?: number | undefined
+  readonly safetyMarginMs?: number | undefined
+  readonly renewTimeoutMs?: number | undefined
+  readonly retryInitialMs?: number | undefined
+  readonly retryMaxMs?: number | undefined
+  readonly boundaryRetryMaxMs?: number | undefined
+}
+
+/**
  * Unified claim recovery driven strictly by `selectCurrentRound` and
  * `decideRecovery` in `@gladeai/glade-board-protocol/round`.
  *
@@ -198,6 +298,12 @@ export interface UncertainTurnExecutionResult {
   readonly summary: string
   readonly conversationRef?: string | undefined
   readonly error?: string | undefined
+  /**
+   * When true (e.g. a detached AHP owner process is still running after the
+   * caller aborted or timed out), the executor must retain the materialized
+   * attempt worktree instead of deleting it out from under the live process.
+   */
+  readonly retainWorktree?: boolean | undefined
 }
 
 export interface NotSentTurnExecutionResult {
@@ -276,6 +382,8 @@ export interface RunWorkerTaskOptions {
   readonly attemptId?: string | undefined
   readonly leaseSeconds?: number | undefined
   readonly signal?: AbortSignal | undefined
+  /** Optional timing overrides for deterministic lease-renewal tests. */
+  readonly leaseTimings?: LeaseRenewalTimings | undefined
 }
 
 export interface RunWorkerTaskOutcome {
@@ -295,6 +403,7 @@ export interface RunWorkerTaskOutcome {
     | 'held_missing_workspace'
     | 'lease_lost'
   readonly verdictMessageId?: string | undefined
+  readonly leaseLossReason?: string | undefined
 }
 
 /**
@@ -557,19 +666,209 @@ export async function runWorkerTask(
     }
   }
 
+  // Track monotonic lease expiry from the actual granted `expiresAt` (hosted
+  // Board caps leases even when a longer `leaseSeconds` is requested) so
+  // transient transport/5xx errors retry while valid lease margin remains,
+  // while definitive `409 claim_lost` or monotonic deadline expiry (even if
+  // `held.renew()` hangs) aborts immediately and never posts an unfenced verdict.
+  const timings = options.leaseTimings
+  const fallbackLeaseMs = Math.max(100, (options.leaseSeconds ?? 300) * 1000)
+  const computeRemainingMs = (expiresAtIso: string | undefined): number => {
+    if (!expiresAtIso) return fallbackLeaseMs
+    const parsed = Date.parse(expiresAtIso)
+    if (!Number.isFinite(parsed)) return fallbackLeaseMs
+    return Math.max(0, parsed - Date.now())
+  }
+  const initialRemainingMs = computeRemainingMs(grantedExpiresAt)
+  const effectiveLeaseMs =
+    initialRemainingMs > 0 ? initialRemainingMs : fallbackLeaseMs
+  const safetyMarginMs =
+    timings?.safetyMarginMs ??
+    Math.min(30_000, Math.max(50, Math.floor(effectiveLeaseMs * 0.15)))
+  const renewIntervalMs =
+    timings?.renewIntervalMs ??
+    Math.max(5_000, Math.min(60_000, Math.floor(effectiveLeaseMs / 3)))
+  const renewTimeoutMs =
+    timings?.renewTimeoutMs ??
+    Math.min(20_000, Math.max(50, Math.floor(effectiveLeaseMs / 3)))
+  const retryInitialMs = timings?.retryInitialMs ?? 1_000
+  const retryMaxMs = timings?.retryMaxMs ?? 15_000
+  const boundaryRetryMaxMs = timings?.boundaryRetryMaxMs ?? 30_000
+
+  let leaseDeadlineMs = performance.now() + initialRemainingMs
+  let leaseLost = false
+  let leaseLossReason: string | undefined
+  let keeperStopped = false
+  let backgroundRenewStopped = false
+  let renewInFlight = false
+  let renewAttemptTimer: ReturnType<typeof setTimeout> | undefined
+  let fenceTimer: ReturnType<typeof setTimeout> | undefined
+
+  const logWorkerWarn = (msg: string) => {
+    console.error(
+      `${new Date().toISOString()} [glade-board worker:${executor.profile}] ${msg}`,
+    )
+  }
+
+  const updateLeaseDeadline = (renewed: BoardClaim | undefined) => {
+    const nextRemainingMs = renewed?.expiresAt
+      ? computeRemainingMs(renewed.expiresAt)
+      : effectiveLeaseMs
+    leaseDeadlineMs = performance.now() + nextRemainingMs
+    if (!keeperStopped && fenceTimer !== undefined) {
+      armFenceTimer()
+    }
+  }
+
+  const stopBackgroundRenewals = () => {
+    backgroundRenewStopped = true
+    if (renewAttemptTimer !== undefined) {
+      clearTimeout(renewAttemptTimer)
+      renewAttemptTimer = undefined
+    }
+  }
+
+  const stopLeaseKeeper = () => {
+    keeperStopped = true
+    stopBackgroundRenewals()
+    if (fenceTimer !== undefined) {
+      clearTimeout(fenceTimer)
+      fenceTimer = undefined
+    }
+  }
+
+  const markLeaseLost = (reason: string) => {
+    if (leaseLost) return
+    leaseLost = true
+    leaseLossReason = reason
+    stopLeaseKeeper()
+    logWorkerWarn(`lease lost on task #${taskId}: ${reason}`)
+    controller.abort(new Error(`Lease renewal failed: ${reason}`))
+  }
+
+  const armFenceTimer = () => {
+    if (fenceTimer !== undefined) {
+      clearTimeout(fenceTimer)
+      fenceTimer = undefined
+    }
+    if (keeperStopped || leaseLost) return
+    const untilFenceMs = Math.max(
+      0,
+      Math.floor(leaseDeadlineMs - safetyMarginMs - performance.now()),
+    )
+    fenceTimer = setTimeout(() => {
+      if (keeperStopped || leaseLost) return
+      markLeaseLost(
+        `monotonic lease safety fence reached (margin ${String(safetyMarginMs)}ms; renewInFlight=${String(renewInFlight)})`,
+      )
+    }, untilFenceMs)
+  }
+
+  const renewOnceWithTimeout = async (): Promise<BoardClaim> => {
+    if (controller.signal.aborted) {
+      throw new Error('Lease renewal aborted.')
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    try {
+      return await Promise.race([
+        held!.renew(options.leaseSeconds),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(
+              `held.renew() timed out after ${String(renewTimeoutMs)}ms`,
+            ) as Error & { code?: string }
+            err.code = 'renew_timeout'
+            reject(err)
+          }, renewTimeoutMs)
+          onAbort = () => {
+            reject(new Error('Lease renewal aborted.'))
+          }
+          controller.signal.addEventListener('abort', onAbort, { once: true })
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      if (onAbort !== undefined) {
+        controller.signal.removeEventListener('abort', onAbort)
+      }
+    }
+  }
+
+  const sleepBrief = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (controller.signal.aborted) {
+        resolve()
+        return
+      }
+      const onAbort = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(
+        () => {
+          controller.signal.removeEventListener('abort', onAbort)
+          resolve()
+        },
+        Math.max(0, ms),
+      )
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+    })
+
+  const renewAtBoundary = async (phase: string): Promise<boolean> => {
+    const windowEnd = performance.now() + boundaryRetryMaxMs
+    let backoffMs = retryInitialMs
+    for (;;) {
+      if (leaseLost) return false
+      try {
+        const renewed = await renewOnceWithTimeout()
+        if (leaseLost) return false
+        updateLeaseDeadline(renewed)
+        return true
+      } catch (err) {
+        if (leaseLost) return false
+        const detail = formatLeaseError(err)
+        const now = performance.now()
+        const remainingBeforeFenceMs = leaseDeadlineMs - safetyMarginMs - now
+        if (
+          isDefinitiveLeaseLossError(err) ||
+          remainingBeforeFenceMs <= 0 ||
+          now >= windowEnd ||
+          controller.signal.aborted
+        ) {
+          leaseLost = true
+          leaseLossReason = `${phase}: ${detail}`
+          logWorkerWarn(
+            `lease lost during ${phase} on task #${taskId}: ${detail}`,
+          )
+          return false
+        }
+        const waitMs = Math.min(
+          backoffMs,
+          Math.max(10, Math.floor(remainingBeforeFenceMs)),
+          Math.max(10, Math.floor(windowEnd - now)),
+        )
+        logWorkerWarn(
+          `transient renew error during ${phase} on task #${taskId} (retrying in ${String(waitMs)}ms; ~${String(Math.max(0, Math.round((leaseDeadlineMs - now) / 1000)))}s lease left): ${detail}`,
+        )
+        await sleepBrief(waitMs)
+        backoffMs = Math.min(backoffMs * 2, retryMaxMs)
+      }
+    }
+  }
+
   // Re-verify lease ownership and replay: 'never' readiness right at the
   // dispatch boundary (after async policy/workspace preflight) so a worker
   // whose lease expired during preflight can never double-dispatch after
   // another worker already claimed or completed the assignment.
-  try {
-    await held!.renew(options.leaseSeconds)
-  } catch {
+  if (!(await renewAtBoundary('pre-dispatch'))) {
     await claimStore?.remove(taskId, executor.profile)
     return {
       taskId,
       assignmentId,
       attemptId,
       status: 'lease_lost',
+      leaseLossReason,
     }
   }
   const freshView = readCollaborationThread(
@@ -588,47 +887,79 @@ export async function runWorkerTask(
     attested: executor.attested,
     observedAt: new Date().toISOString(),
   })
-  try {
-    await held!.renew(options.leaseSeconds)
-  } catch {
+  if (!(await renewAtBoundary('post-started'))) {
     await claimStore?.remove(taskId, executor.profile)
     return {
       taskId,
       assignmentId,
       attemptId,
       status: 'lease_lost',
+      leaseLossReason,
     }
   }
 
-  // Renew lease periodically using the actual granted expiry (hosted Board caps
-  // leases at 5 minutes even when a longer leaseSeconds is requested). Track
-  // lease loss explicitly so an obsolete worker NEVER posts an unfenced verdict.
-  let leaseLost = false
-  const grantedMs = grantedExpiresAt
-    ? Date.parse(grantedExpiresAt) - Date.now()
-    : Number.NaN
-  const effectiveLeaseMs =
-    Number.isFinite(grantedMs) && grantedMs > 5_000
-      ? grantedMs
-      : (options.leaseSeconds ?? 300) * 1000
-  const renewIntervalMs = Math.max(
-    5_000,
-    Math.min(60_000, Math.floor(effectiveLeaseMs / 3)),
-  )
-  let renewInFlight = false
-  const renewTimer = setInterval(() => {
-    if (renewInFlight || leaseLost) return
-    renewInFlight = true
-    void held!
-      .renew(options.leaseSeconds)
-      .catch(() => {
-        leaseLost = true
-        controller.abort(new Error('Lease renewal failed (claim_lost).'))
-      })
-      .finally(() => {
-        renewInFlight = false
-      })
-  }, renewIntervalMs)
+  // Start periodic lease renewal + monotonic safety fence while the turn runs.
+  let backgroundBackoffMs = retryInitialMs
+  const scheduleNextRenew = (delayMs: number) => {
+    if (keeperStopped || backgroundRenewStopped || leaseLost) return
+    if (renewAttemptTimer !== undefined) {
+      clearTimeout(renewAttemptTimer)
+    }
+    const cappedDelayMs = Math.max(
+      10,
+      Math.min(
+        delayMs,
+        Math.max(
+          10,
+          Math.floor(leaseDeadlineMs - safetyMarginMs - performance.now()),
+        ),
+      ),
+    )
+    renewAttemptTimer = setTimeout(() => {
+      renewAttemptTimer = undefined
+      if (
+        keeperStopped ||
+        backgroundRenewStopped ||
+        leaseLost ||
+        renewInFlight
+      ) {
+        return
+      }
+      renewInFlight = true
+      void renewOnceWithTimeout()
+        .then((renewed) => {
+          renewInFlight = false
+          if (keeperStopped || leaseLost) return
+          backgroundBackoffMs = retryInitialMs
+          updateLeaseDeadline(renewed)
+          if (!backgroundRenewStopped) {
+            scheduleNextRenew(renewIntervalMs)
+          }
+        })
+        .catch((err: unknown) => {
+          renewInFlight = false
+          if (keeperStopped || backgroundRenewStopped || leaseLost) return
+          const detail = formatLeaseError(err)
+          const now = performance.now()
+          const remainingBeforeFenceMs = leaseDeadlineMs - safetyMarginMs - now
+          if (isDefinitiveLeaseLossError(err) || remainingBeforeFenceMs <= 0) {
+            markLeaseLost(detail)
+            return
+          }
+          const retryInMs = Math.min(
+            backgroundBackoffMs,
+            Math.max(10, Math.floor(remainingBeforeFenceMs)),
+          )
+          logWorkerWarn(
+            `transient lease renew error on task #${taskId} (retrying in ${String(retryInMs)}ms; ~${String(Math.max(0, Math.round((leaseDeadlineMs - now) / 1000)))}s lease left): ${detail}`,
+          )
+          backgroundBackoffMs = Math.min(backgroundBackoffMs * 2, retryMaxMs)
+          scheduleNextRenew(retryInMs)
+        })
+    }, cappedDelayMs)
+  }
+  armFenceTimer()
+  scheduleNextRenew(renewIntervalMs)
 
   const recoverAfterPartialWrite = async () => {
     try {
@@ -656,7 +987,7 @@ export async function runWorkerTask(
       signal: controller.signal,
     })
   } catch (err) {
-    clearInterval(renewTimer)
+    stopLeaseKeeper()
     if (!leaseLost) {
       await postDelivery(workerHandle, taskId, {
         assignmentId,
@@ -672,26 +1003,27 @@ export async function runWorkerTask(
   }
 
   // Verify lease ownership before publishing any terminal delivery or verdict.
+  stopBackgroundRenewals()
   if (leaseLost) {
-    clearInterval(renewTimer)
+    stopLeaseKeeper()
     await claimStore?.remove(taskId, executor.profile)
     return {
       taskId,
       assignmentId,
       attemptId,
       status: 'lease_lost',
+      leaseLossReason,
     }
   }
-  try {
-    await held!.renew(options.leaseSeconds)
-  } catch {
-    clearInterval(renewTimer)
+  if (!(await renewAtBoundary('pre-verdict'))) {
+    stopLeaseKeeper()
     await claimStore?.remove(taskId, executor.profile)
     return {
       taskId,
       assignmentId,
       attemptId,
       status: 'lease_lost',
+      leaseLossReason,
     }
   }
 
@@ -845,6 +1177,6 @@ export async function runWorkerTask(
     await claimStore?.remove(taskId, executor.profile)
     throw err
   } finally {
-    clearInterval(renewTimer)
+    stopLeaseKeeper()
   }
 }
