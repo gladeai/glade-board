@@ -32,6 +32,7 @@ import {
   type SessionSummary,
   type SessionWatchEvent,
 } from '../src/sessions.ts'
+import { runSupervisedWorkers } from '../src/supervisor.ts'
 import { loadTargetsConfig } from '../src/targets.ts'
 
 describe('sessions providers, Rust watch engine, and Board remoting', () => {
@@ -1076,5 +1077,159 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
       { before: 'garbage' },
     )
     assert.equal(bad.status, 'error')
+  })
+
+  it('drives supervisor session presence from watchSessions() snapshot + live deltas when sessionRegistry is omitted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gb-sup-watch-'))
+    const configPath = join(dir, 'targets.toml')
+    writeFileSync(configPath, '[sessions]\nshare = "summaries"\n')
+
+    const serverBoard = createVercelBoard({
+      backend: localBoardBackend({ memory: true }),
+      authenticate: async () => ({
+        kind: 'person' as const,
+        id: 'local:user:owner',
+        handle: 'owner',
+        name: 'Owner',
+        email: 'owner@example.com',
+      }),
+    })
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      }
+      const url = `http://127.0.0.1${req.url ?? '/'}`
+      const headers = new Headers()
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === 'string') headers.set(k, v)
+        else if (Array.isArray(v)) headers.set(k, v.join(', '))
+      }
+      const method = req.method ?? 'GET'
+      const init: RequestInit =
+        method === 'GET' || method === 'HEAD'
+          ? { method, headers }
+          : { method, headers, body: Buffer.concat(chunks) }
+      const webRes = await serverBoard.fetch(new Request(url, init))
+      res.writeHead(webRes.status, Object.fromEntries(webRes.headers))
+      res.end(Buffer.from(await webRes.arrayBuffer()))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const boardUrl = `http://127.0.0.1:${port}/api/board`
+    const prevBoardUrl = process.env.BOARD_URL
+    const prevBoardToken = process.env.BOARD_TOKEN
+    process.env.BOARD_URL = boardUrl
+    process.env.BOARD_TOKEN = 'test-token'
+
+    try {
+      const clientBoard = createVercelBoard()
+      await ensureCollaborationSchemas(clientBoard)
+
+      const nowIso = new Date().toISOString()
+      const watchCalls: Array<{ readonly since?: string | undefined }> = []
+      const ac = new AbortController()
+
+      async function* fakeWatch(opts: {
+        readonly machineId?: string | undefined
+        readonly since?: string | undefined
+        readonly signal?: AbortSignal | undefined
+      }): AsyncIterable<SessionWatchEvent> {
+        watchCalls.push({ since: opts.since })
+        const mid = opts.machineId ?? 'mac:Test'
+        const s1: SessionSummary = {
+          ref: { machineId: mid, host: 'codex', nativeId: 'sess-1' },
+          hostLabel: 'Codex',
+          title: 'Initial snapshot session',
+          project: 'gladeai/glade-board',
+          status: 'running',
+          updatedAt: nowIso,
+          capabilities: {
+            transcript: true,
+            stream: true,
+            reply: false,
+            approvals: false,
+          },
+        }
+        yield { type: 'session_upserted', session: s1 }
+        yield { type: 'cursor', cursor: 'cur-1', at: nowIso }
+
+        await new Promise((r) => setTimeout(r, 80))
+        if (opts.signal?.aborted) return
+
+        const s2: SessionSummary = {
+          ref: { machineId: mid, host: 'claude-code', nativeId: 'sess-2' },
+          hostLabel: 'Claude Code',
+          title: 'Live delta session',
+          project: 'gladeai/glade-board',
+          status: 'idle',
+          updatedAt: nowIso,
+          capabilities: {
+            transcript: true,
+            stream: true,
+            reply: false,
+            approvals: false,
+          },
+        }
+        yield { type: 'session_upserted', session: s2 }
+        yield { type: 'session_removed', ref: s1.ref }
+        yield { type: 'cursor', cursor: 'cur-2', at: nowIso }
+
+        await new Promise<void>((resolve) => {
+          if (opts.signal?.aborted) {
+            resolve()
+            return
+          }
+          opts.signal?.addEventListener('abort', () => resolve(), {
+            once: true,
+          })
+        })
+      }
+
+      const supPromise = runSupervisedWorkers({
+        boardUrl,
+        rootDir: dir,
+        configPath,
+        binaryPath: '/nonexistent',
+        channel: 'delegation/',
+        skipDoctor: true,
+        disableFleetUpdate: true,
+        reprobeIntervalMs: 60_000,
+        signal: ac.signal,
+        watchSessions: fakeWatch,
+      })
+
+      const remoteBridge = createBoardSessionBridge(clientBoard)
+      const deadline = Date.now() + 5_000
+      let sawLiveDelta = false
+      while (Date.now() < deadline) {
+        const listed = await remoteBridge.listRemoteSessions({
+          localMachineId: 'other:observer',
+        })
+        const ids = listed.sessions.map((s) => s.ref.nativeId)
+        if (ids.includes('sess-2') && !ids.includes('sess-1')) {
+          sawLiveDelta = true
+          break
+        }
+        await new Promise((r) => setTimeout(r, 40))
+      }
+
+      ac.abort()
+      await supPromise
+
+      assert.equal(watchCalls.length, 1)
+      assert.equal(
+        sawLiveDelta,
+        true,
+        'supervisor must publish snapshot and apply session_upserted + session_removed deltas from watchSessions()',
+      )
+    } finally {
+      if (prevBoardUrl === undefined) delete process.env.BOARD_URL
+      else process.env.BOARD_URL = prevBoardUrl
+      if (prevBoardToken === undefined) delete process.env.BOARD_TOKEN
+      else process.env.BOARD_TOKEN = prevBoardToken
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -446,6 +446,12 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
         "sessions" => Ok(Invocation::Sessions {
             args: rest.to_vec(),
         }),
+        "install" => Ok(Invocation::Install {
+            args: rest.to_vec(),
+        }),
+        "update" => Ok(Invocation::Update {
+            args: rest.to_vec(),
+        }),
         "ahp" => ahp(rest, None),
         "action" => {
             let [command, store, request] = rest else {

@@ -24,34 +24,22 @@ import {
 } from '../src/targets.ts'
 import { renderBoardSummary } from '../src/ui.ts'
 import {
+  boardBinaryFilename,
   findWorkerBinarySync,
-  platformPackageName,
+  releasePlatformKey,
   workerBinaryFilename,
 } from '../src/worker-bin.ts'
 
 describe('one-command setup primitives', () => {
-  it('maps OS/arch to expected lockstep npm platform packages and binary filenames', () => {
-    assert.equal(
-      platformPackageName('darwin', 'arm64'),
-      '@gladeai/glade-board-darwin-arm64',
-    )
-    assert.equal(
-      platformPackageName('darwin', 'x64'),
-      '@gladeai/glade-board-darwin-x64',
-    )
-    assert.equal(
-      platformPackageName('linux', 'x64'),
-      '@gladeai/glade-board-linux-x64',
-    )
-    assert.equal(
-      platformPackageName('win32', 'x64'),
-      '@gladeai/glade-board-win32-x64',
-    )
-    assert.equal(
-      platformPackageName('win32', 'arm64'),
-      '@gladeai/glade-board-win32-arm64',
-    )
-    assert.equal(platformPackageName('freebsd', 'x64'), null)
+  it('maps OS/arch to expected GitHub Release platform keys and binary filenames', () => {
+    assert.equal(releasePlatformKey('darwin', 'arm64'), 'darwin-arm64')
+    assert.equal(releasePlatformKey('darwin', 'x64'), 'darwin-x64')
+    assert.equal(releasePlatformKey('linux', 'x64'), 'linux-x64')
+    assert.equal(releasePlatformKey('win32', 'x64'), 'win32-x64')
+    assert.equal(releasePlatformKey('win32', 'arm64'), 'win32-arm64')
+    assert.equal(releasePlatformKey('freebsd', 'x64'), null)
+    assert.equal(boardBinaryFilename('win32'), 'glade-board.exe')
+    assert.equal(boardBinaryFilename('darwin'), 'glade-board')
     assert.equal(workerBinaryFilename('win32'), 'glade-worker.exe')
     assert.equal(workerBinaryFilename('darwin'), 'glade-worker')
     assert.equal(workerBinaryFilename('linux'), 'glade-worker')

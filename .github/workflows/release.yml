@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.1.0); defaults to packages/glade-board/package.json version'
+        description: 'Release version (e.g. 0.5.0); defaults to packages/glade-board/package.json version'
         required: false
         type: string
       dry_run:
-        description: 'Build, stage, and verify without publishing to npm'
+        description: 'Build, assemble archives, and smoke-test without publishing to GitHub Releases or npm'
         required: false
         default: false
         type: boolean
@@ -58,8 +58,8 @@ jobs:
           echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
           echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
 
-  build-worker:
-    name: Build glade-worker (${{ matrix.os_group }})
+  build-binary:
+    name: Build glade-board (${{ matrix.os_group }})
     needs: prepare
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -70,19 +70,19 @@ jobs:
             runner: macos-latest
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             builds: |
-              darwin-arm64 aarch64-apple-darwin glade-worker
-              darwin-x64 x86_64-apple-darwin glade-worker
+              darwin-arm64 aarch64-apple-darwin glade-board
+              darwin-x64 x86_64-apple-darwin glade-board
           - os_group: linux
             runner: ubuntu-latest
             targets: x86_64-unknown-linux-gnu
             builds: |
-              linux-x64 x86_64-unknown-linux-gnu glade-worker
+              linux-x64 x86_64-unknown-linux-gnu glade-board
           - os_group: win32
             runner: windows-latest
             targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
             builds: |
-              win32-x64 x86_64-pc-windows-msvc glade-worker.exe
-              win32-arm64 aarch64-pc-windows-msvc glade-worker.exe
+              win32-x64 x86_64-pc-windows-msvc glade-board.exe
+              win32-arm64 aarch64-pc-windows-msvc glade-board.exe
 
     steps:
       - name: Checkout repository
@@ -111,32 +111,32 @@ jobs:
           while read -r platform target bin_name; do
             [ -z "$platform" ] && continue
             echo "==> Building $platform ($target)"
-            cargo build --release --locked --target "$target" -p glade-worker
+            cargo build --release --locked --target "$target" -p glade-worker --bin glade-board
             BIN="target/$target/release/$bin_name"
             test -f "$BIN"
             ls -lh "$BIN"
-            mkdir -p "artifacts/glade-worker-$platform"
-            cp "$BIN" "artifacts/glade-worker-$platform/$bin_name"
+            mkdir -p "artifacts/glade-board-$platform"
+            cp "$BIN" "artifacts/glade-board-$platform/$bin_name"
           done <<'EOF'
           ${{ matrix.builds }}
           EOF
 
-      - name: Upload worker binary artifacts
+      - name: Upload native binary artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: glade-worker-${{ matrix.os_group }}
-          path: artifacts/glade-worker-*
+          name: glade-board-${{ matrix.os_group }}
+          path: artifacts/glade-board-*
           if-no-files-found: error
 
   publish:
-    name: Stage and publish npm packages
+    name: Assemble self-contained releases & publish npm libraries
     needs:
       - prepare
-      - build-worker
+      - build-binary
     runs-on: ubuntu-latest
     environment: glade-packages
     permissions:
-      contents: read
+      contents: write
       id-token: write
       attestations: write
     steps:
@@ -159,60 +159,91 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Download compiled worker binaries
+      - name: Download compiled native binaries
         uses: actions/download-artifact@v7
         with:
-          pattern: glade-worker-*
+          pattern: glade-board-*
           merge-multiple: true
-          path: artifacts/workers
-
-      - name: Stage lockstep platform packages
-        shell: bash
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          node scripts/stage-platform-package.ts --platform darwin-arm64 --binary artifacts/workers/glade-worker-darwin-arm64/glade-worker --expect-version "$VERSION"
-          node scripts/stage-platform-package.ts --platform darwin-x64 --binary artifacts/workers/glade-worker-darwin-x64/glade-worker --expect-version "$VERSION"
-          node scripts/stage-platform-package.ts --platform linux-x64 --binary artifacts/workers/glade-worker-linux-x64/glade-worker --expect-version "$VERSION"
-          node scripts/stage-platform-package.ts --platform win32-x64 --binary artifacts/workers/glade-worker-win32-x64/glade-worker.exe --expect-version "$VERSION"
-          node scripts/stage-platform-package.ts --platform win32-arm64 --binary artifacts/workers/glade-worker-win32-arm64/glade-worker.exe --expect-version "$VERSION"
+          path: artifacts/binaries
 
       - name: Build and verify TypeScript packages
+        env:
+          GLADE_WORKER_BIN: ${{ github.workspace }}/artifacts/binaries/glade-board-linux-x64/glade-board
         run: |
+          chmod +x "$GLADE_WORKER_BIN"
           pnpm build
           pnpm check
           pnpm guard:public
           pnpm test
           pnpm lint
           pnpm format:check
+          sh -n install.sh
 
-      - name: Dry-run pack check
+      - name: Assemble self-contained platform archives & SHA256SUMS
+        shell: bash
+        run: |
+          VERSION="${{ needs.prepare.outputs.version }}"
+          OUT_DIR="artifacts/releases"
+          mkdir -p "$OUT_DIR"
+          node scripts/build-release-archive.ts --platform darwin-arm64 --binary artifacts/binaries/glade-board-darwin-arm64/glade-board --version "$VERSION" --out-dir "$OUT_DIR"
+          node scripts/build-release-archive.ts --platform darwin-x64 --binary artifacts/binaries/glade-board-darwin-x64/glade-board --version "$VERSION" --out-dir "$OUT_DIR"
+          node scripts/build-release-archive.ts --platform linux-x64 --binary artifacts/binaries/glade-board-linux-x64/glade-board --version "$VERSION" --out-dir "$OUT_DIR"
+          node scripts/build-release-archive.ts --platform win32-x64 --binary artifacts/binaries/glade-board-win32-x64/glade-board.exe --version "$VERSION" --out-dir "$OUT_DIR"
+          node scripts/build-release-archive.ts --platform win32-arm64 --binary artifacts/binaries/glade-board-win32-arm64/glade-board.exe --version "$VERSION" --out-dir "$OUT_DIR"
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/SHA256SUMS"
+
+      - name: Smoke-test linux-x64 self-contained archive in clean temp dir
+        shell: bash
+        run: |
+          VERSION="${{ needs.prepare.outputs.version }}"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          (cd artifacts/releases && grep "glade-board-v${VERSION}-linux-x64.tar.gz" SHA256SUMS | sha256sum -c -)
+          tar -xzf "artifacts/releases/glade-board-v${VERSION}-linux-x64.tar.gz" -C "$SMOKE_DIR"
+          # Verify with an empty PATH so nothing leaks from the runner's Node install.
+          PATH="/usr/bin:/bin" "$SMOKE_DIR/bin/glade-board" --version | grep -F "$VERSION"
+          PATH="/usr/bin:/bin" "$SMOKE_DIR/bin/glade-board" --help | grep -F "glade-board"
+
+      - name: Upload release archives artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: glade-board-releases-v${{ needs.prepare.outputs.version }}
+          path: artifacts/releases/*
+          if-no-files-found: error
+
+      - name: Dry-run npm library pack check
         if: needs.prepare.outputs.dry_run == 'true'
         shell: bash
         run: |
-          for dir in \
-            packages/npm-platforms/darwin-arm64 \
-            packages/npm-platforms/darwin-x64 \
-            packages/npm-platforms/linux-x64 \
-            packages/npm-platforms/win32-x64 \
-            packages/npm-platforms/win32-arm64 \
-            packages/protocol \
-            packages/glade-board; do
+          for dir in packages/protocol packages/glade-board; do
             echo "==> dry-run pack: $dir"
             (cd "$dir" && pnpm pack --dry-run)
           done
 
-      - name: Publish platform packages, protocol, and main CLI with provenance
+      - name: Publish GitHub Release with self-contained archives
+        if: needs.prepare.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          VERSION="${{ needs.prepare.outputs.version }}"
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/releases/* --clobber
+          else
+            gh release create "$TAG" artifacts/releases/* \
+              --title "glade-board ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Publish TypeScript libraries to npm with provenance
         if: needs.prepare.outputs.dry_run != 'true'
         env:
           NPM_CONFIG_PROVENANCE: 'true'
         shell: bash
         run: |
           PACK_DIR="$(mktemp -d)"
-          for platform in darwin-arm64 darwin-x64 linux-x64 win32-x64 win32-arm64; do
-            echo "==> Publishing @gladeai/glade-board-$platform"
-            (cd "packages/npm-platforms/$platform" && npm publish --provenance --access public)
-          done
-
           echo "==> Publishing @gladeai/glade-board-protocol"
           PROTOCOL_TGZ="$(pnpm --dir packages/protocol pack --pack-destination "$PACK_DIR" | tail -n 1)"
           npm publish "$PROTOCOL_TGZ" --provenance --access public
@@ -221,24 +252,15 @@ jobs:
           BOARD_TGZ="$(pnpm --dir packages/glade-board pack --pack-destination "$PACK_DIR" | tail -n 1)"
           npm publish "$BOARD_TGZ" --provenance --access public
 
-      - name: Verify npm registry tarball propagation
+      - name: Verify npm registry library propagation
         if: needs.prepare.outputs.dry_run != 'true'
         shell: bash
         run: |
           VERSION="${{ needs.prepare.outputs.version }}"
           PENDING=(
-            "@gladeai/glade-board-darwin-arm64"
-            "@gladeai/glade-board-darwin-x64"
-            "@gladeai/glade-board-linux-x64"
-            "@gladeai/glade-board-win32-x64"
-            "@gladeai/glade-board-win32-arm64"
             "@gladeai/glade-board-protocol"
             "@gladeai/glade-board"
           )
-          # npm packuments carry `cache-control: public, max-age=300` at the CDN
-          # edge and large native tarballs can take several minutes to clear
-          # async processing, so poll all remaining packages against a shared
-          # 10-minute deadline rather than failing after 60s on the first one.
           DEADLINE=$((SECONDS + 600))
           while [ "${#PENDING[@]}" -gt 0 ]; do
             NEXT=()

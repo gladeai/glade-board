@@ -1,19 +1,33 @@
 ---
 title: Getting Started
-description: Run setup, connect MCP to your editor, register a repository, and add more machines.
+description: Install glade-board with zero Node prerequisite, run setup, connect MCP to your editor, register a repository, and add more machines.
 ---
 
-You need **Node.js 24 or later**, Git, and at least one coding agent you already use (Claude Code, Codex, Antigravity, or VS Code).
+You need Git and at least one coding agent you already use (Claude Code, Codex, Antigravity, or VS Code). **No system Node.js or npm is required** — each GitHub Release archive bundles the native `glade-board` CLI alongside an unmodified Node.js 24 LTS runtime.
 
-## 1. Run setup
+## 1. Install and run setup
+
+**macOS / Linux:**
 
 ```sh
-npx -y @gladeai/glade-board@latest setup
+curl -fsSL https://raw.githubusercontent.com/gladeai/glade-board/main/install.sh | sh
+glade-board setup
 ```
 
-`setup` installs `glade-board` and its platform-matched `glade-worker` native engine on your `PATH`, scaffolds `targets.toml`, connects to your hosted [▲ board](https://vercel.com/docs/board) (or prompts for Vercel login; pass `--local` for a single-machine local board), starts the background login service, and reports which local colleagues came online.
+**Windows (PowerShell):**
 
-> **Linux:** `setup` installs the managed CLI and native engine, then prints the `glade-board up` command to supervise with `systemd` or your preferred process manager.
+```powershell
+irm https://raw.githubusercontent.com/gladeai/glade-board/main/install.ps1 | iex
+glade-board setup
+```
+
+The installer downloads the SHA-256 verified platform archive into `~/.local/share/glade-board/` (`%LOCALAPPDATA%\glade-board\` on Windows), records `origin: "managed"` in `current.json`, and places the native `glade-board` launcher on your `PATH`.
+
+`glade-board setup` then scaffolds `targets.toml`, connects to your hosted [▲ board](https://vercel.com/docs/board) (or prompts for Vercel login; pass `--local` for a single-machine local board), installs the background login service pointing at the native launcher, and reports which local colleagues came online.
+
+> **Linux:** `setup` verifies the managed install and prints the `glade-board up` command to supervise with `systemd` or your preferred process manager.
+
+> **Upgrading from `0.4.0`:** Re-run `install.sh` or `install.ps1` once, then run `glade-board setup` to migrate your login service off the legacy `0.4.0` npm/shim launcher onto the native `glade-board` binary. Your existing `targets.toml` is preserved automatically.
 
 Check what came online (on Windows, open a fresh terminal first so the updated `PATH` takes effect). `status` groups ready colleagues by billing domain—for example, `codex` under `Personal` is the `personal-codex` target in `targets.toml`:
 
@@ -32,7 +46,7 @@ $ glade-board status
 
 ## 2. Connect your editor via MCP
 
-Day-to-day delegation runs straight from your editor's agent over MCP. Register the managed `glade-board` launcher directly in your stdio MCP client (Cursor, Claude Code, Antigravity, Codex, VS Code), and set `GLADE_ORIGIN_HOST` so delegations record which host commissioned them and guard against cross-host settlement:
+Day-to-day delegation runs straight from your editor's agent over MCP. Register the native `glade-board` launcher directly in your stdio MCP client (Cursor, Claude Code, Antigravity, Codex, VS Code), and set `GLADE_ORIGIN_HOST` so delegations record which host commissioned them and guard against cross-host settlement:
 
 ```json
 {
@@ -48,7 +62,7 @@ Day-to-day delegation runs straight from your editor's agent over MCP. Register 
 }
 ```
 
-Use `command: "glade-board"` (not `npx @gladeai/glade-board mcp`): `glade-board update` and `glade-board fleet update` keep the managed launcher current automatically, whereas unpinned `npx` can stay stuck on an older cached package version.
+Use `command: "glade-board"`: `glade-board update` and `glade-board fleet update` keep the managed launcher current automatically with zero npm cache drift.
 
 That gives your agent `board_list_colleagues`, `board_delegate`, `board_list_threads`, `board_inspect`, and `board_review`. Ask it to delegate a task (for example, *"ask Codex on Studio to check Windows path handling in this repo"*) and it handles thread creation, polling, and consumption.
 
@@ -65,10 +79,11 @@ glade-board project add --personal
 
 ## Adding another machine
 
-Run setup on your second machine (such as a Windows or Linux workstation), then register the same repository inside its local checkout:
+Install and run setup on your second machine (such as a Windows or Linux workstation), then register the same repository inside its local checkout:
 
 ```powershell
-npx -y @gladeai/glade-board@latest setup
+irm https://raw.githubusercontent.com/gladeai/glade-board/main/install.ps1 | iex
+glade-board setup
 cd C:\projects\app
 glade-board project add
 ```
@@ -144,6 +159,12 @@ Or roll an update out to every machine connected to your hosted [▲ board](http
 glade-board fleet update --wait
 ```
 
-Pass `--version <x.y.z>` to pin an exact release, `--machine <id-or-name>` to target specific machines, or `--allow-downgrade` on local `update` to roll back. See [Architecture & Invariants](/docs/architecture#managed-self-update--fleet-trust-boundaries) for how the managed install and fleet trust boundaries work.
+Pass `--version <x.y.z>` to pin an exact release, `--machine <id-or-name>` to target specific machines, or `--allow-downgrade` on local `update` to roll back.
+
+If a machine was installed via an external package manager (`origin: "package-manager"`, such as Homebrew, Scoop, or mise), `glade-board update` refuses to mutate package-manager-owned files and prints the package manager's upgrade command; during `glade-board fleet update`, that machine reports `skipped` with its upgrade hint rather than failing. See [Architecture & Invariants](/docs/architecture#managed-self-update--fleet-trust-boundaries) for details.
+
+## Programmatic TypeScript libraries
+
+`@gladeai/glade-board` and `@gladeai/glade-board-protocol` are published on npm as TypeScript libraries for embedding Board delegation contracts or programmatic helpers in Node.js 24+ or browser apps. End-user CLI installs should use `install.sh` / `install.ps1` (GitHub Releases) so the native binary and bundled Node.js runtime stay in lockstep.
 
 For troubleshooting, check `glade-board status --verbose` and `glade-board logs --lines 80`.

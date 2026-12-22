@@ -6,6 +6,18 @@ description = "Delegate through VS Code Agent Host, Claude Code, Google Antigrav
 repository = "https://github.com/gladeai/glade-board"
 publish = false
 
+[lib]
+name = "glade_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glade-worker"
+path = "src/main.rs"
+
+[[bin]]
+name = "glade-board"
+path = "src/bin/glade-board.rs"
+
 [dependencies]
 ahp = "=1.0.0"
 ahp-types = "=1.0.0"
@@ -25,6 +37,10 @@ cap-std = "4"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
 notify = "8"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

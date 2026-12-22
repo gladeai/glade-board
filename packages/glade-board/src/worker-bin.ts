@@ -1,21 +1,37 @@
 import { execFileSync } from 'node:child_process'
 import { accessSync, constants, readFileSync } from 'node:fs'
 import { access, readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse as parseToml } from 'smol-toml'
 
-export const SUPPORTED_PLATFORM_PACKAGES = {
-  'darwin-arm64': '@gladeai/glade-board-darwin-arm64',
-  'darwin-x64': '@gladeai/glade-board-darwin-x64',
-  'linux-x64': '@gladeai/glade-board-linux-x64',
-  'win32-x64': '@gladeai/glade-board-win32-x64',
-  'win32-arm64': '@gladeai/glade-board-win32-arm64',
-} as const
+export const SUPPORTED_RELEASE_PLATFORMS = [
+  'darwin-arm64',
+  'darwin-x64',
+  'linux-x64',
+  'win32-x64',
+  'win32-arm64',
+] as const
 
-export type SupportedPlatformKey = keyof typeof SUPPORTED_PLATFORM_PACKAGES
+export type SupportedPlatformKey = (typeof SUPPORTED_RELEASE_PLATFORMS)[number]
+
+export function releasePlatformKey(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): SupportedPlatformKey | null {
+  const key = `${platform}-${arch}`
+  if ((SUPPORTED_RELEASE_PLATFORMS as readonly string[]).includes(key)) {
+    return key as SupportedPlatformKey
+  }
+  return null
+}
+
+export function boardBinaryFilename(
+  platform: NodeJS.Platform = process.platform,
+): 'glade-board.exe' | 'glade-board' {
+  return platform === 'win32' ? 'glade-board.exe' : 'glade-board'
+}
 
 export function workerBinaryFilename(
   platform: NodeJS.Platform = process.platform,
@@ -23,19 +39,10 @@ export function workerBinaryFilename(
   return platform === 'win32' ? 'glade-worker.exe' : 'glade-worker'
 }
 
-/**
- * Map a Node `(platform, arch)` pair to its lockstep optionalDependency
- * package name, or `null` when no prebuilt npm platform package exists.
- */
-export function platformPackageName(
+function nativeBinaryFilenames(
   platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-): string | null {
-  const key = `${platform}-${arch}`
-  if (key in SUPPORTED_PLATFORM_PACKAGES) {
-    return SUPPORTED_PLATFORM_PACKAGES[key as SupportedPlatformKey]
-  }
-  return null
+): readonly string[] {
+  return [boardBinaryFilename(platform), workerBinaryFilename(platform)]
 }
 
 function isExecutableFileSync(
@@ -104,6 +111,117 @@ async function readCargoConfigTargetDir(
   }
 }
 
+function resolveManagedRootFromEnv(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  explicitManagedRoot?: string | null | undefined,
+): string | null {
+  if (explicitManagedRoot === null) return null
+  if (explicitManagedRoot && explicitManagedRoot.trim().length > 0) {
+    return resolve(explicitManagedRoot)
+  }
+  const fromEnv =
+    env.GLADE_BOARD_MANAGED_ROOT?.trim() || env.GLADE_BOARD_HOME?.trim()
+  if (fromEnv) return resolve(fromEnv)
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim()
+    if (localAppData) return join(localAppData, 'glade-board')
+    const userProfile = env.USERPROFILE?.trim()
+    if (userProfile) return join(userProfile, 'AppData', 'Local', 'glade-board')
+    return null
+  }
+  const xdgData = env.XDG_DATA_HOME?.trim()
+  if (xdgData) return join(xdgData, 'glade-board')
+  const home = env.HOME?.trim()
+  if (home) return join(home, '.local', 'share', 'glade-board')
+  return null
+}
+
+function siblingBinaryCandidates(
+  resolveFrom: string | URL,
+  platform: NodeJS.Platform,
+): string[] {
+  let baseFile: string
+  try {
+    baseFile =
+      resolveFrom instanceof URL || resolveFrom.startsWith('file://')
+        ? fileURLToPath(resolveFrom)
+        : resolve(resolveFrom)
+  } catch {
+    return []
+  }
+  const dir = dirname(baseFile)
+  const names = nativeBinaryFilenames(platform)
+  const out: string[] = []
+  // Bundled archive layouts:
+  // - <ver>/runtime/dist/worker-bin.js -> <ver>/bin/glade-board(.exe)
+  // - <ver>/runtime/cli.mjs            -> <ver>/bin/glade-board(.exe)
+  // - <ver>/bin/glade-board(.exe)
+  for (const rel of [join('..', '..', 'bin'), join('..', 'bin'), 'bin', '.']) {
+    for (const name of names) {
+      out.push(resolve(dir, rel, name))
+    }
+  }
+  return out
+}
+
+function managedInstallCandidatesFromRaw(
+  rawState: string,
+  managedRoot: string,
+  platform: NodeJS.Platform,
+): string[] {
+  try {
+    const parsed = JSON.parse(rawState) as {
+      readonly version?: unknown
+      readonly binaryPath?: unknown
+    }
+    const candidates: string[] = []
+    if (
+      typeof parsed.binaryPath === 'string' &&
+      parsed.binaryPath.trim().length > 0
+    ) {
+      candidates.push(parsed.binaryPath.trim())
+    }
+    if (
+      typeof parsed.version === 'string' &&
+      parsed.version.trim().length > 0
+    ) {
+      for (const name of nativeBinaryFilenames(platform)) {
+        candidates.push(
+          join(managedRoot, 'versions', parsed.version.trim(), 'bin', name),
+        )
+      }
+    }
+    return candidates
+  } catch {
+    return []
+  }
+}
+
+function readManagedInstallCandidatesSync(
+  managedRoot: string,
+  platform: NodeJS.Platform,
+): string[] {
+  try {
+    const raw = readFileSync(join(managedRoot, 'current.json'), 'utf8')
+    return managedInstallCandidatesFromRaw(raw, managedRoot, platform)
+  } catch {
+    return []
+  }
+}
+
+async function readManagedInstallCandidates(
+  managedRoot: string,
+  platform: NodeJS.Platform,
+): Promise<string[]> {
+  try {
+    const raw = await readFile(join(managedRoot, 'current.json'), 'utf8')
+    return managedInstallCandidatesFromRaw(raw, managedRoot, platform)
+  } catch {
+    return []
+  }
+}
+
 function findOnPath(
   names: readonly string[],
   platform: NodeJS.Platform,
@@ -130,20 +248,6 @@ function findOnPath(
   return null
 }
 
-function resolvePlatformPackageBinary(
-  pkgName: string,
-  filename: string,
-  resolveFrom: string | URL,
-): string | null {
-  try {
-    const require = createRequire(resolveFrom)
-    const pkgJsonPath = require.resolve(`${pkgName}/package.json`)
-    return join(dirname(pkgJsonPath), 'bin', filename)
-  } catch {
-    return null
-  }
-}
-
 export interface ResolveGladeWorkerBinaryOptions {
   /** Explicit CLI `--binary` override path. */
   readonly explicitPath?: string | undefined
@@ -153,14 +257,16 @@ export interface ResolveGladeWorkerBinaryOptions {
   readonly platform?: NodeJS.Platform | undefined
   /** CPU arch override for deterministic testing. */
   readonly arch?: string | undefined
-  /** Module URL/path used for `createRequire` package resolution. */
+  /** Module URL/path used for sibling binary lookup. */
   readonly resolveFrom?: string | URL | undefined
+  /** Managed install root override (`null` disables `current.json` lookup). */
+  readonly managedRoot?: string | null | undefined
   /** Repository root override for Cargo dev-build lookup. */
   readonly repoRoot?: string | undefined
   /**
-   * Allow falling back to `glade-worker` / legacy `agent-delegation` on PATH
-   * when no explicit override, platform package, or local Cargo build exists.
-   * Defaults to `true`.
+   * Allow falling back to `glade-board` / `glade-worker` / legacy
+   * `agent-delegation` on PATH when no explicit override, sibling/managed
+   * install, or local Cargo build exists. Defaults to `true`.
    */
   readonly allowPathFallback?: boolean | undefined
   /** Optional custom PATH lookup hook for deterministic testing. */
@@ -170,8 +276,8 @@ export interface ResolveGladeWorkerBinaryOptions {
 }
 
 /**
- * Synchronously locate an installed lockstep platform binary or local Cargo
- * build of `glade-worker`, returning `null` if none exists on disk.
+ * Synchronously locate the native `glade-board` / `glade-worker` binary,
+ * returning `null` if none exists on disk.
  */
 export function findWorkerBinarySync(
   options: ResolveGladeWorkerBinaryOptions | string = {},
@@ -180,9 +286,8 @@ export function findWorkerBinarySync(
     typeof options === 'string' ? { explicitPath: options } : options
   const env = opts.env ?? process.env
   const platform = opts.platform ?? process.platform
-  const arch = opts.arch ?? process.arch
-  const filename = workerBinaryFilename(platform)
 
+  // 1. Explicit override or env var
   const explicitOverride =
     opts.explicitPath?.trim() ||
     env.GLADE_WORKER_BIN?.trim() ||
@@ -193,15 +298,26 @@ export function findWorkerBinarySync(
       : null
   }
 
-  const pkgName = platformPackageName(platform, arch)
-  if (pkgName) {
-    const resolveFrom = opts.resolveFrom ?? import.meta.url
-    const pkgBin = resolvePlatformPackageBinary(pkgName, filename, resolveFrom)
-    if (pkgBin && isExecutableFileSync(pkgBin, platform)) {
-      return pkgBin
+  // 2. Sibling binary in self-contained release archive or active managed install
+  const resolveFrom = opts.resolveFrom ?? import.meta.url
+  for (const candidate of siblingBinaryCandidates(resolveFrom, platform)) {
+    if (isExecutableFileSync(candidate, platform)) {
+      return candidate
+    }
+  }
+  const managedRoot = resolveManagedRootFromEnv(env, platform, opts.managedRoot)
+  if (managedRoot) {
+    for (const candidate of readManagedInstallCandidatesSync(
+      managedRoot,
+      platform,
+    )) {
+      if (isExecutableFileSync(candidate, platform)) {
+        return candidate
+      }
     }
   }
 
+  // 3. Local dev Cargo build fallback
   const cargoTargetDirs: string[] = []
   const envCargoTarget = env.CARGO_TARGET_DIR?.trim()
   if (envCargoTarget) cargoTargetDirs.push(resolve(envCargoTarget))
@@ -219,11 +335,11 @@ export function findWorkerBinarySync(
   cargoTargetDirs.push(join(repoRoot, 'target'))
 
   const seenDirs = new Set<string>()
-  for (const binName of [filename]) {
-    for (const targetDir of cargoTargetDirs) {
-      if (seenDirs.has(`${binName}:${targetDir}`)) continue
-      seenDirs.add(`${binName}:${targetDir}`)
-      for (const profile of ['release', 'debug'] as const) {
+  for (const targetDir of cargoTargetDirs) {
+    if (seenDirs.has(targetDir)) continue
+    seenDirs.add(targetDir)
+    for (const profile of ['release', 'debug'] as const) {
+      for (const binName of nativeBinaryFilenames(platform)) {
         const candidate = join(targetDir, profile, binName)
         if (isExecutableFileSync(candidate, platform)) {
           return candidate
@@ -236,17 +352,20 @@ export function findWorkerBinarySync(
 }
 
 /**
- * Resolve the local `glade-worker` native binary without ever downloading
- * binaries at runtime.
+ * Resolve the local native `glade-board` / `glade-worker` binary without ever
+ * downloading binaries at runtime.
  *
  * Resolution order:
  * 1. Explicit override argument (`explicitPath`) or env `GLADE_WORKER_BIN`
  *    (with legacy fallback `AGENT_DELEGATION_BIN`).
- * 2. Installed lockstep npm platform package `@gladeai/glade-board-<os>-<arch>`
- *    (`bin/glade-worker` or `bin/glade-worker.exe`) resolved via `createRequire`.
- * 3. Local dev Cargo build fallback (`CARGO_TARGET_DIR`, `~/.cargo/config.toml`
- *    `build.target-dir`, or `<repoRoot>/target/{release,debug}/glade-worker`).
- * 4. Optional `PATH` lookup for `glade-worker` (or legacy `agent-delegation`).
+ * 2. Sibling native binary in a self-contained release archive
+ *    (`../bin/glade-board(.exe)` / `../../bin/glade-board(.exe)`) or active
+ *    managed install (`current.json`).
+ * 3. Local dev Cargo build fallback (`CARGO_TARGET_DIR`,
+ *    `<repoRoot>/.cargo/config.toml`, `~/.cargo/config.toml`, or
+ *    `<repoRoot>/target/{release,debug}/{glade-board,glade-worker}`).
+ * 4. Optional `PATH` lookup for `glade-board`, `glade-worker`, or legacy
+ *    `agent-delegation`.
  */
 export async function resolveGladeWorkerBinary(
   options: ResolveGladeWorkerBinaryOptions = {},
@@ -254,7 +373,6 @@ export async function resolveGladeWorkerBinary(
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
   const arch = options.arch ?? process.arch
-  const filename = workerBinaryFilename(platform)
   const checked: string[] = []
 
   // 1. Explicit override or env var
@@ -268,19 +386,32 @@ export async function resolveGladeWorkerBinary(
     }
     throw new Error(
       `Configured glade-worker binary at "${explicitOverride}" does not exist or is not executable. ` +
-        'Check --binary / GLADE_WORKER_BIN (or unset it to use the bundled platform package).',
+        'Check --binary / GLADE_WORKER_BIN (or unset it to use the installed glade-board binary).',
     )
   }
 
-  // 2. Installed lockstep npm platform package
-  const pkgName = platformPackageName(platform, arch)
-  if (pkgName) {
-    const resolveFrom = options.resolveFrom ?? import.meta.url
-    const pkgBin = resolvePlatformPackageBinary(pkgName, filename, resolveFrom)
-    if (pkgBin) {
-      checked.push(pkgBin)
-      if (await isExecutableFile(pkgBin, platform)) {
-        return pkgBin
+  // 2. Sibling binary in self-contained archive or active managed install
+  const resolveFrom = options.resolveFrom ?? import.meta.url
+  for (const candidate of siblingBinaryCandidates(resolveFrom, platform)) {
+    checked.push(candidate)
+    if (await isExecutableFile(candidate, platform)) {
+      return candidate
+    }
+  }
+  const managedRoot = resolveManagedRootFromEnv(
+    env,
+    platform,
+    options.managedRoot,
+  )
+  if (managedRoot) {
+    const managedCandidates = await readManagedInstallCandidates(
+      managedRoot,
+      platform,
+    )
+    for (const candidate of managedCandidates) {
+      checked.push(candidate)
+      if (await isExecutableFile(candidate, platform)) {
+        return candidate
       }
     }
   }
@@ -305,11 +436,11 @@ export async function resolveGladeWorkerBinary(
   cargoTargetDirs.push(join(repoRoot, 'target'))
 
   const seenDirs = new Set<string>()
-  for (const binName of [filename]) {
-    for (const targetDir of cargoTargetDirs) {
-      if (seenDirs.has(`${binName}:${targetDir}`)) continue
-      seenDirs.add(`${binName}:${targetDir}`)
-      for (const profile of ['release', 'debug'] as const) {
+  for (const targetDir of cargoTargetDirs) {
+    if (seenDirs.has(targetDir)) continue
+    seenDirs.add(targetDir)
+    for (const profile of ['release', 'debug'] as const) {
+      for (const binName of nativeBinaryFilenames(platform)) {
         const candidate = join(targetDir, profile, binName)
         checked.push(candidate)
         if (await isExecutableFile(candidate, platform)) {
@@ -319,9 +450,9 @@ export async function resolveGladeWorkerBinary(
     }
   }
 
-  // 4. Optional PATH fallback (dev / custom installs)
+  // 4. Optional PATH fallback
   if (options.allowPathFallback !== false) {
-    const names = ['glade-worker', 'agent-delegation']
+    const names = ['glade-board', 'glade-worker', 'agent-delegation']
     const found = options.lookupOnPath
       ? options.lookupOnPath(names)
       : findOnPath(names, platform, env)
@@ -330,14 +461,15 @@ export async function resolveGladeWorkerBinary(
     }
   }
 
-  const pkgHint = pkgName
-    ? `Expected optional dependency ${pkgName} (install without --omit=optional, or reinstall @gladeai/glade-board).`
-    : `No prebuilt @gladeai/glade-board platform package is published for ${platform}/${arch}.`
+  const platformKey = releasePlatformKey(platform, arch)
+  const installHint = platformKey
+    ? `Install a self-contained glade-board release for ${platformKey} via install.sh / install.ps1.`
+    : `No prebuilt glade-board release archive is published for ${platform}/${arch}.`
   const checkedNote =
     checked.length > 0 ? `\n  Checked: ${checked.slice(0, 4).join(', ')}` : ''
   throw new Error(
-    `Could not locate the glade-worker native binary for ${platform}/${arch}. ${pkgHint} ` +
-      'For local development, run `cargo build --release -p glade-worker` or set GLADE_WORKER_BIN=/path/to/glade-worker.' +
+    `Could not locate the native glade-board / glade-worker binary for ${platform}/${arch}. ${installHint} ` +
+      'For local development, run `cargo build --release -p glade-worker` or set GLADE_WORKER_BIN=/path/to/glade-board.' +
       checkedNote,
   )
 }

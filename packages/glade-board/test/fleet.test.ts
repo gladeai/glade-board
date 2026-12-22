@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readlink, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { gzipSync } from 'node:zlib'
 import { board as createBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
@@ -20,33 +23,96 @@ import {
   type FleetUpdateDirective,
 } from '../src/fleet.ts'
 import {
-  MANAGED_BOARD_PACKAGE,
   readManagedInstallState,
   resolveManagedInstallPaths,
-  type NpmRunner,
 } from '../src/install.ts'
 import { runSupervisedWorkers } from '../src/supervisor.ts'
+import { releasePlatformKey } from '../src/worker-bin.ts'
 
-function fakeNpm(): { run: NpmRunner; calls: (readonly string[])[] } {
-  const calls: (readonly string[])[] = []
-  const run: NpmRunner = async (argv) => {
-    calls.push(argv)
-    const prefix = argv[argv.indexOf('--prefix') + 1]!
-    const spec = argv[argv.length - 1]!
-    const version = spec.slice(spec.lastIndexOf('@') + 1)
-    const pkgDir = join(
-      prefix,
-      'node_modules',
-      ...MANAGED_BOARD_PACKAGE.split('/'),
-    )
-    await mkdir(join(pkgDir, 'dist'), { recursive: true })
-    await writeFile(
-      join(pkgDir, 'package.json'),
-      JSON.stringify({ name: MANAGED_BOARD_PACKAGE, version }),
-    )
-    await writeFile(join(pkgDir, 'dist', 'cli.js'), 'console.log("ok")\n')
+function buildTarGz(
+  entries: ReadonlyArray<{
+    readonly path: string
+    readonly content: string | Buffer
+    readonly mode?: number
+  }>,
+): Buffer {
+  const blocks: Buffer[] = []
+  for (const entry of entries) {
+    const body = Buffer.isBuffer(entry.content)
+      ? entry.content
+      : Buffer.from(entry.content, 'utf8')
+    const header = Buffer.alloc(512, 0)
+    const nameBytes = Buffer.from(entry.path, 'utf8')
+    nameBytes.copy(header, 0, 0, Math.min(nameBytes.length, 100))
+    const modeOctal = (entry.mode ?? 0o644).toString(8).padStart(7, '0')
+    Buffer.from(`${modeOctal}\0`, 'ascii').copy(header, 100)
+    Buffer.from('0000000\0', 'ascii').copy(header, 108)
+    Buffer.from('0000000\0', 'ascii').copy(header, 116)
+    const sizeOctal = body.length.toString(8).padStart(11, '0')
+    Buffer.from(`${sizeOctal}\0`, 'ascii').copy(header, 124)
+    Buffer.from('00000000000\0', 'ascii').copy(header, 136)
+    Buffer.from('        ', 'ascii').copy(header, 148)
+    header[156] = '0'.charCodeAt(0)
+    Buffer.from('ustar\0', 'ascii').copy(header, 257)
+    Buffer.from('00', 'ascii').copy(header, 263)
+
+    let sum = 0
+    for (let i = 0; i < 512; i += 1) sum += header[i]!
+    const checksumOctal = sum.toString(8).padStart(6, '0')
+    Buffer.from(`${checksumOctal}\0 `, 'ascii').copy(header, 148)
+
+    blocks.push(header)
+    if (body.length > 0) {
+      blocks.push(body)
+      const rem = body.length % 512
+      if (rem !== 0) {
+        blocks.push(Buffer.alloc(512 - rem, 0))
+      }
+    }
   }
-  return { run, calls }
+  blocks.push(Buffer.alloc(1024, 0))
+  return gzipSync(Buffer.concat(blocks))
+}
+
+async function createOfflineRelease(
+  releasesDir: string,
+  version: string,
+  platform: string,
+): Promise<string> {
+  const versionDir = join(releasesDir, `v${version}`)
+  await mkdir(versionDir, { recursive: true })
+  const archiveName = `glade-board-v${version}-${platform}.tar.gz`
+  const archiveBytes = buildTarGz([
+    {
+      path: 'bin/glade-board',
+      content: `#!/bin/sh\necho "glade-board ${version}"\n`,
+      mode: 0o755,
+    },
+    {
+      path: 'runtime/node',
+      content: '#!/bin/sh\necho "v24.24.0"\n',
+      mode: 0o755,
+    },
+    {
+      path: 'runtime/cli.mjs',
+      content: `console.log("glade-board ${version}")\n`,
+      mode: 0o644,
+    },
+  ])
+  await writeFile(join(versionDir, archiveName), archiveBytes)
+  const sha = createHash('sha256').update(archiveBytes).digest('hex')
+  await writeFile(
+    join(versionDir, 'SHA256SUMS'),
+    `${sha}  ${archiveName}\n`,
+    'utf8',
+  )
+  return pathToFileURL(releasesDir).href
+}
+
+function testUnixPlatform(): string {
+  const host = releasePlatformKey(process.platform, process.arch)
+  if (host && !host.startsWith('win32-')) return host
+  return 'linux-x64'
 }
 
 function makeDirective(
@@ -371,8 +437,14 @@ describe('fleet update end-to-end on authenticated Board', () => {
       )
       assert.equal(posted.threadId, pending.messageId)
 
-      // 3. Worker executes the fleet update using fakeNpm (--ignore-scripts).
-      const npm = fakeNpm()
+      // 3. Worker executes the fleet update using an offline release archive via Rust glade-worker.
+      const platform = testUnixPlatform()
+      const releasesDir = join(rootDir, 'releases')
+      const releaseBaseUrl = await createOfflineRelease(
+        releasesDir,
+        '0.15.0',
+        platform,
+      )
       const exec = await executeFleetUpdate({
         board: b,
         directive: pending,
@@ -381,16 +453,18 @@ describe('fleet update end-to-end on authenticated Board', () => {
         machineId: 'mac:Studio',
         machineName: 'Mac',
         currentVersion: '0.14.0',
-        npm: npm.run,
+        releaseBaseUrl,
+        platform,
       })
       assert.equal(exec.ok, true)
       assert.equal(exec.version, '0.15.0')
-      assert.ok(npm.calls[0]?.includes('--ignore-scripts'))
 
       const paths = resolveManagedInstallPaths(rootDir, { launcherDir })
       const state = await readManagedInstallState(paths)
       assert.equal(state?.version, '0.15.0')
-      assert.ok((await readFile(paths.launcherPath, 'utf8')).includes('0.15.0'))
+      if (process.platform !== 'win32') {
+        assert.ok((await readlink(paths.launcherPath)).includes('0.15.0'))
+      }
 
       // 4. Transparent status reply is visible on the thread.
       const statuses = await readFleetUpdateStatuses(b, posted.threadId)
@@ -419,10 +493,10 @@ describe('fleet update end-to-end on authenticated Board', () => {
     }
   })
 
-  it('posts skipped (not failed) when local npm min-release-age blocks the fleet target version', async () => {
-    const rootDir = await mkdtemp(join(tmpdir(), 'glade-fleet-age-'))
+  it('posts skipped (not failed) with upgradeHint when machine install origin is package-manager', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'glade-fleet-pm-'))
     const launcherDir = join(rootDir, 'bin')
-    const srv = await startHttpBoard('vercel:user:owner-age', 'owner-age')
+    const srv = await startHttpBoard('vercel:user:owner-pm', 'owner-pm')
     try {
       const b = srv.client
       await ensureFleetSchemas(b)
@@ -436,11 +510,6 @@ describe('fleet update end-to-end on authenticated Board', () => {
       })
       assert.ok(pending)
 
-      const blockedNpm: NpmRunner = async () => {
-        throw new Error(
-          'npm error notarget No matching version found for @gladeai/glade-board@0.15.0 with a date before 12/14/2026, 5:50:47 PM.',
-        )
-      }
       const res = await executeFleetUpdate({
         board: b,
         directive: pending,
@@ -449,14 +518,16 @@ describe('fleet update end-to-end on authenticated Board', () => {
         machineId: 'mac:WorkMac',
         machineName: 'Work Mac',
         currentVersion: '0.14.0',
-        npm: blockedNpm,
+        origin: 'package-manager',
+        packageManager: 'homebrew',
+        upgradeHint: 'brew upgrade glade-board',
       })
       assert.equal(res.ok, false)
 
       const statuses = await readFleetUpdateStatuses(b, posted.threadId)
       assert.equal(statuses.length, 1)
       assert.equal(statuses[0]!.phase, 'skipped')
-      assert.match(statuses[0]!.detail ?? '', /held by npm release-age policy/)
+      assert.match(statuses[0]!.detail ?? '', /brew upgrade glade-board/)
     } finally {
       await srv.close()
       await rm(rootDir, { recursive: true, force: true })
