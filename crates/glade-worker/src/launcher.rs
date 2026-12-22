@@ -115,8 +115,17 @@ pub fn find_outer_launcher_dispatch_target(
     if sibling_runtime_for_exe(canonical_exe).is_some() {
         return None;
     }
-    // Never redirect cargo target builds inside a repository checkout to a user's
-    // globally installed managed version!
+    // Only binaries living inside a `bin/` launcher directory (e.g. `<root>/bin/glade-board.exe`
+    // or `~/.local/bin/glade-board`) act as outer managed launchers; never redirect Cargo
+    // target builds (such as `<target-dir>/debug/glade-board`) to a global managed install.
+    if !raw_exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "bin")
+    {
+        return None;
+    }
+    // Never redirect builds inside a repository checkout to a globally installed managed version.
     if find_dev_cli_js(canonical_exe, None).is_some() {
         return None;
     }
