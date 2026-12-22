@@ -2,9 +2,7 @@
 //   - crates/glade-worker/Cargo.toml
 //   - Cargo.lock (glade-worker package version)
 //   - packages/protocol/package.json
-//   - packages/glade-board/package.json (version + optionalDependencies)
-//   - packages/npm-platforms/*/package.json
-//   - pnpm-lock.yaml (optionalDependencies specifiers)
+//   - packages/glade-board/package.json
 //   - packages/glade-board/src/mcp.ts (serverInfo.version)
 //
 // Usage:
@@ -13,14 +11,6 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
-const PLATFORM_KEYS = [
-  'darwin-arm64',
-  'darwin-x64',
-  'linux-x64',
-  'win32-x64',
-  'win32-arm64',
-] as const
 
 const STRICT_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
@@ -40,15 +30,9 @@ const rawTarget =
 
 const cargoTomlPath = join(repoRoot, 'crates', 'glade-worker', 'Cargo.toml')
 const cargoLockPath = join(repoRoot, 'Cargo.lock')
-const pnpmLockPath = join(repoRoot, 'pnpm-lock.yaml')
 const protocolPkgPath = join(repoRoot, 'packages', 'protocol', 'package.json')
 const mainPkgPath = join(repoRoot, 'packages', 'glade-board', 'package.json')
 const mcpTsPath = join(repoRoot, 'packages', 'glade-board', 'src', 'mcp.ts')
-const platformPkgPaths = PLATFORM_KEYS.map((key) => ({
-  key,
-  name: `@gladeai/glade-board-${key}`,
-  path: join(repoRoot, 'packages', 'npm-platforms', key, 'package.json'),
-}))
 
 function readCargoLockVersion(lockText: string): string {
   const match =
@@ -72,35 +56,6 @@ function replaceCargoLockVersion(lockText: string, version: string): string {
     )
   }
   return lockText.replace(pattern, `$1"${version}"`)
-}
-
-function readPnpmLockPlatformSpecifier(
-  lockText: string,
-  pkgName: string,
-): string | undefined {
-  const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = new RegExp(
-    `'${escaped}':\\r?\\n\\s+specifier:\\s*([^\\r\\n]+)`,
-  ).exec(lockText)
-  return match?.[1]?.trim()
-}
-
-function replacePnpmLockPlatformSpecifiers(
-  lockText: string,
-  version: string,
-): string {
-  let updated = lockText
-  for (const p of platformPkgPaths) {
-    const escaped = p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const pattern = new RegExp(
-      `('${escaped}':\\r?\\n\\s+specifier:\\s*)([^\\r\\n]+)`,
-    )
-    if (!pattern.test(updated)) {
-      throw new Error(`Could not find ${p.name} specifier in ${pnpmLockPath}`)
-    }
-    updated = updated.replace(pattern, `$1${version}`)
-  }
-  return updated
 }
 
 function readCargoVersion(tomlText: string): string {
@@ -135,7 +90,6 @@ function replaceCargoVersion(tomlText: string, version: string): string {
 if (checkMode) {
   const mainPkg = JSON.parse(await readFile(mainPkgPath, 'utf8')) as {
     readonly version: string
-    readonly optionalDependencies?: Readonly<Record<string, string>>
   }
   const expected = (rawTarget ?? mainPkg.version).replace(/^v/, '')
   if (!STRICT_SEMVER.test(expected)) {
@@ -157,22 +111,6 @@ if (checkMode) {
       `packages/protocol/package.json: ${protocolPkg.version} !== ${expected}`,
     )
   }
-  for (const p of platformPkgPaths) {
-    const pkg = JSON.parse(await readFile(p.path, 'utf8')) as {
-      readonly version: string
-    }
-    if (pkg.version !== expected) {
-      mismatches.push(
-        `packages/npm-platforms/${p.key}/package.json: ${pkg.version} !== ${expected}`,
-      )
-    }
-    const optVer = mainPkg.optionalDependencies?.[p.name]
-    if (optVer !== expected) {
-      mismatches.push(
-        `packages/glade-board/package.json optionalDependencies["${p.name}"]: ${String(optVer)} !== ${expected}`,
-      )
-    }
-  }
   const cargoVersion = readCargoVersion(await readFile(cargoTomlPath, 'utf8'))
   if (cargoVersion !== expected) {
     mismatches.push(
@@ -183,16 +121,9 @@ if (checkMode) {
     await readFile(cargoLockPath, 'utf8'),
   )
   if (cargoLockVersion !== expected) {
-    mismatches.push(`Cargo.lock (glade-worker): ${cargoLockVersion} !== ${expected}`)
-  }
-  const pnpmLockText = await readFile(pnpmLockPath, 'utf8')
-  for (const p of platformPkgPaths) {
-    const spec = readPnpmLockPlatformSpecifier(pnpmLockText, p.name)
-    if (spec !== expected) {
-      mismatches.push(
-        `pnpm-lock.yaml optionalDependencies["${p.name}"]: ${String(spec)} !== ${expected}`,
-      )
-    }
+    mismatches.push(
+      `Cargo.lock (glade-worker): ${cargoLockVersion} !== ${expected}`,
+    )
   }
   const mcpText = await readFile(mcpTsPath, 'utf8')
   const mcpMatch =
@@ -224,7 +155,7 @@ if (!rawTarget) {
 const nextVersion = rawTarget.replace(/^v/, '')
 if (!STRICT_SEMVER.test(nextVersion)) {
   throw new Error(
-    `Invalid version "${rawTarget}": expected strict major.minor.patch (e.g. 0.2.0).`,
+    `Invalid version "${rawTarget}": expected strict major.minor.patch (e.g. 0.5.0).`,
   )
 }
 
@@ -244,35 +175,15 @@ const protocolPkg = JSON.parse(
 protocolPkg.version = nextVersion
 await writeFile(protocolPkgPath, `${JSON.stringify(protocolPkg, null, 2)}\n`)
 
-// 3. packages/glade-board/package.json + optionalDependencies
+// 3. packages/glade-board/package.json
 const mainPkg = JSON.parse(await readFile(mainPkgPath, 'utf8')) as Record<
   string,
   unknown
 >
 mainPkg.version = nextVersion
-const optDeps = (mainPkg.optionalDependencies ?? {}) as Record<string, string>
-for (const p of platformPkgPaths) {
-  optDeps[p.name] = nextVersion
-}
-mainPkg.optionalDependencies = optDeps
 await writeFile(mainPkgPath, `${JSON.stringify(mainPkg, null, 2)}\n`)
 
-// 4. packages/npm-platforms/*/package.json + pnpm-lock.yaml
-for (const p of platformPkgPaths) {
-  const pkg = JSON.parse(await readFile(p.path, 'utf8')) as Record<
-    string,
-    unknown
-  >
-  pkg.version = nextVersion
-  await writeFile(p.path, `${JSON.stringify(pkg, null, 2)}\n`)
-}
-const pnpmLockText = await readFile(pnpmLockPath, 'utf8')
-await writeFile(
-  pnpmLockPath,
-  replacePnpmLockPlatformSpecifiers(pnpmLockText, nextVersion),
-)
-
-// 5. packages/glade-board/src/mcp.ts
+// 4. packages/glade-board/src/mcp.ts
 const mcpText = await readFile(mcpTsPath, 'utf8')
 const updatedMcp = mcpText.replace(
   /(serverInfo:\s*\{\s*name:\s*'@gladeai\/glade-board',\s*version:\s*')[^']+(')/,
@@ -281,5 +192,5 @@ const updatedMcp = mcpText.replace(
 await writeFile(mcpTsPath, updatedMcp)
 
 console.log(
-  `Synced all lockstep packages, Cargo.toml, Cargo.lock, and pnpm-lock.yaml to ${nextVersion}`,
+  `Synced all lockstep packages, Cargo.toml, and Cargo.lock to ${nextVersion}`,
 )

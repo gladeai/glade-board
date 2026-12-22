@@ -12,9 +12,10 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import {
-  platformPackageName,
+  boardBinaryFilename,
+  releasePlatformKey,
   resolveGladeWorkerBinary,
-  SUPPORTED_PLATFORM_PACKAGES,
+  SUPPORTED_RELEASE_PLATFORMS,
   workerBinaryFilename,
 } from '../src/worker-bin.ts'
 
@@ -27,35 +28,22 @@ async function makeExecutable(filePath: string): Promise<void> {
 }
 
 describe('worker-bin lockstep platform resolution', () => {
-  it('maps all five supported OS/arch targets to lockstep platform packages', () => {
-    assert.deepEqual(Object.keys(SUPPORTED_PLATFORM_PACKAGES).sort(), [
+  it('maps all five supported OS/arch targets to GitHub Releases platform keys and filenames', () => {
+    assert.deepEqual([...SUPPORTED_RELEASE_PLATFORMS].sort(), [
       'darwin-arm64',
       'darwin-x64',
       'linux-x64',
       'win32-arm64',
       'win32-x64',
     ])
-    assert.equal(
-      platformPackageName('darwin', 'arm64'),
-      '@gladeai/glade-board-darwin-arm64',
-    )
-    assert.equal(
-      platformPackageName('darwin', 'x64'),
-      '@gladeai/glade-board-darwin-x64',
-    )
-    assert.equal(
-      platformPackageName('linux', 'x64'),
-      '@gladeai/glade-board-linux-x64',
-    )
-    assert.equal(
-      platformPackageName('win32', 'x64'),
-      '@gladeai/glade-board-win32-x64',
-    )
-    assert.equal(
-      platformPackageName('win32', 'arm64'),
-      '@gladeai/glade-board-win32-arm64',
-    )
-    assert.equal(platformPackageName('linux', 'arm64'), null)
+    assert.equal(releasePlatformKey('darwin', 'arm64'), 'darwin-arm64')
+    assert.equal(releasePlatformKey('darwin', 'x64'), 'darwin-x64')
+    assert.equal(releasePlatformKey('linux', 'x64'), 'linux-x64')
+    assert.equal(releasePlatformKey('win32', 'x64'), 'win32-x64')
+    assert.equal(releasePlatformKey('win32', 'arm64'), 'win32-arm64')
+    assert.equal(releasePlatformKey('linux', 'arm64'), null)
+    assert.equal(boardBinaryFilename('darwin'), 'glade-board')
+    assert.equal(boardBinaryFilename('win32'), 'glade-board.exe')
     assert.equal(workerBinaryFilename('darwin'), 'glade-worker')
     assert.equal(workerBinaryFilename('win32'), 'glade-worker.exe')
   })
@@ -113,26 +101,13 @@ describe('worker-bin lockstep platform resolution', () => {
     }
   })
 
-  it('resolves the bundled binary from the installed lockstep platform optionalDependency', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'glade-worker-bin-pkg-'))
+  it('resolves the sibling native glade-board binary in a self-contained release archive layout', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-worker-bin-sibling-'))
     try {
-      const consumerFile = join(dir, 'consumer.mjs')
+      const consumerFile = join(dir, 'runtime', 'dist', 'worker-bin.js')
+      await mkdir(join(dir, 'runtime', 'dist'), { recursive: true })
       await writeFile(consumerFile, 'export {}\n')
-      const pkgDir = join(
-        dir,
-        'node_modules',
-        '@gladeai',
-        'glade-board-darwin-arm64',
-      )
-      const binPath = join(pkgDir, 'bin', 'glade-worker')
-      await mkdir(join(pkgDir, 'bin'), { recursive: true })
-      await writeFile(
-        join(pkgDir, 'package.json'),
-        JSON.stringify({
-          name: '@gladeai/glade-board-darwin-arm64',
-          version: '0.1.0',
-        }),
-      )
+      const binPath = join(dir, 'bin', 'glade-board')
       await makeExecutable(binPath)
 
       const resolved = await resolveGladeWorkerBinary({
@@ -141,6 +116,7 @@ describe('worker-bin lockstep platform resolution', () => {
         arch: 'arm64',
         resolveFrom: pathToFileURL(consumerFile),
         repoRoot: join(dir, 'empty-repo'),
+        managedRoot: join(dir, 'empty-managed'),
         allowPathFallback: false,
       })
       assert.equal(await realpath(resolved), await realpath(binPath))
@@ -149,7 +125,49 @@ describe('worker-bin lockstep platform resolution', () => {
     }
   })
 
-  it('falls back to CARGO_TARGET_DIR release/debug builds during local development', async () => {
+  it('resolves the active managed install binary from current.json when no sibling binary exists', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-worker-bin-managed-'))
+    try {
+      const consumerFile = join(dir, 'consumer.mjs')
+      await writeFile(consumerFile, 'export {}\n')
+      const managedRoot = join(dir, 'managed')
+      const binPath = join(
+        managedRoot,
+        'versions',
+        '0.5.0',
+        'bin',
+        'glade-board',
+      )
+      await makeExecutable(binPath)
+      await writeFile(
+        join(managedRoot, 'current.json'),
+        JSON.stringify({
+          schemaVersion: 2,
+          version: '0.5.0',
+          origin: 'managed',
+          binaryPath: binPath,
+          nodePath: join(managedRoot, 'versions', '0.5.0', 'runtime', 'node'),
+          cliPath: join(managedRoot, 'versions', '0.5.0', 'runtime', 'cli.mjs'),
+          installedAt: '2026-12-22T00:00:00.000Z',
+        }),
+      )
+
+      const resolved = await resolveGladeWorkerBinary({
+        env: {},
+        platform: 'darwin',
+        arch: 'arm64',
+        resolveFrom: pathToFileURL(consumerFile),
+        repoRoot: join(dir, 'empty-repo'),
+        managedRoot: managedRoot,
+        allowPathFallback: false,
+      })
+      assert.equal(await realpath(resolved), await realpath(binPath))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('falls back to CARGO_TARGET_DIR release/debug builds (glade-board or glade-worker) during local development', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'glade-worker-bin-cargo-'))
     try {
       const consumerFile = join(dir, 'consumer.mjs')
@@ -164,11 +182,12 @@ describe('worker-bin lockstep platform resolution', () => {
         arch: 'arm64',
         resolveFrom: pathToFileURL(consumerFile),
         repoRoot: join(dir, 'empty-repo'),
+        managedRoot: join(dir, 'empty-managed'),
         allowPathFallback: false,
       })
       assert.equal(resolvedDebug, debugBin)
 
-      const releaseBin = join(cargoTarget, 'release', 'glade-worker')
+      const releaseBin = join(cargoTarget, 'release', 'glade-board')
       await makeExecutable(releaseBin)
       const resolvedRelease = await resolveGladeWorkerBinary({
         env: { CARGO_TARGET_DIR: cargoTarget, CARGO_HOME: join(dir, 'cargo') },
@@ -176,6 +195,7 @@ describe('worker-bin lockstep platform resolution', () => {
         arch: 'arm64',
         resolveFrom: pathToFileURL(consumerFile),
         repoRoot: join(dir, 'empty-repo'),
+        managedRoot: join(dir, 'empty-managed'),
         allowPathFallback: false,
       })
       assert.equal(resolvedRelease, releaseBin)
@@ -197,9 +217,10 @@ describe('worker-bin lockstep platform resolution', () => {
             arch: 'x64',
             resolveFrom: pathToFileURL(consumerFile),
             repoRoot: join(dir, 'empty-repo'),
+            managedRoot: join(dir, 'empty-managed'),
             allowPathFallback: false,
           }),
-        /Expected optional dependency @gladeai\/glade-board-linux-x64.*cargo build --release -p glade-worker/s,
+        /Could not locate the native glade-board \/ glade-worker binary for linux\/x64.*linux-x64.*cargo build --release -p glade-worker/s,
       )
     } finally {
       await rm(dir, { recursive: true, force: true })

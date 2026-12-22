@@ -136,13 +136,6 @@
     "cliui": "^9.0.1",
     "smol-toml": "^1.9.1"
   },
-  "optionalDependencies": {
-    "@gladeai/glade-board-darwin-arm64": "0.4.0",
-    "@gladeai/glade-board-darwin-x64": "0.4.0",
-    "@gladeai/glade-board-linux-x64": "0.4.0",
-    "@gladeai/glade-board-win32-x64": "0.4.0",
-    "@gladeai/glade-board-win32-arm64": "0.4.0"
-  },
   "devDependencies": {
     "@types/node": "24.10.4",
     "@types/react": "^19.3.4",

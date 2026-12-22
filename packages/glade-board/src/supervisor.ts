@@ -1,7 +1,9 @@
 import { join } from 'node:path'
 import {
   SESSIONS_RPC_CHANNEL,
+  type SessionRef,
   type SessionRegistry,
+  type SessionSummary,
 } from '@gladeai/glade-board-protocol/sessions'
 import {
   createAgentDelegationExecutor,
@@ -32,6 +34,9 @@ import {
   createSessionRegistry,
   handlePendingSessionRpcRequests,
   publishMachineSessionPresence,
+  watchSessions,
+  type SessionWatchEvent,
+  type WatchSessionsOptions,
 } from './sessions.ts'
 import {
   loadTargetsConfig,
@@ -85,6 +90,15 @@ export interface RunSupervisedWorkersOptions {
   readonly rpcFallbackIntervalMs?: number | undefined
   /** Optional session registry override for deterministic testing. */
   readonly sessionRegistry?: SessionRegistry | undefined
+  /**
+   * Optional session watch stream override for deterministic testing. When
+   * `sessionRegistry` is omitted, the supervisor drives session presence from
+   * `watchSessions` (snapshot bootstrap + live deltas) instead of polling
+   * `listSessions()`.
+   */
+  readonly watchSessions?: (
+    opts: WatchSessionsOptions,
+  ) => AsyncIterable<SessionWatchEvent>
   /**
    * Optional graceful drain signal: when aborted, stops claiming new tasks
    * immediately and waits for any in-flight provider turns to finish posting
@@ -158,13 +172,26 @@ export async function runSupervisedWorkers(
     localProjects: [],
     reconcileInFlight: false,
   }
+  const useSessionWatch = !opts.sessionRegistry
   const sessionRegistry =
-    opts.sessionRegistry ?? createSessionRegistry({ machineId })
+    opts.sessionRegistry ??
+    createSessionRegistry({
+      machineId,
+      workerBinaryPath: opts.binaryPath,
+      gladeBoardHome: paths.rootDir,
+    })
+  const watchSessionsFn = opts.watchSessions ?? watchSessions
   const answeredSessionRequests = new Set<string>()
+  const watchedSessions = new Map<string, SessionSummary>()
+  let lastWatchCursor: string | undefined
+  let watchedSnapshotReady = false
+  let watchedSessionsDirty = false
   let lastSessionDigest: string | undefined
   let lastSessionPublishedAtMs: number | undefined
   let sessionSchemasEnsured = false
   let sessionPresenceInFlight = false
+  const sessionPresenceState = { pending: false }
+  let sessionWatchCtrl: AbortController | null = null
   let sessionRpcInFlight = false
   const sessionRpcState = { pending: false }
   let sessionRpcEventsCtrl: AbortController | null = null
@@ -346,8 +373,10 @@ export async function runSupervisedWorkers(
       state.machineName = config.board?.name
       state.sessionShare = config.sessions?.share ?? 'off'
       if (state.sessionShare === 'off') {
+        stopSessionPresenceWatcher()
         stopSessionRpcEvents()
       } else {
+        startSessionPresenceWatcher()
         startSessionRpcEvents()
       }
       state.localProjects = config.projects
@@ -466,7 +495,141 @@ export async function runSupervisedWorkers(
     }
   }
 
+  const sessionSummaryKey = (ref: SessionRef): string =>
+    `${ref.machineId}:${ref.host}:${ref.nativeId}`
+
+  const canRunSessionPresence = () =>
+    state.sessionShare !== 'off' &&
+    !opts.once &&
+    !opts.signal.aborted &&
+    !opts.drainSignal?.aborted &&
+    !pendingFleetUpdate
+
+  const flushWatchedSessionPresence = async () => {
+    if (!watchedSnapshotReady || !canRunSessionPresence()) {
+      return
+    }
+    if (sessionPresenceInFlight) {
+      sessionPresenceState.pending = true
+      return
+    }
+    sessionPresenceInFlight = true
+    try {
+      do {
+        sessionPresenceState.pending = false
+        await ensureSessionSchemasOnce()
+        const published = await publishMachineSessionPresence(raw, {
+          machineId,
+          sessions: [...watchedSessions.values()],
+          lastDigest: lastSessionDigest,
+          lastPublishedAtMs: lastSessionPublishedAtMs,
+        })
+        lastSessionDigest = published.digest
+        lastSessionPublishedAtMs = published.publishedAtMs
+        loggedSessionPresenceError = false
+      } while (sessionPresenceState.pending && canRunSessionPresence())
+    } catch (err) {
+      if (!loggedSessionPresenceError) {
+        loggedSessionPresenceError = true
+        console.error(
+          `[glade-board] session presence publish failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    } finally {
+      sessionPresenceInFlight = false
+    }
+  }
+
+  const sleepWithAbort = (ms: number, signal: AbortSignal): Promise<void> =>
+    new Promise((resolve) => {
+      if (signal.aborted) {
+        resolve()
+        return
+      }
+      const onAbort = () => {
+        clearTimeout(t)
+        resolve()
+      }
+      const t = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+
+  const stopSessionPresenceWatcher = () => {
+    if (sessionWatchCtrl) {
+      sessionWatchCtrl.abort()
+      sessionWatchCtrl = null
+    }
+  }
+
+  const startSessionPresenceWatcher = () => {
+    if (!useSessionWatch || sessionWatchCtrl || !canRunSessionPresence()) {
+      return
+    }
+    const ctrl = new AbortController()
+    sessionWatchCtrl = ctrl
+    void (async () => {
+      let backoffMs = 1_000
+      try {
+        while (!ctrl.signal.aborted && canRunSessionPresence()) {
+          try {
+            for await (const event of watchSessionsFn({
+              machineId,
+              workerBinaryPath: opts.binaryPath,
+              gladeBoardHome: paths.rootDir,
+              limit: 40,
+              ...(lastWatchCursor ? { since: lastWatchCursor } : {}),
+              signal: ctrl.signal,
+            })) {
+              if (ctrl.signal.aborted) break
+              if (event.type === 'session_upserted') {
+                watchedSessions.set(
+                  sessionSummaryKey(event.session.ref),
+                  event.session,
+                )
+                watchedSessionsDirty = true
+              } else if (event.type === 'session_removed') {
+                if (watchedSessions.delete(sessionSummaryKey(event.ref))) {
+                  watchedSessionsDirty = true
+                }
+              } else if (event.type === 'cursor') {
+                lastWatchCursor = event.cursor
+                backoffMs = 1_000
+                if (!watchedSnapshotReady || watchedSessionsDirty) {
+                  watchedSnapshotReady = true
+                  watchedSessionsDirty = false
+                  void flushWatchedSessionPresence()
+                }
+              }
+            }
+          } catch (err) {
+            if (ctrl.signal.aborted || !canRunSessionPresence()) break
+            if (!loggedSessionPresenceError) {
+              loggedSessionPresenceError = true
+              console.error(
+                `[glade-board] session watch stream failed (reconnecting in ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
+              )
+            }
+          }
+          if (ctrl.signal.aborted || !canRunSessionPresence()) break
+          await sleepWithAbort(backoffMs, ctrl.signal)
+          backoffMs = Math.min(backoffMs * 2, 30_000)
+        }
+      } finally {
+        if (sessionWatchCtrl === ctrl) {
+          sessionWatchCtrl = null
+        }
+      }
+    })()
+  }
+
   const pollSessionPresence = async () => {
+    if (useSessionWatch) {
+      await flushWatchedSessionPresence()
+      return
+    }
     if (
       state.sessionShare === 'off' ||
       sessionPresenceInFlight ||
@@ -659,18 +822,23 @@ export async function runSupervisedWorkers(
     let fleetTimer: ReturnType<typeof setInterval> | undefined
     let sessionRpcTimer: ReturnType<typeof setInterval> | undefined
 
-    const stopTimers = () => {
+    const clearIntervalsOnly = () => {
       if (timer) clearInterval(timer)
       if (fleetTimer) clearInterval(fleetTimer)
       if (sessionRpcTimer) clearInterval(sessionRpcTimer)
       timer = undefined
       fleetTimer = undefined
       sessionRpcTimer = undefined
+    }
+
+    const stopTimers = () => {
+      clearIntervalsOnly()
+      stopSessionPresenceWatcher()
       stopSessionRpcEvents()
     }
 
     const startTimers = () => {
-      stopTimers()
+      clearIntervalsOnly()
       timer = setInterval(() => {
         if (
           !opts.signal.aborted &&
@@ -687,8 +855,10 @@ export async function runSupervisedWorkers(
         void checkFleetUpdates()
         void pollSessionPresence()
       }, fleetPollMs)
-      // Drive `sessions/rpc` via Board SSE (`raw.events`) for sub-second wakeups,
-      // keeping only a slow safety fallback timer in case an SSE stream drops.
+      // Drive session presence from Rust `watchSessions()` (snapshot + deltas)
+      // when using the default local session registry, and drive `sessions/rpc`
+      // via Board SSE (`raw.events`) for sub-second wakeups.
+      startSessionPresenceWatcher()
       startSessionRpcEvents()
       const rpcFallbackMs =
         opts.rpcFallbackIntervalMs ?? SESSION_RPC_FALLBACK_INTERVAL_MS

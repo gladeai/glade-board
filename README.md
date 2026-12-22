@@ -8,10 +8,20 @@ Send a task from your editor (via MCP) or terminal, run it in an isolated checko
 
 ## Quickstart
 
-Requires **Node.js 24+**, Git, and at least one coding agent (Claude Code, Codex, Antigravity, or VS Code).
+Requires Git and at least one coding agent (Claude Code, Codex, Antigravity, or VS Code). **No system Node.js or npm required** — every GitHub Release archive bundles the native `glade-board` binary alongside an unmodified Node.js 24 LTS runtime.
+
+**macOS / Linux:**
 
 ```sh
-npx -y @gladeai/glade-board@latest setup
+curl -fsSL https://raw.githubusercontent.com/gladeai/glade-board/main/install.sh | sh
+glade-board setup
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/gladeai/glade-board/main/install.ps1 | iex
+glade-board setup
 ```
 
 Then register a repository and check which colleagues came online:
@@ -36,20 +46,23 @@ glade-board update
 glade-board fleet update --wait
 ```
 
+> **Upgrading from `0.4.0`:** Run the installer above once to switch from the old npm-prefix install to the self-contained native launcher, then run `glade-board setup` to refresh the background login service. Your existing `targets.toml` is preserved.
+
 ## Architecture
 
 `glade-board` splits network coordination from machine-local execution inside one standalone repository:
 
-- **Rust native engine (`glade-worker`)** owns machine-local mechanics: `targets.toml` config and billing policy, `doctor` and usage probes, environment scrubbing, host execution across VS Code (AHP), Claude Code, Antigravity, and Codex, and Git worktree checkpoints.
-- **Thin TypeScript layer (`@gladeai/glade-board`)** owns [▲ board](https://vercel.com/docs/board) transport and auth, the `glade-board` CLI, stdio MCP front door, background login supervisor, fleet updates, and the projected web inspector.
-- **Browser-safe protocol contracts (`@gladeai/glade-board/protocol` / `@gladeai/glade-board-protocol`)** define `BoardHandle`, `defineProtocol`, `reduceProtocolThread`, `glade.*@1` delegation schemas, and `panel@1`.
-- **Lockstep npm distribution:** each `@gladeai/glade-board` release ships matching platform `optionalDependencies` (`@gladeai/glade-board-<os>-<arch>`), upgrading TypeScript and the native `glade-worker` binary atomically with no separate binary downloads.
+- **Outer Rust `glade-board` CLI & native engine (`crates/glade-worker`)** owns zero-Node fast-path commands (`--version`, `install`, `update`, `service`, `sessions`, `config`, `worktree`, `doctor`, `action`, provider runners), `targets.toml` billing policy, environment scrubbing, Git worktree checkpoints, and the self-contained GitHub Releases installer/updater.
+- **Bundled TypeScript runtime (`@gladeai/glade-board`)** owns [▲ board](https://vercel.com/docs/board) transport and auth, Board CLI commands (`up`, `mcp`, `delegate`, `inspect`, `review`, `fleet`, `setup`, `status`), the background login supervisor, and the projected web inspector.
+- **Browser-safe protocol contracts (`@gladeai/glade-board-protocol`)** define `BoardHandle`, `defineProtocol`, `reduceProtocolThread`, `glade.*@1` delegation schemas, and `panel@1`.
+- **Self-contained GitHub Releases + library-only npm:** end-user installs download a SHA-256 verified platform archive (`bin/glade-board` + bundled `runtime/node` + `runtime/cli.mjs`) with an install-origin marker (`managed` vs. `package-manager`) so `glade-board update` and `fleet update` self-update managed installs and cleanly skip package-manager installs with an upgrade hint. `@gladeai/glade-board` and `@gladeai/glade-board-protocol` are also published on npm as TypeScript libraries for programmatic consumers.
 
 ## Workspace Layout
 
-- [`crates/glade-worker`](crates/glade-worker) — Rust native local engine (`glade-worker`).
-- [`packages/protocol`](packages/protocol) — `@gladeai/glade-board-protocol` (MIT, browser-safe).
-- [`packages/glade-board`](packages/glade-board) — `@gladeai/glade-board` (MIT, Node >= 24).
+- [`crates/glade-worker`](crates/glade-worker) — Outer native `glade-board` CLI and `glade-worker` local engine.
+- [`packages/protocol`](packages/protocol) — `@gladeai/glade-board-protocol` (MIT, browser-safe TypeScript library).
+- [`packages/glade-board`](packages/glade-board) — `@gladeai/glade-board` (MIT, Node >= 24 TypeScript library & runtime).
+- [`install.sh`](install.sh) & [`install.ps1`](install.ps1) — Zero-Node self-contained installers for macOS, Linux, and Windows.
 - [`site/`](site) — Standalone Geistdocs site deployed to [glade-board.vercel.app](https://glade-board.vercel.app/).
 - [`docs/canon/`](docs/canon/board-mediation.md) & [`docs/rfcs/`](docs/rfcs/INDEX.md) — Architecture canon and design RFCs (0003–0006).
 

@@ -7,10 +7,10 @@ import {
   compareVersions,
   isStrictSemver,
   MANAGED_BOARD_PACKAGE,
-  ReleaseAgeBlockedError,
+  PackageManagerManagedError,
   resolveTargetVersion,
   upgradeManagedBoard,
-  type NpmRunner,
+  type InstallOrigin,
 } from './install.ts'
 import { resolveLocalBoardPaths } from './local.ts'
 import {
@@ -730,12 +730,13 @@ export async function findPendingFleetUpdate(opts: {
  * Execute an authorized fleet update locally (after workers have drained):
  * 1. Persist `updateId` to the local ledger before installing so a crash or
  *    restart cannot cause an update loop.
- * 2. Run `upgradeManagedBoard` (strict semver, `--ignore-scripts`, staging +
- *    verification, no downgrades). Because the matching
- *    `@gladeai/glade-board-<os>-<arch>` optionalDependency installs atomically
- *    into `versions/<x.y.z>/`, the Rust `glade-worker` binary upgrades in
- *    lockstep with the TypeScript CLI.
- * 3. Post transparent `updating` -> `restarting` (or `failed`) status replies.
+ * 2. Run `upgradeManagedBoard` (strict semver, GitHub Releases archive +
+ *    SHA256SUMS verification, atomic versioned unpack, no downgrades). When
+ *    this machine is managed by an external package manager (`origin:
+ *    'package-manager'`), refuses mutation and reports `phase: 'skipped'` with
+ *    the upgrade hint.
+ * 3. Post transparent `updating` -> `restarting` (or `skipped` / `failed`)
+ *    status replies.
  */
 export async function executeFleetUpdate(opts: {
   readonly board: VercelBoard
@@ -745,7 +746,12 @@ export async function executeFleetUpdate(opts: {
   readonly machineId: string
   readonly machineName?: string | undefined
   readonly currentVersion?: string | undefined
-  readonly npm?: NpmRunner | undefined
+  readonly releaseBaseUrl?: string | undefined
+  readonly platform?: string | undefined
+  readonly origin?: InstallOrigin | undefined
+  readonly packageManager?: string | undefined
+  readonly upgradeHint?: string | undefined
+  readonly workerBin?: string | undefined
 }): Promise<{
   readonly ok: boolean
   readonly version?: string
@@ -771,7 +777,18 @@ export async function executeFleetUpdate(opts: {
       launcherDir: opts.launcherDir,
       requestedVersion: targetVersion,
       allowDowngrade: false,
-      ...(opts.npm !== undefined ? { npm: opts.npm } : {}),
+      ...(opts.releaseBaseUrl !== undefined
+        ? { releaseBaseUrl: opts.releaseBaseUrl }
+        : {}),
+      ...(opts.platform !== undefined ? { platform: opts.platform } : {}),
+      ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
+      ...(opts.packageManager !== undefined
+        ? { packageManager: opts.packageManager }
+        : {}),
+      ...(opts.upgradeHint !== undefined
+        ? { upgradeHint: opts.upgradeHint }
+        : {}),
+      ...(opts.workerBin !== undefined ? { workerBin: opts.workerBin } : {}),
     })
 
     await postFleetUpdateStatus(opts.board, directive.threadId, {
@@ -788,7 +805,8 @@ export async function executeFleetUpdate(opts: {
     return { ok: true, version: outcome.version }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
-    const phase = err instanceof ReleaseAgeBlockedError ? 'skipped' : 'failed'
+    const phase =
+      err instanceof PackageManagerManagedError ? 'skipped' : 'failed'
     await postFleetUpdateStatus(opts.board, directive.threadId, {
       updateId,
       machineId: opts.machineId,

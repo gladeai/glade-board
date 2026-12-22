@@ -58,6 +58,12 @@ pub enum Invocation {
     Sessions {
         args: Vec<String>,
     },
+    Install {
+        args: Vec<String>,
+    },
+    Update {
+        args: Vec<String>,
+    },
     Version,
 }
 

@@ -49,6 +49,26 @@ impl RunSupervisorOptions {
     }
 }
 
+fn resolve_fallback_glade_board_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin_name = if cfg!(windows) {
+        "glade-board.exe"
+    } else {
+        "glade-board"
+    };
+    if exe
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(bin_name))
+    {
+        return Some(exe);
+    }
+    let sibling = exe.parent()?.join(bin_name);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    None
+}
+
 fn build_child_command(opts: &RunSupervisorOptions) -> Command {
     let mode_flag = if opts.remote {
         "--remote"
@@ -90,20 +110,24 @@ fn build_child_command(opts: &RunSupervisorOptions) -> Command {
         let mut c = Command::new(node);
         c.args([cli, "up", mode_flag]);
         c
+    } else if let Some(native_board) = resolve_fallback_glade_board_exe() {
+        let mut c = Command::new(native_board);
+        c.args(["up", mode_flag]);
+        c
     } else {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             let mut c = Command::new("cmd.exe");
             c.raw_arg(format!(
-                "/d /s /c \"npx -y @gladeai/glade-board up {mode_flag}\""
+                "/d /s /c \"glade-board up {mode_flag}\""
             ));
             c
         }
         #[cfg(not(windows))]
         {
-            let mut c = Command::new("npx");
-            c.args(["-y", "@gladeai/glade-board", "up", mode_flag]);
+            let mut c = Command::new("glade-board");
+            c.args(["up", mode_flag]);
             c
         }
     };

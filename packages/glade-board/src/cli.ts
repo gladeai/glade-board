@@ -22,14 +22,12 @@ import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import { startDelegationInspector } from './inspect.ts'
 import {
   classifyRuntimeOrigin,
-  compareVersions,
   displayPath,
   ensureManagedInstall,
-  fetchPublishedAvailability,
-  formatEligibleAfter,
+  fetchLatestReleaseVersion,
   formatStatusUpdateHint,
   managedInstallStatus,
-  ReleaseAgeBlockedError,
+  PackageManagerManagedError,
   resolveManagedInstallPaths,
   upgradeManagedBoard,
 } from './install.ts'
@@ -190,9 +188,9 @@ function printHelp(): void {
 
 Commands:
   setup [--name <label>] [--team <slug>] [--local] [--no-service] [--config <path>]
-                                                                  One-command machine setup: install managed @gladeai/glade-board, save [board] team, register schemas, and install login service
+                                                                  One-command machine setup: verify managed glade-board install, save [board] team, register schemas, and install login service
   update [--version <x.y.z>] [--allow-downgrade] [--no-service] [--dir <home>]
-                                                                  Install the latest (or a specific) published version into the managed prefix and restart the login service onto it
+                                                                  Install the latest (or a specific) self-contained GitHub Release into the managed install and restart the login service onto it
   fleet update [--version <x.y.z>] [--machine <id>...] [--wait] [--timeout <sec>] [--config <path>]
                                                                   Post an owner-authenticated fleet update directive on the Board and optionally watch per-machine rollout status
   fleet status <threadId> [--config <path>]                       Show per-machine rollout status for a fleet update thread
@@ -377,16 +375,16 @@ async function runFleetCommand(
 }
 
 /**
- * `glade-board update` — install the requested (or latest) published version
- * into the managed prefix (atomically bringing its lockstep
- * `@gladeai/glade-board-<os>-<arch>` worker binary with it), activate it, and
- * restart/migrate the login service onto the stable launcher.
+ * `glade-board update` — download the requested (or latest) self-contained
+ * GitHub Release archive, verify SHA-256, promote it atomically in the managed
+ * install, and restart/migrate the login service onto the stable launcher.
  */
 async function runUpdateCommand(forwardArgs: readonly string[]): Promise<void> {
   const rootDir = flagValue(forwardArgs, '--dir')
   const configPath = flagValue(forwardArgs, '--config')
   const paths = resolveManagedInstallPaths(rootDir)
   const requested = flagValue(forwardArgs, '--version')
+  const releaseBaseUrl = flagValue(forwardArgs, '--release-base-url')
   const allowDowngrade = forwardArgs.includes('--allow-downgrade')
   const skipService = forwardArgs.includes('--no-service')
   const verbose = forwardArgs.includes('--verbose')
@@ -414,14 +412,12 @@ async function runUpdateCommand(forwardArgs: readonly string[]): Promise<void> {
     outcome = await upgradeManagedBoard({
       ...(rootDir !== undefined ? { rootDir } : {}),
       ...(requested !== undefined ? { requestedVersion: requested } : {}),
+      ...(releaseBaseUrl !== undefined ? { releaseBaseUrl } : {}),
       ...(allowDowngrade ? { allowDowngrade } : {}),
     })
   } catch (err) {
-    if (err instanceof ReleaseAgeBlockedError) {
+    if (err instanceof PackageManagerManagedError) {
       console.log(`[glade-board] ${err.message}`)
-      console.log(
-        '[glade-board] no update applied; re-run after the cooldown window or adjust your npm min-release-age policy.',
-      )
       return
     }
     throw err
@@ -433,17 +429,6 @@ async function runUpdateCommand(forwardArgs: readonly string[]): Promise<void> {
     )
   } else {
     console.log(`[glade-board] already on ${outcome.version}`)
-  }
-  if (
-    outcome.heldVersion &&
-    compareVersions(outcome.heldVersion.version, outcome.version) > 0
-  ) {
-    const until = outcome.heldVersion.eligibleAfter
-      ? ` until ${formatEligibleAfter(outcome.heldVersion.eligibleAfter)}`
-      : ''
-    console.log(
-      `[glade-board] note: newer release ${outcome.heldVersion.version} is held by ${outcome.heldVersion.policyLabel}${until}`,
-    )
   }
   console.log(`[glade-board] launcher: ${displayPath(paths.launcherPath)}`)
   if (!outcome.launcherOnPath) {
@@ -776,12 +761,11 @@ async function main(): Promise<void> {
         let workers: Awaited<ReturnType<typeof readWorkerPresence>> = []
         let activeThreads: Awaited<ReturnType<typeof listBoardThreads>> = []
         // The managed install is the version that actually persists and runs
-        // under the login service. Compare that against npm, not whichever
-        // `cli.js` happens to be executing: an `npx` run would otherwise report
-        // a stale "update available" forever.
-        const [ownVersion, availability] = await Promise.all([
+        // under the login service. Compare that against GitHub Releases, not
+        // whichever `cli.js` happens to be executing.
+        const [ownVersion, latestVersion] = await Promise.all([
           readOwnPackageVersion(),
-          fetchPublishedAvailability({ timeoutMs: 2500 }),
+          fetchLatestReleaseVersion({ timeoutMs: 2500 }),
         ])
         const comparedVersion = installInfo.status.active?.version ?? ownVersion
         try {
@@ -798,7 +782,9 @@ async function main(): Promise<void> {
         }
         const updateHint = formatStatusUpdateHint({
           currentVersion: comparedVersion,
-          availability,
+          latestVersion,
+          origin: installInfo.status.origin,
+          upgradeHint: installInfo.status.upgradeHint,
         })
         process.stdout.write(
           renderBoardSummary({
@@ -830,16 +816,20 @@ async function main(): Promise<void> {
       // be stopped, which is exactly when a stale `npx` invocation is easiest to
       // mistake for a working managed install.
       const managedVersion = installInfo.status.active?.version
+      const originLabel =
+        installInfo.status.origin === 'package-manager'
+          ? (installInfo.status.packageManager ?? 'package-manager')
+          : 'managed'
       if (managedVersion) {
         if (verbose || installInfo.origin !== 'managed') {
-          console.log(`  install: ${managedVersion} (managed)`)
+          console.log(`  install: ${managedVersion} (${originLabel})`)
           console.log(
             `  launcher: ${displayPath(installInfo.status.launcherPath)}${installInfo.status.launcherOnPath ? '' : '  (not on PATH)'}`,
           )
         }
       } else if (installInfo.origin === 'npx') {
         console.log(
-          '  install: none — running from npx. Run `glade-board update` once to install a managed copy.',
+          '  install: none — running from npx. Install the standalone release or run `glade-board update` once to install a managed copy.',
         )
       }
       break
