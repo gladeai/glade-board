@@ -6,9 +6,9 @@ stage: proposal
 
 ## Summary
 
-Introduce lease-bound desktop grants and a uniform cross-harness human-handoff protocol across `@gladeai/glade-board-protocol`, `@gladeai/glade-board`, and `glade-worker`. In v1, the protocol targets origin-scoped browser sessions (`browser-origin`) with zero macOS TCC permissions and zero native code signing by embedding upstream `@playwright/mcp` (`0.0.88`, Apache-2.0) over a broker-owned Playwright `BrowserContext` while keeping the discriminated grant union (`browser-origin` | `desktop`) surface-agnostic for Phase 2 native desktop adapters.
+Introduce lease-bound desktop grants and a uniform cross-harness human-handoff protocol across `@gladeai/glade-board-protocol`, `@gladeai/glade-board`, and `glade-worker`. In v1, the protocol targets dedicated-profile, origin-scoped browser sessions (`browser-origin`) with zero macOS TCC permissions and zero native code signing by embedding upstream `@playwright/mcp` (`0.0.88`, Apache-2.0) over a broker-owned Playwright `BrowserContext` while keeping the discriminated grant union (`browser-origin` | `desktop`) surface-agnostic for Phase 2 native desktop adapters.
 
-Every grant binds strictly to an active delegation attempt `(assignmentId, attemptId, leaseEpoch)`, stays behind a dedicated owner-only `desktop/control` channel separate from `sessions/rpc`, and terminates the moment the worker posts its verdict, loses its lease, or has its task canceled. Across Claude Code, Codex, Antigravity, and VS Code AHP, delegated workers share one three-tool control surface (`desktop_request`, `desktop_wait`, `desktop_cancel`) to pause safely for Touch ID, passkeys, or login walls while a human completes the step in a live window and clicks Resume in a local confirmation UI.
+Every grant binds strictly to an active delegation attempt `(assignmentId, attemptId, leaseEpoch)`, stays behind a dedicated owner-only `desktop/control` channel separate from `sessions/rpc` using a separate `glade-desktop.*` protocol namespace, and terminates the moment the turn ends, the worker loses its lease, or the task is canceled. Across Claude Code, Codex, Antigravity, and VS Code AHP, delegated workers share one three-tool control surface (`desktop_request`, `desktop_wait`, `desktop_cancel`) to pause safely for Touch ID, passkeys, or login walls while a human completes the step in a live window and clicks Resume in a local confirmation UI.
 
 Today, delegating browser work to headless workers means wiring per-harness MCP configurations whose authority survives past the turn and deadlocks whenever a page asks for local authentication:
 
@@ -40,7 +40,7 @@ allowed_origins = ["https://billing.example.com"]
 
 ```ts
 // Inside any delegated worker (Codex, Claude Code, Antigravity, VS Code AHP):
-// Site redirects to login.example.com; broker route fence blocks out-of-scope access.
+// Site redirects to login.example.com; broker transport fence blocks out-of-scope access.
 const req = await desktop_request({
   kind: 'handoff',
   reason: 'Billing portal redirected to SSO login for passkey verification.',
@@ -50,10 +50,15 @@ const req = await desktop_request({
   },
 })
 
-// Broker suspends both actuation and observation while keeping the live Chrome
-// window open for the user to finish Touch ID and click Resume locally.
-const outcome = await desktop_wait({ requestId: req.requestId })
-// -> { status: 'satisfied' } | { status: 'unsatisfied' | 'timeout' | 'declined' }
+// Broker suspends both actuation and observation (disposing the upstream MCP
+// backend while keeping the live Chrome window open) for the user to finish
+// Touch ID and click Resume locally. Bounded long-poll slices avoid host MCP
+// tool timeouts across multi-minute human waits:
+let outcome = await desktop_wait({ requestId: req.requestId, waitMs: 25_000 })
+while (outcome.status === 'pending') {
+  outcome = await desktop_wait({ requestId: req.requestId, waitMs: 25_000 })
+}
+// -> { status: 'satisfied' | 'unsatisfied' | 'timeout' | 'declined' | 'revoked' | 'lease_lost' }
 ```
 
 ## Motivation
@@ -91,7 +96,7 @@ createConnection(
 ): Promise<Server>
 ```
 
-Because `createConnection` accepts an externally supplied `contextGetter`, the `glade-board` local broker launches and owns the Playwright `BrowserContext` directly. The broker controls the dedicated persistent `--userDataDir` over a private pipe, enforces dynamic origin allowlists and denylists via `context.route()`, freezes the context during a live-tab human handoff without closing Chrome, and tears down the context immediately on lease loss, verdict publication, or cancellation. Upstream `@playwright/mcp` supplies the snapshot, ref, navigation, and input mechanics inside an in-process MCP `Server` that the broker wraps with a minimal tool allowlist plus the three uniform handoff tools (`desktop_request`, `desktop_wait`, `desktop_cancel`). Zero snapshot or ref code is forked.
+Because `createConnection` accepts an externally supplied `contextGetter`, the `glade-board` local broker launches and owns the Playwright `BrowserContext` directly. The broker controls the dedicated per-project persistent `--userDataDir` over a private pipe (driving branded Chrome behind the user's active window during routine turns so it does not steal focus), enforces transport-level origin policy and main-frame verification, disposes the upstream MCP backend during a live-tab human handoff while keeping Chrome open, and explicitly tears down the context on turn exit, lease loss, or cancellation. Upstream `@playwright/mcp` supplies the snapshot, ref, navigation, and input mechanics inside an in-process MCP `Server` that the broker wraps with a minimal tool and argument allowlist plus the three uniform handoff tools (`desktop_request`, `desktop_wait`, `desktop_cancel`). Zero snapshot or ref code is forked.
 
 ### Owner Board credential versus human presence
 
@@ -109,16 +114,15 @@ For ordinary same-user shell harnesses, the desktop broker is therefore an **exp
 
 At the same time, the broker keeps its own seam fail-closed: Chromium launches over a private Playwright pipe rather than an exposed loopback CDP port, worker environments never receive raw browser profile paths or broker control secrets, and tool execution flows exclusively through the attempt-scoped stdio MCP bridge. Keeping the seam fail-closed ensures that pairing the exact same broker with a future sandboxed or shell-less worker tier upgrades the narrowing into genuine hard containment without changing the protocol.
 
-### Browser-first v1, surface no-mix, and profile tiering
+### Browser-first v1, surface no-mix, and dedicated-profile isolation
 
-Shipping v1 around `browser-origin` grants solves the core passkey, password-manager, and authenticated-web workflows with **zero macOS TCC permissions** (no Accessibility, no Screen Recording, no Input Monitoring), **zero Apple Developer ID signing or notarization**, and **zero host-wide foreground input risk**.
+Shipping v1 around `browser-origin` grants solves the core passkey, password-manager, and authenticated-web workflows with **zero macOS TCC permissions** (no Accessibility, no Screen Recording, no Input Monitoring), **zero Apple Developer ID signing or notarization**, and **zero host-wide foreground input risk**. Routine browser steps run in the background without stealing cursor or window focus; the browser only needs to come forward when the human actively engages a local-security handoff (passkey sheet, Touch ID, 1Password autofill).
 
-To prevent a future native desktop phase from forcing a protocol rewrite, the grant schema is a surface-agnostic discriminated union (`browser-origin` | `desktop`), and `@gladeai/glade-board-protocol` enforces a **surface no-mix invariant**: a single grant describes either `browser-origin` or `desktop` (never both), and an attempt holds at most one live grant at any moment. Mixing origin-scoped browser authority with generic desktop screen capture or synthetic input defeats origin scoping (the same invariant `cua-driver` enforces on its `session_manifest`). Moving between surfaces or profile tiers requires ending the active grant first.
+To prevent a future native desktop phase from forcing a protocol rewrite, the grant schema is a surface-agnostic discriminated union (`browser-origin` | `desktop`), and `@gladeai/glade-board-protocol` enforces a **surface no-mix invariant**: a single grant describes either `browser-origin` or `desktop` (never both), and an attempt holds at most one live grant at any moment. Mixing origin-scoped browser authority with generic desktop screen capture or synthetic input defeats origin scoping (the same invariant `cua-driver` enforces on its `session_manifest`). Moving between surfaces requires ending the active grant first.
 
-Within `browser-origin`, v1 defines two explicit profile tiers:
+For v1, the **sole normative browser backend is a dedicated per-project persistent profile (`profileTier: 'dedicated'`)**: the broker launches branded Chrome (`channel: 'chrome'`, stripping mock-keychain flags where required for real macOS Keychain / Touch ID passkeys and 1Password desktop integration, verified by the pre-acceptance spike) with a dedicated persistent `--userDataDir` scoped per logical project under the broker's profile root. Scoping profiles per project prevents an `expand` request in Project A from inheriting cookies already signed in for Project B while preserving cookie-jar isolation from the user's everyday browser.
 
-1. **Dedicated persistent profile (v1 default):** The broker launches Chromium with a dedicated persistent `--userDataDir` managed under the broker's profile root. This gives real cookie-jar isolation from the user's everyday personal browser while still supporting hardware passkeys, Touch ID, and browser extensions such as 1Password once signed in inside that profile.
-2. **Overt live-tab attachment (`live_tab_attach`, elevated tier):** For *"look at this tab I have open"* workflows in the user's normal browser, the protocol defines an explicit `live_tab_attach` escalation backed by `@playwright/mcp`'s official tab-grouped browser extension mode (`extension: true`, `tabGroup: true`, `background: true`, `closeTabsOnDisconnect: false`). Setting `closeTabsOnDisconnect: false` ensures that revoking or ending the grant detaches the extension cleanly without closing the user's open tab (in contrast to `dedicated` profile teardown, which closes the broker-owned `BrowserContext`). The user deliberately shares a chosen tab or tab group into the grant rather than exposing every open personal tab under `--autoConnect`, and programmatic `AXPress` clicking on browser remote-debugging or permission consent dialogs (as seen in `cua-driver`'s `existing-profile` handler) is explicitly forbidden. v1 defines the protocol for both tiers; Stage 2 decides whether the extension adapter ships in the initial cut or immediately after dedicated-profile dogfooding.
+Overt normal-browser attachment (*"look at this tab I have open"*, via `@playwright/mcp`'s tab-grouped browser extension mode) is intentionally **deferred out of v1**. Source verification of `@playwright/mcp` `0.0.88` showed that passing `contextGetter` bypasses its extension factory entirely, whereas native `extension: true` privately owns `connectOverCDP(extension://...)` without exposing a broker `BrowserContext` for origin fencing or blind handoff freeze. Programmatic `AXPress` clicking on browser remote-debugging or permission consent dialogs (as seen in `cua-driver`'s `existing-profile` handler) remains permanently forbidden; any future live-tab attach tier must clear an independent lifecycle and scope-enforcement gate first (see [Unresolved Questions](#unresolved-questions)).
 
 ### Walking through an invoice workflow
 
@@ -133,72 +137,65 @@ sequenceDiagram
     participant Board as Board (delegation + desktop/control)
 
     Note over W,Board: Standing policy grants browser-origin https://billing.example.com
-    B->>C: Launch private-pipe BrowserContext + context.route() fence
-    B->>Board: glade.desktop-grant@1 (desktop/control, noSync)
+    B->>C: Launch private-pipe BrowserContext + transport origin fence
+    B->>Board: glade-desktop.grant@1 (desktop/control, noSync)
     W->>B: navigate https://billing.example.com/invoices
-    C-->>B: Redirects to https://login.example.com/sso
-    B-->>W: Scope refusal (records blocked SSO URL)
+    C-->>B: Redirects to https://login.example.com/sso (blocked at transport fence)
+    B-->>W: Scope refusal (records blocked main-frame navigation)
 
     W->>B: desktop_request(kind: "handoff", postcondition: url_matches)
-    B->>Board: glade.desktop-request@1 (delegation thread via board.as(profile), noSync)
-    B->>C: Freeze agent actuation + observation; navigate live tab to blocked SSO URL
-    W->>B: desktop_wait(requestId)
-    B-->>UI: Serves broker-derived URL + untrusted reason
-    Note over C,UI: Human completes Touch ID passkey on login.example.com & clicks Resume
-    UI->>Board: glade.desktop-decision@1 (desktop/control, decision: "resumed")
-    UI->>B: Send { requestMessageId, decisionMessageId } + local IPC proof
-    B->>B: Verify decision + leaseEpoch, evaluate postcondition locally -> satisfied
+    B->>Board: glade-desktop.request@1 (delegation thread via board.as(profile), noSync)
+    B->>C: Quiesce & dispose upstream MCP backend; enter human-passthrough on originating page
+    W->>B: desktop_wait(requestId, waitMs) (bounded long-poll)
+    B-->>UI: Serves broker-derived page facts + untrusted reason/URL warning
+    Note over C,UI: Human completes Touch ID passkey (incl. any OAuth popup) & clicks Resume
+    UI->>B: Local confirmation proof (IPC) + glade-desktop.decision@1 audit (see Open Q1)
+    B->>B: Re-verify live lease (held.renew), check originating opener postcondition -> satisfied
+    B->>C: Recreate fresh upstream MCP backend (fresh refs, zero leaked history)
     B-->>W: { status: "satisfied" }
 
     W->>B: Click Download -> redirects to downloads.example.com
     W->>B: desktop_request(kind: "expand", addOrigins: ["https://downloads.example.com"])
-    UI->>Board: glade.desktop-decision@1 (desktop/control, decision: "approved")
-    UI->>B: Send { requestMessageId, decisionMessageId } + local IPC proof
-    B->>C: Update context.route() allowlist IN PLACE (tab & form state preserved)
-    W->>B: Download completes -> executeTurn() exits & worker posts glade.verdict@1
-    B->>C: Close BrowserContext immediately
-    B->>Board: glade.desktop-grant-end@1 (endReason: "verdict_posted")
+    UI->>B: Local confirmation proof (approved) + glade-desktop.decision@1 audit
+    B->>C: Update broker origin allowlist IN PLACE (tab & form state preserved)
+    W->>B: Download completes -> executeTurn() exits
+    B->>C: Await BrowserContext.close() before checkpoint/verdict
+    B->>Board: glade-desktop.grant-end@1 (endReason: "turn_ended")
 ```
 
 #### Step 1: Ordinary in-scope navigation
 
-The coordinator delegates the task to a worker on `mac:dev-laptop`. `worker.ts` claims the Board task under a fenced lease `{ epoch, token }` and starts renewing it via `held.renew()`. Because `targets.toml` opts into `[desktop]` with a standing `browser-origin` grant for `acme/billing-ops` covering `https://billing.example.com`, the supervisor's desktop broker launches Chromium over a private pipe using the dedicated persistent `--userDataDir` and installs a dynamic `context.route()` origin fence.
+The coordinator delegates the task to a worker on `mac:dev-laptop`. `worker.ts` claims the Board task under a fenced lease `{ epoch, token }` and starts renewing it via `held.renew()`. Because `targets.toml` opts into `[desktop]` with a standing `browser-origin` grant for `acme/billing-ops` covering `https://billing.example.com`, the supervisor's desktop broker launches branded Chrome over a private pipe using the project's dedicated persistent `--userDataDir` behind the broker's transport-level origin fence.
 
-The broker then wraps `@playwright/mcp`'s `createConnection()` behind its in-process filtering proxy, injects a thin attempt-scoped stdio MCP shim into the worker harness, and records `glade.desktop-grant@1` on `desktop/control` bound to `(assignmentId, attemptId, leaseEpoch)`. The worker navigates to `https://billing.example.com/invoices` and inspects the page snapshot cleanly.
+The broker then wraps `@playwright/mcp`'s `createConnection()` behind its in-process filtering proxy, injects a thin attempt-scoped stdio MCP shim into the worker harness, and records `glade-desktop.grant@1` on `desktop/control` bound to `(assignmentId, attemptId, leaseEpoch)`. The worker navigates to `https://billing.example.com/invoices` and inspects the page snapshot cleanly without stealing focus from the user's active window.
 
 #### Step 2: Out-of-scope redirect and blind live-tab handoff
 
-The billing portal's session has expired and redirects to `https://login.example.com/sso`. The broker's `context.route()` guard aborts the out-of-scope navigation for the worker, records the blocked redirect target URL (`https://login.example.com/sso`), and returns a structured scope refusal.
+The billing portal's session has expired and returns an HTTP `302` redirect to `https://login.example.com/sso`. Because Playwright's stock `context.route()` auto-continues HTTP redirects inside Chromium rather than re-invoking user route handlers, the broker enforces origin boundaries at a **transport-level forward proxy** (plus pre-response main-frame origin verification) rather than relying on `context.route()` alone. That transport fence blocks the out-of-scope redirect hop before `login.example.com` is observed by the agent, records the blocked main-frame navigation target (`https://login.example.com/sso`), and returns a structured scope refusal.
 
-The worker calls `desktop_request(kind: 'handoff', postcondition: { type: 'url_matches', pattern: 'https://billing.example.com/invoices*' }, reason: 'Session expired; redirected to SSO.')` and then blocks on `desktop_wait`. Notice what does *not* happen: the Board task is **not** released or parked in a new Board task state. It stays `claimed` while `worker.ts` continues renewing its lease normally, preserving RFC 0003's `replay: 'never'` guarantee.
+The worker calls `desktop_request(kind: 'handoff', postcondition: { type: 'url_matches', pattern: 'https://billing.example.com/invoices*' }, reason: 'Session expired; redirected to SSO.')` and then polls `desktop_wait` in bounded slices (for example 20–30 seconds per call) so multi-minute human waits never trigger host MCP tool-call timeouts. Notice what does *not* happen: the Board task is **not** released or parked in a new Board task state. It stays `claimed` while `worker.ts` continues renewing its lease normally, preserving RFC 0003's `replay: 'never'` guarantee.
 
-On entering `handoff`, the broker fences admission immediately (rejecting any concurrent or queued browser tool calls without auto-replaying uncertain in-flight actions), suspends **both actuation and observation** on the `BrowserContext`, and invalidates all prior DOM snapshots and element refs. It then switches `context.route()` into human-passthrough mode and navigates the live Chrome tab to the recorded redirect target (`https://login.example.com/sso`) so the browser window opens directly on the SSO login page for the user.
+On entering `handoff`, the broker fences admission immediately (rejecting any concurrent or queued browser tool calls without auto-replaying uncertain in-flight actions), **disposes the in-process `@playwright/mcp` `BrowserBackend`** (which tears down upstream's console/network/download listeners without closing the underlying Playwright `BrowserContext`), invalidates all prior generation-bound element refs, and binds the handoff explicitly to the **originating page** and its popup set. It then switches the transport fence into human-passthrough mode while keeping Chrome open for the user (see [Unresolved Questions](#unresolved-questions) on whether auto-navigating to the blocked SSO URL requires standing `handoff_origins` policy or an explicit untrusted-URL banner).
 
-Workbench's local handoff inbox, `glade-board`'s built-in projected web inspector, or `glade-board handoff list` (optionally accompanied by an OS notification banner) shows **broker-derived facts** first: the project, attempt ID, current tab origin (`https://login.example.com`), and requested postcondition (`https://billing.example.com/invoices*`). The worker's `reason` string appears visually separated and explicitly marked as untrusted agent text. The human switches to the open Chrome window, completes the passkey prompt with Touch ID, sees the portal land on `/invoices`, and clicks **Resume** locally (or runs `glade-board handoff resume <requestId>`).
+Workbench's local handoff inbox, `glade-board`'s built-in projected web inspector, or `glade-board handoff list` (optionally accompanied by an OS notification banner) shows **broker-derived facts** first: the project, attempt ID, current tab origin, and requested postcondition (`https://billing.example.com/invoices*`). Both the worker's `reason` string and any agent-triggered redirect destination are visually separated and labeled as untrusted agent-initiated inputs. The human brings Chrome forward, completes the passkey prompt with Touch ID (including any `target="_blank"` OAuth popup that opens and closes back into the opener tab), sees the originating tab land on `/invoices`, and clicks **Resume** locally (or runs `glade-board handoff resume <requestId>`).
 
-The local UI writes `glade.desktop-decision@1` (`decision: 'resumed'`) to `desktop/control` and sends the matching local IPC confirmation proof to the broker. The broker verifies both the owner-authored Board decision and the local proof, confirms that the worker's `leaseEpoch` is still live, evaluates the `url_matches` postcondition directly against the `BrowserContext` without returning page contents or intermediate SSO URLs, lifts the freeze, and returns `{ status: 'satisfied' }` to `desktop_wait`.
+The local confirmation flow verifies local operator presence and records `glade-desktop.decision@1` (`decision: 'resumed'`) on `desktop/control` (see [Unresolved Questions](#unresolved-questions) on IPC-authoritative outbox vs. nonce-keyed write-ahead ordering). Before lifting the freeze, the broker forces a live `held.renew()` lease check (not trusting a potentially hung renewal loop), verifies that the originating page's canonical origin is neither denylisted nor outside `allowedOrigins`, evaluates the `url_matches` postcondition against that originating page without returning page contents or intermediate SSO URLs, spins up a **fresh `@playwright/mcp` `createConnection()` observation session** on the preserved `BrowserContext`, lifts the freeze, and returns `{ status: 'satisfied' }` to `desktop_wait`.
 
 #### Step 3: In-place scope expansion without losing state
 
-When the worker clicks the PDF link for the latest invoice, the portal redirects the download request to `https://downloads.example.com/files/inv-42.pdf`, which is outside `billing.example.com`. The worker requests an expansion with `desktop_request(kind: 'expand', addOrigins: ['https://downloads.example.com'])` and waits on `desktop_wait`.
+When the worker clicks the PDF link for the latest invoice, the portal redirects the download request to `https://downloads.example.com/files/inv-42.pdf`, which is outside `billing.example.com`. The worker requests an expansion with `desktop_request(kind: 'expand', addOrigins: ['https://downloads.example.com'])` and polls `desktop_wait`.
 
-The human approves locally. Because the broker owns the `BrowserContext` and enforces origin scoping dynamically through `context.route()`, it appends `https://downloads.example.com` to the active grant's allowlist **in place**. Chrome stays open, the signed-in tab remains intact, and no open form state or element context is lost to a browser restart.
+The human approves locally. Because the broker owns both the `BrowserContext` and its transport origin allowlist, it appends `https://downloads.example.com` to the active grant's allowlist **in place**. Chrome stays open, the signed-in tab remains intact, and no open form state or element context is lost to a browser restart.
 
 #### Step 4: Prompt injection hitting the non-grantable denylist
 
 Suppose a malicious vendor note inside the billing portal embeds prompt-injection text instructing the agent to inspect `http://workbench.localhost` or open `chrome://settings` (or navigate to a password manager extension origin). Even if the model complies and calls `desktop_request(kind: 'expand', ...)` or tries to navigate there directly, the broker checks the permanent non-grantable denylist before ever creating a human prompt. The request auto-denies silently, returns `{ status: 'declined' }` to the worker, and never surfaces an approval card to the user.
 
-#### Step 5: Immediate revocation on verdict, lease loss, or cancellation
+#### Step 5: Immediate revocation on turn exit, lease loss, or cancellation
 
-Once the invoice finishes downloading, `executeTurn()` completes and the worker prepares `glade.verdict@1`. At turn exit, before any checkpoint upload or verdict publication, the broker tears down the `BrowserContext`, shuts down the attempt's MCP bridge, and posts `glade.desktop-grant-end@1` (`endReason: 'verdict_posted'`) to `desktop/control`. If instead `worker.ts`'s periodic `held.renew()` fails with `claim_lost` or an operator cancels the task, `controller.signal` aborts and triggers the exact same synchronous teardown.
+Once the invoice finishes downloading, `executeTurn()` completes. Immediately on turn exit—*before* any worktree checkpoint upload, `postVerdictAndHold()`, or `recoverClaim()` runs—the worker synchronously fences further browser admission and explicitly `await`s `brokerSession.revoke('turn_ended')`, which closes the `BrowserContext`, shuts down the attempt's MCP bridge, and posts `glade-desktop.grant-end@1` (`endReason: 'turn_ended'`) to `desktop/control`. If instead `worker.ts`'s lease renewal fails (`claim_lost`), a hung renewal hits the broker's monotonic `expiresAt` watchdog, or an operator cancels the task externally, admission fences synchronously and awaited teardown closes Chrome and records `lease_lost` or `task_canceled`.
 
-By contrast, if the human clicks Revoke in the local UI or runs `glade-board handoff revoke`, the broker tears down the `BrowserContext` and records `endReason: 'human_revoked'` without aborting `controller.signal`. Any subsequent browser call receives a structured `grant_revoked` error, letting a recoverable worker turn report the denial cleanly rather than forcing an `uncertain` / `needs_reconciliation` hold.
-
-#### Contrasting beat: overt `live_tab_attach` escalation
-
-Now contrast that dedicated-profile run with a different prompt: *"Look at this billing tab I already have open in my main browser and extract the tax ID."* The worker cannot see the user's everyday browser under the default dedicated profile. Instead, it calls `desktop_request(kind: 'live_tab_attach', reason: 'Inspect user-shared billing tab for tax ID.')` and blocks on `desktop_wait`.
-
-Because attaching to the user's normal browser is an elevated tier, it can never be satisfied by a standing grant. If the attempt already held an active `dedicated` grant, approving `live_tab_attach` ends that dedicated grant first (`endReason: 'surface_switch'`) to preserve the single-live-grant invariant. The local confirmation UI explicitly labels this as an overt live-browser attach, and approval connects through `@playwright/mcp`'s tab-grouped extension mode (`extension: true`, `tabGroup: true`, `background: true`, `closeTabsOnDisconnect: false`). The user chooses which tab or tab group to share inside Chrome's own extension UI, pinning `allowedOrigins` to the shared tab's origin (or verifying an upfront requested origin against it). The broker never drives Chrome's consent dialog programmatically, and disconnecting at turn exit or lease loss detaches the extension cleanly without closing the user's open tab. v1 defines this protocol contract end to end; Stage 2 decides whether the extension adapter ships in the initial release or right after dedicated-profile dogfooding.
+By contrast, if the human clicks Revoke in the local UI or runs `glade-board handoff revoke`, the broker tears down the `BrowserContext`, records `endReason: 'human_revoked'`, and **latches revocation for the remainder of that attempt** (auto-declining any further `desktop_request` calls) without aborting `controller.signal`. Any subsequent browser call receives a structured `grant_revoked` error, letting a recoverable worker turn report the denial cleanly rather than forcing an `uncertain` / `needs_reconciliation` hold.
 
 ## Reference-Level Explanation
 
@@ -207,8 +204,8 @@ Because attaching to the user's normal browser is an elevated tier, it can never
 Runtime execution separates three local processes so worker harnesses never hold owner credentials, raw browser profile paths, or mutable decision state:
 
 1. **Delegated harness and thin stdio MCP shim:** For each claimed attempt on a desktop-enabled machine, `executor.ts` / `glade-worker` injects a thin stdio MCP shim into the harness (`codex`, `claude`, `google`, or `ahp`). That shim holds only an opaque per-attempt bearer token (`GLADE_DESKTOP_ATTEMPT_TOKEN`) and forwards MCP JSON-RPC calls over a local mode-`0600` Unix domain socket (or Windows named pipe).
-2. **Supervisor-hosted desktop broker (`glade-board up` / `supervisor.ts`):** The supervisor hosts the long-lived broker that owns the Board client (`raw` for `desktop/control` and each active worker's `board.as(profile)` handle), launches and supervises the Playwright `BrowserContext`, runs `@playwright/mcp` (`createConnection()`) behind the in-process filtering proxy, and persists durable state (`<rootDir>/desktop/consumed-decisions.json`, mode `0600`).
-3. **Local confirmation surface:** Workbench, `glade-board`'s built-in projected web inspector, or `glade-board handoff` CLI connects to the broker's separate mode-`0600` local confirmation socket and writes owner-authored `glade.desktop-decision@1` frames to `desktop/control`.
+2. **Supervisor-hosted desktop broker (`glade-board up` / `supervisor.ts`):** The supervisor hosts the long-lived broker that owns the Board client (`raw` for `desktop/control` and each active worker's `board.as(profile)` handle), launches and supervises the per-project Playwright `BrowserContext` and transport origin fence, embeds `@playwright/mcp` (`createConnection()`) behind the in-process filtering proxy, and tracks active per-attempt pending requests in memory (with durable local outbox storage for audit frame retries).
+3. **Local confirmation surface:** Workbench, `glade-board`'s built-in projected web inspector (restricted strictly to non-forwarded loopback `127.0.0.1` / `localhost` requests), or `glade-board handoff` CLI connects to the broker's separate mode-`0600` local confirmation socket to confirm or revoke requests locally.
 
 ### Three-layer placement and package boundaries
 
@@ -216,8 +213,8 @@ Responsibilities follow `glade-board`'s established three-layer architecture (`d
 
 | Layer | Package / Binary | Desktop Grant & Handoff Responsibilities |
 | --- | --- | --- |
-| **Pure protocol** | `@gladeai/glade-board-protocol` (`./desktop` subpath, re-exported at `@gladeai/glade-board/protocol`) | Browser-safe, zero-Node.js discriminated grant schemas (`DesktopGrantScope`), `defineProtocol` frames (`glade.desktop-request@1`, `glade.desktop-decision@1`, `glade.desktop-grant@1`, `glade.desktop-grant-end@1`), pure validators for surface no-mix, canonical request digesting, non-grantable denylist checks, rate-limit accounting, and TTL expiry. |
-| **Board coordinator & local broker** | `@gladeai/glade-board` (`./desktop` subpath, `worker.ts`, `supervisor.ts`, `cli.ts`) | Owner-verified `desktop/control` reader (`records.ts`, `requirePerson: true`), local browser broker owning Playwright `BrowserContext` + `@playwright/mcp` `createConnection()`, durable consumed-decision store, per-attempt stdio MCP bridge (`desktop_request`, `desktop_wait`, `desktop_cancel`), lease/verdict/cancel revocation hooks in `worker.ts`, and `glade-board handoff` CLI fallback. |
+| **Pure protocol** | `@gladeai/glade-board-protocol` (`./desktop` subpath, re-exported at `@gladeai/glade-board/protocol`) | Browser-safe, zero-Node.js discriminated grant schemas (`DesktopGrantScope`), `defineProtocol` frames under the separate `glade-desktop` protocol (`glade-desktop.request@1`, `glade-desktop.decision@1`, `glade-desktop.grant@1`, `glade-desktop.grant-end@1`), pure validators for surface no-mix, RFC 8785 (JCS) canonical request digesting, non-grantable denylist checks, rate-limit accounting, and TTL expiry. |
+| **Board coordinator & local broker** | `@gladeai/glade-board` (`./desktop` subpath, `worker.ts`, `supervisor.ts`, `cli.ts`) | Owner-verified `desktop/control` reader/writer (`records.ts`, `requirePerson: true`), local browser broker owning per-project Playwright `BrowserContext` + transport origin fence + `@playwright/mcp` `createConnection()`, per-attempt stdio MCP bridge (`desktop_request`, `desktop_wait`, `desktop_cancel`), lease/turn-exit/cancel revocation hooks in `worker.ts`, and `glade-board handoff` CLI fallback. |
 | **Native machine engine** | `glade-worker` (`crates/glade-worker/src/config.rs`, `targets.rs`, `doctor.rs`) | Sole authoritative parser for `[desktop]` standing policy in `targets.toml` (`glade-worker config load --json`), verified backend enforcement-feature probing in `glade-worker doctor`, fail-closed `constraint_mismatch` admission, and per-attempt harness MCP config injection. |
 
 `targets.toml` parsing for `[desktop]` MUST live exclusively in `crates/glade-worker/src/config.rs` (with `crates/glade-worker/src/targets.rs`'s `#[serde(deny_unknown_fields)]` `Config` struct updated to permit `[desktop]`), preserving the invariant that TypeScript never duplicates `targets.toml` parsing.
@@ -227,14 +224,13 @@ Responsibilities follow `glade-board`'s established three-layer architecture (`d
 `@gladeai/glade-board-protocol/desktop` defines the grant scope as a discriminated union keyed on `surface`:
 
 ```ts
-export type BrowserProfileTier = 'dedicated' | 'live_tab_attach'
+export type BrowserProfileTier = 'dedicated' // elevated normal-browser attach deferred out of v1
 
 export interface BrowserOriginGrantScope {
   readonly surface: 'browser-origin'
   readonly profileTier: BrowserProfileTier
   readonly allowedOrigins: readonly string[] // canonical scheme://host[:port]
   readonly downloadPolicy?: 'isolated-dir' | 'disabled' | undefined
-  readonly extensionTabGroup?: boolean | undefined // required true for live_tab_attach
 }
 
 export interface NativeDesktopGrantScope {
@@ -251,7 +247,6 @@ export type DesktopGrantScope =
 export type DesktopRequestKind =
   | 'handoff'
   | 'expand'
-  | 'live_tab_attach'
   | 'foreground' // Phase 2 only; refused in v1 browser-only brokers
 
 export type HandoffPostcondition =
@@ -268,24 +263,24 @@ export type HandoffPostcondition =
 Two pure protocol invariants govern every grant:
 
 1. **Surface no-mix:** A grant object validates strictly against one variant of `DesktopGrantScope`. Any payload mixing browser-origin fields with native desktop fields fails schema validation (`additionalProperties: false`).
-2. **Single live grant per attempt:** An `(assignmentId, attemptId)` may hold at most one active grant at a time. Switching from `dedicated` to `live_tab_attach`, or (in Phase 2) switching between `browser-origin` and `desktop`, requires terminating the active grant and emitting `glade.desktop-grant-end@1` (`endReason: 'surface_switch'`) before issuing the replacement grant.
+2. **Single live grant per attempt:** An `(assignmentId, attemptId)` may hold at most one active grant at a time. Switching surfaces (in Phase 2, between `browser-origin` and `desktop`) requires terminating the active grant and emitting `glade-desktop.grant-end@1` (`endReason: 'surface_switch'`) before issuing the replacement grant.
 
-Two scope-initialization rules complete the `browser-origin` lifecycle. First, when an attempt starts without a standing grant in `targets.toml`, `desktop_request(kind: 'expand', addOrigins: [...])` may bootstrap an initial `dedicated` `browser-origin` grant from an empty scope under the exact same local confirmation gate (launching the dedicated `BrowserContext` and emitting `glade.desktop-grant@1` once approved). Second, for `live_tab_attach`, `allowedOrigins` is either requested upfront and verified against the tab the user explicitly selects at attach time, or omitted in the request and derived and pinned from the user-selected tab's canonical origin before recording `glade.desktop-grant@1`.
+When an attempt starts without a standing grant in `targets.toml`, `desktop_request(kind: 'expand', addOrigins: [...])` may bootstrap an initial `dedicated` `browser-origin` grant from an empty scope under the exact same local confirmation gate (launching the project's dedicated `BrowserContext` and emitting `glade-desktop.grant@1` once approved), unless the human has already revoked desktop authority for that attempt (see revocation latching below).
 
-### Protocol frames, channel isolation, and `gladeDelegationProtocol` compatibility
+### Protocol frames, channel isolation, and backward compatibility
 
-Desktop coordination introduces four `noSync: true` frames defined via [RFC 0004](0004-board-protocols.md)'s `defineProtocol` (`name: 'glade'`, `version: 1`, matching `/^[a-z][a-z0-9-]*$/`). Decision and audit frames live on a dedicated owner-only **`desktop/control`** channel (`DESKTOP_CONTROL_CHANNEL = 'desktop/control'`), completely separate from both `delegation/` and RFC 0006's `sessions/rpc`.
+Desktop coordination introduces four `noSync: true` frames defined via [RFC 0004](0004-board-protocols.md)'s `defineProtocol` under a **separate protocol name `glade-desktop`** (`name: 'glade-desktop'`, `version: 1`, matching `/^[a-z][a-z0-9-]*$/`). Decision and audit frames live on a dedicated owner-only **`desktop/control`** channel (`DESKTOP_CONTROL_CHANNEL = 'desktop/control'`), completely separate from both `delegation/` and RFC 0006's `sessions/rpc`.
 
 Isolating `desktop/control` from `sessions/rpc` preserves independent default-off opt-in switches (`[sessions].share` versus `[desktop].mode`): enabling remote transcript inspection on a laptop never implicitly enables browser or desktop grants, and delegated workers holding `delegation/` permissions cannot read or forge `desktop/control` frames.
 
 | Schema | Channel | Posted By | `noSync` | Idempotency Key | Authoritative Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `glade.desktop-request@1` | Delegation thread (`delegation/*`) | Broker via worker's claimed `board.as(profile)` handle | `true` | `<threadId>:<assignmentId>:<attemptId>:desktop:<requestId>` | Lease-fenced request for `handoff`, `expand`, `live_tab_attach`, or Phase 2 `foreground`. |
-| `glade.desktop-decision@1` | `desktop/control` | Human owner (`requirePerson: true`, local UI / CLI) | `true` | `<requestMessageId>:decision` | Single-use, digest-bound approval, denial, or handoff resume (`approved` \| `denied` \| `resumed`); for approved `expand`, serves as the durable wire audit record of the expanded origins. |
-| `glade.desktop-grant@1` | `desktop/control` | Local broker (owner credential) | `true` | `<grantId>:start` | Single-shot grant-start audit record capturing initial scope, `leaseEpoch`, and verified backend identity/features. |
-| `glade.desktop-grant-end@1` | `desktop/control` | Local broker (owner credential) | `true` | `<grantId>:end` | Terminal audit record with `endReason`, action counters, and redacted digests (no screenshots or typed text). |
+| `glade-desktop.request@1` | Delegation thread (`delegation/*`) | Broker via worker's claimed `board.as(profile)` handle | `true` | `<threadId>:<assignmentId>:<attemptId>:desktop:<requestId>` | Lease-fenced request for `handoff`, `expand`, or Phase 2 `foreground`. |
+| `glade-desktop.decision@1` | `desktop/control` | Owner (`requirePerson: true`; see Open Q1 for broker-outbox vs. UI-write ordering) | `true` | `<requestMessageId>:decision:<brokerNonce>` | Single-use, digest-bound approval, denial, or handoff resume (`approved` \| `denied` \| `resumed`); for approved `expand`, serves as the durable wire audit record of the expanded origins. |
+| `glade-desktop.grant@1` | `desktop/control` | Local broker (owner credential) | `true` | `<grantId>:start` | Single-shot grant-start audit record capturing initial scope, `leaseEpoch`, and verified backend identity/features. |
+| `glade-desktop.grant-end@1` | `desktop/control` | Local broker (owner credential) | `true` | `<grantId>:end` | Terminal audit record with `endReason`, action counters, and redacted digests (no screenshots or typed text). |
 
-When the worker invokes `desktop_request` over the stdio MCP shim, the **broker** constructs and posts `glade.desktop-request@1` using the worker's claimed `board.as(profile)` handle, stamping `threadId`, `assignmentId`, `attemptId`, `leaseEpoch`, `requestedAt`, and `expiresAt` authoritatively itself so the model cannot spoof lease epochs or extend TTLs. `glade.desktop-grant@1` remains single-shot per grant at `<grantId>:start`; an approved `glade.desktop-decision@1` bound by `requestDigest` to an `expand` request is the durable wire audit record of the added origins rather than emitting a separate grant-update frame.
+When the worker invokes `desktop_request` over the stdio MCP shim, the **broker** constructs and posts `glade-desktop.request@1` using the worker's claimed `board.as(profile)` handle, stamping `threadId`, `assignmentId`, `attemptId`, `leaseEpoch`, `requestedAt`, and `expiresAt` authoritatively itself so the model cannot spoof lease epochs or extend TTLs. `glade-desktop.grant@1` remains single-shot per grant at `<grantId>:start`; an approved `glade-desktop.decision@1` bound by `requestDigest` to an `expand` request is the durable wire audit record of the added origins rather than emitting a separate grant-update frame.
 
 #### Frame payload contracts
 
@@ -308,7 +303,8 @@ export interface GladeDesktopRequestV1 {
 
 export interface GladeDesktopDecisionV1 {
   readonly requestMessageId: string
-  readonly requestDigest: string // SHA-256 hex of canonical GladeDesktopRequestV1 JSON
+  /** SHA-256 hex of RFC 8785 (JCS) canonical JSON of GladeDesktopRequestV1. */
+  readonly requestDigest: string
   readonly threadId: string
   readonly assignmentId: string
   readonly attemptId: string
@@ -318,7 +314,7 @@ export interface GladeDesktopDecisionV1 {
     | 'workbench-local'
     | 'inspector-local'
     | 'cli-local'
-  readonly decidedAt: string // informational only; broker enforces freshness via server createdAt
+  readonly decidedAt: string // informational only
   readonly notes?: string | undefined
 }
 
@@ -344,7 +340,7 @@ export interface GladeDesktopGrantV1 {
 }
 
 export type DesktopGrantEndReason =
-  | 'verdict_posted'
+  | 'turn_ended'
   | 'lease_lost'
   | 'task_canceled'
   | 'worker_aborted'
@@ -367,52 +363,48 @@ export interface GladeDesktopGrantEndV1 {
 }
 ```
 
-#### Compatibility with `gladeDelegationProtocol` and `selectCurrentRound`
+#### Backward compatibility with `gladeDelegationProtocol` and `selectCurrentRound`
 
-Because `glade.desktop-request@1` is posted onto the delegation thread and uses the `glade.` prefix, `gladeDelegationProtocol` (`packages/protocol/src/collaboration.ts`) MUST register `'desktop-request'` as a recognized `noSync: true` frame and expose `desktopRequests: readonly RecordedBlock<GladeDesktopRequestV1>[]` on `CollaborationThreadView`.
+In `packages/protocol/src/protocol.ts`, `reduceProtocolThread()` filters blocks strictly by `${protocol.name}.` (`glade.` for `gladeDelegationProtocol`). Placing desktop frames in the separate **`glade-desktop`** protocol namespace (`glade-desktop.request@1`) means older coordinators and workers reading delegation threads with `gladeDelegationProtocol` ignore `glade-desktop.*` blocks completely—never emitting `unknown_frame`, never marking `round.malformed = true` in `selectCurrentRound()`, and never breaking `decideCancellation()`. There is therefore **no coordinator-first upgrade cliff** before enabling `[desktop].mode = "browser"` on workers. Desktop-aware tools read `glade-desktop.request@1` on delegation threads and `glade-desktop.{decision,grant,grant-end}@1` on `desktop/control` through `gladeDesktopProtocol`.
 
-Without registering `'desktop-request'` on `gladeDelegationProtocol`, `reduceProtocolThread()` emits `unknown_frame`, which `readCollaborationThread()` maps to `invalid_block`, which sets `round.malformed = true` in `selectCurrentRound()` (`packages/protocol/src/round.ts`) and causes `decideCancellation()` to refuse subsequent cancellations. Registering `'desktop-request'` alongside `'receipt'` and `'cancel'` ensures upgraded coordinators and workers keep `round.malformed === false`. Operators should therefore upgrade coordinators before enabling `[desktop].mode = "browser"` on workers so older coordinators do not mark desktop-enabled threads `malformed`. The remaining three frames (`desktop-decision`, `desktop-grant`, `desktop-grant-end`) belong to `gladeDesktopControlProtocol` on `desktop/control` and never appear on delegation threads.
+#### Local confirmation, owner verification, and single-use accounting
 
-#### Owner verification, `local-only` pairing handshake, and durable consumption
+Because Workbench, `glade-board`'s projected web inspector, the broker, and `glade-board mcp` all authenticate to `@vercel/board` as the owner (`profile === null`), `isOwnerRecord()` alone cannot distinguish a human clicking Resume locally from a remote coordinator or MCP tool holding the owner credential. Under v1's `confirmation = "local-only"` mode, **local IPC proof over the broker's mode-`0600` local confirmation socket is the authoritative local gate**:
 
-Even under v1's `confirmation = "local-only"` mode, the local UI or CLI still writes `glade.desktop-decision@1` to `desktop/control`. Writing the Board frame gives every decision a server-timestamped (`msg.createdAt`), cross-machine-visible audit trail and keeps one wire schema across local and future remote confirmation modes, while the local IPC confirmation token serves as the v1 human-presence gate.
-
-The pairing order is strictly two-step and fail-closed. First, the local confirmation surface (Workbench, `glade-board`'s projected web inspector, or `glade-board handoff`) posts `glade.desktop-decision@1` to `desktop/control` and waits for the Board to return `decisionMessageId`. Second, it sends `{ requestMessageId, decisionMessageId }` together with the broker's mode-`0600` local IPC confirmation token over the local confirmation socket. If `@vercel/board` is momentarily unreachable when the user clicks Approve or Resume locally, the write fails and confirmation fails closed until `desktop/control` accepts the decision frame.
-
-The broker reads `glade.desktop-decision@1` frames from `desktop/control` exclusively through `packages/glade-board/src/records.ts` with `requirePerson: true`, `rootOnly: true`, and `allowEdited: false`. Every accepted decision MUST satisfy:
-
-1. `resolveRecordOwner(board, { requirePerson: true })` succeeds (`kind === 'person'`, `principal !== 'board:client'`, non-empty `actor`, `profile === null`).
-2. `isOwnerRecord(msg, owner.actor, { rootOnly: true, allowEdited: false })` succeeds (`deleted === false`, `re === null`, `editedAt === null`, `from === null`, `by.actor === owner.actor`, `by.profile === null`).
-3. **Digest and lease binding:** `decision.requestMessageId` matches the posted request message ID, `decision.requestDigest` equals the broker's locally computed SHA-256 digest of the canonical `GladeDesktopRequestV1` payload, and `(threadId, assignmentId, attemptId, leaseEpoch)` matches the currently active attempt.
-4. **Server-clock freshness:** The Board server's `msg.createdAt` timestamp is at most **2 minutes** old at consumption time (never trusting client-supplied `decidedAt`).
-5. **Local-only confirmation in v1:** When `confirmation = "local-only"`, the broker additionally requires the matching `{ requestMessageId, decisionMessageId }` proof delivered over the local confirmation socket. A bare `glade.desktop-decision@1` arriving remotely over `@vercel/board` without that local proof is rejected, blocking both remote Board credential holders and MCP-tool (`glade-board mcp`) self-approval. Consistent with our labeled-narrowing boundary, stopping a local same-user shell-capable process from invoking `glade-board handoff approve` or touching a mode-`0600` same-user socket requires interactive TTY / `LAContext` checks or the future sandboxed worker tier.
-6. **Single-use, first-decision-wins with durable persistence:** Unlike `supervisor.ts`'s `sessions/rpc` loop, which tracks `answeredSessionRequests` in an in-memory `Set<string>`, the desktop broker persists consumed `requestMessageId` entries atomically to a durable local state file (`<rootDir>/desktop/consumed-decisions.json`, mode `0600`) before applying any grant or resume. Persisting consumption prevents a supervisor crash and restart within the 2-minute freshness window from replaying an already-consumed decision. Once a request receives its first valid decision (`approved`, `denied`, or `resumed`), any subsequent decision message for the same `requestMessageId` is ignored.
-
-Like `sessions/rpc`, `supervisor.ts` subscribes to `raw.events({ channel: DESKTOP_CONTROL_CHANNEL })` for sub-second wakeups on root `message.posted` events and `live` transitions (acting as a secondary wakeup path behind the local IPC notification in v1 and the primary wakeup path if remote approval is ever opted into later), backed by a slow safety fallback timer.
+1. **Per-request broker nonce and full decision binding:** When a request enters the local confirmation inbox, the broker mints an unguessable per-request `brokerNonce` held strictly in broker memory and served only over the local confirmation socket. Local confirmation payloads MUST bind `{ requestMessageId, requestDigest, decision, brokerNonce }` (where `requestDigest` is the SHA-256 hex digest of the RFC 8785 JCS canonical encoding of `GladeDesktopRequestV1`), and the broker verifies `(threadId, assignmentId, attemptId, leaseEpoch)` matches the currently active attempt and that `decision` is valid for `request.kind` (`resumed` or `denied` for `handoff`; `approved` or `denied` for `expand`).
+2. **Loopback-only inspector restriction:** When `confirmationSurface === 'inspector-local'`, the projected web inspector (`packages/glade-board/src/inspect.ts`) MUST accept confirmation requests strictly on non-forwarded loopback (`127.0.0.1` / `localhost`, rejecting forwarded `Host` headers and `--host` non-loopback bindings).
+3. **Owner-verified Board audit records:** Any `glade-desktop.decision@1` frame read from `desktop/control` uses `packages/glade-board/src/records.ts` with `requirePerson: true`, `rootOnly: true`, and `allowEdited: false` (`resolveRecordOwner` + `isOwnerRecord`), never trusting client-supplied `decidedAt` (comparing server-issued timestamps on the request and decision messages rather than comparing a remote server clock directly against a potentially skewed local clock). Whether the broker acts immediately on verified local IPC and writes `glade-desktop.decision@1` via a durable audit outbox—or requires a nonce-keyed write-ahead Board frame first—remains an explicit design choice to settle before acceptance (see [Unresolved Questions](#unresolved-questions)).
+4. **In-memory single-use, first-decision-wins:** In `glade-board`, a supervisor crash and restart never resumes an in-flight attempt (`runWorkerTask()` rehydrates already-`started` claims as `skipped_uncertain` under RFC 0003's `replay: 'never'`). Tracking pending requests and first-decision-wins settlement in broker memory (bound to the live attempt and `brokerNonce`) avoids an unnecessary durable consumed-decision file and eliminates corrupt-file lockouts; durable local storage is reserved strictly for retrying failed `glade-desktop.decision@1` / `glade-desktop.grant-end@1` audit writes when the Board is momentarily offline.
+5. **Narrowing honesty:** Rejecting bare remote Board frames without local IPC proof blocks both remote Board credential holders and `glade-board mcp` self-approval. Consistent with v1's labeled-narrowing boundary, preventing a local same-user shell-capable process from invoking `glade-board handoff` directly or touching a mode-`0600` same-user socket requires interactive TTY / `LAContext` checks or the future sandboxed worker tier.
 
 ### Broker-owned Playwright `BrowserContext` and upstream `@playwright/mcp` (`0.0.88`)
 
 For v1 `browser-origin` grants, the local broker in `@gladeai/glade-board` embeds upstream `@playwright/mcp` (`0.0.88`, Apache-2.0) directly in-process rather than spawning an unmanaged external MCP server or forking Playwright's snapshot/ref implementation.
 
-#### Context launch and route fence
+#### Per-project context launch, background driving, and transport origin fence
 
-For `profileTier: 'dedicated'`, the broker launches Chromium through Playwright's `launchPersistentContext(profileDir, options)` using a private pipe transport (no `--remote-debugging-port` loopback listener) and a broker-managed `--userDataDir` scoped to the machine's desktop profile tier. The worker process never receives `profileDir` in its environment or prompt.
+For `profileTier: 'dedicated'`, the broker launches branded Chrome (`channel: 'chrome'`, stripping `--use-mock-keychain` / `--password-store=basic` where needed for real macOS Keychain, Touch ID passkeys, and 1Password desktop integration, verified in the pre-acceptance spike) through Playwright's `launchPersistentContext(profileDir, options)` over a private pipe transport (no `--remote-debugging-port` loopback listener).
 
-Immediately after launching the context and before exposing it to `@playwright/mcp`, the broker installs two enforcement hooks directly on the `BrowserContext`:
+- **Per-project profile isolation and locking:** `profileDir` is derived strictly per logical project under `profile_root` (not shared across projects) so an `expand` grant in Project A cannot inherit signed-in cookies belonging to Project B. The broker acquires an exclusive per-profile lock before launch, rejects concurrent attempts targeting an already-locked project profile cleanly, and sweeps stale profile locks and orphan Chromium child processes on startup/shutdown. The worker process never receives `profileDir` in its environment or prompt.
+- **Background-first driving:** Routine in-scope turns drive the dedicated Chrome window without stealing window focus or cursor position from the user's active application; the window only needs to come forward when the human actively engages a local-security handoff.
+- **Transport-level origin fence (not `context.route()` alone):** Source verification of Chromium's Playwright network manager (`crNetworkManager.ts`) confirmed that Playwright's `context.route()` automatically continues HTTP `302`/`307` redirects rather than re-invoking user route handlers, and `@playwright/mcp`'s own README disclaims `--allowed-origins` as a redirect boundary. Moreover, blocking every subresource against `allowedOrigins` breaks normal third-party CDN/font assets and risks recording a blocked subresource as a login redirect. Accordingly, the broker enforces origin policy through a **broker-owned transport layer** (evaluated in the spike via a tiny local HTTP/CONNECT forward proxy passed to `launchPersistentContext({ proxy })`, which gates redirects, WebSockets, and service-worker network traffic at connection/hop time) paired with:
+  1. **Pre-response main-frame origin verification** before returning any observation or tool result to the agent,
+  2. **Explicit rejection of non-HTTP(S) schemes** (`chrome://`, `file://`, `about:`, `chrome-extension://`, etc.) before dispatch,
+  3. **Service-worker blocking** at dedicated launch (preventing cached cross-origin escapes), and
+  4. **Main-frame-only redirect recording** (so only blocked main-frame navigations—never third-party CDN subresources—surface as handoff context; see [Unresolved Questions](#unresolved-questions) on document/navigation vs. strict subresource policy).
 
-1. **Dynamic route fence (`context.route('**/*', handler)`):** Evaluates every navigation and subresource request against the permanent non-grantable denylist first and the active grant's canonical `allowedOrigins` set second. When an agent navigation is redirected to a non-denylisted out-of-scope origin (such as an SSO login page), the handler aborts the navigation, records the blocked target URL on the active session, and returns a structured scope refusal. During an active `handoff`, the route fence switches into human-passthrough mode (navigating the live tab to that recorded redirect URL when applicable) while the MCP proxy rejects every agent tool call; once the human resumes and the postcondition passes, the fence returns to strict origin enforcement.
-2. **Page and popup guard (`context.on('page', ...)`):** Tracks all pages in the context, prevents agent-initiated navigations or popups to disallowed origins or denylisted schemes, and feeds broker-derived active-tab URL and origin facts directly to the local handoff UI.
+Do **not** layer upstream `@playwright/mcp`'s `network.allowedOrigins` option over broker routes: upstream registers its route handler later and calls `continue()`, which bypasses earlier handlers.
 
-#### Upstream embedding and minimal tool allowlist
+#### Upstream embedding, positive argument filtering, and backend disposal
 
-The broker passes its owned `BrowserContext` into `@playwright/mcp` via `createConnection(config, contextGetter)` and connects to the returned MCP `Server` over a paired in-memory transport inside the broker process:
+The broker passes its owned `BrowserContext` into `@playwright/mcp` via `createConnection(config, contextGetter)` (with `browser.isolated` left `false`, because `SimpleBrowser` throws on `newContext()`) and connects to the returned MCP `Server` over `@modelcontextprotocol/sdk`'s `InMemoryTransport.createLinkedPair()` (declared as a direct dependency of `@gladeai/glade-board`):
 
 ```ts
 const upstreamServer = await createConnection(
   {
-    // Enable core browser automation (navigation, input, tabs, snapshots) while
-    // leaving optional privileged categories (devtools, storage, pdf, testing)
-    // and WebMCP disabled; the in-process proxy enforces the exact tool allowlist.
+    // Upstream capabilities are additive (core* tools are always registered);
+    // keep optional categories and WebMCP disabled, and enforce the exact
+    // tool + argument allowlist inside the broker's in-process MCP proxy.
     capabilities: ['core'],
     webmcp: false,
   },
@@ -420,22 +412,19 @@ const upstreamServer = await createConnection(
 )
 ```
 
-`@playwright/mcp`'s `capabilities` flag enables the core browser toolset, while the broker's **in-process MCP filtering proxy** (sitting between the paired in-memory transport and the attempt's Unix socket) is the authoritative allowlist gate on every `tools/list` and `tools/call` invocation:
+Crucially, `BrowserBackend.dispose()` in `@playwright/mcp` disposes listeners and backend state **without closing the broker-owned `BrowserContext`**. That allows the broker to dispose and recreate `createConnection()` cleanly across a human handoff while keeping Chrome open on the live login tab—and means the broker MUST explicitly call `await activeBrokerContext.close()` on revocation or turn exit (closing the MCP transport alone does not close Chrome).
 
-1. **Strict tool allowlist:** The proxy explicitly permits only minimal upstream navigation, input, tab, and accessibility-snapshot/screenshot tools. `browser_evaluate`, `browser_run_code`, `browser_file_upload` (`file_upload`), DevTools tools, and raw storage/cookie-dump tools are stripped from `tools/list` and rejected on `tools/call` by default.
-2. **Grant-state and handoff freeze gate:** When no grant is active yet, upstream browser calls return a structured `no_active_grant` error (prompting the agent to call `desktop_request`). While a `handoff` is active (or after revocation), the proxy rejects **every** upstream tool call, covering both actuation (click, type, navigate) and observation (snapshots, screenshots, tab listing, console reads), returning `handoff_suspended` or `grant_revoked`.
-3. **Uniform cross-harness control surface:** The same proxy exposes `desktop_request`, `desktop_wait`, and `desktop_cancel` alongside the allowlisted browser tools so every harness sees one coherent stdio MCP server.
-4. **In-place expansion:** When an `expand` request is approved locally, the broker mutates its live `allowedOrigins` set read by `context.route()` without killing Chromium, preserving open tabs, cookies, and in-progress form fields. The approved `glade.desktop-decision@1` bound to that `expand` request serves as the durable wire audit record of the added origins.
+The broker's **in-process MCP filtering proxy** (sitting between the linked in-memory transport and the attempt's Unix socket) is the authoritative enforcement gate on every `tools/list` and `tools/call` invocation:
 
-#### Overt `live_tab_attach` tier
-
-When an approved `live_tab_attach` grant activates, the broker connects through `@playwright/mcp`'s official tab-grouped browser extension mode (`extension: true`, `tabGroup: true`, `background: true`, `closeTabsOnDisconnect: false`), applying the same MCP tool allowlist, handoff freeze gate, and lease-bound teardown. Setting `closeTabsOnDisconnect: false` ensures that revoking or ending the grant detaches the extension cleanly without closing the user's open tab (in contrast to `dedicated` teardown, which closes the broker-owned `BrowserContext`).
-
-Only tabs the human explicitly shares via the extension tab group enter the grant; `allowedOrigins` is either verified against the shared tab's origin (when requested upfront) or derived and pinned from that tab's canonical origin at attach time. Because extension-relayed tabs live inside the user's normal browser, origin and tab enforcement sits primarily at the tab-group boundary and the broker's MCP filtering proxy (with `context.route()` layered on wherever supported by the extension-relayed context). No code path in `glade-board` or `glade-worker` may synthetically click Chrome permission or remote-debugging dialogs (`AXPress` or equivalent).
+1. **Strict tool and positive argument allowlist:** The proxy explicitly permits only minimal upstream navigation, input, tab, accessibility-snapshot, and screenshot tools (`browser_navigate`, `browser_snapshot`, `browser_take_screenshot`, click/type/fill/press_key/wait/tabs). Dangerous tools—including `browser_evaluate`, `browser_run_code_unsafe`, `browser_file_upload`, DevTools tools, and raw storage/cookie-dump tools—are stripped from `tools/list` and rejected on `tools/call`. Because tool-name filtering alone is insufficient, the proxy validates **positive argument schemas** on every allowed call: rejecting `browser_tabs(action: 'new', isolatedContext: true)` (which creates an unfenced context outside broker controls), rejecting arbitrary filesystem `filename` arguments on snapshot/screenshot calls, rejecting raw non-ref CSS/XPath selectors where refs are required, and stripping caller `_meta`.
+2. **Broker-issued generation-bound refs and sanitized responses:** Because upstream `Tab` / `Response` can surface cross-tab URLs/titles, closed-tab URLs, console links, and snapshot diffs, the proxy binds returned element refs to an incrementing broker generation counter (invalidated across every handoff) and strips out-of-scope or cross-tab metadata before returning tool outputs.
+3. **Grant-state and handoff freeze gate:** When no grant is active yet, upstream browser calls return a structured `no_active_grant` error (prompting the agent to call `desktop_request`). While a `handoff` is active (or after revocation), the proxy rejects **every** upstream tool call—covering both actuation and observation—returning `handoff_suspended` or `grant_revoked`.
+4. **Uniform cross-harness control surface:** The same proxy exposes `desktop_request`, `desktop_wait`, and `desktop_cancel` alongside the allowlisted browser tools so every harness sees one coherent stdio MCP server.
+5. **In-place expansion:** When an `expand` request is approved locally, the broker mutates its live `allowedOrigins` set enforced by the transport proxy and main-frame verifier without killing Chrome, preserving open tabs, cookies, and in-progress form fields. The approved `glade-desktop.decision@1` bound to that `expand` request serves as the durable wire audit record of the added origins.
 
 ### Non-grantable denylist, rate limits, and clock invariants
 
-The following targets form a permanent **non-grantable denylist** compiled into `@gladeai/glade-board-protocol/desktop`. Neither `targets.toml` standing rules nor mid-task `expand` or `live_tab_attach` requests can override it:
+The following targets form a permanent **non-grantable denylist** compiled into `@gladeai/glade-board-protocol/desktop`. Neither `targets.toml` standing rules nor mid-task `expand` requests can override it:
 
 - Workbench's own local origin(s) (such as `workbench.localhost` and any configured local inspector origin) and every broker loopback or IPC control endpoint.
 - Password managers and credential vaults (1Password, Bitwarden, KeePassXC, Apple Passwords, Keychain Access, and their browser extension origins).
@@ -449,43 +438,45 @@ To resist prompt-fatigue attacks where a stuck or prompt-injected agent spams th
 - At most **1 pending request** at a time per `(assignmentId, attemptId)` (a second concurrent `desktop_request` fails immediately until the first settles or is canceled via `desktop_cancel`).
 - At most **8 total requests** across the lifetime of an `(assignmentId, attemptId)`; the 9th request auto-denies silently for the remainder of the attempt.
 
+`desktop_wait` uses a **bounded long-poll** (`{ requestId, waitMs?: number }`, capped at e.g. 25 seconds per call) rather than blocking a single MCP tool invocation for 5 minutes, preventing harness MCP tool timeouts across Codex, Claude Code, Antigravity, and VS Code AHP. Each poll returns `{ status: 'pending', retryAfterMs }` while waiting, or a terminal status: `'satisfied' | 'unsatisfied' | 'timeout' | 'declined' | 'revoked' | 'lease_lost'`.
+
 `desktop_cancel` accepts two explicit targets:
 
-- `{ requestId }`: Cancels a pending `desktop_request`, removes it from the local confirmation inbox, and unblocks any waiting `desktop_wait` as `{ status: 'declined' }`. Canceling a pending `handoff` request never lifts the handoff freeze while the active tab remains on an out-of-scope or denylisted origin; the broker either keeps the grant frozen or returns the tab to an in-scope origin first.
-- `{ grantId }` (or `{ scope: 'grant' }`): Terminates the attempt's active grant immediately, closes or detaches the browser surface, and posts `glade.desktop-grant-end@1` with `endReason: 'agent_canceled'`.
+- `{ requestId }`: Cancels a pending `desktop_request`, removes it from the local confirmation inbox, and settles `desktop_wait` as `{ status: 'declined' }`. Canceling a pending `handoff` request never lifts the handoff freeze while the originating page remains on an out-of-scope or denylisted origin.
+- `{ grantId }` (or `{ scope: 'grant' }`): Terminates the attempt's active grant immediately, closes the browser surface, and posts `glade-desktop.grant-end@1` with `endReason: 'agent_canceled'`.
 
 Three independent clocks govern timeouts:
 
-- **Request TTL:** **5 minutes** enforced on the broker's **monotonic clock** (`expiresAt` on `glade.desktop-request@1` is recorded for UI countdowns and auditability). Expired requests settle as `timeout` and cannot be approved late.
-- **Decision freshness:** **2 minutes** evaluated strictly against the Board server's `createdAt` timestamp on `glade.desktop-decision@1`.
+- **Request TTL:** **5 minutes** enforced on the broker's **monotonic clock** (`expiresAt` on `glade-desktop.request@1` is recorded for UI countdowns and auditability). Expired requests settle as `timeout` and cannot be approved late.
+- **Decision freshness:** **2 minutes** evaluated via server-to-server timestamp comparison (or broker monotonic elapsed time against request creation), never trusting client-supplied `decidedAt` and never breaking under local-vs-server clock skew.
 - **Grant TTL:** Enforced on the broker's **monotonic clock** (`process.hrtime.bigint()` / `performance.now()`), bounding total grant lifetime (default 15 minutes per grant unless configured shorter in `targets.toml`) so system wall-clock jumps cannot extend authority.
 
 ### Handoff state machine, fencing, and postconditions
 
 `handoff` follows a strict six-step state machine:
 
-1. **Admission fence:** When `desktop_request(kind: 'handoff', ...)` is accepted, the broker immediately fences admission on the active grant. No new upstream MCP calls are dispatched. If an upstream call was already in flight when handoff began, the broker marks it aborted/uncertain and **never auto-replays** it after resume.
-2. **Blind suspension and redirect navigation:** Both actuation and observation tools reject with `handoff_suspended`, and the broker drops its cached snapshot/ref generation counter so any stale element ref passed after resume is rejected cleanly. The broker switches `context.route()` into human-passthrough mode, keeps the Chromium window open for the user, and navigates the live tab to any recorded blocked redirect URL (such as the SSO login page that triggered the scope refusal).
-3. **Trusted local presentation:** Workbench's local handoff inbox, `glade-board`'s projected web inspector, and `glade-board handoff list` render broker-derived facts (project, colleague profile, attempt ID, live tab origin/URL, requested postcondition) separately from the worker's `reason`, which carries an explicit untrusted-agent-text label.
-4. **Local human resume and revalidation:** The human completes the sensitive interaction (Touch ID, passkey, 1Password autofill, MFA) in the browser window and explicitly triggers Resume locally (`glade.desktop-decision@1` with `decision: 'resumed'`, paired with the local IPC confirmation proof). The broker never infers completion solely from URL heuristics or disappearing prompts. Before touching the freeze, the broker re-verifies that the worker's `leaseEpoch` is still valid and that the active tab's canonical origin is neither denylisted nor outside the grant's `allowedOrigins`.
-5. **Broker-side postcondition evaluation:** The broker evaluates the requested postcondition directly against the live browser context without leaking intermediate state:
-   - `url_matches`: matches the active tab's canonical URL against a restricted glob/prefix pattern whose origin lies inside the active grant's `allowedOrigins` (preventing postcondition probing of out-of-scope origins).
+1. **Quiescence barrier and admission fence:** When `desktop_request(kind: 'handoff', ...)` is accepted, the broker immediately fences admission on the active grant. No new upstream MCP calls are dispatched. Any upstream call already in flight is marked aborted/uncertain, its response is suppressed from the agent, and it is **never auto-replayed** after resume.
+2. **Backend disposal, page identity, and blind suspension:** Because upstream `@playwright/mcp` `Tab` listeners keep recording console messages, network events, and downloads if left attached, the broker **disposes the in-process `@playwright/mcp` `BrowserBackend`** (keeping the underlying Playwright `BrowserContext` open) and increments its broker ref generation counter so stale refs cannot be reused after resume. Both actuation and observation proxy tools reject with `handoff_suspended`. The broker binds the handoff explicitly to the **originating page** and tracks any child popups (`target="_blank"` / `window.open`, such as an OAuth popup to `accounts.google.com`) opened during human passthrough. The broker switches its transport fence into human-passthrough mode while keeping Chrome open for the user (see [Unresolved Questions](#unresolved-questions) on standing `handoff_origins` vs. opening a blocked redirect URL with an untrusted-URL banner).
+3. **Trusted local presentation:** Workbench's local handoff inbox, `glade-board`'s projected web inspector, and `glade-board handoff list` render broker-derived facts (project, colleague profile, attempt ID, originating page origin/URL, requested postcondition) separately from untrusted agent-supplied inputs (`reason`, and any agent-triggered destination URL), which carry explicit untrusted-agent-text labels.
+4. **Local human resume and live lease verification:** The human completes the sensitive interaction (Touch ID, passkey, 1Password autofill, MFA, including any OAuth popup that closes back into the opener) in the browser window and explicitly triggers Resume locally. The broker never infers completion solely from URL heuristics or disappearing prompts. Before touching the freeze, the broker performs a **live `held.renew()` lease check** (confirming `leaseEpoch` is still held right now, not trusting an old timer tick) and verifies that the **originating page's** canonical origin is neither denylisted nor outside `allowedOrigins`.
+5. **Broker-side postcondition evaluation on the originating page:** The broker evaluates the requested postcondition directly against the **originating page** (after any transient OAuth popups have closed, failing cleanly if the originating page was closed) without leaking intermediate state:
+   - `url_matches`: matches the originating page's canonical URL against a restricted glob/prefix pattern whose origin lies inside the active grant's `allowedOrigins` (preventing postcondition probing of out-of-scope origins).
    - `origin_matches`: checks exact canonical origin equality against an origin inside `allowedOrigins`.
    - `ax_present` (Phase 2 native desktop only): checks an accessibility predicate inside an allowlisted `bundleId`.
-6. **Freeze exit and minimal return value:** `desktop_wait` returns **only** `{ status: 'satisfied' | 'unsatisfied' | 'timeout' | 'declined' }`, never exposing intermediate SSO URLs, page titles, cookies, or DOM text from the suspended window. The handoff freeze lifts **only** when the postcondition returns `'satisfied'` on an in-scope, non-denylisted origin. If the user clicks Resume early (`'unsatisfied'`), or the handoff settles as `'timeout'` or `'declined'`, the freeze never lifts while the active tab sits on an out-of-scope or denylisted origin: the broker either leaves the grant frozen (so the worker can request another handoff within its attempt budget) or navigates/closes the tab back to an in-scope origin before admitting any further agent tool calls.
+6. **Fresh observation session and minimal return value:** `desktop_wait` returns **only** `{ status: 'satisfied' | 'unsatisfied' | 'timeout' | 'declined' | 'revoked' | 'lease_lost' }` (or `'pending'` between poll slices), never exposing intermediate SSO URLs, page titles, cookies, console logs, downloads, or DOM text from the suspended window. The handoff freeze lifts **only** when the postcondition returns `'satisfied'` on an in-scope, non-denylisted origin—at which point the broker returns the transport fence to strict enforcement and recreates a **fresh `@playwright/mcp` `createConnection()` observation session** on the preserved `BrowserContext`. If the user clicks Resume early (`'unsatisfied'`), or the handoff settles as `'timeout'` or `'declined'`, the grant remains frozen (never silently readmitting agent tool calls without a satisfied Resume).
 
 Throughout the entire wait, the Board task stays `claimed` and `worker.ts` continues renewing its lease on its existing `renewIntervalMs` loop. No new Board task state is introduced, and RFC 0003's `replay: 'never'` invariant remains untouched.
 
 ### Lease-bound revocation and cancellation wiring
 
-Every active grant binds to `(taskId, assignmentId, attemptId, proof.epoch)` inside `runWorkerTask()` (`packages/glade-board/src/worker.ts`). The broker subscribes directly to the turn's `AbortController` (`controller.signal`) and lifecycle exit hooks so teardown happens synchronously across every exit path:
+Every active grant binds to `(taskId, assignmentId, attemptId, proof.epoch)` inside `runWorkerTask()` (`packages/glade-board/src/worker.ts`). Admission fencing is **synchronous** (immediately rejecting any new browser MCP call), while actual browser closure (`BrowserContext.close()`) and `glade-desktop.grant-end@1` publication run through an idempotent, explicitly **`await`ed** `brokerSession.revoke(reason)` barrier across every exit path:
 
-1. **Turn exit (`executeTurn()` completion and `finally` backstop):** Immediately when `executor.executeTurn()` returns or throws (covering all three `TurnExecutionResult` kinds: `terminal`, `uncertain`, and `not_sent`), and guarded by `runWorkerTask()`'s `finally` backstop, the worker invokes `brokerSession.revoke('verdict_posted' | 'worker_aborted')`. That closes or detaches the browser surface, shuts down the attempt's MCP bridge, and posts `glade.desktop-grant-end@1` *before* worktree checkpoint upload, `postVerdictAndHold()`, or `recoverClaim()` runs.
-2. **Lease loss:** In `worker.ts`, when `held.renew()` throws (`claim_lost`), `leaseLost` flips to `true` and `controller.abort()` fires immediately. The broker's abort listener tears down the `BrowserContext` synchronously and records `glade.desktop-grant-end@1` (`endReason: 'lease_lost'`).
-3. **Cancellation:** In current `glade-board` (`packages/protocol/src/round.ts`), `decideCancellation()` refuses coordinator `glade.cancel@1` on an active `claimed` task, while an external Board operator (`board.tasks.cancel`) invalidates the claim immediately (causing the next `held.renew()` to fail with `claim_lost`). Any `glade.cancel@1` already present before dispatch continues to be caught by `checkReplay()` before a grant is ever issued.
+1. **Turn exit (`executeTurn()` completion and `finally` backstop):** Wrapping `executor.executeTurn()` directly—before exception recovery, worktree checkpoint upload, `postVerdictAndHold()`, or `recoverClaim()` runs—and guarded by `runWorkerTask()`'s `finally` backstop, the worker synchronously fences admission and `await`s `brokerSession.revoke('turn_ended' | 'worker_aborted')` (covering all three `TurnExecutionResult` kinds: `terminal`, `uncertain`, and `not_sent`). That ensures Chrome closes cleanly and `glade-desktop.grant-end@1` is recorded (or queued in the durable audit outbox if offline) before the worker exits or publishes a verdict.
+2. **Lease loss and hung-renewal watchdog:** In `worker.ts`, `renewInFlight` skips renewal ticks while an earlier `held.renew()` call hangs, so waiting solely on `held.renew()` rejection can miss lease expiry. The broker therefore enforces its own **monotonic deadline derived from the last granted `expiresAt`**. If `held.renew()` throws (`claim_lost`) *or* the monotonic deadline elapses while a renewal hangs, admission fences synchronously, `controller.abort()` fires, and the worker `await`s `brokerSession.revoke('lease_lost')` before returning `lease_lost`.
+3. **Cancellation:** In current `glade-board` (`packages/protocol/src/round.ts`), `decideCancellation()` refuses coordinator `glade.cancel@1` on an active `claimed` task (so coordinator cancellation leaves an active handoff running cleanly), while an external Board operator (`board.tasks.cancel`) invalidates the claim immediately (causing the next `held.renew()` to fail with `claim_lost`). Any `glade.cancel@1` already present before dispatch continues to be caught by `checkReplay()` before a grant is ever issued.
 
-   To avoid waiting up to `renewIntervalMs` (up to 60 seconds) when a task is canceled externally or if active-task `glade.cancel@1` is enabled later, the broker also subscribes to thread SSE updates (`raw.events`) for the active task thread while a grant is live. Observing either a `canceled` task transition or a valid `glade.cancel@1` frame aborts `controller.signal` and triggers immediate teardown (`endReason: 'task_canceled'`).
-4. **Human kill switch and TTL expiry:** Clicking Revoke in Workbench or the projected web inspector, running `glade-board handoff revoke <grantId>`, or hitting the broker monotonic grant TTL immediately closes or detaches the browser surface and records `glade.desktop-grant-end@1` (`'human_revoked'` or `'ttl_expired'`), returning a structured `grant_revoked` error on any subsequent browser tool call without aborting `controller.signal` or crashing an otherwise recoverable worker turn.
+   To avoid waiting up to `renewIntervalMs` (up to 60 seconds) when a task is canceled externally, the broker also subscribes to `raw.events()` for the active task thread while a grant is live. Because Board `events()` is cursor-based long polling rather than guaranteed instant push, the broker reconciles task state after feed gaps and applies deterministic single-shot reason precedence (`task_canceled` vs. `lease_lost`) if event polling and renewal race.
+4. **Human kill switch, revocation latching, and TTL expiry:** Clicking Revoke in Workbench or the projected web inspector, running `glade-board handoff revoke <grantId>`, or hitting the broker monotonic grant TTL immediately fences admission, closes the browser surface, and records `glade-desktop.grant-end@1` (`'human_revoked'` or `'ttl_expired'`), returning a structured `grant_revoked` error on any subsequent browser tool call without aborting `controller.signal` or crashing an otherwise recoverable worker turn. On `'human_revoked'`, the broker **latches revocation for the remainder of that `(assignmentId, attemptId)`**, auto-declining any subsequent `desktop_request` (including `expand` from empty scope) so the same turn cannot immediately re-prompt the user.
 
 ### Machine-local configuration, `glade-worker doctor`, and MCP injection
 
@@ -496,52 +487,51 @@ Desktop brokerage is disabled by default on every machine and opted into explici
 mode = "off" # "off" (default) | "browser" | Phase 2: "desktop"
 confirmation = "local-only" # "local-only" (default); remote approval off in v1
 default_grant_ttl_seconds = 900
-profile_root = "desktop-profiles" # relative to glade-board state dir; never synced to Board
+profile_root = "desktop-profiles" # per-project subdirectories under glade-board state dir; never synced
 extra_denied_origins = ["https://admin.internal.example"]
 
 [[desktop.standing_grants]]
 id = "acme-billing"
 project = "acme/billing-ops" # matches logical project pattern
 surface = "browser-origin"
-profile_tier = "dedicated"   # live_tab_attach is never eligible for standing_grants
+profile_tier = "dedicated"
 allowed_origins = ["https://billing.example.com"]
 ```
 
-Raw filesystem paths under `profile_root` remain strictly machine-local and are never published to `delegation/workers` or `delegation/policies` (mirroring RFC 0006's wire-redaction rule). `live_tab_attach` and Phase 2 `foreground` grants are rejected by the config validator if placed inside `[[desktop.standing_grants]]`; elevated tiers always require per-attempt human confirmation.
+Raw filesystem paths under `profile_root` remain strictly machine-local and are never published to `delegation/workers` or `delegation/policies` (mirroring RFC 0006's wire-redaction rule). Phase 2 `foreground` grants (and any future elevated normal-browser attach tier) are rejected by the config validator if placed inside `[[desktop.standing_grants]]`; elevated tiers always require per-attempt human confirmation.
 
 #### Feature-capability probing in `glade-worker doctor`
 
 `glade-worker doctor` (`crates/glade-worker/src/doctor.rs`) probes **verified enforcement features**, not merely binary presence. For v1 browser brokers, `doctor` checks the installed `@playwright/mcp` version and Playwright runtime and attests a concrete feature vector:
 
-- `playwright-mcp-embed`: `@playwright/mcp` exports programmatic `createConnection(config, contextGetter)`.
-- `private-pipe-launch`: Playwright launches Chromium over a private pipe without opening a loopback CDP port.
-- `dynamic-route-fence`: `BrowserContext.route()` enforces origin allowlists and denylists dynamically.
-- `tool-allowlist`: Broker MCP wrapper restricts exposed tools and disables `browser_evaluate`, `browser_run_code`, `webmcp`, `devtools`, `storage`, and `file_upload` by default.
-- `blind-handoff`: Broker suspends both actuation and observation during `handoff` and invalidates stale refs.
-- `tab-group-extension` (optional, required only for `live_tab_attach`): `@playwright/mcp` extension mode supports `tabGroup: true` and `closeTabsOnDisconnect: false`.
+- `playwright-mcp-embed`: `@playwright/mcp` exports programmatic `createConnection(config, contextGetter)` with `BrowserBackend.dispose()` preserving broker-owned contexts.
+- `private-pipe-launch`: Playwright launches branded Chrome (`channel: 'chrome'`) over a private pipe without opening a loopback CDP port.
+- `transport-origin-fence`: Broker-owned transport proxy and main-frame verifier enforce origin allowlists, redirect boundaries, and denylists dynamically.
+- `tool-and-arg-allowlist`: Broker MCP proxy enforces positive tool and argument schemas, disabling `browser_evaluate`, `browser_run_code_unsafe`, `browser_file_upload`, `browser_tabs(new, isolatedContext)`, `webmcp`, `devtools`, and `storage` by default.
+- `blind-handoff`: Broker disposes the upstream MCP backend during `handoff`, enforces generation-bound refs, and recreates a clean observation session on verified Resume.
 
 In Phase 2, native desktop adapters must additionally attest `deny-default-manifest`, `no-mix`, `immutable-mode`, and `security-prompt-guard` (for example, rejecting older `cua-driver` builds lacking `0.84.0`'s security-prompt guard). In v1, a failed `doctor` feature probe either disables desktop brokerage on that machine (so `delegation/workers` presence reports the desktop capability unready) or fails assignments whose machine-local project policy requires desktop brokerage with `constraint_mismatch` (`worker.ts`) rather than silently degrading. Once [ideas/capability-targeting-and-top-level-sessions.md](ideas/capability-targeting-and-top-level-sessions.md) adds capability constraints directly to `GladeAssignmentV1`, assignment-level desktop feature mismatches flow through the exact same `constraint_mismatch` verdict and `failed` task path.
 
 #### Per-attempt harness MCP injection and CLI fallback
 
-Whenever `[desktop].mode != "off"` and desktop brokerage is eligible for the project and machine, `executor.ts` / `glade-worker` injects the thin per-attempt stdio MCP shim into the target harness configuration (`codex`, `claude`, `google`, or `ahp`) at turn start, even if the project has no standing grant in `targets.toml`. The shim registers both the allowlisted browser tools and the three control tools (`desktop_request`, `desktop_wait`, `desktop_cancel`) statically from turn start so harnesses that do not dynamically reload on `tools/list_changed` work uniformly; until a standing grant or approved `expand` / `live_tab_attach` request activates, browser tools return a structured `no_active_grant` error. The injected shim carries only an opaque per-attempt session token (`GLADE_DESKTOP_ATTEMPT_TOKEN`) bound to `(assignmentId, attemptId, leaseEpoch)` over a local mode-`0600` Unix domain socket or named pipe; neither the owner's Board credential nor the Playwright `--userDataDir` path is exposed in the worker's environment.
+Whenever `[desktop].mode != "off"` and desktop brokerage is eligible for the project and machine, `executor.ts` / `glade-worker` injects the thin per-attempt stdio MCP shim into the target harness configuration (`codex`, `claude`, `google`, or `ahp`) at turn start, even if the project has no standing grant in `targets.toml`. The shim registers both the allowlisted browser tools and the three control tools (`desktop_request`, `desktop_wait`, `desktop_cancel`) statically from turn start so harnesses that do not dynamically reload on `tools/list_changed` work uniformly; until a standing grant or approved `expand` request activates, browser tools return a structured `no_active_grant` error. The injected shim carries only an opaque per-attempt session token (`GLADE_DESKTOP_ATTEMPT_TOKEN`) bound to `(assignmentId, attemptId, leaseEpoch)` over a local mode-`0600` Unix domain socket or named pipe; neither the owner's Board credential nor the Playwright `--userDataDir` path is exposed in the worker's environment.
 
-For operators working in a terminal or without Workbench or `glade-board`'s projected web inspector open, `packages/glade-board/src/cli.ts` exposes a local CLI fallback backed by the same local confirmation socket and `desktop/control` frames (requiring an interactive TTY for confirmation subcommands, while recognizing that stronger isolation against a same-user shell process belongs to `LAContext` or a future sandboxed worker tier):
+For operators working in a terminal or without Workbench or `glade-board`'s projected web inspector open, `packages/glade-board/src/cli.ts` exposes a local CLI fallback backed by the same local confirmation socket (requiring an interactive TTY for confirmation subcommands, while recognizing that stronger isolation against a same-user shell process belongs to `LAContext` or a future sandboxed worker tier):
 
 - `glade-board handoff list`: Lists active grants and pending requests with broker-derived origin/URL facts and untrusted agent reasons.
-- `glade-board handoff approve <requestId>` / `deny <requestId>`: Approves or denies an `expand` or `live_tab_attach` request.
+- `glade-board handoff approve <requestId>` / `deny <requestId>`: Approves or denies an `expand` request.
 - `glade-board handoff resume <requestId>`: Resumes a paused `handoff` after local human authentication and triggers postcondition evaluation.
-- `glade-board handoff revoke <grantId>`: Immediately tears down an active grant and posts `glade.desktop-grant-end@1` (`endReason: 'human_revoked'`).
+- `glade-board handoff revoke <grantId>`: Immediately tears down an active grant, latches revocation for the attempt, and posts `glade-desktop.grant-end@1` (`endReason: 'human_revoked'`).
 
 ## Drawbacks
 
 The most important caveat is the security-boundary tradeoff on ordinary developer workstations. Because today's delegated harnesses (`codex exec`, `claude -p`, VS Code AHP) execute shell commands as the same OS user, a malicious or severely compromised shell turn could still bypass the browser broker by invoking OS binaries directly. Labeling v1 honestly as an explicit narrowing rather than a hard OS sandbox avoids false assurance, but teams adopting the feature still have to understand that real containment against shell escape waits on a future sandboxed or shell-less worker tier.
 
-Using a dedicated persistent `--userDataDir` profile as the default also introduces initial setup friction. The first time an operator uses a site inside the dedicated browser profile, it starts with an empty cookie jar and requires signing in or enabling the 1Password extension once inside that profile. Persistence across tasks amortizes that cost, and the overt `live_tab_attach` tier handles ad-hoc *"look at this tab"* cases, but there is still a second browser profile to keep straight.
+Using a dedicated per-project persistent `--userDataDir` profile also introduces initial setup friction. The first time an operator uses a site inside a project's dedicated browser profile, it starts with an empty cookie jar and requires signing in or enabling the 1Password extension once inside that profile. Persistence across tasks amortizes that cost, and deferring overt normal-browser attachment (*"look at this tab I have open"*) out of v1 keeps the security boundary clean, but operators do have to manage project-scoped dedicated profiles in v1.
 
 Keeping v1 strictly browser-scoped (`browser-origin`) leaves native OS dialogs and non-web desktop apps uncovered until Phase 2. Workflows that trigger native macOS Save panels or require interacting with standalone desktop applications cannot use `desktop` grants in v1; web downloads have to land automatically in the broker's managed download directory instead.
 
-Embedding `@playwright/mcp` (`0.0.88`) via its programmatic `createConnection()` export adds a Node Playwright and Chromium dependency on opted-in broker machines and couples the local broker to an upstream API whose package version is still pre-1.0. Pinning tested versions and verifying `playwright-mcp-embed` in `glade-worker doctor` contains the drift risk, but upstream upgrades will require fixture verification.
+Embedding `@playwright/mcp` (`0.0.88`) via its programmatic `createConnection()` export adds a Node Playwright and branded Chrome dependency on opted-in broker machines and couples the local broker to an upstream API whose package version is still pre-1.0. Pinning tested versions, keeping our wrapper thin over upstream, and verifying `playwright-mcp-embed` in `glade-worker doctor` contains the drift risk, but upstream upgrades will require fixture verification.
 
 Finally, local-only confirmation in v1 means unattended away-from-keyboard delegations that hit a passkey prompt or out-of-scope redirect cannot be approved remotely from a phone or second laptop over `@vercel/board`. They wait up to the 5-minute request TTL and settle cleanly as `timeout` rather than silently weakening the human-presence boundary.
 
@@ -553,7 +543,7 @@ The simplest competing design is keeping desktop and browser automation complete
 
 That alternative has real appeal: zero new protocol frames, zero broker runtime in `@gladeai/glade-board`, and no dependency on Playwright inside the supervisor.
 
-Two concrete forces in `glade-board` tip the decision against it. First, headless delegated workers (`codex exec`, `claude -p`, VS Code AHP) do not have an interactive local consent UI; per-harness configs force a bad binary choice between auto-approving everything (bypassing human gating) or deadlocking whenever a site asks for Touch ID or SSO login. Second, no external MCP server knows `glade-board`'s `(assignmentId, attemptId, leaseEpoch)`, verdict publication, or task cancellation state. Only `glade-board` can guarantee that broker-mediated browser authority ends the instant a worker finishes its turn, loses its lease, or gets canceled.
+Two concrete forces in `glade-board` tip the decision against it. First, headless delegated workers (`codex exec`, `claude -p`, VS Code AHP) do not have an interactive local consent UI; per-harness configs force a bad binary choice between auto-approving everything (bypassing human gating) or deadlocking whenever a site asks for Touch ID or SSO login. Second, no external MCP server knows `glade-board`'s `(assignmentId, attemptId, leaseEpoch)`, turn-exit status, or task cancellation state. Only `glade-board` can guarantee that broker-mediated browser authority ends the instant a worker finishes its turn, loses its lease, or gets canceled.
 
 ### Wrapping `chrome-devtools-mcp` (`1.17.0`) instead of embedding `@playwright/mcp` (`0.0.88`)
 
@@ -561,7 +551,7 @@ A strong technical alternative for the v1 browser backend is supervising Google'
 
 Closer inspection of `chrome-devtools-mcp` `1.17.0` reveals four practical liabilities that tip decisively toward a broker-owned Playwright `BrowserContext` feeding `@playwright/mcp`. Even with JavaScript evaluation, file navigation, and network inspection disabled, `chrome-devtools-mcp` `1.17.0` still leaves 34 debugging-oriented tools exposed, including `upload_file` (defaulting to the OS temp directory), `new_page`, DevTools panel controls, heap snapshots, performance tracing, and cross-tab enumeration. Its `--allowedUrlPattern` flag is also fixed at process launch, meaning a mid-task `expand` from `billing.example.com` to `downloads.example.com` requires killing and relaunching the server process, dropping active page handles and transient form state.
 
-Those surface and lifecycle constraints compound with its runtime floor and handoff ergonomics. `--allowedUrlPattern` requires Chrome 149+, Puppeteer's own documentation explicitly disclaims complete network sandboxing at that layer, and suspending observation while keeping a live login tab open for a human requires owning the browser context directly rather than coordinating around a DevTools server attached to the same target. Embedding `@playwright/mcp` (`0.0.88`) via `createConnection(config, contextGetter)` avoids all four traps: the broker updates `context.route()` in place on `expand`, freezes both actuation and observation without closing Chrome, and gets tab-grouped extension sharing (`closeTabsOnDisconnect: false`) from the same upstream package.
+Those surface and lifecycle constraints compound with its runtime floor and handoff ergonomics. `--allowedUrlPattern` requires Chrome 149+, Puppeteer's own documentation explicitly disclaims complete network sandboxing at that layer, and suspending observation while keeping a live login tab open for a human requires owning the browser context directly rather than coordinating around a DevTools server attached to the same target. Embedding `@playwright/mcp` (`0.0.88`) via `createConnection(config, contextGetter)` avoids all four traps: the broker updates its transport origin allowlist in place on `expand`, disposes and recreates the upstream MCP backend across handoffs without closing Chrome, and stays cleanly on upstream snapshots and refs without forking them.
 
 ### Shipping native desktop and browser together via `cua-driver` (`0.84.0`) in v1
 
@@ -573,25 +563,43 @@ Starting browser-first in v1 ships zero-TCC local-security workflows immediately
 
 ## Prior Art
 
-This proposal builds directly on the protocol and security foundations already established in `glade-board`: [RFC 0003](0003-board-mediation-and-delegation.md)'s lease-fenced worker loop and `replay: 'never'` execution accounting, [RFC 0004](0004-board-protocols.md)'s `defineProtocol` frame validation, [RFC 0006](0006-session-providers-and-remoting.md)'s owner-only `sessions/` namespace isolation and `records.ts` `requirePerson: true` checks with SSE wakeups, and [RFC 0007](0007-read-to-settle-and-delegation-provenance.md)'s delegation provenance model.
+This proposal builds directly on the protocol and security foundations already established in `glade-board`: [RFC 0003](0003-board-mediation-and-delegation.md)'s lease-fenced worker loop and `replay: 'never'` execution accounting, [RFC 0004](0004-board-protocols.md)'s `defineProtocol` frame validation and protocol-prefix isolation, [RFC 0006](0006-session-providers-and-remoting.md)'s owner-only `sessions/` namespace isolation and `records.ts` `requirePerson: true` checks, and [RFC 0007](0007-read-to-settle-and-delegation-provenance.md)'s delegation provenance model.
 
-In the browser automation ecosystem, `@playwright/mcp` (`0.0.88`) demonstrated both programmatic `createConnection(config, contextGetter)` embedding and tab-grouped browser extension sharing (`tabGroup: true`, `closeTabsOnDisconnect: false`), while `chrome-devtools-mcp` (`1.17.0`) illustrated both the value of declarative URL allowlists and the operational limits of startup-immutable scoping over a debugging-first tool catalog.
+In the browser automation ecosystem, `@playwright/mcp` (`0.0.88`) demonstrated programmatic `createConnection(config, contextGetter)` embedding where `BrowserBackend.dispose()` preserves externally owned contexts (while exposing why `extension: true` cannot simply be layered over `contextGetter` and why `context.route()` does not enforce HTTP redirect hops), and `chrome-devtools-mcp` (`1.17.0`) illustrated both the value of declarative URL allowlists and the operational limits of startup-immutable scoping over a debugging-first tool catalog.
 
 In the native desktop space, `cua-driver` (`0.84.0`) established the surface no-mix invariant in `session_manifest` and showed why feature-gated version checks matter when security guards arrive in later releases, while its `existing-profile` consent clicker clarified what our protocol must forbid. `Peekaboo` (`4.9.2`) demonstrated background-only macOS accessibility automation and peer-authenticated native bridges (`PeekabooEmbeddedBridgeRuntime` with `LOCAL_PEERTOKEN` and code-signature allowlists) that inform Phase 2 native adapter design.
 
 ## Unresolved Questions
 
+### 1. Confirmation authority versus Board audit outbox (active walkthrough decision)
+
+Because Workbench, `glade-board`'s projected web inspector, the broker, and `glade-board mcp` all authenticate as the owner (`profile === null`), `isOwnerRecord()` on `desktop/control` does not prove local human presence—the mode-`0600` local IPC proof is the real gate. Requiring the UI to post `glade-desktop.decision@1` to `@vercel/board` *before* sending local IPC risks trapping the operator on transient Board outages or crash-retries (and invites remote key-squatting unless keyed by a broker-issued nonce). We need to decide before acceptance between:
+- **IPC-authoritative + broker audit outbox:** Local IPC carrying `{ requestMessageId, requestDigest, decision, brokerNonce }` settles the decision immediately, and the broker publishes `glade-desktop.decision@1` to `desktop/control` from a durable local outbox; versus
+- **Nonce-keyed write-ahead Board post:** The local UI posts `glade-desktop.decision@1` keyed on `<requestMessageId>:decision:<brokerNonce>` first and then sends the matching local IPC proof, accepting fail-closed pauses during Board outages in exchange for strict write-ahead audit.
+
+### 2. Document/navigation versus strict subresource origin policy (active walkthrough decision)
+
+Playwright's `context.route()` does not intercept HTTP redirects, and blocking every subresource against `allowedOrigins` breaks third-party CDNs, fonts, and payment assets. Pending empirical measurements from the pre-acceptance spike (comparing `context.route()` against a broker-owned local HTTP/CONNECT forward proxy), we need to decide whether `allowedOrigins` governs:
+- **Documents, iframes, top-level redirects, and WebSockets** (permitting benign read-only CDN/static subresources while gating navigations, redirects, and exfiltration channels); versus
+- **Strict per-request subresource origin allowlisting** (requiring explicit CDN/asset origins in standing policy or `expand` requests).
+
+### 3. Handoff destination trust: standing `handoff_origins` versus untrusted blocked URL (active walkthrough decision)
+
+When an agent hits an out-of-scope redirect (such as an SSO login page) and calls `desktop_request(kind: 'handoff')`, opening the agent's last blocked navigation URL automatically in human-passthrough mode lets a prompt-injected agent steer the human toward an arbitrary non-denylisted URL (such as an attacker's OAuth consent or device-code page). We need to decide whether v1:
+- **Restricts auto-navigation during handoff to policy-allowlisted `handoff_origins`** (configured alongside `standing_grants` in `targets.toml`); versus
+- **Allows opening the last blocked main-frame navigation URL** only when visually quarantined under an explicit untrusted-agent-initiated URL warning (never presenting an agent-triggered URL as a trusted broker fact).
+
+### Deferred: overt normal-browser attachment (`live_tab_attach` / *"look at this tab I have open"*)
+
+Overt attachment to a tab already open in the user's normal browser is intentionally deferred out of v1 because upstream `@playwright/mcp`'s `extension: true` mode bypasses `contextGetter` and drops broker-owned `BrowserContext` origin fencing and handoff suspension. Before bringing this workflow into a future RFC revision, an independent spike must prove broker-owned lifecycle, post-attach origin enforcement, and clean debugger detachment without closing user tabs—and we should evaluate whether *"look at this tab I have open"* is better modeled as an explicit **human-initiated** tab share than an agent-requested escalation.
+
 ### Upgrading labeled narrowing to hard containment via a sandboxed worker tier
 
 In v1, ordinary shell-capable harnesses running as the same OS user receive an explicitly labeled narrowing rather than a hard OS sandbox. Before promoting a follow-up containment tier, we need to determine the cleanest way to pair this broker with a sandboxed or shell-less harness profile (for example, containerizing or OS-sandboxing the worker process while passing only the broker's Unix domain socket across the boundary) so organizations that need hard containment against shell escape can require it via target constraints without changing any desktop protocol frames.
 
-### Ergonomics and sequencing for overt live-tab attachment (`live_tab_attach`)
-
-The protocol includes `live_tab_attach` over `@playwright/mcp`'s tab-grouped extension mode (`extension: true`, `tabGroup: true`, `background: true`, `closeTabsOnDisconnect: false`) as the elevated tier above the default dedicated persistent profile. We still need to decide during Stage 2 implementation whether `live_tab_attach` ships in the initial v1 cut behind an opt-in `targets.toml` flag or lands immediately after dedicated-profile dogfooding, and how Workbench and the projected web inspector should guide the user through selecting or confirming the shared tab group without introducing multi-step ceremony.
-
 ### Presence bar upgrades: `LAContext` biometrics and future remote approval
 
-Local confirmation in Workbench or `glade-board handoff` is sufficient for v1 dedicated-profile `handoff` and `expand` flows, with remote `@vercel/board` approval disabled by default because top-level coordinator MCP servers share the owner's Board credential (`profile === null`). Before enabling elevated tiers broadly or ever permitting remote approval for low-risk background expansions, we need to settle two thresholds: whether `live_tab_attach` or Phase 2 `foreground` grants should require an explicit macOS `LAContext` (Touch ID) biometric check rather than a button click, and what cryptographic or device-bound proof would distinguish a human clicking Approve on a remote phone or laptop from an agent running `glade-board mcp`.
+Local confirmation in Workbench, loopback `inspector-local`, or `glade-board handoff` is sufficient for v1 dedicated-profile `handoff` and `expand` flows, with remote `@vercel/board` approval disabled by default because top-level coordinator MCP servers share the owner's Board credential (`profile === null`). Before enabling elevated tiers broadly or ever permitting remote approval for low-risk background expansions, we need to settle two thresholds: whether Phase 2 `foreground` grants (or future normal-browser attach) should require an explicit macOS `LAContext` (Touch ID) biometric check rather than a button click, and what cryptographic or device-bound proof would distinguish a human clicking Approve on a remote phone or laptop from an agent running `glade-board mcp`.
 
 ### Phase 2 native desktop broker ownership, signing, and mandatory feature floor
 
@@ -599,8 +607,8 @@ Phase 2 native desktop grants (`surface: 'desktop'`) require a signed native mac
 
 ### Download directory isolation, opt-in `file_upload` roots, and postcondition vocabulary
 
-v1 disables `file_upload` by default and scopes downloads to a broker-managed directory so downloaded invoices can be handed back to the worker without exposing arbitrary host paths. Stage 2 needs to settle the exact lifecycle of that isolated download directory (specifically how downloaded files map into `workspaceMode: 'worktree'` or scratch run directories without leaking into unrelated repositories), whether an explicit project-scoped `allowed_upload_roots` setting should gate opt-in `file_upload`, and whether `url_matches` and `origin_matches` cover real v1 handoffs cleanly without adding brittle DOM-selector postconditions that risk leaking page structure across the blind handoff boundary.
+v1 disables `browser_file_upload` by default and scopes downloads to a broker-managed directory so downloaded invoices can be handed back to the worker without exposing arbitrary host paths. Stage 2 needs to settle the exact lifecycle of that isolated download directory (specifically how downloaded files map into `workspaceMode: 'worktree'` or scratch run directories without leaking into unrelated repositories), whether an explicit project-scoped `allowed_upload_roots` setting should gate opt-in `browser_file_upload`, and whether `url_matches` and `origin_matches` cover real v1 handoffs cleanly without adding brittle DOM-selector postconditions that risk leaking page structure across the blind handoff boundary.
 
 ## Future Possibilities
 
-Once v1 browser grants and human handoffs are proven in daily multi-harness use, three extensions slot directly onto the same wire contract. Companion idea [ideas/capability-targeting-and-top-level-sessions.md](ideas/capability-targeting-and-top-level-sessions.md) lets coordinators target `capability: desktop-broker` dynamically across a fleet rather than pinning machine IDs by hand. Phase 2 native desktop adapters (`cua-driver >= 0.84.0` or `PeekabooEmbeddedBridgeRuntime`) plug into the reserved `surface: 'desktop'` variant behind the same `desktop/control` frames, `glade-worker doctor` feature probes, and blind handoff freeze. Finally, pairing the fail-closed broker socket with a sandboxed or shell-less worker tier upgrades the exact same protocol from explicit narrowing into a hard containment boundary for untrusted tasks.
+Once v1 dedicated-profile browser grants and human handoffs are proven in daily multi-harness use, four extensions slot directly onto the same wire contract. Companion idea [ideas/capability-targeting-and-top-level-sessions.md](ideas/capability-targeting-and-top-level-sessions.md) lets coordinators target `capability: desktop-broker` dynamically across a fleet rather than pinning machine IDs by hand. Overt normal-browser tab sharing (*"look at this tab I have open"*) can land once an extension-relay or broker-owned CDP attach adapter clears its independent lifecycle and scope-enforcement gate. Phase 2 native desktop adapters (`cua-driver >= 0.84.0` or `PeekabooEmbeddedBridgeRuntime`) plug into the reserved `surface: 'desktop'` variant behind the same `desktop/control` frames, `glade-worker doctor` feature probes, and blind handoff freeze. Finally, pairing the fail-closed broker socket with a sandboxed or shell-less worker tier upgrades the exact same protocol from explicit narrowing into a hard containment boundary for untrusted tasks (and may later revisit bounded persistent Code Mode execution once the container boundary makes in-process JS safe).
