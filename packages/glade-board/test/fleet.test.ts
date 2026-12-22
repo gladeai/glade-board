@@ -17,15 +17,19 @@ import {
   FLEET_CONTROL_CHANNEL,
   GLADE_FLEET_UPDATE_SCHEMA,
   postFleetUpdate,
+  postFleetUpdateStatus,
   readAppliedFleetUpdates,
   readFleetUpdateStatuses,
   recordAppliedFleetUpdate,
+  waitForFleetUpdateRollout,
   type FleetUpdateDirective,
 } from '../src/fleet.ts'
+import { ensureCollaborationSchemas } from '../src/index.ts'
 import {
   readManagedInstallState,
   resolveManagedInstallPaths,
 } from '../src/install.ts'
+import { publishWorkerPresence } from '../src/presence.ts'
 import { runSupervisedWorkers } from '../src/supervisor.ts'
 import { releasePlatformKey } from '../src/worker-bin.ts'
 
@@ -572,6 +576,234 @@ describe('fleet update end-to-end on authenticated Board', () => {
       else process.env.BOARD_TOKEN = prevToken
       await srv.close()
       await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not restart workers when an in-flight reconcile races with fleet-update drain', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'glade-fleet-race-'))
+    const configPath = join(rootDir, 'targets.toml')
+    await writeFile(configPath, '')
+    const srv = await startHttpBoard('vercel:user:owner-race', 'owner-race')
+    const prevToken = process.env.BOARD_TOKEN
+    process.env.BOARD_TOKEN = 'test-token'
+
+    try {
+      await ensureFleetSchemas(srv.client)
+      await ensureCollaborationSchemas(srv.client)
+
+      let doctorCalls = 0
+      let resolveSecondDoctor: (() => void) | undefined
+      let secondDoctorStarted: (() => void) | undefined
+      const secondDoctorPromise = new Promise<void>((r) => {
+        secondDoctorStarted = r
+      })
+      let secondDoctorAbortedResolve: (() => void) | undefined
+      const secondDoctorAbortedPromise = new Promise<void>((r) => {
+        secondDoctorAbortedResolve = r
+      })
+      let secondDoctorSignalAborted = false
+      let createdExecutors = 0
+
+      const ac = new AbortController()
+      const supervisorPromise = runSupervisedWorkers({
+        boardUrl: srv.boardUrl,
+        rootDir,
+        configPath,
+        binaryPath: '/nonexistent',
+        channel: 'delegation/',
+        boardVersion: '0.14.0',
+        reprobeIntervalMs: 50,
+        signal: ac.signal,
+        loadConfig: async () => ({
+          targets: [
+            {
+              kind: 'colleague',
+              name: 'work-astra',
+              backend: 'ahp',
+              model: 'test-model',
+            },
+          ],
+          aliases: [],
+          projects: [],
+        }),
+        runDoctor: async ({ signal }) => {
+          doctorCalls += 1
+          if (doctorCalls === 2) {
+            signal.addEventListener('abort', () => {
+              secondDoctorSignalAborted = true
+              secondDoctorAbortedResolve?.()
+            })
+            secondDoctorStarted?.()
+            await new Promise<void>((resolve) => {
+              resolveSecondDoctor = resolve
+              setTimeout(resolve, 2_000)
+            })
+          }
+          return {
+            version: '0.14.0',
+            configExists: true,
+            targets: [
+              {
+                name: 'work-astra',
+                backend: 'ahp',
+                ready: true,
+                status: 'ready',
+              },
+            ],
+          }
+        },
+        createExecutor: ({ target }) => {
+          createdExecutors += 1
+          return {
+            profile: target.name,
+            attested: {
+              machine: 'mac:Test',
+              host: 'ahp',
+              accountPrincipal: 'vercel:user:owner-race',
+              model: 'test-model',
+              modelAttestation: 'catalog',
+              capabilities: {
+                streaming: true,
+                steering: false,
+                liveSkillServing: true,
+              },
+            },
+            executeTurn: async () => ({
+              kind: 'terminal',
+              outcome: 'completed_turn',
+              hasWrittenReply: true,
+              summary: 'ok',
+            }),
+          }
+        },
+        applyFleetUpdate: async (directive) => ({
+          ok: true,
+          version: directive.data.targetVersion,
+        }),
+      })
+
+      // Wait until the periodic second reconcile is in flight inside runDoctor,
+      // then post a fleet update so beginFleetUpdate races with it!
+      await secondDoctorPromise
+      await postFleetUpdate(srv.client, { requestedVersion: '0.16.0' })
+      // Wait for beginFleetUpdate to abort the in-flight doctor, then resolve
+      // doctor with a ready target anyway to prove reconcile never restarts
+      // workers during/after drain.
+      await secondDoctorAbortedPromise
+      resolveSecondDoctor?.()
+
+      const res = await supervisorPromise
+      assert.equal(res.restartRequested, true)
+      assert.equal(res.updatedToVersion, '0.16.0')
+      assert.equal(secondDoctorSignalAborted, true)
+      assert.equal(
+        createdExecutors,
+        1,
+        'in-flight reconcile must not create a second worker loop during fleet-update drain',
+      )
+    } finally {
+      if (prevToken === undefined) delete process.env.BOARD_TOKEN
+      else process.env.BOARD_TOKEN = prevToken
+      await srv.close()
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('waitForFleetUpdateRollout waits for restarting machines to publish presence on targetVersion and fails on wedged restarts', async () => {
+    const srv = await startHttpBoard('vercel:user:owner-wait', 'owner-wait')
+    try {
+      const b = srv.client
+      await ensureFleetSchemas(b)
+      await ensureCollaborationSchemas(b)
+
+      // 1. Clean rollout: restarting -> presence heartbeat on 0.17.0 confirms completion.
+      const posted1 = await postFleetUpdate(b, { requestedVersion: '0.17.0' })
+      await publishWorkerPresence(b, {
+        schemaVersion: 1,
+        machineId: 'mac:Studio',
+        machineName: 'Mac',
+        platform: 'darwin',
+        updatedAt: new Date().toISOString(),
+        boardVersion: '0.16.0',
+        targets: [],
+      })
+      await postFleetUpdateStatus(b, posted1.threadId, {
+        updateId: posted1.updateId,
+        machineId: 'mac:Studio',
+        machineName: 'Mac',
+        platform: 'darwin',
+        phase: 'restarting',
+        fromVersion: '0.16.0',
+        targetVersion: '0.17.0',
+      })
+      await postFleetUpdateStatus(b, posted1.threadId, {
+        updateId: posted1.updateId,
+        machineId: 'win:Desktop',
+        machineName: 'Desktop',
+        platform: 'win32',
+        phase: 'up_to_date',
+        fromVersion: '0.17.0',
+        targetVersion: '0.17.0',
+      })
+
+      setTimeout(() => {
+        void publishWorkerPresence(b, {
+          schemaVersion: 1,
+          machineId: 'mac:Studio',
+          machineName: 'Mac',
+          platform: 'darwin',
+          updatedAt: new Date().toISOString(),
+          boardVersion: '0.17.0',
+          targets: [],
+        })
+      }, 120)
+
+      const events: string[] = []
+      const okRollout = await waitForFleetUpdateRollout({
+        board: b,
+        threadId: posted1.threadId,
+        targetVersion: '0.17.0',
+        expectedMachines: ['mac:Studio', 'win:Desktop'],
+        timeoutMs: 3000,
+        pollIntervalMs: 50,
+        onEvent: (ev) => {
+          events.push(
+            ev.type === 'phase'
+              ? `${ev.status.machineId}:${ev.status.phase}`
+              : `${ev.machineId}:restarted:${ev.version}`,
+          )
+        },
+      })
+      assert.equal(okRollout.completed, true)
+      assert.equal(okRollout.timedOut, false)
+      assert.deepEqual(okRollout.restartedMachines, ['mac:Studio'])
+      assert.deepEqual(okRollout.unverifiedRestartMachines, [])
+      assert.ok(events.includes('mac:Studio:restarted:0.17.0'))
+
+      // 2. Wedged restart: machine reports restarting but presence stays on 0.17.0 instead of 0.18.0.
+      const posted2 = await postFleetUpdate(b, { requestedVersion: '0.18.0' })
+      await postFleetUpdateStatus(b, posted2.threadId, {
+        updateId: posted2.updateId,
+        machineId: 'mac:Studio',
+        machineName: 'Mac',
+        platform: 'darwin',
+        phase: 'restarting',
+        fromVersion: '0.17.0',
+        targetVersion: '0.18.0',
+      })
+      const wedged = await waitForFleetUpdateRollout({
+        board: b,
+        threadId: posted2.threadId,
+        targetVersion: '0.18.0',
+        expectedMachines: ['mac:Studio'],
+        timeoutMs: 250,
+        pollIntervalMs: 50,
+      })
+      assert.equal(wedged.completed, false)
+      assert.equal(wedged.timedOut, true)
+      assert.deepEqual(wedged.unverifiedRestartMachines, ['mac:Studio'])
+    } finally {
+      await srv.close()
     }
   })
 })

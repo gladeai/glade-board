@@ -1,6 +1,6 @@
 use super::{
-    InstallResult, RestartResult, ServiceStatusResult, UninstallResult, WIN_TASK_NAME,
-    detect_stale_process_path_warning,
+    InstallResult, RestartResult, ServicePlatform, ServiceStatusResult, SyncRegistrationResult,
+    UninstallResult, WIN_TASK_NAME, detect_stale_process_path_warning, normalize_path_for_compare,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -466,6 +466,96 @@ pub fn uninstall_windows_service(
     })
 }
 
+fn same_win_path(a: &str, b: &str) -> bool {
+    normalize_path_for_compare(Path::new(a), ServicePlatform::Win32)
+        == normalize_path_for_compare(Path::new(b), ServicePlatform::Win32)
+}
+
+/// Non-disruptively migrate an existing Windows Scheduled Task manifest and
+/// task registration onto a stable outer `worker_bin` (e.g.
+/// `<root>\bin\glade-boardw.exe`) without stopping or killing the currently
+/// running supervisor process.
+pub fn sync_windows_service_registration(
+    req: &WindowsInstallRequest,
+) -> Result<SyncRegistrationResult, String> {
+    let mpath = manifest_path(&req.root_dir);
+    let existing_manifest: Option<WindowsServiceManifest> = fs::read_to_string(&mpath)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+
+    let Some(existing) = existing_manifest else {
+        return Ok(SyncRegistrationResult {
+            synced: false,
+            updated: false,
+            detail: "no Windows service manifest found".to_string(),
+            register_script: None,
+        });
+    };
+
+    let launcher_mismatch = req.launcher_path.as_deref().is_some_and(|expected| {
+        existing
+            .launcher_path
+            .as_deref()
+            .is_none_or(|cur| !same_win_path(cur, expected))
+    });
+    let worker_mismatch =
+        !req.worker_bin.is_empty() && !same_win_path(&existing.worker_bin, &req.worker_bin);
+    let needs_update = existing.version < 2
+        || existing.kind != "native-supervisor"
+        || worker_mismatch
+        || launcher_mismatch;
+
+    if !needs_update {
+        return Ok(SyncRegistrationResult {
+            synced: true,
+            updated: false,
+            detail: "Windows service registration already uses stable launcher".to_string(),
+            register_script: None,
+        });
+    }
+
+    let updated_manifest = WindowsServiceManifest {
+        version: 2,
+        kind: "native-supervisor".to_string(),
+        worker_bin: if req.worker_bin.is_empty() {
+            existing.worker_bin.clone()
+        } else {
+            req.worker_bin.clone()
+        },
+        root_dir: existing.root_dir.clone(),
+        launcher_path: req.launcher_path.clone().or(existing.launcher_path.clone()),
+        config_path: req.config_path.clone().or(existing.config_path.clone()),
+        remote: existing.remote,
+        log_file: existing.log_file.clone(),
+    };
+
+    let serialized = serde_json::to_string_pretty(&updated_manifest)
+        .map_err(|e| format!("failed to serialize service manifest: {e}"))?;
+    fs::write(&mpath, format!("{serialized}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", mpath.display()))?;
+
+    let register_script = build_windows_register_script(&updated_manifest);
+    if req.emit_scripts_only {
+        return Ok(SyncRegistrationResult {
+            synced: true,
+            updated: true,
+            detail: "Windows service registration update planned".to_string(),
+            register_script: Some(register_script),
+        });
+    }
+
+    run_windows_powershell(&register_script)?;
+    Ok(SyncRegistrationResult {
+        synced: true,
+        updated: true,
+        detail: format!(
+            "Updated Windows Scheduled Task registration to {}",
+            updated_manifest.worker_bin
+        ),
+        register_script: None,
+    })
+}
+
 pub fn restart_windows_service(req: &WindowsInstallRequest) -> Result<RestartResult, String> {
     let mpath = manifest_path(&req.root_dir);
     let vbs_path = legacy_vbs_path(&req.root_dir);
@@ -497,15 +587,17 @@ pub fn restart_windows_service(req: &WindowsInstallRequest) -> Result<RestartRes
         Some(m) => {
             m.version < 2
                 || m.kind != "native-supervisor"
-                || req
-                    .launcher_path
-                    .as_deref()
-                    .is_some_and(|expected| m.launcher_path.as_deref() != Some(expected))
-                || req
-                    .config_path
-                    .as_deref()
-                    .is_some_and(|expected| m.config_path.as_deref() != Some(expected))
-                || (!req.worker_bin.is_empty() && m.worker_bin != req.worker_bin)
+                || req.launcher_path.as_deref().is_some_and(|expected| {
+                    m.launcher_path
+                        .as_deref()
+                        .is_none_or(|cur| !same_win_path(cur, expected))
+                })
+                || req.config_path.as_deref().is_some_and(|expected| {
+                    m.config_path
+                        .as_deref()
+                        .is_none_or(|cur| !same_win_path(cur, expected))
+                })
+                || (!req.worker_bin.is_empty() && !same_win_path(&m.worker_bin, &req.worker_bin))
         }
     };
 

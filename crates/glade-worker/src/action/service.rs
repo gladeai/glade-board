@@ -14,7 +14,10 @@
 //! an action never does.
 use super::{
     backend::ServiceClaim,
-    runtime::{self, Health, PluginBaseline, RecoveryOutcome},
+    runtime::{
+        self, Health, PluginBaseline, ProgressFingerprint, RecoveryOutcome, ServeBudget,
+        ServeTracker,
+    },
     *,
 };
 use crate::lease::FileLease;
@@ -323,6 +326,7 @@ async fn serve_resources(
     let mut retry_delay = Duration::from_secs(1);
     let mut next_result_read = Instant::now();
     let mut last_retained_read = None;
+    let mut tracker = ServeTracker::new(ServeBudget::from_env(), Instant::now());
     loop {
         if let Ok(locked) = store.lock_ref(reference) {
             action = locked.record.actions[&reference.key].clone();
@@ -334,6 +338,11 @@ async fn serve_resources(
             return super::outcome(store, reference);
         }
         if !backend.is_connected() {
+            if let Some(reason) = tracker.note_disconnected(Instant::now()) {
+                health.disconnected(reason);
+                let _ = health.save(store, reference);
+                return super::outcome(store, reference);
+            }
             health.disconnected(
                 "Resource transport lost; the original accepted turn remains unresolved.",
             );
@@ -374,6 +383,7 @@ async fn serve_resources(
                 }
             }
             health.service_ready(backend, resolved.generation);
+            tracker.note_connected();
             retry_delay = Duration::from_secs(1);
             last_retained_read = None;
             next_result_read = Instant::now();
@@ -394,6 +404,13 @@ async fn serve_resources(
             next_result_read = Instant::now() + Duration::from_secs(3);
         }
         health.sample(backend);
+        if let Some(reason) =
+            tracker.note_observed(Instant::now(), ProgressFingerprint::from_health(health))
+        {
+            health.disconnected(reason);
+            let _ = health.save(store, reference);
+            return super::outcome(store, reference);
+        }
         let _ = health.save(store, reference);
         let _ = backend
             .serve_until(Instant::now() + Duration::from_millis(250))

@@ -17,6 +17,7 @@ import type { Board } from '@vercel/board'
 import {
   installWindowsBoardService,
   restartBoardService,
+  syncBoardServiceRegistration,
 } from '../src/service.ts'
 import { initTargetsToml, seedBoardProjectPolicies } from '../src/setup.ts'
 import { loadTargetsConfig, resolveColleagueViaWorker } from '../src/targets.ts'
@@ -180,6 +181,74 @@ it('migrates a legacy single-shot supervisor.vbs onto native service.json while 
   assert.equal(manifest.launcherPath, managedLauncher)
   assert.equal(manifest.configPath, configPath)
   assert.equal(manifest.remote, true)
+})
+
+it('non-disruptively migrates a versioned Windows service.json onto stable outer glade-boardw.exe', async (t) => {
+  const opts = await fixture(t)
+  const binDir = join(opts.rootDir, 'bin')
+  const launcherPath = join(binDir, 'glade-board.exe')
+  const stableHeadless = join(binDir, 'glade-boardw.exe')
+  const versionedHeadless = join(
+    opts.rootDir,
+    'versions',
+    '0.5.1',
+    'bin',
+    'glade-boardw.exe',
+  )
+  await mkdir(binDir, { recursive: true })
+  await writeFile(launcherPath, 'cli')
+  await writeFile(stableHeadless, 'gui')
+  await writeFile(
+    join(opts.rootDir, 'service.json'),
+    JSON.stringify(
+      {
+        version: 2,
+        kind: 'native-supervisor',
+        workerBin: versionedHeadless,
+        rootDir: opts.rootDir,
+        launcherPath,
+        remote: true,
+        logFile: join(opts.rootDir, 'supervisor.log'),
+      },
+      null,
+      2,
+    ),
+  )
+
+  const scripts: string[] = []
+  const synced = await syncBoardServiceRegistration({
+    rootDir: opts.rootDir,
+    launcherPath,
+    platform: 'win32',
+    runPowerShell: async (script) => {
+      scripts.push(script)
+      return ''
+    },
+  })
+  assert.equal(synced.synced, true)
+  assert.equal(synced.updated, true)
+  assert.equal(scripts.length, 1, 'runs only Register-ScheduledTask')
+  assert.match(scripts[0]!, /Register-ScheduledTask/)
+  assert.doesNotMatch(scripts[0]!, /Stop-ScheduledTask|Stop-Process/)
+
+  const saved = JSON.parse(
+    await readFile(join(opts.rootDir, 'service.json'), 'utf8'),
+  ) as { workerBin: string; remote: boolean }
+  assert.equal(saved.workerBin, stableHeadless)
+  assert.equal(saved.remote, true)
+
+  const second = await syncBoardServiceRegistration({
+    rootDir: opts.rootDir,
+    launcherPath,
+    platform: 'win32',
+    runPowerShell: async (script) => {
+      scripts.push(script)
+      return ''
+    },
+  })
+  assert.equal(second.synced, true)
+  assert.equal(second.updated, false)
+  assert.equal(scripts.length, 1, 'idempotent second sync runs no PowerShell')
 })
 
 it('warns when the Windows launcher directory is persisted in user PATH but missing from the current process PATH', async (t) => {

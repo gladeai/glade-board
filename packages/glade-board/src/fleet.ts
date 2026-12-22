@@ -13,11 +13,13 @@ import {
   type InstallOrigin,
 } from './install.ts'
 import { resolveLocalBoardPaths } from './local.ts'
+import { readWorkerPresence } from './presence.ts'
 import {
   readOwnerChannelRecords,
   readOwnerThreadReplies,
   type RawBoardRecordMessage,
 } from './records.ts'
+import { syncBoardServiceRegistration } from './service.ts'
 
 export const FLEET_CONTROL_CHANNEL = 'delegation/control'
 export const GLADE_FLEET_UPDATE_SCHEMA = 'glade.fleet-update@1' as const
@@ -791,6 +793,16 @@ export async function executeFleetUpdate(opts: {
       ...(opts.workerBin !== undefined ? { workerBin: opts.workerBin } : {}),
     })
 
+    if (
+      process.platform === 'win32' &&
+      (opts.platform === undefined || opts.platform.startsWith('win32'))
+    ) {
+      await syncBoardServiceRegistration({
+        rootDir: opts.rootDir,
+        launcherPath: outcome.launcherPath,
+      }).catch(() => undefined)
+    }
+
     await postFleetUpdateStatus(opts.board, directive.threadId, {
       updateId,
       machineId: opts.machineId,
@@ -818,5 +830,175 @@ export async function executeFleetUpdate(opts: {
       detail: detail.slice(0, 450),
     }).catch(() => undefined)
     return { ok: false, error: detail }
+  }
+}
+
+export type FleetRolloutEvent =
+  | { readonly type: 'phase'; readonly status: GladeFleetUpdateStatusV1 }
+  | {
+      readonly type: 'restarted'
+      readonly machineId: string
+      readonly machineName?: string | undefined
+      readonly version: string
+    }
+
+export interface FleetRolloutResult {
+  readonly completed: boolean
+  readonly timedOut: boolean
+  readonly statuses: readonly GladeFleetUpdateStatusV1[]
+  readonly restartedMachines: readonly string[]
+  readonly unverifiedRestartMachines: readonly string[]
+  readonly failedMachines: readonly string[]
+  readonly skippedMachines: readonly string[]
+  readonly pendingMachines: readonly string[]
+}
+
+function matchesExpectedMachine(
+  expected: string,
+  machineId: string,
+  machineName?: string,
+): boolean {
+  return (
+    machineId === expected ||
+    (machineName !== undefined &&
+      machineName.toLowerCase() === expected.toLowerCase())
+  )
+}
+
+/**
+ * Watch a fleet-update thread until every expected machine finishes AND every
+ * machine reporting `restarting` publishes a fresh presence heartbeat on
+ * `targetVersion`.
+ */
+export async function waitForFleetUpdateRollout(opts: {
+  readonly board: VercelBoard
+  readonly threadId: string
+  readonly targetVersion: string
+  readonly expectedMachines?: readonly string[] | undefined
+  readonly timeoutMs?: number | undefined
+  readonly pollIntervalMs?: number | undefined
+  readonly onEvent?: ((event: FleetRolloutEvent) => void) | undefined
+}): Promise<FleetRolloutResult> {
+  const expected = [...new Set(opts.expectedMachines ?? [])]
+  const timeoutMs = opts.timeoutMs ?? 120_000
+  const pollIntervalMs = opts.pollIntervalMs ?? 2_000
+  const deadline = Date.now() + timeoutMs
+  const seenPhase = new Map<string, FleetUpdateMachinePhase>()
+  const confirmedRestarted = new Set<string>()
+  const settledWithoutRestart = new Set<FleetUpdateMachinePhase>([
+    'up_to_date',
+    'skipped',
+    'failed',
+  ])
+
+  let latestStatuses: readonly GladeFleetUpdateStatusV1[] = []
+  let timedOut = false
+
+  while (true) {
+    latestStatuses = await readFleetUpdateStatuses(opts.board, opts.threadId)
+    for (const s of latestStatuses) {
+      if (seenPhase.get(s.machineId) !== s.phase) {
+        seenPhase.set(s.machineId, s.phase)
+        opts.onEvent?.({ type: 'phase', status: s })
+      }
+    }
+
+    const restartingStatuses = latestStatuses.filter(
+      (s) => s.phase === 'restarting' && !confirmedRestarted.has(s.machineId),
+    )
+    if (restartingStatuses.length > 0) {
+      const presence = await readWorkerPresence(opts.board).catch(() => [])
+      for (const s of restartingStatuses) {
+        const live = presence.find(
+          (w) =>
+            w.machineId === s.machineId &&
+            w.boardVersion === opts.targetVersion,
+        )
+        if (live) {
+          confirmedRestarted.add(s.machineId)
+          opts.onEvent?.({
+            type: 'restarted',
+            machineId: s.machineId,
+            machineName: live.machineName ?? s.machineName,
+            version: opts.targetVersion,
+          })
+        }
+      }
+    }
+
+    const isStatusDone = (s: GladeFleetUpdateStatusV1): boolean => {
+      if (settledWithoutRestart.has(s.phase)) return true
+      if (s.phase === 'restarting') return confirmedRestarted.has(s.machineId)
+      return false
+    }
+
+    const allExpectedDone =
+      expected.length > 0
+        ? expected.every((m) => {
+            const match = latestStatuses.find((s) =>
+              matchesExpectedMachine(m, s.machineId, s.machineName),
+            )
+            return match !== undefined && isStatusDone(match)
+          })
+        : latestStatuses.length > 0 && latestStatuses.every(isStatusDone)
+
+    if (allExpectedDone) {
+      break
+    }
+    if (Date.now() >= deadline) {
+      timedOut = true
+      break
+    }
+    await new Promise((r) =>
+      setTimeout(
+        r,
+        Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())),
+      ),
+    )
+  }
+
+  const restartedMachines = [...confirmedRestarted].sort()
+  const unverifiedRestartMachines = latestStatuses
+    .filter(
+      (s) => s.phase === 'restarting' && !confirmedRestarted.has(s.machineId),
+    )
+    .map((s) => s.machineId)
+    .sort()
+  const failedMachines = latestStatuses
+    .filter((s) => s.phase === 'failed')
+    .map((s) => s.machineId)
+    .sort()
+  const skippedMachines = latestStatuses
+    .filter((s) => s.phase === 'skipped')
+    .map((s) => s.machineId)
+    .sort()
+  const pendingMachines = expected
+    .filter((m) => {
+      const match = latestStatuses.find((s) =>
+        matchesExpectedMachine(m, s.machineId, s.machineName),
+      )
+      return (
+        match === undefined ||
+        (!settledWithoutRestart.has(match.phase) &&
+          match.phase !== 'restarting')
+      )
+    })
+    .sort()
+
+  const completed =
+    !timedOut &&
+    failedMachines.length === 0 &&
+    unverifiedRestartMachines.length === 0 &&
+    pendingMachines.length === 0
+
+  return {
+    completed,
+    timedOut,
+    statuses: latestStatuses,
+    restartedMachines,
+    unverifiedRestartMachines,
+    failedMachines,
+    skippedMachines,
+    pendingMachines,
   }
 }

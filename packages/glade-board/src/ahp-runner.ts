@@ -295,6 +295,7 @@ export async function runAhpColleagueTurn(opts: {
   const preparePath = join(runDir, 'prepare.json')
   const launchPath = join(runDir, 'launch.json')
   const resultReqPath = join(runDir, 'result-req.json')
+  const statusReqPath = join(runDir, 'status-req.json')
   const promptText = `${assignment.brief.summary}${artifactLines}\n`
 
   let launchPayload: Record<string, unknown>
@@ -634,117 +635,173 @@ export async function runAhpColleagueTurn(opts: {
     JSON.stringify({ assignment: assignmentRef }) + '\n',
     { mode: 0o600 },
   )
+  await writeFile(
+    statusReqPath,
+    JSON.stringify({ action: assignmentRef }) + '\n',
+    { mode: 0o600 },
+  )
 
-  // Wait for exact terminal result via `action result`
-  const deadline = Date.now() + 15 * 60_000
-  while (!signal.aborted && Date.now() < deadline) {
-    const checkRes = await runSubprocess(
-      binaryPath,
-      ['action', 'result', actionStore, resultReqPath],
-      { cwd: workspace, env, signal },
-    )
-    if (checkRes.code === 0 && checkRes.stdout.trim()) {
-      try {
-        const parsed = JSON.parse(checkRes.stdout) as {
+  const parseActionResult = (stdout: string): TurnExecutionResult | null => {
+    try {
+      const parsed = JSON.parse(stdout) as {
+        readonly status?: string
+        readonly reason?: string
+        readonly completion?: {
           readonly status?: string
-          readonly reason?: string
-          readonly completion?: {
-            readonly status?: string
-            readonly answerText?: string
-          }
-          readonly turn?: {
-            readonly state?: string
-            readonly responseParts?: readonly {
-              readonly kind?: string
-              readonly content?: string
-              readonly error?: { readonly message?: string }
-            }[]
-          }
+          readonly answerText?: string
         }
+        readonly turn?: {
+          readonly state?: string
+          readonly responseParts?: readonly {
+            readonly kind?: string
+            readonly content?: string
+            readonly error?: { readonly message?: string }
+          }[]
+        }
+      }
+      if (parsed.status === 'not-dispatched' || parsed.status === 'rejected') {
+        const reason =
+          parsed.reason ??
+          `AHP action ended before prompt dispatch with status "${parsed.status}".`
+        if (isProviderSetupGateError(reason)) {
+          onProviderDegraded?.(
+            'provider_unconfigured',
+            "Run 'Vercel: Configure' in VS Code, then retry.",
+          )
+        }
+        return {
+          kind: 'not_sent',
+          outcome: 'failed',
+          hasWrittenReply: false,
+          summary: reason,
+          error: reason,
+        }
+      }
+      if (parsed.status === 'terminal' && parsed.turn) {
+        const parts = parsed.turn.responseParts ?? []
+        const completionStatus = parsed.completion?.status
         if (
-          parsed.status === 'not-dispatched' ||
-          parsed.status === 'rejected'
+          completionStatus === 'interrupted' ||
+          completionStatus === 'error'
         ) {
-          const reason =
-            parsed.reason ??
-            `AHP action ended before prompt dispatch with status "${parsed.status}".`
-          if (isProviderSetupGateError(reason)) {
-            onProviderDegraded?.(
-              'provider_unconfigured',
-              "Run 'Vercel: Configure' in VS Code, then retry.",
-            )
-          }
-          return {
-            kind: 'not_sent',
-            outcome: 'failed',
-            hasWrittenReply: false,
-            summary: reason,
-            error: reason,
-          }
-        }
-        if (parsed.status === 'terminal' && parsed.turn) {
-          const parts = parsed.turn.responseParts ?? []
-          const completionStatus = parsed.completion?.status
-          if (
-            completionStatus === 'interrupted' ||
-            completionStatus === 'error'
-          ) {
-            const errPart = parts.find((p) => p.kind === 'error')
-            const errMsg =
-              errPart?.error?.message ??
-              `AHP colleague turn ended with completion status "${completionStatus}".`
-            return {
-              kind: 'terminal',
-              outcome:
-                completionStatus === 'interrupted' ? 'interrupted' : 'failed',
-              hasWrittenReply: false,
-              summary: errMsg,
-              conversationRef: serializedConversationRef,
-              error: errMsg,
-            }
-          }
-          if (parsed.turn.state === 'complete') {
-            const reply =
-              parsed.completion?.answerText?.trim() ||
-              parts
-                .filter(
-                  (p) => p.kind === 'markdown' && typeof p.content === 'string',
-                )
-                .map((p) => p.content!)
-                .join('\n\n')
-                .trim()
-            return {
-              kind: 'terminal',
-              outcome: 'completed_turn',
-              hasWrittenReply: reply.length > 0,
-              summary: reply || 'AHP colleague turn completed.',
-              conversationRef: serializedConversationRef,
-            }
-          }
           const errPart = parts.find((p) => p.kind === 'error')
           const errMsg =
             errPart?.error?.message ??
-            `AHP colleague turn ended in state "${String(parsed.turn.state)}".`
-          if (isProviderSetupGateError(errMsg)) {
-            onProviderDegraded?.(
-              'provider_unconfigured',
-              "Run 'Vercel: Configure' in VS Code, then retry.",
-            )
-          }
+            `AHP colleague turn ended with completion status "${completionStatus}".`
           return {
             kind: 'terminal',
-            outcome: 'failed',
+            outcome:
+              completionStatus === 'interrupted' ? 'interrupted' : 'failed',
             hasWrittenReply: false,
             summary: errMsg,
             conversationRef: serializedConversationRef,
             error: errMsg,
           }
         }
-      } catch {
-        // keep waiting
+        if (parsed.turn.state === 'complete') {
+          const reply =
+            parsed.completion?.answerText?.trim() ||
+            parts
+              .filter(
+                (p) => p.kind === 'markdown' && typeof p.content === 'string',
+              )
+              .map((p) => p.content!)
+              .join('\n\n')
+              .trim()
+          return {
+            kind: 'terminal',
+            outcome: 'completed_turn',
+            hasWrittenReply: reply.length > 0,
+            summary: reply || 'AHP colleague turn completed.',
+            conversationRef: serializedConversationRef,
+          }
+        }
+        const errPart = parts.find((p) => p.kind === 'error')
+        const errMsg =
+          errPart?.error?.message ??
+          `AHP colleague turn ended in state "${String(parsed.turn.state)}".`
+        if (isProviderSetupGateError(errMsg)) {
+          onProviderDegraded?.(
+            'provider_unconfigured',
+            "Run 'Vercel: Configure' in VS Code, then retry.",
+          )
+        }
+        return {
+          kind: 'terminal',
+          outcome: 'failed',
+          hasWrittenReply: false,
+          summary: errMsg,
+          conversationRef: serializedConversationRef,
+          error: errMsg,
+        }
+      }
+    } catch {
+      // keep waiting
+    }
+    return null
+  }
+
+  // Wait for exact terminal result via `action result`
+  const deadline = Date.now() + 15 * 60_000
+  let pollCount = 0
+  while (!signal.aborted && Date.now() < deadline) {
+    pollCount += 1
+    const checkRes = await runSubprocess(
+      binaryPath,
+      ['action', 'result', actionStore, resultReqPath],
+      { cwd: workspace, env, signal },
+    )
+    if (checkRes.code === 0 && checkRes.stdout.trim()) {
+      const outcome = parseActionResult(checkRes.stdout)
+      if (outcome) return outcome
+    }
+
+    // Periodically check whether the detached owner has already exited without
+    // retaining a terminal result so we don't spin for the remaining 15 minutes.
+    if (pollCount >= 2 && pollCount % 5 === 0 && !signal.aborted) {
+      const statusRes = await runSubprocess(
+        binaryPath,
+        ['action', 'status', actionStore, statusReqPath],
+        { cwd: workspace, env, signal },
+      )
+      if (statusRes.code === 0 && statusRes.stdout.trim()) {
+        try {
+          const parsedStatus = JSON.parse(statusRes.stdout) as {
+            readonly owner?: {
+              readonly state?: string
+              readonly detail?: string | null
+            }
+          }
+          if (parsedStatus.owner?.state === 'needs-recovery') {
+            // Re-check `action result` once in case the owner committed a
+            // terminal result right as it released its lifetime lock.
+            const finalCheck = await runSubprocess(
+              binaryPath,
+              ['action', 'result', actionStore, resultReqPath],
+              { cwd: workspace, env, signal },
+            )
+            if (finalCheck.code === 0 && finalCheck.stdout.trim()) {
+              const outcome = parseActionResult(finalCheck.stdout)
+              if (outcome) return outcome
+            }
+            const detail = parsedStatus.owner.detail?.trim()
+            return {
+              kind: 'uncertain',
+              outcome: 'interrupted',
+              hasWrittenReply: false,
+              summary: detail
+                ? `AHP detached owner stopped before retaining a terminal result: ${detail}`
+                : 'AHP detached owner stopped before retaining a terminal result (requires reconciliation).',
+              conversationRef: serializedConversationRef,
+            }
+          }
+        } catch {
+          // ignore transient parse failure
+        }
       }
     }
-    await new Promise((r) => setTimeout(r, 3000))
+
+    await sleepWithAbort(3000, signal)
   }
 
   return {
