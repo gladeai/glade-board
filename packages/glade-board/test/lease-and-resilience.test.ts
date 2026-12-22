@@ -462,15 +462,16 @@ async function createFakeAhpBinary(
     `#!/usr/bin/env node
 import { writeFileSync } from 'node:fs'
 const args = process.argv.slice(2)
-const sub = args[0] === 'action' ? args[1] : ''
-if (sub === 'prepare') {
+if (args[0] === 'agent' && args[1] === 'ps') {
+  process.stdout.write(JSON.stringify([{ host: { instanceId: 'test-instance-1' } }]) + '\\n')
+} else if (args[0] === 'action' && args[1] === 'prepare') {
   process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
-} else if (sub === 'launch') {
-  writeFileSync(${JSON.stringify(launchedMarkerPath)}, process.cwd())
+} else if (args[0] === 'action' && args[1] === 'launch') {
   process.stdout.write(JSON.stringify({ status: 'accepted', assignment: { id: 'act-test' } }) + '\\n')
-} else if (sub === 'result') {
+} else if (args[0] === 'action' && args[1] === 'result') {
+  writeFileSync(${JSON.stringify(launchedMarkerPath)}, process.cwd())
   process.stdout.write(JSON.stringify({ status: 'pending' }) + '\\n')
-} else if (sub === 'status') {
+} else if (args[0] === 'action' && args[1] === 'status') {
   process.stdout.write(JSON.stringify({ owner: { state: ${JSON.stringify(ownerState)} } }) + '\\n')
 } else {
   process.stderr.write('unexpected args: ' + args.join(' ') + '\\n')
@@ -527,6 +528,7 @@ describe('AHP detached-owner worktree retention on abort', () => {
           backend: 'ahp',
           model: 'test-model',
           provider: 'test',
+          code: binaryPath,
         },
         runsDir,
         gladeRootDir: root,
