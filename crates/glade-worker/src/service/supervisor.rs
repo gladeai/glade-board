@@ -59,14 +59,17 @@ fn build_child_command(opts: &RunSupervisorOptions) -> Command {
     let mut cmd = if let Some(launcher) = opts.launcher_path.as_deref().filter(|s| !s.is_empty()) {
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let lower = launcher.to_ascii_lowercase();
             if lower.ends_with(".cmd") || lower.ends_with(".bat") {
                 let mut c = Command::new("cmd.exe");
-                c.args([
-                    "/d",
-                    "/c",
-                    &format!("call \"%GLADE_BOARD_LAUNCHER%\" up {mode_flag}"),
-                ]);
+                // Pass the /c command line via raw_arg so Rust's MSVCRT argument
+                // quoting does not backslash-escape inner quotes (cmd.exe does not
+                // treat `\"` as an escaped quote). `/s` unconditionally strips the
+                // outer quotes, leaving `call "%GLADE_BOARD_LAUNCHER%" up <mode>`.
+                c.raw_arg(format!(
+                    "/d /s /c \"call \"%GLADE_BOARD_LAUNCHER%\" up {mode_flag}\""
+                ));
                 c
             } else {
                 let mut c = Command::new(launcher);
@@ -90,8 +93,11 @@ fn build_child_command(opts: &RunSupervisorOptions) -> Command {
     } else {
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let mut c = Command::new("cmd.exe");
-            c.args(["/d", "/c", "npx", "-y", "@gladeai/glade-board", "up", mode_flag]);
+            c.raw_arg(format!(
+                "/d /s /c \"npx -y @gladeai/glade-board up {mode_flag}\""
+            ));
             c
         }
         #[cfg(not(windows))]
