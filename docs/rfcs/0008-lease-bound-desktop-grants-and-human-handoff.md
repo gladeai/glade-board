@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: accepted
 ---
 
 # RFC 0008: Lease-Bound Desktop Grants and Human Handoff
