@@ -135,6 +135,7 @@ describe('one-command setup primitives', () => {
       nodePath: '/usr/local/bin/node',
       cliPath: '/opt/glade-board/cli.js',
       launcherPath: '/tmp/home/.local/bin/glade-board',
+      gladeBoardHome: '/tmp/custom & board',
       remote: true,
       stdoutLog: '/tmp/out.log',
       stderrLog: '/tmp/err.log',
@@ -147,6 +148,11 @@ describe('one-command setup primitives', () => {
       /<key>ProgramArguments<\/key>\s*<array>\s*<string>\/tmp\/home\/\.local\/bin\/glade-board<\/string>\s*<string>up<\/string>\s*<string>--remote<\/string>\s*<\/array>/,
     )
     assert.doesNotMatch(managedPlist, /\/opt\/glade-board\/cli\.js/)
+    assert.ok(
+      managedPlist.includes(
+        '<key>GLADE_BOARD_HOME</key>\n    <string>/tmp/custom &amp; board</string>',
+      ),
+    )
   })
 
   it('automatically aligns legacy personal target names and adds canonical aliases', async () => {

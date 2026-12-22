@@ -1,0 +1,1142 @@
+use super::{
+    jsonl::{
+        IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta,
+        read_byte_range,
+    },
+    paths::{
+        default_copilot_runs_dir, is_inside_root, is_noise_cwd, path_basename,
+        resolve_git_repo_slug_from_dir,
+    },
+    sqlite_watermark::{
+        SqliteScanDelta, SqliteWatermark, is_sqlite_locked_error, open_readonly, probe_db_files,
+        query_data_version,
+    },
+    types::{
+        DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, DiagnosticCode, ListSessionsOptions,
+        LocalSessionMetadata, LocalSessionSummary, LocalTranscriptPage, ProviderDiagnostic,
+        ReadTranscriptOptions, SessionCapabilities, SessionStatus, TranscriptResult,
+        TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta, WorkStepKind,
+        WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
+        system_time_to_ms, truncate_chars, truncate_with_ellipsis,
+    },
+};
+use crate::service::user_home_dir;
+use rusqlite::params;
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+const AHP_SCAN_TTL_MS: i64 = 60_000;
+const AHP_HEADER_READ_BYTES: u64 = 4096;
+const RUNNING_FRESHNESS_MS: i64 = 5 * 60_000;
+
+struct PendingCopilotWork {
+    byte_offset: u64,
+    id: String,
+    started_at: String,
+    last_at: String,
+    steps: Vec<WorkStepSummary>,
+    active_tools: usize,
+}
+
+pub struct CopilotParserState {
+    turns: Vec<IndexedTurn>,
+    pending: Option<PendingCopilotWork>,
+    in_turn: bool,
+}
+
+fn summarize_copilot_tool(
+    data: &serde_json::Map<String, Value>,
+    byte_offset: u64,
+    at: &str,
+) -> WorkStepSummary {
+    let tool_name = data
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let args = data.get("arguments").and_then(Value::as_object);
+    let id = data
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cp-tool-{byte_offset}"));
+
+    match tool_name {
+        "bash" | "shell" => {
+            let desc = args
+                .and_then(|a| a.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let cmd = args
+                .and_then(|a| a.get("command"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let label = if !desc.is_empty() {
+                desc.to_string()
+            } else if !cmd.is_empty() {
+                let clipped = truncate_chars(cmd, 72);
+                if cmd.chars().count() > 72 {
+                    format!("$ {clipped}…")
+                } else {
+                    format!("$ {clipped}")
+                }
+            } else {
+                "Ran command".to_string()
+            };
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Command,
+                label,
+                detail: (!cmd.is_empty()).then(|| truncate_chars(cmd, 140)),
+                at: at.to_string(),
+            }
+        }
+        "edit" | "create" | "write" => {
+            let path_str = args
+                .and_then(|a| a.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let verb = if tool_name == "create" || tool_name == "write" {
+                "Wrote"
+            } else {
+                "Edited"
+            };
+            let short = if path_str.is_empty() {
+                "file".to_string()
+            } else {
+                path_basename(path_str)
+            };
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Edit,
+                label: format!("{verb} {short}"),
+                detail: (!path_str.is_empty()).then(|| path_str.to_string()),
+                at: at.to_string(),
+            }
+        }
+        "view" | "read" => {
+            let path_str = args
+                .and_then(|a| a.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let short = if path_str.is_empty() {
+                "file".to_string()
+            } else {
+                path_basename(path_str)
+            };
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Read,
+                label: format!("Read {short}"),
+                detail: (!path_str.is_empty()).then(|| path_str.to_string()),
+                at: at.to_string(),
+            }
+        }
+        other => WorkStepSummary {
+            id,
+            kind: WorkStepKind::Tool,
+            label: format!("Called {other}"),
+            detail: None,
+            at: at.to_string(),
+        },
+    }
+}
+
+fn materialize_copilot_work(
+    pending: &PendingCopilotWork,
+    final_status: TurnStatus,
+    ended_at: Option<&str>,
+) -> IndexedTurn {
+    let n = pending.steps.len();
+    let headline = format!("Ran {n} tool step{}", if n == 1 { "" } else { "s" });
+    let end = if final_status == TurnStatus::Running {
+        None
+    } else {
+        Some(ended_at.unwrap_or(&pending.last_at).to_string())
+    };
+    let tail_steps = if pending.steps.len() > 24 {
+        pending.steps[pending.steps.len() - 24..].to_vec()
+    } else {
+        pending.steps.clone()
+    };
+
+    IndexedTurn {
+        byte_offset: pending.byte_offset,
+        turn: TranscriptTurn {
+            id: format!("work-{}", pending.id),
+            role: TranscriptTurnRole::Work,
+            author: "Copilot".to_string(),
+            at: pending.started_at.clone(),
+            text: headline.clone(),
+            status: Some(final_status),
+            work: Some(WorkBlockMeta {
+                headline,
+                started_at: pending.started_at.clone(),
+                ended_at: end,
+                step_count: n,
+                steps: tail_steps,
+                checklist: None,
+            }),
+            question: None,
+            segments: None,
+            meta: None,
+        },
+    }
+}
+
+fn flush_copilot_work(
+    state: &mut CopilotParserState,
+    final_status: TurnStatus,
+    ended_at: Option<&str>,
+) {
+    if let Some(pending) = state.pending.take()
+        && !pending.steps.is_empty()
+    {
+        state
+            .turns
+            .push(materialize_copilot_work(&pending, final_status, ended_at));
+    }
+}
+
+pub struct CopilotParser;
+
+impl IncrementalParser for CopilotParser {
+    type State = CopilotParserState;
+
+    fn create_state(&self) -> Self::State {
+        CopilotParserState {
+            turns: Vec::new(),
+            pending: None,
+            in_turn: false,
+        }
+    }
+
+    fn feed_line(&self, state: &mut Self::State, line: &str, byte_offset: u64) {
+        if !line.starts_with('{') {
+            return;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let at = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| epoch_ms_to_iso(0));
+        let empty_map = serde_json::Map::new();
+        let data = entry
+            .get("data")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_map);
+
+        match ty {
+            "user.message" => {
+                flush_copilot_work(state, TurnStatus::Completed, Some(&at));
+                let content = data
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if content.is_empty() {
+                    return;
+                }
+                let id = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("cp-u-{byte_offset}"));
+                state.turns.push(IndexedTurn {
+                    byte_offset,
+                    turn: TranscriptTurn {
+                        id,
+                        role: TranscriptTurnRole::User,
+                        author: "You".to_string(),
+                        at,
+                        text: content.to_string(),
+                        status: None,
+                        work: None,
+                        question: None,
+                        segments: None,
+                        meta: None,
+                    },
+                });
+            }
+            "assistant.turn_start" => state.in_turn = true,
+            "assistant.turn_end" => state.in_turn = false,
+            "tool.execution_start" => {
+                let pending = state.pending.get_or_insert_with(|| PendingCopilotWork {
+                    byte_offset,
+                    id: format!("cp-work-{byte_offset}"),
+                    started_at: at.clone(),
+                    last_at: at.clone(),
+                    steps: Vec::new(),
+                    active_tools: 0,
+                });
+                pending.last_at = at.clone();
+                pending.active_tools += 1;
+                pending
+                    .steps
+                    .push(summarize_copilot_tool(data, byte_offset, &at));
+            }
+            "tool.execution_complete" => {
+                if let Some(pending) = state.pending.as_mut() {
+                    pending.last_at = at;
+                    pending.active_tools = pending.active_tools.saturating_sub(1);
+                }
+            }
+            "assistant.message" => {
+                let content = data
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if content.is_empty() {
+                    return;
+                }
+                flush_copilot_work(state, TurnStatus::Completed, Some(&at));
+                let id = data
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("cp-a-{byte_offset}"));
+                state.turns.push(IndexedTurn {
+                    byte_offset,
+                    turn: TranscriptTurn {
+                        id,
+                        role: TranscriptTurnRole::Assistant,
+                        author: "Copilot".to_string(),
+                        at,
+                        text: content.to_string(),
+                        status: None,
+                        work: None,
+                        question: None,
+                        segments: None,
+                        meta: None,
+                    },
+                });
+            }
+            "session.error" => {
+                flush_copilot_work(state, TurnStatus::Completed, Some(&at));
+                let message = data
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Session error");
+                state.turns.push(IndexedTurn {
+                    byte_offset,
+                    turn: TranscriptTurn {
+                        id: format!("cp-err-{byte_offset}"),
+                        role: TranscriptTurnRole::System,
+                        author: "Error".to_string(),
+                        at,
+                        text: message.to_string(),
+                        status: Some(TurnStatus::Failed),
+                        work: None,
+                        question: None,
+                        segments: None,
+                        meta: None,
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot(&self, state: &Self::State, is_running: bool) -> Vec<IndexedTurn> {
+        let mut out = state.turns.clone();
+        if let Some(pending) = &state.pending
+            && !pending.steps.is_empty()
+        {
+            let status = if is_running || pending.active_tools > 0 {
+                TurnStatus::Running
+            } else {
+                TurnStatus::Completed
+            };
+            out.push(materialize_copilot_work(pending, status, None));
+        }
+        out
+    }
+}
+
+pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStatus, Option<String>) {
+    let Ok(meta) = fs::metadata(events_path) else {
+        return (SessionStatus::Idle, None);
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return (SessionStatus::Idle, None);
+    }
+    let size = meta.len();
+    let mtime_ms = meta.modified().map(system_time_to_ms).unwrap_or(0);
+    let chunk_len = size.min(32_768);
+    let Ok(buf) = read_byte_range(events_path, size - chunk_len, chunk_len) else {
+        return (SessionStatus::Idle, None);
+    };
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split('\n');
+    if size > chunk_len {
+        let _ = lines.next();
+    }
+
+    let mut pending_permissions: Vec<(String, String)> = Vec::new();
+    let mut in_turn = false;
+    let mut shut_down = false;
+    let mut last_error = false;
+
+    for raw in lines {
+        let line = raw.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        let data = ev.get("data").and_then(Value::as_object);
+        match ty {
+            "permission.requested" => {
+                let req_id = data
+                    .and_then(|d| d.get("requestId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let tool_name = data
+                    .and_then(|d| d.get("permissionRequest"))
+                    .and_then(Value::as_object)
+                    .and_then(|r| r.get("toolName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool approval");
+                if !req_id.is_empty() {
+                    pending_permissions.retain(|(id, _)| id != req_id);
+                    pending_permissions.push((req_id.to_string(), tool_name.to_string()));
+                }
+            }
+            "permission.completed" => {
+                if let Some(req_id) = data
+                    .and_then(|d| d.get("requestId"))
+                    .and_then(Value::as_str)
+                {
+                    pending_permissions.retain(|(id, _)| id != req_id);
+                }
+            }
+            "assistant.turn_start" => {
+                in_turn = true;
+                shut_down = false;
+                last_error = false;
+            }
+            "assistant.turn_end" => in_turn = false,
+            "session.shutdown" => {
+                shut_down = true;
+                in_turn = false;
+                pending_permissions.clear();
+            }
+            "session.error" => last_error = true,
+            _ => {}
+        }
+    }
+
+    if let Some((_, first_tool)) = pending_permissions.first() {
+        let detail = if first_tool.is_empty() {
+            "Waiting for approval".to_string()
+        } else {
+            format!("Waiting to approve {first_tool}")
+        };
+        return (SessionStatus::AwaitingInput, Some(detail));
+    }
+    if last_error && !in_turn {
+        return (SessionStatus::Failed, None);
+    }
+    if in_turn && !shut_down && now - mtime_ms < RUNNING_FRESHNESS_MS {
+        return (SessionStatus::Running, None);
+    }
+    (SessionStatus::Idle, None)
+}
+
+fn extract_recorded_input_prefixes_from_header(header: &str) -> Vec<String> {
+    let marker = "\"recordedInput\":";
+    let Some(idx) = header.find(marker) else {
+        return Vec::new();
+    };
+    let slice = &header[idx + marker.len()..];
+    let mut out = Vec::new();
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            // Read key string
+            let key_start = i + 1;
+            let mut k = key_start;
+            while k < bytes.len() && bytes[k] != b'"' && bytes[k] != b'\\' && k - key_start <= 80 {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'"' && k > key_start {
+                let mut pos = k + 1;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() && bytes[pos] == b'"' {
+                        let val_start = pos + 1;
+                        let mut v = val_start;
+                        while v < bytes.len() && v - val_start < 500 {
+                            if bytes[v] == b'\\' {
+                                v += 2;
+                                continue;
+                            }
+                            if bytes[v] == b'"' {
+                                break;
+                            }
+                            v += 1;
+                        }
+                        let val_end = v.min(bytes.len());
+                        if val_end - val_start >= 24 {
+                            let raw = slice[val_start..val_end].trim_end_matches('\\');
+                            let decoded = serde_json::from_str::<String>(&format!("\"{raw}\""))
+                                .unwrap_or_else(|_| {
+                                    raw.replace("\\n", " ")
+                                        .replace("\\t", " ")
+                                        .replace("\\\"", "\"")
+                                });
+                            let norm = truncate_chars(&normalize_whitespace(&decoded), 60);
+                            if norm.chars().count() >= 24 {
+                                out.push(norm);
+                            }
+                        }
+                        i = val_end.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct CachedCopilotRow {
+    id: String,
+    cwd: Option<String>,
+    repository: Option<String>,
+    summary: Option<String>,
+    created_at: Option<String>,
+    updated_at: String,
+}
+
+pub struct CopilotProvider {
+    pub copilot_dir: PathBuf,
+    pub runs_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub exclude_ids: HashSet<String>,
+    store: IncrementalJsonlStore<CopilotParser>,
+    watermark: Option<SqliteWatermark>,
+    row_cache: HashMap<String, CachedCopilotRow>,
+    ahp_record_cache: HashMap<PathBuf, (i64, Vec<String>)>,
+    ahp_scan_at: Option<i64>,
+    ahp_prefixes: HashSet<String>,
+}
+
+impl CopilotProvider {
+    pub fn new(
+        copilot_dir: Option<PathBuf>,
+        glade_board_runs_dir: Option<PathBuf>,
+        glade_board_home: Option<PathBuf>,
+        exclude_ids: HashSet<String>,
+    ) -> Self {
+        let resolved_copilot = copilot_dir
+            .or_else(|| {
+                env::var("COPILOT_HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| user_home_dir().join(".copilot"));
+        let runs_dir = default_copilot_runs_dir(
+            glade_board_runs_dir.as_deref(),
+            glade_board_home.as_deref(),
+        );
+        let db_path = resolved_copilot.join("session-store.db");
+        let state_dir = resolved_copilot.join("session-state");
+        Self {
+            copilot_dir: resolved_copilot,
+            runs_dir,
+            db_path,
+            state_dir,
+            exclude_ids,
+            store: IncrementalJsonlStore::new(CopilotParser),
+            watermark: None,
+            row_cache: HashMap::new(),
+            ahp_record_cache: HashMap::new(),
+            ahp_scan_at: None,
+            ahp_prefixes: HashSet::new(),
+        }
+    }
+
+    pub fn watermark(&self) -> Option<&SqliteWatermark> {
+        self.watermark.as_ref()
+    }
+
+    pub fn restore_watermark(&mut self, wm: Option<SqliteWatermark>) {
+        self.watermark = wm;
+    }
+
+    pub fn watch_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if self.copilot_dir.exists() {
+            paths.push(self.copilot_dir.clone());
+        }
+        paths
+    }
+
+    fn load_ahp_worker_prompt_prefixes(&mut self, now: i64) -> &HashSet<String> {
+        if let Some(last) = self.ahp_scan_at
+            && now - last < AHP_SCAN_TTL_MS
+        {
+            return &self.ahp_prefixes;
+        }
+        let mut out = HashSet::new();
+        let threads_dir = self.runs_dir.join("threads");
+        if threads_dir.is_dir()
+            && let Ok(thread_entries) = fs::read_dir(&threads_dir)
+        {
+            for thread_entry in thread_entries.flatten() {
+                let store_dir = thread_entry.path().join("ahp-action-store");
+                if !store_dir.is_dir() {
+                    continue;
+                }
+                let Ok(op_entries) = fs::read_dir(&store_dir) else {
+                    continue;
+                };
+                for op_entry in op_entries.flatten() {
+                    let record_path = op_entry.path().join("record.json");
+                    let Ok(st) = fs::metadata(&record_path) else {
+                        continue;
+                    };
+                    if !st.is_file() {
+                        continue;
+                    }
+                    let mtime_ms = st.modified().map(system_time_to_ms).unwrap_or(0);
+                    if let Some((cached_mtime, prefixes)) = self.ahp_record_cache.get(&record_path)
+                        && *cached_mtime == mtime_ms
+                    {
+                        for p in prefixes {
+                            out.insert(p.clone());
+                        }
+                        continue;
+                    }
+                    let read_len = st.len().min(AHP_HEADER_READ_BYTES);
+                    if let Ok(buf) = read_byte_range(&record_path, 0, read_len) {
+                        let header = String::from_utf8_lossy(&buf);
+                        let prefixes = extract_recorded_input_prefixes_from_header(&header);
+                        for p in &prefixes {
+                            out.insert(p.clone());
+                        }
+                        self.ahp_record_cache
+                            .insert(record_path, (mtime_ms, prefixes));
+                    }
+                }
+            }
+        }
+        self.ahp_scan_at = Some(now);
+        self.ahp_prefixes = out;
+        &self.ahp_prefixes
+    }
+
+    fn is_noise_row(&self, row: &CachedCopilotRow) -> bool {
+        if self.exclude_ids.contains(&row.id) || is_noise_cwd(row.cwd.as_deref()) {
+            return true;
+        }
+        if let Some(summary) = &row.summary
+            && !self.ahp_prefixes.is_empty()
+        {
+            let norm = truncate_chars(&normalize_whitespace(summary), 60);
+            if norm.chars().count() >= 24 && self.ahp_prefixes.contains(&norm) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn refresh_sqlite_cache(&mut self) -> Result<(), ProviderDiagnostic> {
+        let Some(probe) = probe_db_files(&self.db_path) else {
+            self.row_cache.clear();
+            self.watermark = None;
+            return Ok(());
+        };
+
+        if let Some(wm) = &self.watermark
+            && wm.matches_probe(&probe)
+            && !self.row_cache.is_empty()
+        {
+            return Ok(());
+        }
+
+        let conn = open_readonly(&self.db_path).map_err(|e| ProviderDiagnostic {
+            source: "local:copilot".to_string(),
+            code: if is_sqlite_locked_error(&e) {
+                DiagnosticCode::Locked
+            } else {
+                DiagnosticCode::Error
+            },
+            message: e.to_string(),
+        })?;
+        let data_version = query_data_version(&conn);
+
+        if let Some(wm) = &self.watermark
+            && wm.same_db_file(&probe)
+            && wm.data_version.is_some()
+            && wm.data_version == data_version
+            && !self.row_cache.is_empty()
+        {
+            self.watermark = Some(SqliteWatermark::from_probe(
+                &probe,
+                data_version,
+                wm.max_updated_at.clone(),
+            ));
+            return Ok(());
+        }
+
+        let can_incremental = self
+            .watermark
+            .as_ref()
+            .is_some_and(|wm| wm.same_db_file(&probe) && wm.max_updated_at.is_some())
+            && !self.row_cache.is_empty();
+
+        if can_incremental {
+            let max_iso = self
+                .watermark
+                .as_ref()
+                .and_then(|wm| wm.max_updated_at.clone())
+                .unwrap_or_default();
+
+            let mut active_ids = HashSet::new();
+            if let Ok(mut id_stmt) = conn.prepare("SELECT id FROM sessions")
+                && let Ok(id_rows) = id_stmt.query_map([], |row| row.get::<_, String>(0))
+            {
+                for id in id_rows.flatten() {
+                    active_ids.insert(id);
+                }
+                self.row_cache.retain(|k, _| active_ids.contains(k));
+            }
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, cwd, repository, summary, created_at, updated_at
+                     FROM sessions
+                     WHERE updated_at >= ?1
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(|e| ProviderDiagnostic {
+                    source: "local:copilot".to_string(),
+                    code: DiagnosticCode::Error,
+                    message: e.to_string(),
+                })?;
+            let rows = stmt
+                .query_map(params![max_iso], map_copilot_row)
+                .map_err(|e| ProviderDiagnostic {
+                    source: "local:copilot".to_string(),
+                    code: DiagnosticCode::Error,
+                    message: e.to_string(),
+                })?;
+            for row in rows.flatten() {
+                self.row_cache.insert(row.id.clone(), row);
+            }
+        } else {
+            self.row_cache.clear();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, cwd, repository, summary, created_at, updated_at
+                     FROM sessions
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(|e| ProviderDiagnostic {
+                    source: "local:copilot".to_string(),
+                    code: DiagnosticCode::Error,
+                    message: e.to_string(),
+                })?;
+            let rows = stmt
+                .query_map([], map_copilot_row)
+                .map_err(|e| ProviderDiagnostic {
+                    source: "local:copilot".to_string(),
+                    code: DiagnosticCode::Error,
+                    message: e.to_string(),
+                })?;
+            for row in rows.flatten() {
+                self.row_cache.insert(row.id.clone(), row);
+            }
+        }
+
+        let max_updated = self.row_cache.values().map(|r| r.updated_at.clone()).max();
+        self.watermark = Some(SqliteWatermark::from_probe(&probe, data_version, max_updated));
+        Ok(())
+    }
+
+    pub fn list_sessions(
+        &mut self,
+        opts: &ListSessionsOptions,
+    ) -> Result<Vec<LocalSessionSummary>, ProviderDiagnostic> {
+        let now = opts.now_ms.unwrap_or_else(now_ms);
+        self.load_ahp_worker_prompt_prefixes(now);
+        self.refresh_sqlite_cache()?;
+        if self.row_cache.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let cutoff_iso = epoch_ms_to_iso(now - opts.max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS));
+        let limit = opts.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+
+        let mut rows: Vec<&CachedCopilotRow> = self
+            .row_cache
+            .values()
+            .filter(|r| r.updated_at >= cutoff_iso)
+            .collect();
+        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        let mut out = Vec::new();
+        for row in rows {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(summary) = self.build_summary(row, now) {
+                out.push(summary);
+            }
+        }
+        Ok(out)
+    }
+
+    fn build_summary(&self, row: &CachedCopilotRow, now: i64) -> Option<LocalSessionSummary> {
+        let native_id = row.id.trim();
+        if native_id.is_empty() || !is_safe_id(native_id, false) || self.is_noise_row(row) {
+            return None;
+        }
+
+        let repo = row
+            .repository
+            .as_deref()
+            .filter(|r| r.contains('/'))
+            .map(str::to_string);
+        let project = repo
+            .or_else(|| row.cwd.as_deref().and_then(resolve_git_repo_slug_from_dir))
+            .or_else(|| row.cwd.as_deref().map(path_basename))
+            .unwrap_or_else(|| "Copilot".to_string());
+
+        let raw_title = row.summary.as_deref().unwrap_or(native_id);
+        let title = truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
+
+        let events_path = self.state_dir.join(native_id).join("events.jsonl");
+        let (status, status_detail) = inspect_copilot_tail_status(&events_path, now);
+
+        Some(LocalSessionSummary {
+            host: "copilot".to_string(),
+            native_id: native_id.to_string(),
+            host_label: "Copilot".to_string(),
+            title,
+            project: Some(project),
+            status,
+            status_detail,
+            updated_at: row.updated_at.clone(),
+            created_at: row.created_at.clone(),
+            model: None,
+            summary: None,
+            capabilities: SessionCapabilities::READ_ONLY_LOCAL,
+            local: row.cwd.as_ref().map(|c| LocalSessionMetadata {
+                cwd: Some(c.clone()),
+                workspace_paths: Some(vec![c.clone()]),
+                native_href: None,
+            }),
+        })
+    }
+
+    pub fn scan_delta(
+        &mut self,
+        opts: &ListSessionsOptions,
+        known_ids: &HashSet<String>,
+    ) -> Result<SqliteScanDelta<LocalSessionSummary>, ProviderDiagnostic> {
+        let now = opts.now_ms.unwrap_or_else(now_ms);
+        self.load_ahp_worker_prompt_prefixes(now);
+
+        let Some(probe) = probe_db_files(&self.db_path) else {
+            self.row_cache.clear();
+            self.watermark = None;
+            return Ok(SqliteScanDelta::Full(Vec::new()));
+        };
+
+        if let Some(wm) = &self.watermark
+            && wm.matches_probe(&probe)
+        {
+            return Ok(SqliteScanDelta::Unchanged);
+        }
+
+        let Some(prev_wm) = self.watermark.clone() else {
+            return Ok(SqliteScanDelta::Full(self.list_sessions(opts)?));
+        };
+        if !prev_wm.same_db_file(&probe) {
+            return Ok(SqliteScanDelta::Full(self.list_sessions(opts)?));
+        }
+        let Some(max_iso) = prev_wm.max_updated_at.clone() else {
+            return Ok(SqliteScanDelta::Full(self.list_sessions(opts)?));
+        };
+
+        let conn = open_readonly(&self.db_path).map_err(|e| ProviderDiagnostic {
+            source: "local:copilot".to_string(),
+            code: if is_sqlite_locked_error(&e) {
+                DiagnosticCode::Locked
+            } else {
+                DiagnosticCode::Error
+            },
+            message: e.to_string(),
+        })?;
+        let data_version = query_data_version(&conn);
+
+        let mut active_ids = HashSet::new();
+        if let Ok(mut id_stmt) = conn.prepare("SELECT id FROM sessions")
+            && let Ok(id_rows) = id_stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for id in id_rows.flatten() {
+                active_ids.insert(id);
+            }
+        }
+        let removed_ids: Vec<String> = known_ids
+            .iter()
+            .filter(|id| !active_ids.contains(*id))
+            .cloned()
+            .collect();
+        self.row_cache.retain(|k, _| active_ids.contains(k));
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, cwd, repository, summary, created_at, updated_at
+                 FROM sessions
+                 WHERE updated_at >= ?1
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| ProviderDiagnostic {
+                source: "local:copilot".to_string(),
+                code: DiagnosticCode::Error,
+                message: e.to_string(),
+            })?;
+        let rows: Vec<CachedCopilotRow> = stmt
+            .query_map(params![&max_iso], map_copilot_row)
+            .map_err(|e| ProviderDiagnostic {
+                source: "local:copilot".to_string(),
+                code: DiagnosticCode::Error,
+                message: e.to_string(),
+            })?
+            .flatten()
+            .collect();
+
+        let rows_read = rows.len();
+        let cutoff_iso = epoch_ms_to_iso(now - opts.max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS));
+        let mut new_max = max_iso;
+        let mut upserted = Vec::new();
+        for row in rows {
+            if row.updated_at > new_max {
+                new_max = row.updated_at.clone();
+            }
+            if row.updated_at >= cutoff_iso
+                && let Some(summary) = self.build_summary(&row, now)
+            {
+                upserted.push(summary);
+            }
+            self.row_cache.insert(row.id.clone(), row);
+        }
+
+        self.watermark = Some(SqliteWatermark::from_probe(
+            &probe,
+            data_version,
+            Some(new_max),
+        ));
+        Ok(SqliteScanDelta::Incremental {
+            upserted,
+            removed_ids,
+            rows_read,
+        })
+    }
+
+    pub fn transcript_path(&self, native_id: &str) -> Option<PathBuf> {
+        if !is_safe_id(native_id, false) {
+            return None;
+        }
+        let candidate = self.state_dir.join(native_id).join("events.jsonl");
+        let authorized = is_inside_root(&self.state_dir, &candidate)?;
+        authorized.is_file().then_some(authorized)
+    }
+
+    pub fn read_transcript(
+        &mut self,
+        native_id: &str,
+        opts: &ReadTranscriptOptions,
+    ) -> TranscriptResult<LocalTranscriptPage> {
+        let Some(authorized) = self.transcript_path(native_id) else {
+            return TranscriptResult::NotFound;
+        };
+        let (status, _) = inspect_copilot_tail_status(&authorized, now_ms());
+        self.store.read_page(
+            &authorized,
+            "copilot",
+            native_id,
+            status == SessionStatus::Running,
+            opts,
+        )
+    }
+
+    pub fn read_transcript_delta(
+        &self,
+        native_id: &str,
+        prev_cursor: Option<&JsonlCursor>,
+    ) -> Option<JsonlDelta> {
+        let authorized = self.transcript_path(native_id)?;
+        let (status, _) = inspect_copilot_tail_status(&authorized, now_ms());
+        self.store
+            .read_delta(&authorized, prev_cursor, status == SessionStatus::Running)
+            .ok()
+    }
+}
+
+fn map_copilot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedCopilotRow> {
+    let cwd = row
+        .get::<_, Option<String>>(1)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let repository = row
+        .get::<_, Option<String>>(2)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let summary = row
+        .get::<_, Option<String>>(3)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let created_at = row
+        .get::<_, Option<String>>(4)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let updated_at = row
+        .get::<_, Option<String>>(5)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| epoch_ms_to_iso(0));
+    Ok(CachedCopilotRow {
+        id: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+        cwd,
+        repository,
+        summary,
+        created_at,
+        updated_at,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn discovers_copilot_sessions_detects_permissions_and_filters_ahp_worker_prompts() {
+        let dir = tempdir().unwrap();
+        let runs_dir = dir.path().join("board-home").join("runs");
+        let rec_dir = runs_dir
+            .join("threads")
+            .join("thr-1")
+            .join("ahp-action-store")
+            .join("op-1");
+        fs::create_dir_all(&rec_dir).unwrap();
+        fs::write(
+            rec_dir.join("record.json"),
+            r#"{"recordedInput":{"prompt":"Internal automated AHP worker delegation prompt for testing"}}"#,
+        )
+        .unwrap();
+
+        let copilot_dir = dir.path().join("copilot");
+        fs::create_dir_all(&copilot_dir).unwrap();
+        let db = Connection::open(copilot_dir.join("session-store.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                repository TEXT,
+                host_type TEXT,
+                branch TEXT,
+                summary TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );",
+        )
+        .unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+        db.execute(
+            "INSERT INTO sessions VALUES ('sess-1', '/tmp/demo', 'gladeai/glade-board', 'cli', 'main', 'Audit session provider', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sess-ahp', '/tmp/demo', 'gladeai/glade-board', 'cli', 'main', 'Internal automated AHP worker delegation prompt for testing', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        drop(db);
+
+        let state_dir = copilot_dir.join("session-state").join("sess-1");
+        fs::create_dir_all(&state_dir).unwrap();
+        let events_path = state_dir.join("events.jsonl");
+        fs::write(
+            &events_path,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "user.message",
+                    "id": "u1",
+                    "timestamp": now_iso,
+                    "data": { "content": "Check deployment" }
+                }),
+                json!({
+                    "type": "permission.requested",
+                    "timestamp": now_iso,
+                    "data": {
+                        "requestId": "perm-1",
+                        "permissionRequest": { "toolName": "deployProd" }
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let mut provider = CopilotProvider::new(
+            Some(copilot_dir),
+            None,
+            Some(dir.path().join("board-home")),
+            HashSet::new(),
+        );
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].native_id, "sess-1");
+        assert_eq!(listed[0].status, SessionStatus::AwaitingInput);
+        assert_eq!(
+            listed[0].status_detail.as_deref(),
+            Some("Waiting to approve deployProd")
+        );
+
+        let res = provider.read_transcript("sess-1", &ReadTranscriptOptions::default());
+        let TranscriptResult::Ok { page } = res else {
+            panic!("expected ok");
+        };
+        assert_eq!(page.turns.len(), 1);
+        assert_eq!(page.turns[0].text, "Check deployment");
+    }
+}

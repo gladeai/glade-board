@@ -1,0 +1,1608 @@
+use super::{
+    jsonl::{
+        IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta,
+        file_identity, read_byte_range,
+    },
+    paths::{is_inside_root, is_noise_cwd, path_basename, resolve_git_repo_slug_from_dir},
+    types::{
+        DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, ListSessionsOptions, LocalSessionMetadata,
+        LocalSessionSummary, LocalTranscriptPage, ProviderDiagnostic, QuestionBlockMeta,
+        QuestionPromptItem, ReadTranscriptOptions, SessionCapabilities, SessionStatus,
+        TranscriptResult, TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta,
+        WorkStepKind, WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
+        system_time_to_ms, truncate_chars, truncate_with_ellipsis,
+    },
+};
+use crate::service::user_home_dir;
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+const HEAD_WINDOW_BYTES: u64 = 131_072;
+const TAIL_WINDOW_BYTES: u64 = 65_536;
+const RUNNING_FRESHNESS_MS: i64 = 5 * 60_000;
+const COMPACTION_PREFIX: &str = "This session is being continued from a previous conversation";
+
+fn might_be_relevant_claude_line(line: &str, include_last_prompt: bool) -> bool {
+    if !line.starts_with('{') {
+        return false;
+    }
+    if line.contains("\"type\":\"api-request")
+        || line.contains("\"type\":\"attachment\"")
+        || line.contains("\"type\":\"file-history-snapshot\"")
+        || line.contains("\"type\":\"progress\"")
+        || line.contains("\"type\":\"cost-state\"")
+        || line.contains("\"type\":\"tools-used\"")
+        || line.contains("\"type\":\"atis-latch\"")
+    {
+        return false;
+    }
+    if line.contains("\"type\":\"user\"")
+        || line.contains("\"type\":\"assistant\"")
+        || line.contains("\"type\":\"system\"")
+        || line.contains("\"type\": \"user\"")
+        || line.contains("\"type\": \"assistant\"")
+        || line.contains("\"type\": \"system\"")
+    {
+        return true;
+    }
+    if include_last_prompt
+        && (line.contains("\"type\":\"last-prompt\"") || line.contains("\"type\": \"last-prompt\""))
+    {
+        return true;
+    }
+    false
+}
+
+fn find_tag_ci(haystack: &str, open: &str, close: &str) -> Option<(usize, usize, usize, usize)> {
+    let lower = haystack.to_ascii_lowercase();
+    let start = lower.find(&open.to_ascii_lowercase())?;
+    let c_start = start + open.len();
+    let rel_end = lower[c_start..].find(&close.to_ascii_lowercase())?;
+    let c_end = c_start + rel_end;
+    let end = c_end + close.len();
+    Some((start, c_start, c_end, end))
+}
+
+fn strip_tag_ci(input: &str, open: &str, close: &str) -> String {
+    let mut out = input.to_string();
+    while let Some((start, _, _, end)) = find_tag_ci(&out, open, close) {
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
+fn unwrap_tag_ci(input: &str, open: &str, close: &str, prefix: &str) -> String {
+    let mut out = input.to_string();
+    while let Some((start, cs, ce, end)) = find_tag_ci(&out, open, close) {
+        let inner = out[cs..ce].trim().to_string();
+        if inner.contains('<') {
+            break;
+        }
+        let replacement = if prefix.is_empty() {
+            inner
+        } else {
+            format!("{prefix}{inner}")
+        };
+        out.replace_range(start..end, &replacement);
+    }
+    out
+}
+
+fn clean_claude_user_text(raw: &str) -> String {
+    let mut text = strip_tag_ci(raw, "<system-reminder>", "</system-reminder>");
+    text = strip_tag_ci(&text, "<local-command-caveat>", "</local-command-caveat>");
+    text = strip_tag_ci(&text, "<local-command-stdout>", "</local-command-stdout>");
+    text = unwrap_tag_ci(&text, "<command-name>", "</command-name>", "");
+    text = strip_tag_ci(&text, "<command-message>", "</command-message>");
+    text = unwrap_tag_ci(&text, "<command-args>", "</command-args>", " ");
+    let trimmed = text.trim();
+    if trimmed.starts_with(COMPACTION_PREFIX) {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+fn extract_user_text_from_message(message: &serde_json::Map<String, Value>) -> String {
+    let Some(content) = message.get("content") else {
+        return String::new();
+    };
+    if let Some(s) = content.as_str() {
+        return clean_claude_user_text(s);
+    }
+    let Some(arr) = content.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        let Some(rec) = item.as_object() else {
+            continue;
+        };
+        if rec.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(t) = rec.get("text").and_then(Value::as_str)
+        {
+            let cleaned = clean_claude_user_text(t);
+            if !cleaned.is_empty() {
+                parts.push(cleaned);
+            }
+        }
+    }
+    parts.join("\n\n").trim().to_string()
+}
+
+fn extract_tool_result_text(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.trim().to_string();
+    }
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        if item.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(t) = item.get("text").and_then(Value::as_str)
+        {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    parts.join("\n").trim().to_string()
+}
+
+fn parse_claude_ask_user_question_items(
+    input: &serde_json::Map<String, Value>,
+) -> Option<Vec<QuestionPromptItem>> {
+    let raw_questions = input.get("questions")?.as_array()?;
+    let mut items = Vec::new();
+    for q in raw_questions {
+        let Some(rec) = q.as_object() else {
+            continue;
+        };
+        let question = rec
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if question.is_empty() {
+            continue;
+        }
+        let mut options = Vec::new();
+        if let Some(raw_opts) = rec.get("options").and_then(Value::as_array) {
+            for opt in raw_opts {
+                if let Some(s) = opt.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    options.push(s.to_string());
+                } else if let Some(label) = opt
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    options.push(label.to_string());
+                }
+            }
+        }
+        let multi_select = rec
+            .get("multiSelect")
+            .and_then(Value::as_bool)
+            .filter(|&b| b);
+        items.push(QuestionPromptItem {
+            question: question.to_string(),
+            options,
+            multi_select,
+            answer: None,
+        });
+    }
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
+    }
+}
+
+fn attach_claude_question_answers(
+    items: &[QuestionPromptItem],
+    answer_text: &str,
+) -> Vec<QuestionPromptItem> {
+    let trimmed = answer_text.trim();
+    if trimmed.is_empty() {
+        return items.to_vec();
+    }
+
+    if let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(trimmed) {
+        let map_obj = rec
+            .get("answers")
+            .and_then(Value::as_object)
+            .unwrap_or(&rec);
+        let mapped: Vec<QuestionPromptItem> = items
+            .iter()
+            .map(|item| {
+                let ans = map_obj
+                    .get(&item.question)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let mut cloned = item.clone();
+                if ans.is_some() {
+                    cloned.answer = ans;
+                }
+                cloned
+            })
+            .collect();
+        if mapped.iter().any(|m| m.answer.is_some()) {
+            return mapped;
+        }
+    }
+
+    // Parse `"<question>"="<answer>"` pairs.
+    let mut by_question = HashMap::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some(q_end) = trimmed[i + 1..].find('"') {
+                let q = &trimmed[i + 1..i + 1 + q_end];
+                let after_q = &trimmed[i + 2 + q_end..];
+                let after_ws = after_q.trim_start();
+                if let Some(after_eq) = after_ws.strip_prefix('=') {
+                    let after_eq_ws = after_eq.trim_start();
+                    if let Some(after_open) = after_eq_ws.strip_prefix('"')
+                        && let Some(a_end) = after_open.find('"')
+                    {
+                        let a = &after_open[..a_end];
+                        if !q.is_empty() && !a.is_empty() {
+                            by_question.insert(q.to_string(), a.to_string());
+                        }
+                        let consumed = (trimmed.len() - after_open.len()) + a_end + 1;
+                        i = consumed;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if !by_question.is_empty() {
+        return items
+            .iter()
+            .map(|item| {
+                let mut cloned = item.clone();
+                if let Some(ans) = by_question.get(&item.question) {
+                    cloned.answer = Some(ans.clone());
+                }
+                cloned
+            })
+            .collect();
+    }
+
+    if items.len() == 1 {
+        let mut single = items[0].clone();
+        single.answer = Some(trimmed.to_string());
+        return vec![single];
+    }
+
+    items.to_vec()
+}
+
+fn summarize_claude_tool_use(
+    block: &serde_json::Map<String, Value>,
+    byte_offset: u64,
+    idx: usize,
+    at: &str,
+) -> WorkStepSummary {
+    let name = block
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let input = block.get("input").and_then(Value::as_object);
+    let id = block
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cc-tool-{byte_offset}-{idx}"));
+
+    match name {
+        "Bash" => {
+            let desc = input
+                .and_then(|m| m.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let cmd = input
+                .and_then(|m| m.get("command"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let label = if !desc.is_empty() {
+                desc.to_string()
+            } else if !cmd.is_empty() {
+                let clipped = truncate_chars(cmd, 72);
+                if cmd.chars().count() > 72 {
+                    format!("$ {clipped}…")
+                } else {
+                    format!("$ {clipped}")
+                }
+            } else {
+                "Ran command".to_string()
+            };
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Command,
+                label,
+                detail: (!cmd.is_empty()).then(|| truncate_chars(cmd, 140)),
+                at: at.to_string(),
+            }
+        }
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+            let path_str = input
+                .and_then(|m| m.get("file_path").or_else(|| m.get("notebook_path")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let verb = if name == "Write" { "Wrote" } else { "Edited" };
+            let short = if path_str.is_empty() {
+                "file".to_string()
+            } else {
+                path_basename(path_str)
+            };
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Edit,
+                label: format!("{verb} {short}"),
+                detail: (!path_str.is_empty()).then(|| path_str.to_string()),
+                at: at.to_string(),
+            }
+        }
+        "Read" => {
+            let path_str = input
+                .and_then(|m| m.get("file_path"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let short = if path_str.is_empty() {
+                "file".to_string()
+            } else {
+                path_basename(path_str)
+            };
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Read,
+                label: format!("Read {short}"),
+                detail: (!path_str.is_empty()).then(|| path_str.to_string()),
+                at: at.to_string(),
+            }
+        }
+        "Grep" | "Glob" => {
+            let pattern = input
+                .and_then(|m| m.get("pattern"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let label = if !pattern.is_empty() {
+                let clipped = truncate_chars(pattern, 64);
+                if pattern.chars().count() > 64 {
+                    format!("Searched {clipped}…")
+                } else {
+                    format!("Searched {clipped}")
+                }
+            } else {
+                format!("Ran {name}")
+            };
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Read,
+                label,
+                detail: (!pattern.is_empty()).then(|| truncate_chars(pattern, 140)),
+                at: at.to_string(),
+            }
+        }
+        "Agent" | "Task" => {
+            let desc = input
+                .and_then(|m| m.get("description").or_else(|| m.get("subagent_type")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("subagent");
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Subagent,
+                label: format!("Delegated to {desc}"),
+                detail: None,
+                at: at.to_string(),
+            }
+        }
+        other => {
+            let clean_name = other
+                .strip_prefix("mcp__")
+                .unwrap_or(other)
+                .replace("__", ": ");
+            WorkStepSummary {
+                id,
+                kind: WorkStepKind::Tool,
+                label: format!("Called {clean_name}"),
+                detail: None,
+                at: at.to_string(),
+            }
+        }
+    }
+}
+
+struct PendingClaudeWork {
+    byte_offset: u64,
+    id: String,
+    started_at: String,
+    last_at: String,
+    steps: Vec<WorkStepSummary>,
+    active_tool_ids: HashSet<String>,
+}
+
+pub struct ClaudeParserState {
+    turns: Vec<IndexedTurn>,
+    pending: Option<PendingClaudeWork>,
+    open_questions: HashMap<String, usize>,
+}
+
+fn build_claude_work_headline(steps: &[WorkStepSummary]) -> String {
+    let mut edits = 0usize;
+    let mut cmds = 0usize;
+    let mut reads = 0usize;
+    let mut subagents = 0usize;
+    for s in steps {
+        match s.kind {
+            WorkStepKind::Edit => edits += 1,
+            WorkStepKind::Command => cmds += 1,
+            WorkStepKind::Read => reads += 1,
+            WorkStepKind::Subagent => subagents += 1,
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if edits > 0 {
+        parts.push(format!("edited {edits} file{}", if edits == 1 { "" } else { "s" }));
+    }
+    if cmds > 0 {
+        parts.push(format!("ran {cmds} command{}", if cmds == 1 { "" } else { "s" }));
+    }
+    if reads > 0 && parts.len() < 2 {
+        parts.push(format!("read {reads} item{}", if reads == 1 { "" } else { "s" }));
+    }
+    if subagents > 0 && parts.len() < 2 {
+        parts.push(format!(
+            "launched {subagents} subagent{}",
+            if subagents == 1 { "" } else { "s" }
+        ));
+    }
+    if !parts.is_empty() {
+        let joined = parts.join(", ");
+        let mut chars = joined.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_uppercase(), chars.as_str());
+        }
+    }
+    let n = steps.len();
+    format!("Ran {n} tool step{}", if n == 1 { "" } else { "s" })
+}
+
+fn materialize_claude_work(
+    pending: &PendingClaudeWork,
+    final_status: TurnStatus,
+    ended_at: Option<&str>,
+) -> IndexedTurn {
+    let n = pending.steps.len();
+    let headline = build_claude_work_headline(&pending.steps);
+    let end = if final_status == TurnStatus::Running {
+        None
+    } else {
+        Some(ended_at.unwrap_or(&pending.last_at).to_string())
+    };
+    let tail_steps = if pending.steps.len() > 24 {
+        pending.steps[pending.steps.len() - 24..].to_vec()
+    } else {
+        pending.steps.clone()
+    };
+
+    IndexedTurn {
+        byte_offset: pending.byte_offset,
+        turn: TranscriptTurn {
+            id: format!("work-{}", pending.id),
+            role: TranscriptTurnRole::Work,
+            author: "Claude Code".to_string(),
+            at: pending.started_at.clone(),
+            text: headline.clone(),
+            status: Some(final_status),
+            work: Some(WorkBlockMeta {
+                headline,
+                started_at: pending.started_at.clone(),
+                ended_at: end,
+                step_count: n,
+                steps: tail_steps,
+                checklist: None,
+            }),
+            question: None,
+            segments: None,
+            meta: None,
+        },
+    }
+}
+
+fn flush_claude_work(
+    state: &mut ClaudeParserState,
+    final_status: TurnStatus,
+    ended_at: Option<&str>,
+) {
+    if let Some(pending) = state.pending.take()
+        && !pending.steps.is_empty()
+    {
+        state
+            .turns
+            .push(materialize_claude_work(&pending, final_status, ended_at));
+    }
+}
+
+fn resolve_open_question(
+    state: &mut ClaudeParserState,
+    tool_use_id: &str,
+    answer_text: Option<&str>,
+) {
+    let Some(idx) = state.open_questions.remove(tool_use_id) else {
+        return;
+    };
+    let Some(prev) = state.turns.get_mut(idx) else {
+        return;
+    };
+    let Some(q) = prev.turn.question.as_mut() else {
+        return;
+    };
+    if let Some(ans) = answer_text {
+        q.items = attach_claude_question_answers(&q.items, ans);
+    }
+    q.pending = false;
+    prev.turn.status = Some(TurnStatus::Completed);
+}
+
+fn close_all_open_questions(state: &mut ClaudeParserState) {
+    let ids: Vec<String> = state.open_questions.keys().cloned().collect();
+    for id in ids {
+        resolve_open_question(state, &id, None);
+    }
+}
+
+pub struct ClaudeCodeParser;
+
+impl IncrementalParser for ClaudeCodeParser {
+    type State = ClaudeParserState;
+
+    fn create_state(&self) -> Self::State {
+        ClaudeParserState {
+            turns: Vec::new(),
+            pending: None,
+            open_questions: HashMap::new(),
+        }
+    }
+
+    fn feed_line(&self, state: &mut Self::State, line: &str, byte_offset: u64) {
+        if !might_be_relevant_claude_line(line, false) {
+            return;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+
+        let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let at = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| epoch_ms_to_iso(0));
+        let entry_id = entry
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("cc-b-{byte_offset}"));
+
+        match ty {
+            "user" => {
+                if entry.get("isMeta").and_then(Value::as_bool) == Some(true) {
+                    return;
+                }
+                let Some(message) = entry.get("message").and_then(Value::as_object) else {
+                    return;
+                };
+
+                if let Some(arr) = message.get("content").and_then(Value::as_array) {
+                    for item in arr {
+                        let Some(rec) = item.as_object() else {
+                            continue;
+                        };
+                        if rec.get("type").and_then(Value::as_str) != Some("tool_result") {
+                            continue;
+                        }
+                        if let Some(tool_use_id) = rec.get("tool_use_id").and_then(Value::as_str)
+                            && !tool_use_id.is_empty()
+                        {
+                            if state.open_questions.contains_key(tool_use_id) {
+                                let ans = extract_tool_result_text(rec.get("content"));
+                                resolve_open_question(state, tool_use_id, Some(&ans));
+                            }
+                            if let Some(pending) = state.pending.as_mut() {
+                                pending.active_tool_ids.remove(tool_use_id);
+                                pending.last_at = at.clone();
+                            }
+                        }
+                    }
+                }
+
+                let text = extract_user_text_from_message(message);
+                if text.is_empty() {
+                    return;
+                }
+                close_all_open_questions(state);
+                flush_claude_work(state, TurnStatus::Completed, Some(&at));
+                state.turns.push(IndexedTurn {
+                    byte_offset,
+                    turn: TranscriptTurn {
+                        id: entry_id,
+                        role: TranscriptTurnRole::User,
+                        author: "You".to_string(),
+                        at,
+                        text,
+                        status: None,
+                        work: None,
+                        question: None,
+                        segments: None,
+                        meta: None,
+                    },
+                });
+            }
+            "assistant" => {
+                let Some(message) = entry.get("message").and_then(Value::as_object) else {
+                    return;
+                };
+                let mut text_chunks: Vec<String> = Vec::new();
+                let mut tool_blocks: Vec<&serde_json::Map<String, Value>> = Vec::new();
+                let mut ask_blocks: Vec<(String, Vec<QuestionPromptItem>)> = Vec::new();
+
+                if let Some(raw_content) = message.get("content") {
+                    if let Some(s) = raw_content.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            text_chunks.push(trimmed.to_string());
+                        }
+                    } else if let Some(arr) = raw_content.as_array() {
+                        for item in arr {
+                            let Some(rec) = item.as_object() else {
+                                continue;
+                            };
+                            match rec.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    if let Some(t) = rec.get("text").and_then(Value::as_str) {
+                                        let trimmed = t.trim();
+                                        if !trimmed.is_empty() {
+                                            text_chunks.push(trimmed.to_string());
+                                        }
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    if rec.get("name").and_then(Value::as_str)
+                                        == Some("AskUserQuestion")
+                                    {
+                                        if let Some(input) =
+                                            rec.get("input").and_then(Value::as_object)
+                                            && let Some(items) =
+                                                parse_claude_ask_user_question_items(input)
+                                        {
+                                            let tool_id = rec
+                                                .get("id")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .unwrap_or_else(|| format!("cc-ask-{byte_offset}"));
+                                            ask_blocks.push((tool_id, items));
+                                        }
+                                    } else {
+                                        tool_blocks.push(rec);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                let body = text_chunks.join("\n\n").trim().to_string();
+                if entry.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
+                    flush_claude_work(state, TurnStatus::Completed, Some(&at));
+                    let err_text = if !body.is_empty() {
+                        body
+                    } else {
+                        entry
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Claude Code API error")
+                            .to_string()
+                    };
+                    state.turns.push(IndexedTurn {
+                        byte_offset,
+                        turn: TranscriptTurn {
+                            id: format!("cc-err-{entry_id}"),
+                            role: TranscriptTurnRole::System,
+                            author: "Claude Code".to_string(),
+                            at,
+                            text: err_text,
+                            status: Some(TurnStatus::Failed),
+                            work: None,
+                            question: None,
+                            segments: None,
+                            meta: None,
+                        },
+                    });
+                    return;
+                }
+
+                if !body.is_empty() {
+                    flush_claude_work(state, TurnStatus::Completed, Some(&at));
+                    state.turns.push(IndexedTurn {
+                        byte_offset,
+                        turn: TranscriptTurn {
+                            id: entry_id,
+                            role: TranscriptTurnRole::Assistant,
+                            author: "Claude Code".to_string(),
+                            at: at.clone(),
+                            text: body,
+                            status: None,
+                            work: None,
+                            question: None,
+                            segments: None,
+                            meta: None,
+                        },
+                    });
+                }
+
+                if !tool_blocks.is_empty() {
+                    let pending = state.pending.get_or_insert_with(|| PendingClaudeWork {
+                        byte_offset,
+                        id: format!("cc-work-{byte_offset}"),
+                        started_at: at.clone(),
+                        last_at: at.clone(),
+                        steps: Vec::new(),
+                        active_tool_ids: HashSet::new(),
+                    });
+                    pending.last_at = at.clone();
+                    for (idx, blk) in tool_blocks.iter().enumerate() {
+                        let step = summarize_claude_tool_use(blk, byte_offset, idx, &at);
+                        pending.steps.push(step);
+                        if let Some(id) = blk
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            pending.active_tool_ids.insert(id.to_string());
+                        }
+                    }
+                }
+
+                for (ask_id, items) in ask_blocks {
+                    flush_claude_work(state, TurnStatus::Completed, Some(&at));
+                    let summary_text = items
+                        .iter()
+                        .map(|q| q.question.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let turn_idx = state.turns.len();
+                    state.turns.push(IndexedTurn {
+                        byte_offset,
+                        turn: TranscriptTurn {
+                            id: format!("cc-q-{ask_id}"),
+                            role: TranscriptTurnRole::Question,
+                            author: "Claude Code".to_string(),
+                            at: at.clone(),
+                            text: summary_text,
+                            status: Some(TurnStatus::Running),
+                            work: None,
+                            question: Some(QuestionBlockMeta {
+                                pending: true,
+                                items,
+                            }),
+                            segments: None,
+                            meta: None,
+                        },
+                    });
+                    state.open_questions.insert(ask_id, turn_idx);
+                }
+            }
+            "system" => {
+                let subtype = entry.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if subtype == "api_error" {
+                    flush_claude_work(state, TurnStatus::Completed, Some(&at));
+                    let err_msg = entry
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Claude Code API error")
+                        .to_string();
+                    state.turns.push(IndexedTurn {
+                        byte_offset,
+                        turn: TranscriptTurn {
+                            id: format!("cc-sys-err-{byte_offset}"),
+                            role: TranscriptTurnRole::System,
+                            author: "Claude Code".to_string(),
+                            at,
+                            text: err_msg,
+                            status: Some(TurnStatus::Failed),
+                            work: None,
+                            question: None,
+                            segments: None,
+                            meta: None,
+                        },
+                    });
+                } else if subtype == "stop_hook_summary" || subtype == "turn_duration" {
+                    flush_claude_work(state, TurnStatus::Completed, Some(&at));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot(&self, state: &Self::State, is_running: bool) -> Vec<IndexedTurn> {
+        let mut out = state.turns.clone();
+        if let Some(pending) = &state.pending
+            && !pending.steps.is_empty()
+        {
+            let status = if is_running || !pending.active_tool_ids.is_empty() {
+                TurnStatus::Running
+            } else {
+                TurnStatus::Completed
+            };
+            out.push(materialize_claude_work(pending, status, None));
+        }
+        out
+    }
+}
+
+struct TailStatusResult {
+    status: SessionStatus,
+    status_detail: Option<String>,
+    model: Option<String>,
+    cwd: Option<String>,
+    last_prompt: Option<String>,
+    has_conversation: bool,
+}
+
+fn inspect_claude_code_tail_chunk(
+    chunk_text: &str,
+    skip_first_line: bool,
+    mtime_ms: i64,
+    now: i64,
+) -> TailStatusResult {
+    let mut lines = chunk_text.split('\n');
+    if skip_first_line {
+        let _ = lines.next();
+    }
+    let mut pending_questions: Vec<(String, String)> = Vec::new();
+    let mut open_tools: HashSet<String> = HashSet::new();
+    let mut in_turn = false;
+    let mut last_error = false;
+    let mut model: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut last_prompt: Option<String> = None;
+    let mut has_conversation = false;
+
+    for (i, raw_line) in lines.enumerate() {
+        let line = raw_line.trim();
+        if !might_be_relevant_claude_line(line, true) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(c) = entry
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cwd = Some(c.to_string());
+        }
+        let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match ty {
+            "last-prompt" => {
+                if let Some(lp) = entry
+                    .get("lastPrompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    last_prompt = Some(lp.to_string());
+                }
+            }
+            "user" => {
+                if entry.get("isMeta").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                has_conversation = true;
+                let message = entry.get("message").and_then(Value::as_object);
+                let mut had_tool_result = false;
+                if let Some(arr) = message
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                {
+                    for item in arr {
+                        if item.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && let Some(id) = item.get("tool_use_id").and_then(Value::as_str)
+                        {
+                            had_tool_result = true;
+                            pending_questions.retain(|(qid, _)| qid != id);
+                            open_tools.remove(id);
+                        }
+                    }
+                }
+                let human_text = message
+                    .map(extract_user_text_from_message)
+                    .unwrap_or_default();
+                if !human_text.is_empty() {
+                    pending_questions.clear();
+                    open_tools.clear();
+                    in_turn = true;
+                    last_error = false;
+                } else if had_tool_result {
+                    in_turn = true;
+                    last_error = false;
+                }
+            }
+            "assistant" => {
+                has_conversation = true;
+                let message = entry.get("message").and_then(Value::as_object);
+                if let Some(msg_model) = message
+                    .and_then(|m| m.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "<synthetic>")
+                {
+                    model = Some(msg_model.to_string());
+                }
+                if entry.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
+                    last_error = true;
+                    in_turn = false;
+                    continue;
+                }
+                let mut has_tool_use = false;
+                let mut has_text = false;
+                if let Some(content) = message.and_then(|m| m.get("content")) {
+                    if let Some(s) = content.as_str() {
+                        if !s.trim().is_empty() {
+                            has_text = true;
+                        }
+                    } else if let Some(arr) = content.as_array() {
+                        for item in arr {
+                            let Some(rec) = item.as_object() else {
+                                continue;
+                            };
+                            match rec.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    if rec
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| !s.trim().is_empty())
+                                    {
+                                        has_text = true;
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    has_tool_use = true;
+                                    let id = rec
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("anon-{i}"));
+                                    if rec.get("name").and_then(Value::as_str)
+                                        == Some("AskUserQuestion")
+                                    {
+                                        let q_text = rec
+                                            .get("input")
+                                            .and_then(Value::as_object)
+                                            .and_then(parse_claude_ask_user_question_items)
+                                            .and_then(|items| items.into_iter().next())
+                                            .map(|item| item.question)
+                                            .unwrap_or_else(|| "Waiting for input".to_string());
+                                        pending_questions.retain(|(qid, _)| qid != &id);
+                                        pending_questions.push((id, q_text));
+                                    } else {
+                                        open_tools.insert(id);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if has_tool_use {
+                    in_turn = true;
+                    last_error = false;
+                } else if has_text {
+                    in_turn = false;
+                    last_error = false;
+                }
+            }
+            "system" => {
+                let subtype = entry.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if subtype == "stop_hook_summary" || subtype == "turn_duration" {
+                    in_turn = false;
+                    open_tools.clear();
+                } else if subtype == "api_error" {
+                    last_error = true;
+                    in_turn = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut status = SessionStatus::Idle;
+    let mut status_detail = None;
+    if let Some((_, first_q)) = pending_questions.first() {
+        status = SessionStatus::AwaitingInput;
+        status_detail = Some(truncate_with_ellipsis(first_q, 80));
+    } else if last_error && !in_turn {
+        status = SessionStatus::Failed;
+    } else if (in_turn || !open_tools.is_empty()) && now - mtime_ms < RUNNING_FRESHNESS_MS {
+        status = SessionStatus::Running;
+    }
+
+    TailStatusResult {
+        status,
+        status_detail,
+        model,
+        cwd,
+        last_prompt,
+        has_conversation,
+    }
+}
+
+pub fn inspect_claude_code_tail_status(
+    jsonl_path: &Path,
+    now: i64,
+) -> (SessionStatus, Option<String>) {
+    let Ok(meta) = fs::metadata(jsonl_path) else {
+        return (SessionStatus::Idle, None);
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return (SessionStatus::Idle, None);
+    }
+    let size = meta.len();
+    let mtime_ms = meta.modified().map(system_time_to_ms).unwrap_or(0);
+    let chunk_len = size.min(TAIL_WINDOW_BYTES);
+    let Ok(buf) = read_byte_range(jsonl_path, size - chunk_len, chunk_len) else {
+        return (SessionStatus::Idle, None);
+    };
+    let res = inspect_claude_code_tail_chunk(
+        &String::from_utf8_lossy(&buf),
+        size > chunk_len,
+        mtime_ms,
+        now,
+    );
+    (res.status, res.status_detail)
+}
+
+#[derive(Debug, Clone)]
+struct CachedClaudeMeta {
+    file_identity: String,
+    mtime_ms: i64,
+    size: u64,
+    cwd: Option<String>,
+    created_at: Option<String>,
+    title: Option<String>,
+    summary: Option<String>,
+    model: Option<String>,
+    is_sidechain_only: bool,
+    has_conversation: bool,
+    tail_status: SessionStatus,
+    tail_status_detail: Option<String>,
+}
+
+fn read_claude_session_meta(
+    file_path: &Path,
+    ident: String,
+    mtime_ms: i64,
+    size: u64,
+    now: i64,
+) -> Result<CachedClaudeMeta, std::io::Error> {
+    let head_len = size.min(HEAD_WINDOW_BYTES);
+    let head_buf = read_byte_range(file_path, 0, head_len)?;
+    let head_text = String::from_utf8_lossy(&head_buf).to_string();
+
+    let (tail_text, tail_skipped_first) = if size <= HEAD_WINDOW_BYTES {
+        (head_text.clone(), false)
+    } else {
+        let tail_len = size.min(TAIL_WINDOW_BYTES);
+        let tail_buf = read_byte_range(file_path, size - tail_len, tail_len)?;
+        (String::from_utf8_lossy(&tail_buf).to_string(), true)
+    };
+
+    let mut cwd: Option<String> = None;
+    let mut created_at: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut saw_non_sidechain = false;
+    let mut saw_sidechain = false;
+    let mut has_conversation = false;
+
+    let head_lines: Vec<&str> = head_text.split('\n').collect();
+    let head_limit = if size > HEAD_WINDOW_BYTES {
+        head_lines.len().saturating_sub(1)
+    } else {
+        head_lines.len()
+    };
+
+    for raw_line in &head_lines[..head_limit] {
+        let line = raw_line.trim();
+        if !might_be_relevant_claude_line(line, true) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            saw_sidechain = true;
+            continue;
+        }
+        saw_non_sidechain = true;
+
+        if cwd.is_none()
+            && let Some(c) = entry
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            cwd = Some(c.to_string());
+        }
+        if created_at.is_none()
+            && let Some(ts) = entry
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            created_at = Some(ts.to_string());
+        }
+
+        let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "user" && entry.get("isMeta").and_then(Value::as_bool) != Some(true) {
+            has_conversation = true;
+            if title.is_none()
+                && let Some(msg) = entry.get("message").and_then(Value::as_object)
+            {
+                let text = extract_user_text_from_message(msg);
+                if !text.is_empty() {
+                    title = Some(text);
+                }
+            }
+        } else if ty == "assistant" {
+            has_conversation = true;
+            if model.is_none()
+                && let Some(msg_model) = entry
+                    .get("message")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "<synthetic>")
+            {
+                model = Some(msg_model.to_string());
+            }
+        }
+    }
+
+    let tail = inspect_claude_code_tail_chunk(&tail_text, tail_skipped_first, mtime_ms, now);
+    let resolved_cwd = cwd.or(tail.cwd);
+    let resolved_title = title.clone().or_else(|| tail.last_prompt.clone());
+    let resolved_model = tail.model.or(model);
+    let resolved_summary = tail
+        .last_prompt
+        .filter(|lp| title.as_deref() != Some(lp.as_str()));
+
+    Ok(CachedClaudeMeta {
+        file_identity: ident,
+        mtime_ms,
+        size,
+        cwd: resolved_cwd,
+        created_at,
+        title: resolved_title,
+        summary: resolved_summary,
+        model: resolved_model,
+        is_sidechain_only: saw_sidechain && !saw_non_sidechain,
+        has_conversation: has_conversation || tail.has_conversation,
+        tail_status: tail.status,
+        tail_status_detail: tail.status_detail,
+    })
+}
+
+fn derive_project_fallback(cwd: Option<&str>) -> String {
+    let Some(c) = cwd else {
+        return "Claude Code".to_string();
+    };
+    let parts: Vec<&str> = c.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let leaf = parts
+        .last()
+        .copied()
+        .map(str::to_string)
+        .unwrap_or_else(|| path_basename(c));
+    if parts.len() >= 2
+        && let Some(stripped) = parts[parts.len() - 2].strip_suffix(".worktrees")
+    {
+        return stripped.to_string();
+    }
+    if leaf.is_empty() {
+        "Claude Code".to_string()
+    } else {
+        leaf
+    }
+}
+
+pub struct ClaudeCodeProvider {
+    pub claude_dir: PathBuf,
+    pub projects_dir: PathBuf,
+    pub exclude_ids: HashSet<String>,
+    store: IncrementalJsonlStore<ClaudeCodeParser>,
+    meta_cache: HashMap<PathBuf, CachedClaudeMeta>,
+    session_path_index: HashMap<String, PathBuf>,
+}
+
+impl ClaudeCodeProvider {
+    pub fn new(claude_dir: Option<PathBuf>, exclude_ids: HashSet<String>) -> Self {
+        let resolved = claude_dir
+            .or_else(|| {
+                env::var("CLAUDE_CONFIG_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| user_home_dir().join(".claude"));
+        let projects_dir = resolved.join("projects");
+        Self {
+            claude_dir: resolved,
+            projects_dir,
+            exclude_ids,
+            store: IncrementalJsonlStore::new(ClaudeCodeParser),
+            meta_cache: HashMap::new(),
+            session_path_index: HashMap::new(),
+        }
+    }
+
+    pub fn watch_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if self.projects_dir.exists() {
+            paths.push(self.projects_dir.clone());
+        } else if self.claude_dir.exists() {
+            paths.push(self.claude_dir.clone());
+        }
+        paths
+    }
+
+    pub fn locate_session_file(&mut self, native_id: &str) -> Option<PathBuf> {
+        if !is_safe_id(native_id, false) {
+            return None;
+        }
+        if let Some(cached) = self.session_path_index.get(native_id) {
+            if let Some(authorized) = is_inside_root(&self.projects_dir, cached)
+                && authorized.is_file()
+            {
+                return Some(authorized);
+            }
+            self.session_path_index.remove(native_id);
+        }
+        if !self.projects_dir.is_dir() {
+            return None;
+        }
+        let entries = fs::read_dir(&self.projects_dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let candidate = path.join(format!("{native_id}.jsonl"));
+            if !candidate.is_file() {
+                continue;
+            }
+            if let Some(authorized) = is_inside_root(&self.projects_dir, &candidate) {
+                self.session_path_index
+                    .insert(native_id.to_string(), authorized.clone());
+                return Some(authorized);
+            }
+        }
+        None
+    }
+
+    pub fn list_sessions(
+        &mut self,
+        opts: &ListSessionsOptions,
+    ) -> Result<Vec<LocalSessionSummary>, ProviderDiagnostic> {
+        if !self.projects_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let now = opts.now_ms.unwrap_or_else(now_ms);
+        let cutoff_ms = now - opts.max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
+        let limit = opts.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+
+        struct Candidate {
+            native_id: String,
+            file_path: PathBuf,
+            ident: String,
+            mtime_ms: i64,
+            size: u64,
+        }
+        let mut candidates = Vec::new();
+
+        let Ok(proj_entries) = fs::read_dir(&self.projects_dir) else {
+            return Ok(Vec::new());
+        };
+        for proj_entry in proj_entries.flatten() {
+            let proj_path = proj_entry.path();
+            if !proj_path.is_dir() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&proj_path) else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let file_name = file_entry.file_name();
+                let name_str = file_name.to_string_lossy();
+                let Some(native_id) = name_str.strip_suffix(".jsonl") else {
+                    continue;
+                };
+                if !is_safe_id(native_id, false) {
+                    continue;
+                }
+                let full_path = file_entry.path();
+                let Ok(st) = fs::metadata(&full_path) else {
+                    continue;
+                };
+                if !st.is_file() || st.len() == 0 {
+                    continue;
+                }
+                let mtime_ms = st.modified().map(system_time_to_ms).unwrap_or(0);
+                if mtime_ms < cutoff_ms {
+                    continue;
+                }
+                let Some(authorized) = is_inside_root(&self.projects_dir, &full_path) else {
+                    continue;
+                };
+                let ident = file_identity(&authorized, &st);
+                self.session_path_index
+                    .insert(native_id.to_string(), authorized.clone());
+                candidates.push(Candidate {
+                    native_id: native_id.to_string(),
+                    file_path: authorized,
+                    ident,
+                    mtime_ms,
+                    size: st.len(),
+                });
+            }
+        }
+
+        candidates.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+
+        let mut out = Vec::new();
+        for item in candidates {
+            if out.len() >= limit {
+                break;
+            }
+            let meta = match self.meta_cache.get(&item.file_path) {
+                Some(cached)
+                    if cached.file_identity == item.ident
+                        && cached.mtime_ms == item.mtime_ms
+                        && cached.size == item.size =>
+                {
+                    cached.clone()
+                }
+                _ => match read_claude_session_meta(
+                    &item.file_path,
+                    item.ident.clone(),
+                    item.mtime_ms,
+                    item.size,
+                    now,
+                ) {
+                    Ok(fresh) => {
+                        self.meta_cache.insert(item.file_path.clone(), fresh.clone());
+                        fresh
+                    }
+                    Err(_) => continue,
+                },
+            };
+
+            if meta.is_sidechain_only || !meta.has_conversation {
+                continue;
+            }
+            if self.exclude_ids.contains(&item.native_id) || is_noise_cwd(meta.cwd.as_deref()) {
+                continue;
+            }
+
+            let status = if meta.tail_status == SessionStatus::Running
+                && now - item.mtime_ms >= RUNNING_FRESHNESS_MS
+            {
+                SessionStatus::Idle
+            } else {
+                meta.tail_status
+            };
+
+            let project = meta
+                .cwd
+                .as_deref()
+                .and_then(resolve_git_repo_slug_from_dir)
+                .unwrap_or_else(|| derive_project_fallback(meta.cwd.as_deref()));
+            let default_title = truncate_chars(&item.native_id, 8);
+            let raw_title = meta.title.as_deref().unwrap_or(&default_title);
+            let title = truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
+            let clean_summary = meta
+                .summary
+                .as_deref()
+                .map(|s| truncate_chars(&normalize_whitespace(s), 160));
+
+            out.push(LocalSessionSummary {
+                host: "claude-code".to_string(),
+                native_id: item.native_id,
+                host_label: "Claude Code".to_string(),
+                title,
+                project: Some(project),
+                status,
+                status_detail: (status == meta.tail_status)
+                    .then_some(meta.tail_status_detail)
+                    .flatten(),
+                updated_at: epoch_ms_to_iso(item.mtime_ms),
+                created_at: meta.created_at,
+                model: meta.model,
+                summary: clean_summary,
+                capabilities: SessionCapabilities::READ_ONLY_LOCAL,
+                local: meta.cwd.map(|c| LocalSessionMetadata {
+                    cwd: Some(c.clone()),
+                    workspace_paths: Some(vec![c]),
+                    native_href: None,
+                }),
+            });
+        }
+
+        Ok(out)
+    }
+
+    pub fn read_transcript(
+        &mut self,
+        native_id: &str,
+        opts: &ReadTranscriptOptions,
+    ) -> TranscriptResult<LocalTranscriptPage> {
+        let Some(authorized) = self.locate_session_file(native_id) else {
+            return TranscriptResult::NotFound;
+        };
+        let (tail_status, _) = inspect_claude_code_tail_status(&authorized, now_ms());
+        self.store.read_page(
+            &authorized,
+            "claude-code",
+            native_id,
+            tail_status == SessionStatus::Running,
+            opts,
+        )
+    }
+
+    pub fn read_transcript_delta(
+        &mut self,
+        native_id: &str,
+        prev_cursor: Option<&JsonlCursor>,
+    ) -> Option<JsonlDelta> {
+        let authorized = self.locate_session_file(native_id)?;
+        let (tail_status, _) = inspect_claude_code_tail_status(&authorized, now_ms());
+        self.store
+            .read_delta(
+                &authorized,
+                prev_cursor,
+                tail_status == SessionStatus::Running,
+            )
+            .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parses_claude_code_jsonl_work_blocks_questions_and_filters_noise() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("projects").join("-srv-demo-glade-board");
+        fs::create_dir_all(&proj).unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+
+        let big_blob = json!({
+            "type": "api-request-blob",
+            "timestamp": now_iso,
+            "payload": "b".repeat(90_000)
+        })
+        .to_string();
+
+        let ask_path = proj.join("sess-ask-1.jsonl");
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": "u-meta",
+                "isMeta": true,
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "Output token limit hit." }
+            })
+            .to_string(),
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "cwd": "/srv/demo/glade-board",
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "<system-reminder>skip</system-reminder>\nRefactor session discovery" }
+            })
+            .to_string(),
+            big_blob.clone(),
+            big_blob,
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "cwd": "/srv/demo/glade-board",
+                "timestamp": now_iso,
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-opus-5-5",
+                    "content": [
+                        { "type": "text", "text": "Checking files." },
+                        { "type": "tool_use", "id": "tu-1", "name": "Read", "input": { "file_path": "/srv/demo/src/index.ts" } },
+                        { "type": "tool_use", "id": "ask-1", "name": "AskUserQuestion", "input": { "questions": [{ "question": "Proceed?", "options": [{ "label": "Yes" }, { "label": "No" }] }] } }
+                    ]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&ask_path, lines).unwrap();
+
+        let mut provider =
+            ClaudeCodeProvider::new(Some(dir.path().to_path_buf()), HashSet::new());
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, SessionStatus::AwaitingInput);
+        assert_eq!(listed[0].model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(listed[0].title, "Refactor session discovery");
+
+        let res = provider.read_transcript("sess-ask-1", &ReadTranscriptOptions::default());
+        let TranscriptResult::Ok { page } = res else {
+            panic!("expected ok");
+        };
+        assert_eq!(page.turns.len(), 4);
+        assert_eq!(page.turns[0].text, "Refactor session discovery");
+        assert_eq!(page.turns[1].text, "Checking files.");
+        assert_eq!(page.turns[2].role, TranscriptTurnRole::Work);
+        assert_eq!(page.turns[3].role, TranscriptTurnRole::Question);
+        assert!(page.turns[3].question.as_ref().unwrap().pending);
+
+        // Traversal blocked
+        assert_eq!(
+            provider.read_transcript("../escape", &ReadTranscriptOptions::default()),
+            TranscriptResult::NotFound
+        );
+    }
+}

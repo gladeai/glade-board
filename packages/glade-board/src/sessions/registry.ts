@@ -1,4 +1,6 @@
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { createInterface } from 'node:readline'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import type { Board as VercelBoard } from '@vercel/board'
 import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
@@ -29,10 +31,8 @@ import {
 } from '@gladeai/glade-board-protocol/sessions'
 import { defaultMachineId } from '../presence.ts'
 import { readOwnerChannelRecords, readOwnerThreadReplies } from '../records.ts'
-import { createAntigravityProvider } from './antigravity.ts'
-import { createClaudeCodeProvider } from './claude-code.ts'
-import { createCodexProvider } from './codex.ts'
-import { createCopilotProvider } from './copilot.ts'
+import { runSubprocess } from '../subprocess.ts'
+import { resolveGladeWorkerBinary } from '../worker-bin.ts'
 
 export const DEFAULT_SESSION_PRESENCE_TTL_MS = 5 * 60_000
 export const DEFAULT_SESSION_RPC_TIMEOUT_MS = 10_000
@@ -40,6 +40,229 @@ const MAX_INLINE_PAGE_BYTES = 6 * 1024
 const MAX_BOARD_MESSAGE_CHARS = 9_200
 const MAX_COMPRESSED_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_RPC_REQUEST_AGE_MS = 2 * 60_000
+
+export type LocalSessionProviderName =
+  | 'antigravity'
+  | 'claude-code'
+  | 'codex'
+  | 'copilot'
+
+export type SessionWatchEvent =
+  | { readonly type: 'session_upserted'; readonly session: SessionSummary }
+  | { readonly type: 'session_removed'; readonly ref: SessionRef }
+  | {
+      readonly type: 'transcript_appended'
+      readonly ref: SessionRef
+      readonly turns: readonly TranscriptTurn[]
+      readonly tailCursor: string
+      readonly truncated?: boolean | undefined
+    }
+  | { readonly type: 'cursor'; readonly cursor: string; readonly at: string }
+  | { readonly type: 'diagnostic'; readonly diagnostic: ProviderDiagnostic }
+
+export interface LocalSessionsWorkerOptions {
+  readonly machineId?: string | undefined
+  readonly providers?: readonly LocalSessionProviderName[] | undefined
+  readonly excludeClaudeSessionIds?: ReadonlySet<string> | undefined
+  readonly excludeCodexThreadIds?: ReadonlySet<string> | undefined
+  readonly excludeCopilotSessionIds?: ReadonlySet<string> | undefined
+  readonly includeClaudeCode?: boolean | undefined
+  readonly includeCopilot?: boolean | undefined
+  readonly antigravityDbPath?: string | undefined
+  readonly antigravityBrainDir?: string | undefined
+  readonly claudeDir?: string | undefined
+  readonly codexDir?: string | undefined
+  readonly copilotDir?: string | undefined
+  readonly gladeBoardHome?: string | undefined
+  readonly gladeBoardRunsDir?: string | undefined
+  readonly workerBinaryPath?: string | undefined
+}
+
+export interface WatchSessionsOptions extends LocalSessionsWorkerOptions {
+  readonly since?: string | undefined
+  readonly debounceMs?: number | undefined
+  readonly rescanMs?: number | undefined
+  readonly maxAgeMs?: number | undefined
+  readonly nowMs?: number | undefined
+  readonly limit?: number | undefined
+  readonly signal?: AbortSignal | undefined
+}
+
+interface WorkerListSessionsResponse {
+  readonly machineId: string
+  readonly sessions: readonly SessionSummary[]
+  readonly diagnostics: readonly ProviderDiagnostic[]
+  readonly cursor: string
+}
+
+function buildWorkerCommonSessionArgs(
+  machineId: string,
+  options: LocalSessionsWorkerOptions,
+): string[] {
+  const args: string[] = ['--machine-id', machineId]
+
+  if (options.providers && options.providers.length > 0) {
+    for (const p of options.providers) {
+      args.push('--provider', p)
+    }
+  } else if (
+    options.includeClaudeCode === false ||
+    options.includeCopilot === false
+  ) {
+    args.push('--provider', 'antigravity', '--provider', 'codex')
+    if (options.includeClaudeCode !== false) {
+      args.push('--provider', 'claude-code')
+    }
+    if (options.includeCopilot !== false) {
+      args.push('--provider', 'copilot')
+    }
+  }
+
+  if (
+    options.excludeClaudeSessionIds &&
+    options.excludeClaudeSessionIds.size > 0
+  ) {
+    args.push(
+      '--exclude-claude',
+      [...options.excludeClaudeSessionIds].join(','),
+    )
+  }
+  if (options.excludeCodexThreadIds && options.excludeCodexThreadIds.size > 0) {
+    args.push('--exclude-codex', [...options.excludeCodexThreadIds].join(','))
+  }
+  if (
+    options.excludeCopilotSessionIds &&
+    options.excludeCopilotSessionIds.size > 0
+  ) {
+    args.push(
+      '--exclude-copilot',
+      [...options.excludeCopilotSessionIds].join(','),
+    )
+  }
+  if (options.antigravityDbPath) {
+    args.push('--antigravity-db', options.antigravityDbPath)
+  }
+  if (options.antigravityBrainDir) {
+    args.push('--antigravity-brain-dir', options.antigravityBrainDir)
+  }
+  if (options.claudeDir) {
+    args.push('--claude-dir', options.claudeDir)
+  }
+  if (options.codexDir) {
+    args.push('--codex-dir', options.codexDir)
+  }
+  if (options.copilotDir) {
+    args.push('--copilot-dir', options.copilotDir)
+  }
+  if (options.gladeBoardHome) {
+    args.push('--glade-board-home', options.gladeBoardHome)
+  }
+  if (options.gladeBoardRunsDir) {
+    args.push('--glade-board-runs-dir', options.gladeBoardRunsDir)
+  }
+  return args
+}
+
+export async function* watchSessions(
+  options: WatchSessionsOptions = {},
+): AsyncIterable<SessionWatchEvent> {
+  if (options.signal?.aborted) return
+
+  const machineId = options.machineId ?? defaultMachineId()
+  const bin = await resolveGladeWorkerBinary({
+    explicitPath: options.workerBinaryPath,
+  })
+  const args = [
+    'sessions',
+    'watch',
+    '--json',
+    ...buildWorkerCommonSessionArgs(machineId, options),
+  ]
+  if (options.since) args.push('--since', options.since)
+  if (options.debounceMs !== undefined) {
+    args.push('--debounce-ms', String(options.debounceMs))
+  }
+  if (options.rescanMs !== undefined) {
+    args.push('--rescan-ms', String(options.rescanMs))
+  }
+  if (options.maxAgeMs !== undefined) {
+    args.push('--max-age-ms', String(options.maxAgeMs))
+  }
+  if (options.nowMs !== undefined) {
+    args.push('--now-ms', String(options.nowMs))
+  }
+  if (options.limit !== undefined) {
+    args.push('--limit', String(options.limit))
+  }
+
+  const child = spawn(bin, args, {
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+
+  let stderr = ''
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (chunk: string) => {
+    stderr += chunk
+  })
+
+  const closePromise = new Promise<{
+    code: number | null
+    signal: NodeJS.Signals | null
+  }>((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', (code, signal) => resolve({ code, signal }))
+  })
+
+  const onAbort = () => {
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // ignore
+    }
+  }
+  if (options.signal?.aborted) {
+    onAbort()
+  } else if (options.signal) {
+    options.signal.addEventListener('abort', onAbort, { once: true })
+  }
+
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+  let abortedOrClosedByCaller = false
+  try {
+    for await (const rawLine of rl) {
+      const trimmed = rawLine.trim()
+      if (!trimmed) continue
+      yield JSON.parse(trimmed) as SessionWatchEvent
+      if (options.signal?.aborted) break
+    }
+  } finally {
+    abortedOrClosedByCaller = true
+    rl.close()
+    options.signal?.removeEventListener('abort', onAbort)
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const exit = await closePromise
+  if (
+    !abortedOrClosedByCaller &&
+    !options.signal?.aborted &&
+    exit.code !== 0 &&
+    exit.code !== null
+  ) {
+    throw new Error(
+      stderr.trim() ||
+        `glade-worker sessions watch exited with code ${String(exit.code)}`,
+    )
+  }
+}
 
 interface UploadedAttachmentRef {
   readonly id: string
@@ -179,14 +402,8 @@ export interface RemoteSessionBridge {
   publishTriage?(entry: GladeSessionTriageV1): Promise<void>
 }
 
-export interface CreateSessionRegistryOptions {
-  readonly machineId?: string | undefined
+export interface CreateSessionRegistryOptions extends LocalSessionsWorkerOptions {
   readonly localProviders?: readonly SessionProvider[] | undefined
-  readonly excludeClaudeSessionIds?: ReadonlySet<string> | undefined
-  readonly excludeCodexThreadIds?: ReadonlySet<string> | undefined
-  readonly excludeCopilotSessionIds?: ReadonlySet<string> | undefined
-  readonly includeClaudeCode?: boolean | undefined
-  readonly includeCopilot?: boolean | undefined
   readonly remoteBridge?: RemoteSessionBridge | undefined
 }
 
@@ -194,27 +411,10 @@ export function createSessionRegistry(
   options: CreateSessionRegistryOptions = {},
 ): SessionRegistry {
   const machineId = options.machineId ?? defaultMachineId()
-  const providers: readonly SessionProvider[] = options.localProviders ?? [
-    createAntigravityProvider(),
-    ...(options.includeClaudeCode !== false
-      ? [
-          createClaudeCodeProvider({
-            excludeSessionIds: options.excludeClaudeSessionIds,
-          }),
-        ]
-      : []),
-    createCodexProvider({ excludeThreadIds: options.excludeCodexThreadIds }),
-    ...(options.includeCopilot !== false
-      ? [
-          createCopilotProvider({
-            excludeSessionIds: options.excludeCopilotSessionIds,
-          }),
-        ]
-      : []),
-  ]
-  const byHost = new Map<string, SessionProvider>(
-    providers.map((p) => [p.host, p]),
-  )
+  const customProviders = options.localProviders
+  const byHost = customProviders
+    ? new Map<string, SessionProvider>(customProviders.map((p) => [p.host, p]))
+    : null
 
   return {
     machineId,
@@ -224,32 +424,76 @@ export function createSessionRegistry(
       const seen = new Set<string>()
       const sessions: SessionSummary[] = []
 
-      const results = await Promise.allSettled(
-        providers.map((p) => p.listSessions(opts)),
-      )
-      for (let i = 0; i < results.length; i++) {
-        const res = results[i]!
-        const provider = providers[i]!
-        if (res.status === 'rejected') {
-          const msg =
-            res.reason instanceof Error
-              ? res.reason.message
-              : String(res.reason)
-          diagnostics.push({
-            source: `local:${provider.host}`,
-            code: msg.includes('SQLITE_BUSY') ? 'locked' : 'error',
-            message: msg,
-          })
-          continue
+      if (customProviders) {
+        const results = await Promise.allSettled(
+          customProviders.map((p) => p.listSessions(opts)),
+        )
+        for (let i = 0; i < results.length; i++) {
+          const res = results[i]!
+          const provider = customProviders[i]!
+          if (res.status === 'rejected') {
+            const msg =
+              res.reason instanceof Error
+                ? res.reason.message
+                : String(res.reason)
+            diagnostics.push({
+              source: `local:${provider.host}`,
+              code: msg.includes('SQLITE_BUSY') ? 'locked' : 'error',
+              message: msg,
+            })
+            continue
+          }
+          for (const item of res.value) {
+            const dedupeKey = `${machineId}:${item.host}:${item.nativeId}`
+            if (seen.has(dedupeKey)) continue
+            seen.add(dedupeKey)
+            const { host, nativeId, ...rest } = item
+            sessions.push({
+              ...rest,
+              ref: { machineId, host, nativeId },
+            })
+          }
         }
-        for (const item of res.value) {
-          const dedupeKey = `${machineId}:${item.host}:${item.nativeId}`
-          if (seen.has(dedupeKey)) continue
-          seen.add(dedupeKey)
-          const { host, nativeId, ...rest } = item
-          sessions.push({
-            ...rest,
-            ref: { machineId, host, nativeId },
+      } else {
+        try {
+          const bin = await resolveGladeWorkerBinary({
+            explicitPath: options.workerBinaryPath,
+          })
+          const args = [
+            'sessions',
+            'list',
+            '--json',
+            ...buildWorkerCommonSessionArgs(machineId, options),
+          ]
+          if (opts?.maxAgeMs !== undefined) {
+            args.push('--max-age-ms', String(opts.maxAgeMs))
+          }
+          if (opts?.nowMs !== undefined) {
+            args.push('--now-ms', String(opts.nowMs))
+          }
+          if (opts?.limit !== undefined) {
+            args.push('--limit', String(opts.limit))
+          }
+          const res = await runSubprocess(bin, args, { env: process.env })
+          if (res.code !== 0) {
+            throw new Error(
+              res.stderr.trim() ||
+                `glade-worker sessions list exited with code ${String(res.code)}`,
+            )
+          }
+          const parsed = JSON.parse(res.stdout) as WorkerListSessionsResponse
+          diagnostics.push(...parsed.diagnostics)
+          for (const item of parsed.sessions) {
+            const dedupeKey = `${item.ref.machineId}:${item.ref.host}:${item.ref.nativeId}`
+            if (seen.has(dedupeKey)) continue
+            seen.add(dedupeKey)
+            sessions.push(item)
+          }
+        } catch (err) {
+          diagnostics.push({
+            source: 'local:glade-worker',
+            code: 'error',
+            message: err instanceof Error ? err.message : String(err),
           })
         }
       }
@@ -315,17 +559,60 @@ export function createSessionRegistry(
         return options.remoteBridge.readRemoteTranscript(ref, opts)
       }
 
-      const provider = byHost.get(ref.host)
-      if (!provider) return { status: 'not_found' }
-      const res = await provider.readTranscript(ref.nativeId, opts)
-      if (res.status !== 'ok') return res
-      const { host: h, nativeId: nid, ...rest } = res.page
-      return {
-        status: 'ok',
-        page: {
-          ...rest,
-          ref: { machineId, host: h, nativeId: nid },
-        },
+      if (byHost) {
+        const provider = byHost.get(ref.host)
+        if (!provider) return { status: 'not_found' }
+        const res = await provider.readTranscript(ref.nativeId, opts)
+        if (res.status !== 'ok') return res
+        const { host: h, nativeId: nid, ...rest } = res.page
+        return {
+          status: 'ok',
+          page: {
+            ...rest,
+            ref: { machineId, host: h, nativeId: nid },
+          },
+        }
+      }
+
+      try {
+        const bin = await resolveGladeWorkerBinary({
+          explicitPath: options.workerBinaryPath,
+        })
+        const args = [
+          'sessions',
+          'read',
+          '--json',
+          ref.host,
+          ref.nativeId,
+          ...buildWorkerCommonSessionArgs(machineId, options),
+        ]
+        if (opts?.limit !== undefined) {
+          args.push('--limit', String(opts.limit))
+        }
+        if (opts?.before) {
+          args.push('--before', opts.before)
+        }
+        if (opts?.after) {
+          args.push('--after', opts.after)
+        }
+        if (opts?.includeActivity) {
+          args.push('--include-activity')
+        }
+        const res = await runSubprocess(bin, args, { env: process.env })
+        if (res.code !== 0) {
+          return {
+            status: 'error',
+            reason:
+              res.stderr.trim() ||
+              `glade-worker sessions read exited with code ${String(res.code)}`,
+          }
+        }
+        return JSON.parse(res.stdout) as TranscriptResult
+      } catch (err) {
+        return {
+          status: 'error',
+          reason: err instanceof Error ? err.message : String(err),
+        }
       }
     },
   }
