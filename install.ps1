@@ -1,6 +1,6 @@
-﻿# Self-contained installer for glade-board on Windows (x64 & arm64).
+# Self-contained installer for glade-board on Windows (x64 & arm64).
 # Downloads a SHA-256 verified GitHub Release archive containing the native
-# `glade-board.exe` binary and its bundled Node.js 24 LTS runtime — no system
+# `glade-board.exe` binary and its bundled Node.js 24 LTS runtime -- no system
 # Node.js or npm required.
 #
 # Usage:
@@ -44,8 +44,8 @@ function Fetch-File([string]$Url, [string]$DestPath) {
     Copy-Item -LiteralPath $srcPath -Destination $DestPath -Force
     return
   }
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  Invoke-WebRequest -Uri $Url -OutFile $DestPath -UseBasicParsing
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  Invoke-WebRequest -Uri $Url -OutFile $DestPath -UseBasicParsing -Headers @{ 'User-Agent' = 'glade-board-installer' }
 }
 
 function Resolve-Version([string]$Repo, [string]$BaseUrl, [string]$DefaultBaseUrl, [string]$TempDir) {
@@ -97,7 +97,7 @@ function Add-UserPathEntry([string]$Dir) {
   $current = [Environment]::GetEnvironmentVariable('Path', 'User')
   $parts = @()
   if ($current) {
-    $parts = $current.Split(';') | Where-Object { $_.Trim().Length -gt 0 }
+    $parts = @($current.Split(';') | Where-Object { $_.Trim().Length -gt 0 })
   }
   $normTarget = $Dir.TrimEnd('\')
   $alreadyPresent = $false
@@ -226,7 +226,9 @@ try {
     installedAt   = $InstalledAt
   }
   $StateTmp = Join-Path $RootDir ".current.json.tmp.$Nonce"
-  $StateObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StateTmp -Encoding UTF8
+  $StateJson = ($StateObj | ConvertTo-Json -Depth 4) + "`n"
+  # Write UTF-8 without BOM so Rust serde_json and Node JSON.parse read current.json cleanly on PS 5.1.
+  [System.IO.File]::WriteAllText($StateTmp, $StateJson, (New-Object System.Text.UTF8Encoding($false)))
   Move-Item -LiteralPath $StateTmp -Destination (Join-Path $RootDir 'current.json') -Force
 
   # Install outer native glade-board.exe launcher using Windows rename-aside so

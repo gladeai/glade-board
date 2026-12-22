@@ -401,4 +401,26 @@ describe('managed install helpers (Rust GitHub Releases model)', () => {
       await rm(base, { recursive: true, force: true })
     }
   })
+
+  it('keeps install.ps1 pure ASCII without a UTF-8 BOM or BOM-writing Set-Content -Encoding UTF8', async () => {
+    const repoRoot = join(import.meta.dirname, '..', '..', '..')
+    const bytes = await readFile(join(repoRoot, 'install.ps1'))
+    assert.equal(
+      bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
+      false,
+      'install.ps1 must not start with a UTF-8 BOM (breaks Windows PowerShell 5.1 irm | iex)',
+    )
+    for (let i = 0; i < bytes.length; i++) {
+      assert.ok(
+        bytes[i]! < 0x80,
+        `install.ps1 must stay pure ASCII for Windows PowerShell 5.1 compatibility (found 0x${bytes[i]!.toString(16)} at byte ${i})`,
+      )
+    }
+    const text = bytes.toString('utf8')
+    assert.equal(
+      /Set-Content[^\n]*-Encoding\s+UTF8/i.test(text),
+      false,
+      'install.ps1 must not use Set-Content -Encoding UTF8 (writes a UTF-8 BOM in Windows PowerShell 5.1 that breaks serde_json)',
+    )
+  })
 })
