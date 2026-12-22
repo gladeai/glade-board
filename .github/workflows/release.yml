@@ -67,11 +67,13 @@ jobs:
       matrix:
         include:
           - os_group: darwin
-            # Temporarily pinned off `macos-latest` (`macos-26`) due to GitHub hosted
-            # macOS arm64 queue exhaustion (15m acquisition timeouts). Switch back to
-            # `macos-latest` once hosted macOS capacity stabilizes (`macos-15` is
-            # scheduled for deprecation Aug 2, 2027 / retirement Nov 29, 2027).
-            runner: macos-15
+            # Temporarily pinned off `macos-latest` (`macos-26` arm64) due to GitHub
+            # hosted macOS arm64 queue exhaustion (15m acquisition timeouts). This
+            # job only cross-compiles both darwin-arm64 and darwin-x64 against Xcode's
+            # universal SDK (like win32 builds both x64 and arm64 from x86_64). Switch
+            # back to `macos-latest` once hosted arm64 capacity stabilizes
+            # (`macos-15-intel` retires Nov 29, 2027).
+            runner: macos-15-intel
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             builds: |
               darwin-arm64 aarch64-apple-darwin glade-board
