@@ -38,6 +38,12 @@ export interface RestartBoardServiceResult {
   readonly detail: string
 }
 
+export interface SyncBoardServiceRegistrationResult {
+  readonly synced: boolean
+  readonly updated: boolean
+  readonly detail: string
+}
+
 interface WorkerInstallJson extends InstallBoardServiceResult {
   readonly registerScript?: string | undefined
   readonly restartScript?: string | undefined
@@ -46,6 +52,10 @@ interface WorkerInstallJson extends InstallBoardServiceResult {
 interface WorkerRestartJson extends RestartBoardServiceResult {
   readonly registerScript?: string | undefined
   readonly restartScript?: string | undefined
+}
+
+interface WorkerSyncRegistrationJson extends SyncBoardServiceRegistrationResult {
+  readonly registerScript?: string | undefined
 }
 
 async function runWorkerServiceJson<T>(
@@ -272,6 +282,60 @@ export async function restartBoardService(
   return {
     restarted: res.restarted,
     migrated: res.migrated,
+    detail: res.detail,
+  }
+}
+
+/**
+ * Non-disruptively synchronize the Windows Scheduled Task manifest and task
+ * registration onto the stable outer `glade-boardw.exe` launcher (without
+ * stopping or killing the running supervisor process). No-op on non-Windows.
+ */
+export async function syncBoardServiceRegistration(
+  opts: {
+    readonly rootDir?: string | undefined
+    readonly launcherPath?: string | undefined
+    readonly platform?: NodeJS.Platform | undefined
+    readonly runPowerShell?: ((script: string) => Promise<string>) | undefined
+  } = {},
+): Promise<SyncBoardServiceRegistrationResult> {
+  const platform = opts.platform ?? process.platform
+  const args = ['sync-registration', '--platform', platform]
+  if (opts.rootDir) args.push('--dir', resolve(opts.rootDir))
+  if (opts.launcherPath) args.push('--launcher', resolve(opts.launcherPath))
+
+  if (platform === 'win32' && opts.runPowerShell) {
+    const res = await runWorkerServiceJson<WorkerSyncRegistrationJson>([
+      ...args,
+      '--emit-scripts',
+    ])
+    if (!res.registerScript) {
+      return {
+        synced: res.synced,
+        updated: res.updated,
+        detail: res.detail,
+      }
+    }
+    try {
+      await opts.runPowerShell(res.registerScript)
+      return {
+        synced: true,
+        updated: res.updated,
+        detail: res.detail,
+      }
+    } catch (err) {
+      return {
+        synced: false,
+        updated: res.updated,
+        detail: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  const res = await runWorkerServiceJson<WorkerSyncRegistrationJson>(args)
+  return {
+    synced: res.synced,
+    updated: res.updated,
     detail: res.detail,
   }
 }

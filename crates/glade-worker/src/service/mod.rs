@@ -85,6 +85,16 @@ pub struct RestartResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SyncRegistrationResult {
+    pub synced: bool,
+    pub updated: bool,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub register_script: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceStatusResult {
     pub installed: bool,
     pub running: bool,
@@ -202,7 +212,7 @@ fn absolutize(path: &Path) -> PathBuf {
     }
 }
 
-fn normalize_path_for_compare(path: &Path, platform: ServicePlatform) -> String {
+pub(crate) fn normalize_path_for_compare(path: &Path, platform: ServicePlatform) -> String {
     let raw = path.to_string_lossy().to_string();
     let trimmed = raw.trim_matches('"').trim_end_matches(['/', '\\']);
     if platform == ServicePlatform::Win32 {
@@ -269,23 +279,50 @@ fn default_worker_bin() -> String {
 /// Task Scheduler launches the background supervisor without opening a visible
 /// blank console window. Prefers the stable outer launcher directory first so
 /// future upgrades replace `glade-boardw.exe` in place without re-registering
-/// the scheduled task.
+/// the scheduled task. If only a versioned sibling `glade-boardw.exe` exists
+/// next to `current_exe`, promotes it into the stable outer launcher directory
+/// so `service.json` is never pinned to a prunable `versions\<ver>\` path.
 fn default_windows_worker_bin(launcher_path: Option<&str>, root_dir: &Path) -> String {
-    let mut candidates = Vec::new();
-    if let Some(launcher) = launcher_path.filter(|s| !s.is_empty())
-        && let Some(dir) = Path::new(launcher).parent()
-    {
-        candidates.push(dir.join("glade-boardw.exe"));
+    default_windows_worker_bin_with_exe(
+        launcher_path,
+        root_dir,
+        env::current_exe().ok().as_deref(),
+    )
+}
+
+fn default_windows_worker_bin_with_exe(
+    launcher_path: Option<&str>,
+    root_dir: &Path,
+    current_exe: Option<&Path>,
+) -> String {
+    let stable_bin_dir = launcher_path
+        .filter(|s| !s.is_empty())
+        .and_then(|l| Path::new(l).parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| root_dir.join("bin"));
+
+    let primary = stable_bin_dir.join("glade-boardw.exe");
+    if primary.is_file() {
+        return primary.to_string_lossy().to_string();
     }
-    candidates.push(root_dir.join("bin").join("glade-boardw.exe"));
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("glade-boardw.exe"));
+    let root_bin = root_dir.join("bin").join("glade-boardw.exe");
+    if root_bin.is_file() {
+        return root_bin.to_string_lossy().to_string();
     }
-    for candidate in candidates {
-        if candidate.is_file() {
-            return candidate.to_string_lossy().to_string();
+    if let Some(dir) = current_exe.and_then(|exe| exe.parent()) {
+        let sibling = dir.join("glade-boardw.exe");
+        if sibling.is_file() {
+            if std::fs::create_dir_all(&stable_bin_dir).is_ok()
+                && crate::install::replace_windows_outer_exe(
+                    &stable_bin_dir,
+                    &sibling,
+                    "glade-boardw.exe",
+                )
+                .is_ok()
+                && primary.is_file()
+            {
+                return primary.to_string_lossy().to_string();
+            }
+            return sibling.to_string_lossy().to_string();
         }
     }
     default_worker_bin()
@@ -314,6 +351,7 @@ pub fn run(args: &[String]) -> Result<ServiceRunOutcome, String> {
         "uninstall" => run_uninstall(rest).map(ServiceRunOutcome::Output),
         "status" => run_status(rest).map(ServiceRunOutcome::Output),
         "restart" => run_restart(rest).map(ServiceRunOutcome::Output),
+        "sync-registration" => run_sync_registration(rest).map(ServiceRunOutcome::Output),
         "render-plist" => run_render_plist(rest).map(ServiceRunOutcome::Output),
         "run-supervisor" => run_supervisor_cmd(rest).map(ServiceRunOutcome::Exit),
         other => Err(format!("unknown service subcommand: {other}\n{}", service_usage())),
@@ -321,7 +359,7 @@ pub fn run(args: &[String]) -> Result<ServiceRunOutcome, String> {
 }
 
 fn service_usage() -> &'static str {
-    "Usage:\n  glade-worker service install [--dir PATH] [--config PATH] [--launcher PATH] [--node PATH] [--cli PATH] [--remote|--with-workers] [--platform darwin|win32|linux] [--json]\n  glade-worker service uninstall [--dir PATH] [--platform darwin|win32|linux] [--json]\n  glade-worker service status [--dir PATH] [--launcher PATH] [--platform darwin|win32|linux] [--json]\n  glade-worker service restart [--dir PATH] [--config PATH] [--launcher PATH] [--platform darwin|win32|linux] [--json]\n  glade-worker service render-plist --node PATH --cli PATH --stdout-log PATH --stderr-log PATH --path-env STR --home-dir PATH --working-dir PATH [--launcher PATH] [--config PATH] [--glade-board-home PATH] [--remote|--with-workers]\n  glade-worker service run-supervisor --dir PATH [--launcher PATH | --node PATH --cli PATH] [--config PATH] [--remote|--with-workers] [--log PATH] [--restart-delay-ms N] [--update-delay-ms N] [--max-restarts N]"
+    "Usage:\n  glade-worker service install [--dir PATH] [--config PATH] [--launcher PATH] [--node PATH] [--cli PATH] [--remote|--with-workers] [--platform darwin|win32|linux] [--json]\n  glade-worker service uninstall [--dir PATH] [--platform darwin|win32|linux] [--json]\n  glade-worker service status [--dir PATH] [--launcher PATH] [--platform darwin|win32|linux] [--json]\n  glade-worker service restart [--dir PATH] [--config PATH] [--launcher PATH] [--platform darwin|win32|linux] [--json]\n  glade-worker service sync-registration [--dir PATH] [--launcher PATH] [--platform darwin|win32|linux] [--emit-scripts] [--json]\n  glade-worker service render-plist --node PATH --cli PATH --stdout-log PATH --stderr-log PATH --path-env STR --home-dir PATH --working-dir PATH [--launcher PATH] [--config PATH] [--glade-board-home PATH] [--remote|--with-workers]\n  glade-worker service run-supervisor --dir PATH [--launcher PATH | --node PATH --cli PATH] [--config PATH] [--remote|--with-workers] [--log PATH] [--restart-delay-ms N] [--update-delay-ms N] [--max-restarts N]"
 }
 
 struct CommonServiceFlags {
@@ -642,6 +680,55 @@ fn run_restart(args: &[String]) -> Result<String, String> {
             detail: "manual service mode: restart `glade-board up` to apply".to_string(),
             register_script: None,
             restart_script: None,
+        },
+    };
+
+    if flags.json {
+        serde_json::to_string(&result).map_err(|e| format!("failed to serialize JSON: {e}"))
+    } else {
+        Ok(result.detail)
+    }
+}
+
+fn run_sync_registration(args: &[String]) -> Result<String, String> {
+    let flags = parse_common_flags(args)?;
+    let home_dir = flags.home_dir.unwrap_or_else(user_home_dir);
+    let (root_dir, _) = resolve_glade_board_home(flags.dir.as_deref(), flags.platform, &home_dir);
+    let config_path = flags
+        .config
+        .map(|c| absolutize(Path::new(&c)).to_string_lossy().to_string());
+    let launcher_path = flags
+        .launcher
+        .map(|l| absolutize(Path::new(&l)).to_string_lossy().to_string());
+    let path_env = flags.path_env.unwrap_or_else(current_process_path);
+
+    let result = match flags.platform {
+        ServicePlatform::Win32 => {
+            let startup_dir = flags
+                .startup_dir
+                .unwrap_or_else(|| windows::default_startup_dir(&home_dir));
+            let worker_bin = flags
+                .worker_bin
+                .unwrap_or_else(|| default_windows_worker_bin(launcher_path.as_deref(), &root_dir));
+            windows::sync_windows_service_registration(&windows::WindowsInstallRequest {
+                root_dir,
+                startup_dir,
+                worker_bin,
+                launcher_path,
+                config_path,
+                remote: flags.remote,
+                emit_scripts_only: flags.emit_scripts,
+                startup_fallback_only: false,
+                fallback_reason: None,
+                process_path: path_env,
+                user_path_override: flags.user_path,
+            })?
+        }
+        ServicePlatform::Darwin | ServicePlatform::Linux => SyncRegistrationResult {
+            synced: true,
+            updated: false,
+            detail: "no registration sync needed on this platform".to_string(),
+            register_script: None,
         },
     };
 
@@ -1023,5 +1110,111 @@ gui/501/com.gladeai.glade-board = {
 
         let resolved = default_windows_worker_bin(Some(&launcher.to_string_lossy()), &root);
         assert_eq!(PathBuf::from(resolved), headless);
+    }
+
+    #[test]
+    fn default_windows_worker_bin_promotes_sibling_glade_boardw_into_stable_bin() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("glade-board");
+        let outer_bin = root.join("bin");
+        let versioned_bin = root.join("versions").join("0.5.1").join("bin");
+        fs::create_dir_all(&outer_bin).unwrap();
+        fs::create_dir_all(&versioned_bin).unwrap();
+        let launcher = outer_bin.join("glade-board.exe");
+        let versioned_exe = versioned_bin.join("glade-board.exe");
+        let versioned_headless = versioned_bin.join("glade-boardw.exe");
+        fs::write(&launcher, b"outer-cli").unwrap();
+        fs::write(&versioned_exe, b"versioned-cli").unwrap();
+        fs::write(&versioned_headless, b"versioned-gui").unwrap();
+
+        let resolved = default_windows_worker_bin_with_exe(
+            Some(&launcher.to_string_lossy()),
+            &root,
+            Some(&versioned_exe),
+        );
+        let expected_stable = outer_bin.join("glade-boardw.exe");
+        assert_eq!(PathBuf::from(&resolved), expected_stable);
+        assert!(expected_stable.is_file());
+        assert_eq!(fs::read(&expected_stable).unwrap(), b"versioned-gui");
+    }
+
+    #[test]
+    fn sync_windows_service_registration_updates_versioned_manifest_without_stopping_task() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("glade-board");
+        let startup = tmp.path().join("Startup");
+        let stable_launcher = root.join("bin").join("glade-board.exe");
+        let stable_headless = root.join("bin").join("glade-boardw.exe");
+        let versioned_headless = root
+            .join("versions")
+            .join("0.5.1")
+            .join("bin")
+            .join("glade-boardw.exe");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(&stable_launcher, b"cli").unwrap();
+        fs::write(&stable_headless, b"gui").unwrap();
+
+        let initial_manifest = windows::WindowsServiceManifest {
+            version: 2,
+            kind: "native-supervisor".to_string(),
+            worker_bin: versioned_headless.to_string_lossy().to_string(),
+            root_dir: root.to_string_lossy().to_string(),
+            launcher_path: Some(stable_launcher.to_string_lossy().to_string()),
+            config_path: None,
+            remote: true,
+            log_file: root.join("supervisor.log").to_string_lossy().to_string(),
+        };
+        fs::write(
+            windows::manifest_path(&root),
+            serde_json::to_string_pretty(&initial_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let synced = windows::sync_windows_service_registration(&windows::WindowsInstallRequest {
+            root_dir: root.clone(),
+            startup_dir: startup.clone(),
+            worker_bin: stable_headless.to_string_lossy().to_string(),
+            launcher_path: Some(stable_launcher.to_string_lossy().to_string()),
+            config_path: None,
+            remote: false,
+            emit_scripts_only: true,
+            startup_fallback_only: false,
+            fallback_reason: None,
+            process_path: String::new(),
+            user_path_override: None,
+        })
+        .unwrap();
+        assert!(synced.synced);
+        assert!(synced.updated);
+        let script = synced.register_script.unwrap();
+        assert!(script.contains("Register-ScheduledTask"));
+        assert!(script.contains(&stable_headless.to_string_lossy().to_string()));
+        assert!(!script.contains("Stop-ScheduledTask"));
+        assert!(!script.contains("Stop-Process"));
+
+        let saved: windows::WindowsServiceManifest =
+            serde_json::from_str(&fs::read_to_string(windows::manifest_path(&root)).unwrap())
+                .unwrap();
+        assert_eq!(saved.worker_bin, stable_headless.to_string_lossy());
+        assert!(saved.remote, "sync must preserve existing remote flag");
+
+        // Second sync is a no-op.
+        let noop = windows::sync_windows_service_registration(&windows::WindowsInstallRequest {
+            root_dir: root,
+            startup_dir: startup,
+            worker_bin: stable_headless.to_string_lossy().to_string(),
+            launcher_path: Some(stable_launcher.to_string_lossy().to_string()),
+            config_path: None,
+            remote: false,
+            emit_scripts_only: true,
+            startup_fallback_only: false,
+            fallback_reason: None,
+            process_path: String::new(),
+            user_path_override: None,
+        })
+        .unwrap();
+        assert!(noop.synced);
+        assert!(!noop.updated);
+        assert!(noop.register_script.is_none());
     }
 }

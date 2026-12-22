@@ -23,6 +23,7 @@ import {
   ensureCollaborationSchemas,
   toBoardClaim,
 } from './index.ts'
+import { resolveManagedInstallPaths } from './install.ts'
 import { connectBoardAtUrl, resolveLocalBoardPaths } from './local.ts'
 import { readBoardProjectPolicies } from './policies.ts'
 import {
@@ -30,6 +31,7 @@ import {
   defaultMachineId,
   publishWorkerPresence,
 } from './presence.ts'
+import { syncBoardServiceRegistration } from './service.ts'
 import {
   createSessionRegistry,
   handlePendingSessionRpcRequests,
@@ -197,6 +199,19 @@ export async function runSupervisedWorkers(
   let sessionRpcEventsCtrl: AbortController | null = null
   let loggedSessionPresenceError = false
   let loggedSessionRpcError = false
+  let pendingFleetUpdate: FleetUpdateDirective | null = null
+  let triggerFleetDrain: ((directive: FleetUpdateDirective) => void) | null =
+    null
+  let fleetUpdateResult: RunSupervisedWorkersResult = {}
+  let supervisorSettled = false
+  let reconcilePromise: Promise<void> | null = null
+  let activeDoctorCtrl: AbortController | null = null
+
+  const isShuttingDown = () =>
+    supervisorSettled ||
+    opts.signal.aborted ||
+    Boolean(opts.drainSignal?.aborted) ||
+    pendingFleetUpdate !== null
 
   const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
     await publishWorkerPresence(raw, {
@@ -218,6 +233,7 @@ export async function runSupervisedWorkers(
   }
 
   const startWorkerLoop = (target: DelegationTarget) => {
+    if (isShuttingDown()) return
     const configHash = JSON.stringify(target)
     const existing = activeWorkers.get(target.name)
     if (existing) {
@@ -358,9 +374,9 @@ export async function runSupervisedWorkers(
   }
 
   const reconcile = async (initial: boolean) => {
-    if (state.reconcileInFlight) return
+    if (state.reconcileInFlight || isShuttingDown()) return
     state.reconcileInFlight = true
-    try {
+    const run = (async () => {
       let config: TargetsConfig
       try {
         config = await loadConfig(opts.configPath)
@@ -370,6 +386,7 @@ export async function runSupervisedWorkers(
         )
         return
       }
+      if (isShuttingDown()) return
       state.machineName = config.board?.name
       state.sessionShare = config.sessions?.share ?? 'off'
       if (state.sessionShare === 'off') {
@@ -388,12 +405,14 @@ export async function runSupervisedWorkers(
 
       if (opts.skipDoctor) {
         for (const target of selectedTargets) {
+          if (isShuttingDown()) return
           startWorkerLoop(target)
         }
         return
       }
 
       const doctorCtrl = new AbortController()
+      activeDoctorCtrl = doctorCtrl
       const onParentAbort = () => doctorCtrl.abort()
       opts.signal.addEventListener('abort', onParentAbort, { once: true })
       const doctorTimeout = setTimeout(
@@ -419,13 +438,20 @@ export async function runSupervisedWorkers(
           doctorOk = true
         }
       } catch (err) {
-        console.error(
-          `[glade-board] doctor check failed: ${err instanceof Error ? err.message : String(err)}`,
-        )
+        if (!isShuttingDown()) {
+          console.error(
+            `[glade-board] doctor check failed: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
       } finally {
         clearTimeout(doctorTimeout)
         opts.signal.removeEventListener('abort', onParentAbort)
+        if (activeDoctorCtrl === doctorCtrl) {
+          activeDoctorCtrl = null
+        }
       }
+
+      if (isShuttingDown()) return
 
       if (!doctorOk) {
         // On transient doctor failure after initial startup, keep existing
@@ -441,11 +467,13 @@ export async function runSupervisedWorkers(
 
       state.doctorTargets = nextDoctorTargets
       await publishPresence(state.doctorTargets)
+      if (isShuttingDown()) return
 
       const healthByName = new Map(state.doctorTargets.map((t) => [t.name, t]))
       const readyNames = new Set<string>()
 
       for (const target of selectedTargets) {
+        if (isShuttingDown()) return
         const h = healthByName.get(target.name)
         if (h?.ready) {
           readyNames.add(target.name)
@@ -468,15 +496,17 @@ export async function runSupervisedWorkers(
           activeWorkers.delete(name)
         }
       }
+    })()
+    reconcilePromise = run
+    try {
+      await run
     } finally {
       state.reconcileInFlight = false
+      if (reconcilePromise === run) {
+        reconcilePromise = null
+      }
     }
   }
-
-  let pendingFleetUpdate: FleetUpdateDirective | null = null
-  let triggerFleetDrain: ((directive: FleetUpdateDirective) => void) | null =
-    null
-  let fleetUpdateResult: RunSupervisedWorkersResult = {}
 
   const ensureSessionSchemasOnce = async () => {
     if (sessionSchemasEnsured) return
@@ -798,6 +828,18 @@ export async function runSupervisedWorkers(
   }
 
   void ensureSessionSchemasOnce()
+  if (process.platform === 'win32' && !opts.once) {
+    void syncBoardServiceRegistration({
+      rootDir: opts.rootDir,
+      launcherPath: resolveManagedInstallPaths(opts.rootDir).launcherPath,
+    })
+      .then((res) => {
+        if (res.updated) {
+          console.log(`[glade-board] ${res.detail}`)
+        }
+      })
+      .catch(() => undefined)
+  }
   await reconcile(true)
   await checkFleetUpdates()
   void pollSessionPresence()
@@ -835,6 +877,7 @@ export async function runSupervisedWorkers(
       clearIntervalsOnly()
       stopSessionPresenceWatcher()
       stopSessionRpcEvents()
+      activeDoctorCtrl?.abort(new Error('supervisor stopping'))
     }
 
     const startTimers = () => {
@@ -870,6 +913,7 @@ export async function runSupervisedWorkers(
     const finish = () => {
       if (settled) return
       settled = true
+      supervisorSettled = true
       stopTimers()
       resolve()
     }
@@ -877,14 +921,22 @@ export async function runSupervisedWorkers(
     startTimers()
 
     const drainAllWorkers = async () => {
-      const pending = [...activeWorkers.values()]
-      if (pending.length > 0) {
-        console.log(
-          `[glade-board] draining ${String(pending.length)} worker(s) cleanly before exit...`,
-        )
+      activeDoctorCtrl?.abort(new Error('supervisor draining'))
+      if (reconcilePromise) {
+        await reconcilePromise.catch(() => undefined)
       }
-      for (const entry of pending) entry.drain()
-      await Promise.all(pending.map((e) => e.done))
+      let loggedDrain = false
+      while (activeWorkers.size > 0) {
+        const pending = [...activeWorkers.values()]
+        if (!loggedDrain) {
+          loggedDrain = true
+          console.log(
+            `[glade-board] draining ${String(pending.length)} worker(s) cleanly before exit...`,
+          )
+        }
+        for (const entry of pending) entry.drain()
+        await Promise.all(pending.map((e) => e.done))
+      }
     }
 
     const beginDrain = () => {

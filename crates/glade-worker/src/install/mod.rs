@@ -928,7 +928,7 @@ fn verify_extracted_version_tree(
     })
 }
 
-fn replace_windows_outer_exe(
+pub(crate) fn replace_windows_outer_exe(
     launcher_dir: &Path,
     src_binary: &Path,
     dest_name: &str,
@@ -1104,11 +1104,40 @@ fn ensure_windows_user_path(
     }
 }
 
+/// Defense-in-depth: if `service.json` still pins `workerBin` inside
+/// `<root>/versions/<ver>/...`, never prune `<ver>` out from under the
+/// Scheduled Task before registration has migrated onto `<root>/bin/glade-boardw.exe`.
+fn version_pinned_by_service_manifest(versions_dir: &Path) -> Option<String> {
+    let root_dir = versions_dir.parent()?;
+    let raw = fs::read_to_string(service::windows::manifest_path(root_dir)).ok()?;
+    let manifest: service::windows::WindowsServiceManifest = serde_json::from_str(&raw).ok()?;
+    let worker_norm = manifest.worker_bin.replace('\\', "/").to_ascii_lowercase();
+    let versions_norm = versions_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let prefix = format!("{versions_norm}/");
+    let rest = worker_norm.strip_prefix(&prefix)?;
+    let ver = rest.split('/').next()?;
+    if is_strict_semver(ver) {
+        Some(ver.to_string())
+    } else {
+        None
+    }
+}
+
 fn prune_old_versions(versions_dir: &Path, active_version: &str, keep: usize) -> Vec<String> {
     let mut installed = list_installed_versions(versions_dir);
     let mut retained = Vec::new();
     if installed.iter().any(|v| v == active_version) {
         retained.push(active_version.to_string());
+    }
+    if let Some(pinned) = version_pinned_by_service_manifest(versions_dir)
+        && installed.iter().any(|v| v == &pinned)
+        && !retained.iter().any(|r| r == &pinned)
+    {
+        retained.push(pinned);
     }
     for v in &installed {
         if retained.len() >= keep {
@@ -2246,5 +2275,38 @@ mod tests {
             Some("brew upgrade glade-board")
         );
         assert!(!root_dir.join("versions").exists());
+    }
+
+    #[test]
+    fn prune_old_versions_retains_version_pinned_by_windows_service_manifest() {
+        let tmp = tempdir().unwrap();
+        let root_dir = tmp.path().join("glade-board");
+        let versions_dir = root_dir.join("versions");
+        for v in ["0.5.1", "0.5.2", "0.5.3", "0.5.4", "0.5.5"] {
+            fs::create_dir_all(versions_dir.join(v).join("bin")).unwrap();
+        }
+        let pinned_bin = versions_dir.join("0.5.1").join("bin").join("glade-boardw.exe");
+        let manifest = service::windows::WindowsServiceManifest {
+            version: 2,
+            kind: "native-supervisor".to_string(),
+            worker_bin: pinned_bin.to_string_lossy().to_string(),
+            root_dir: root_dir.to_string_lossy().to_string(),
+            launcher_path: None,
+            config_path: None,
+            remote: true,
+            log_file: root_dir.join("supervisor.log").to_string_lossy().to_string(),
+        };
+        fs::write(
+            service::windows::manifest_path(&root_dir),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let pruned = prune_old_versions(&versions_dir, "0.5.5", 3);
+        assert!(versions_dir.join("0.5.1").is_dir(), "pinned version must not be pruned");
+        assert!(versions_dir.join("0.5.5").is_dir(), "active version must remain");
+        assert!(!pruned.contains(&"0.5.1".to_string()));
+        assert!(pruned.contains(&"0.5.2".to_string()));
+        assert!(pruned.contains(&"0.5.3".to_string()));
     }
 }

@@ -17,6 +17,7 @@ import {
   FLEET_UPDATE_RESTART_EXIT_CODE,
   postFleetUpdate,
   readFleetUpdateStatuses,
+  waitForFleetUpdateRollout,
 } from './fleet.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import { startDelegationInspector } from './inspect.ts'
@@ -285,60 +286,73 @@ async function runFleetCommand(
       return
     }
 
-    const expectedMachines = new Set<string>(
-      targetMachines.length > 0
-        ? targetMachines
-        : (await readWorkerPresence(raw)).map((w) => w.machineId),
-    )
+    const expectedMachines = [
+      ...new Set<string>(
+        targetMachines.length > 0
+          ? targetMachines
+          : (await readWorkerPresence(raw)).map((w) => w.machineId),
+      ),
+    ]
     if (!json) {
       console.log(
         `Fleet update ${posted.updateId} -> ${posted.targetVersion} (thread ${posted.threadId})`,
       )
       console.log(
-        expectedMachines.size > 0
-          ? `Waiting for ${String(expectedMachines.size)} machine(s): ${[...expectedMachines].join(', ')}`
+        expectedMachines.length > 0
+          ? `Waiting for ${String(expectedMachines.length)} machine(s): ${expectedMachines.join(', ')}`
           : 'Waiting for machine replies...',
       )
     }
-    const deadline = Date.now() + timeoutMs
-    const seenPhase = new Map<string, string>()
-    const terminal = new Set(['restarting', 'up_to_date', 'skipped', 'failed'])
-    let latestStatuses = await readFleetUpdateStatuses(raw, posted.threadId)
-    while (Date.now() < deadline) {
-      latestStatuses = await readFleetUpdateStatuses(raw, posted.threadId)
-      for (const s of latestStatuses) {
-        if (seenPhase.get(s.machineId) !== s.phase) {
-          seenPhase.set(s.machineId, s.phase)
-          if (!json) {
-            const label = s.machineName
-              ? `${s.machineName} (${s.machineId})`
-              : s.machineId
-            console.log(
-              `  ${label}: ${s.phase}${s.detail ? ` — ${s.detail}` : ''}`,
-            )
-          }
-        }
-      }
-      if (
-        expectedMachines.size > 0 &&
-        [...expectedMachines].every((m) => {
-          const match = latestStatuses.find(
-            (s) =>
-              s.machineId === m ||
-              (s.machineName &&
-                s.machineName.toLowerCase() === m.toLowerCase()),
-          )
-          return match !== undefined && terminal.has(match.phase)
-        })
-      ) {
-        break
-      }
-      await new Promise((r) => setTimeout(r, 2000))
-    }
+    const rollout = await waitForFleetUpdateRollout({
+      board: raw,
+      threadId: posted.threadId,
+      targetVersion: posted.targetVersion,
+      expectedMachines,
+      timeoutMs,
+      onEvent: json
+        ? undefined
+        : (event) => {
+            if (event.type === 'phase') {
+              const s = event.status
+              const label = s.machineName
+                ? `${s.machineName} (${s.machineId})`
+                : s.machineId
+              console.log(
+                `  ${label}: ${s.phase}${s.detail ? ` — ${s.detail}` : ''}`,
+              )
+            } else {
+              const label = event.machineName
+                ? `${event.machineName} (${event.machineId})`
+                : event.machineId
+              console.log(`  ${label}: restarted on ${event.version}`)
+            }
+          },
+    })
     if (json) {
+      console.log(JSON.stringify({ ...posted, ...rollout }, null, 2))
+    } else if (!rollout.completed) {
+      if (rollout.failedMachines.length > 0) {
+        console.error(
+          `Fleet update failed on: ${rollout.failedMachines.join(', ')}`,
+        )
+      }
+      if (rollout.unverifiedRestartMachines.length > 0) {
+        console.error(
+          `Machines reported restarting but did not publish presence on ${posted.targetVersion} within ${String(Math.round(timeoutMs / 1000))}s: ${rollout.unverifiedRestartMachines.join(', ')} (run \`glade-board service restart\` on that machine if its supervisor wedged).`,
+        )
+      }
+      if (rollout.pendingMachines.length > 0) {
+        console.error(
+          `Machines did not finish within ${String(Math.round(timeoutMs / 1000))}s: ${rollout.pendingMachines.join(', ')}`,
+        )
+      }
+    } else {
       console.log(
-        JSON.stringify({ ...posted, statuses: latestStatuses }, null, 2),
+        `Fleet update verified on ${posted.targetVersion} (${String(rollout.statuses.length)} machine(s)).`,
       )
+    }
+    if (!rollout.completed) {
+      process.exitCode = 1
     }
     return
   }
@@ -723,21 +737,38 @@ async function main(): Promise<void> {
         process.on('SIGINT', handleShutdownSignal)
         process.on('SIGTERM', handleShutdownSignal)
         const boardVersion = await readOwnPackageVersion()
-        const supRes = await runSupervisedWorkers({
-          boardUrl,
-          rootDir,
-          configPath,
-          binaryPath,
-          channel,
-          boardVersion,
-          drainSignal: drainController.signal,
-          signal: abortController.signal,
-        })
+        let supRes: Awaited<ReturnType<typeof runSupervisedWorkers>>
+        try {
+          supRes = await runSupervisedWorkers({
+            boardUrl,
+            rootDir,
+            configPath,
+            binaryPath,
+            channel,
+            boardVersion,
+            drainSignal: drainController.signal,
+            signal: abortController.signal,
+          })
+        } finally {
+          process.off('SIGINT', handleShutdownSignal)
+          process.off('SIGTERM', handleShutdownSignal)
+        }
         if (supRes.restartRequested) {
           console.log(
             `[glade-board] exiting with code ${String(FLEET_UPDATE_RESTART_EXIT_CODE)} so service manager relaunches onto ${supRes.updatedToVersion ?? 'new version'}`,
           )
           process.exitCode = FLEET_UPDATE_RESTART_EXIT_CODE
+          // Flush stdout briefly and exit explicitly so lingering HTTP
+          // keep-alive or SSE sockets cannot wedge the supervisor on the old version.
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 250)
+            timer.unref()
+            process.stdout.write('', () => {
+              clearTimeout(timer)
+              resolve()
+            })
+          })
+          process.exit(FLEET_UPDATE_RESTART_EXIT_CODE)
         }
       }
       break

@@ -559,6 +559,143 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
     run
 }
 
+/// Bounded lifetime and liveness limits for detached `action owner` and
+/// `action service` loops so orphaned processes whose editor/provider died or
+/// whose chat disappeared exit cleanly instead of spinning forever.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ServeBudget {
+    pub max_disconnected: Duration,
+    pub max_unobserved: Duration,
+    pub max_stale_turn: Duration,
+    pub max_lifetime: Duration,
+}
+
+impl ServeBudget {
+    fn env_secs(name: &str, default_secs: u64) -> Duration {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(default_secs))
+    }
+
+    pub(super) fn from_env() -> Self {
+        Self {
+            // 15m continuously disconnected from the original editor instance.
+            max_disconnected: Self::env_secs("GLADE_OWNER_MAX_DISCONNECTED_SECS", 15 * 60),
+            // 15m continuously failing or missing exact-turn observation.
+            max_unobserved: Self::env_secs("GLADE_OWNER_MAX_UNOBSERVED_SECS", 15 * 60),
+            // 45m with zero change to observed turn digest, resource reads, or attention state.
+            max_stale_turn: Self::env_secs("GLADE_OWNER_MAX_STALE_TURN_SECS", 45 * 60),
+            // 4h hard ceiling for any single detached owner/service process.
+            max_lifetime: Self::env_secs("GLADE_OWNER_MAX_LIFETIME_SECS", 4 * 60 * 60),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProgressFingerprint {
+    pub observed_turn_digest: Option<String>,
+    pub resource_reads: u64,
+    pub pending_approvals: Option<u64>,
+    pub input_needed: Option<bool>,
+    pub attention_digest: Option<String>,
+}
+
+impl ProgressFingerprint {
+    pub(super) fn from_health(health: &Health) -> Self {
+        Self {
+            observed_turn_digest: health.observed_turn_digest.clone(),
+            resource_reads: health.resource_reads,
+            pending_approvals: health.pending_approvals,
+            input_needed: health.input_needed,
+            attention_digest: health.attention_digest.clone(),
+        }
+    }
+}
+
+pub(super) struct ServeTracker {
+    budget: ServeBudget,
+    started_at: Instant,
+    disconnected_since: Option<Instant>,
+    unobserved_since: Option<Instant>,
+    last_progress_at: Instant,
+    last_progress: Option<ProgressFingerprint>,
+}
+
+impl ServeTracker {
+    pub(super) fn new(budget: ServeBudget, now: Instant) -> Self {
+        Self {
+            budget,
+            started_at: now,
+            disconnected_since: None,
+            unobserved_since: None,
+            last_progress_at: now,
+            last_progress: None,
+        }
+    }
+
+    pub(super) fn check_lifetime(&self, now: Instant) -> Option<&'static str> {
+        if now.saturating_duration_since(self.started_at) >= self.budget.max_lifetime {
+            Some("Owner service reached its maximum lifetime without retaining a terminal result; stopping.")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn note_disconnected(&mut self, now: Instant) -> Option<&'static str> {
+        if let Some(reason) = self.check_lifetime(now) {
+            return Some(reason);
+        }
+        let since = *self.disconnected_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= self.budget.max_disconnected {
+            Some("Original host remained unavailable; stopping owner service without resending.")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn note_connected(&mut self) {
+        self.disconnected_since = None;
+    }
+
+    pub(super) fn note_unobserved(&mut self, now: Instant) -> Option<&'static str> {
+        self.disconnected_since = None;
+        if let Some(reason) = self.check_lifetime(now) {
+            return Some(reason);
+        }
+        let since = *self.unobserved_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= self.budget.max_unobserved {
+            Some("Original turn remained unobserved; stopping owner service without resending.")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn note_observed(
+        &mut self,
+        now: Instant,
+        fingerprint: ProgressFingerprint,
+    ) -> Option<&'static str> {
+        self.disconnected_since = None;
+        self.unobserved_since = None;
+        if let Some(reason) = self.check_lifetime(now) {
+            return Some(reason);
+        }
+        if self.last_progress.as_ref() != Some(&fingerprint) {
+            self.last_progress = Some(fingerprint);
+            self.last_progress_at = now;
+            return None;
+        }
+        if now.saturating_duration_since(self.last_progress_at) >= self.budget.max_stale_turn {
+            Some("Observed turn made no progress within the idle limit; stopping owner service without resending.")
+        } else {
+            None
+        }
+    }
+}
+
 /// Serve the captured plugin and observe the exact turn until its terminal
 /// result, or the original refusal, is retained. No failure inside this loop
 /// can mint a send permit or dispatch the prompt again.
@@ -572,7 +709,9 @@ pub(super) async fn serve(
     chat: &String,
 ) -> Result<Value> {
     let mut retry_delay = Duration::from_secs(1);
+    let mut observe_delay = Duration::from_millis(250);
     let mut persistence_failed = false;
+    let mut tracker = ServeTracker::new(ServeBudget::from_env(), Instant::now());
     loop {
         // After dispatch, local bookkeeping and evidence errors must not
         // destroy the service on which the accepted remote work depends.
@@ -616,6 +755,11 @@ pub(super) async fn serve(
             }
         }
         if !backend.is_connected() {
+            if let Some(reason) = tracker.note_disconnected(Instant::now()) {
+                health.disconnected(reason);
+                let _ = health.save(store, reference);
+                return super::outcome(store, reference);
+            }
             health.disconnected("Connection lost; observing the original turn only.");
             let _ = health.save(store, reference);
             sleep(retry_delay).await;
@@ -633,7 +777,11 @@ pub(super) async fn serve(
                 Err(error) => Err(error),
             };
             match reconnected {
-                Ok(()) => retry_delay = Duration::from_secs(1),
+                Ok(()) => {
+                    retry_delay = Duration::from_secs(1);
+                    observe_delay = Duration::from_millis(250);
+                    tracker.note_connected();
+                }
                 Err(error) => {
                     retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
                     health.sample(backend);
@@ -652,6 +800,7 @@ pub(super) async fn serve(
                 }
             }
         }
+        let mut observed_turn = false;
         match backend.observe(&action, chat).await {
             Ok(turn) => {
                 health.connected = backend.is_connected();
@@ -659,6 +808,8 @@ pub(super) async fn serve(
                 health.observed = turn.is_some();
                 health.detail = backend.skill_readiness_detail().map(str::to_owned);
                 if let Some(turn) = turn {
+                    observed_turn = true;
+                    observe_delay = Duration::from_millis(250);
                     let trust = backend.trust();
                     match commit_observed(store, reference, &turn, trust)
                         .and_then(|()| health.observe_turn(&turn, chrono::Utc::now().to_rfc3339()))
@@ -693,9 +844,12 @@ pub(super) async fn serve(
                             health.detail = Some("Original turn evidence could not be verified or retained; the skill service remains available.".into());
                         }
                     }
+                } else {
+                    observe_delay = (observe_delay * 2).min(Duration::from_secs(5));
                 }
             }
             Err(error) => {
+                observe_delay = (observe_delay * 2).min(Duration::from_secs(5));
                 health.connected = backend.is_connected();
                 health.skills = health.connected && backend.has_skills();
                 health.observed = false;
@@ -707,6 +861,23 @@ pub(super) async fn serve(
             }
         }
         health.sample(backend);
+        let stop_reason = if observed_turn {
+            tracker.note_observed(Instant::now(), ProgressFingerprint::from_health(health))
+        } else {
+            tracker.note_unobserved(Instant::now())
+        };
+        if let Some(reason) = stop_reason {
+            // One final passive lookup before releasing the owner lifetime lock
+            // in case the host recorded a terminal result right before shutdown.
+            if backend.is_connected()
+                && let Ok(resolved) = binding::resolve(store.root(), &action.route)
+            {
+                let _ = evidence::lookup(store, reference, &action, chat, backend, &resolved).await;
+            }
+            health.disconnected(reason);
+            let _ = health.save(store, reference);
+            return super::outcome(store, reference);
+        }
         if !journal_read {
             health.observed = false;
             health.detail = Some("The action journal is temporarily unavailable; the original skill service continues.".into());
@@ -719,7 +890,7 @@ pub(super) async fn serve(
         // A failed read/validation/persistence does not replace a healthy
         // socket. Reverse resource requests remain serviced between polls.
         let _ = backend
-            .serve_until(Instant::now() + Duration::from_millis(250))
+            .serve_until(Instant::now() + observe_delay)
             .await;
     }
 }
@@ -1327,6 +1498,81 @@ mod tests {
                 .progress
                 .chat(),
             Some("ahp-chat:/rejected")
+        );
+    }
+
+    #[test]
+    fn serve_tracker_stops_disconnected_unobserved_stale_and_expired_owners() {
+        let budget = ServeBudget {
+            max_disconnected: Duration::from_secs(60),
+            max_unobserved: Duration::from_secs(90),
+            max_stale_turn: Duration::from_secs(120),
+            max_lifetime: Duration::from_secs(300),
+        };
+        let t0 = Instant::now();
+        let fp = |digest: &str, reads: u64| ProgressFingerprint {
+            observed_turn_digest: Some(digest.into()),
+            resource_reads: reads,
+            pending_approvals: Some(0),
+            input_needed: Some(false),
+            attention_digest: None,
+        };
+
+        // 1. Disconnected budget resets on reconnect, stops after continuous disconnect.
+        let mut tracker = ServeTracker::new(budget, t0);
+        assert!(tracker.note_disconnected(t0 + Duration::from_secs(10)).is_none());
+        assert!(tracker.note_disconnected(t0 + Duration::from_secs(65)).is_none());
+        tracker.note_connected();
+        assert!(tracker.note_disconnected(t0 + Duration::from_secs(70)).is_none());
+        assert!(tracker.note_disconnected(t0 + Duration::from_secs(130)).is_some());
+
+        // 2. Unobserved budget resets once observed, stops after continuous observe failure.
+        let mut tracker = ServeTracker::new(budget, t0);
+        assert!(tracker.note_unobserved(t0 + Duration::from_secs(10)).is_none());
+        assert!(tracker.note_unobserved(t0 + Duration::from_secs(95)).is_none());
+        assert!(
+            tracker
+                .note_observed(t0 + Duration::from_secs(96), fp("d1", 0))
+                .is_none()
+        );
+        assert!(tracker.note_unobserved(t0 + Duration::from_secs(100)).is_none());
+        assert!(tracker.note_unobserved(t0 + Duration::from_secs(190)).is_some());
+
+        // 3. Stale unchanged turn stops after max_stale_turn; digest or resource read change resets it.
+        let mut tracker = ServeTracker::new(budget, t0);
+        assert!(tracker.note_observed(t0, fp("d1", 0)).is_none());
+        assert!(
+            tracker
+                .note_observed(t0 + Duration::from_secs(100), fp("d1", 0))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .note_observed(t0 + Duration::from_secs(105), fp("d1", 1))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .note_observed(t0 + Duration::from_secs(200), fp("d1", 1))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .note_observed(t0 + Duration::from_secs(225), fp("d1", 1))
+                .is_some()
+        );
+
+        // 4. Hard lifetime ceiling stops even when turn keeps making progress.
+        let mut tracker = ServeTracker::new(budget, t0);
+        assert!(
+            tracker
+                .note_observed(t0 + Duration::from_secs(299), fp("d2", 5))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .note_observed(t0 + Duration::from_secs(300), fp("d3", 6))
+                .is_some()
         );
     }
 }
