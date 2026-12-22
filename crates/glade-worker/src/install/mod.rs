@@ -1955,7 +1955,12 @@ mod tests {
         fs::write(ver_dir.join("SHA256SUMS"), format!("{sha}  {archive_name}\n")).unwrap();
     }
 
-    fn write_test_zip_release(releases_root: &Path, version: &str, platform: ReleasePlatform) {
+    fn write_test_zip_release_with_binary(
+        releases_root: &Path,
+        version: &str,
+        platform: ReleasePlatform,
+        binary_bytes: &[u8],
+    ) {
         let ver_dir = releases_root.join(format!("v{version}"));
         fs::create_dir_all(&ver_dir).unwrap();
         let archive_name = platform.archive_filename(version);
@@ -1967,7 +1972,7 @@ mod tests {
 
         zip.start_file(format!("bin/{}", platform.binary_filename()), opts)
             .unwrap();
-        zip.write_all(b"fake-win-exe").unwrap();
+        zip.write_all(binary_bytes).unwrap();
         zip.start_file(format!("runtime/{}", platform.node_filename()), opts)
             .unwrap();
         zip.write_all(b"fake-node-exe").unwrap();
@@ -2128,12 +2133,35 @@ mod tests {
         fs::create_dir_all(&launcher_dir).unwrap();
         fs::write(launcher_dir.join("glade-board.cmd"), "@echo off\r\n").unwrap();
 
-        let platform = ReleasePlatform::Win32X64;
-        write_test_zip_release(&releases, "0.5.0", platform);
+        // On Windows hosts, pack the real compiled `glade-board.exe` when available so
+        // `verify_staged_binary` executes a genuine PE `--version` check end-to-end.
+        let built_win_exe = if cfg!(windows) {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent()?.parent().map(|d| d.join("glade-board.exe")))
+                .filter(|p| p.is_file())
+        } else {
+            None
+        };
+        let (platform, version, binary_bytes) = if let Some(exe_path) = built_win_exe {
+            (
+                ReleasePlatform::current().unwrap_or(ReleasePlatform::Win32X64),
+                env!("CARGO_PKG_VERSION"),
+                fs::read(&exe_path).unwrap(),
+            )
+        } else {
+            let cross_win = match ReleasePlatform::current() {
+                Ok(ReleasePlatform::Win32X64) => ReleasePlatform::Win32Arm64,
+                _ => ReleasePlatform::Win32X64,
+            };
+            (cross_win, "0.5.0", b"fake-win-exe".to_vec())
+        };
+
+        write_test_zip_release_with_binary(&releases, version, platform, &binary_bytes);
         let base_url = Url::from_directory_path(&releases).unwrap().to_string();
 
         let out = run_upgrade(&UpgradeRequest {
-            requested_version: Some("0.5.0".to_string()),
+            requested_version: Some(version.to_string()),
             allow_downgrade: false,
             root_dir: Some(root_dir.clone()),
             launcher_dir: Some(launcher_dir.clone()),
