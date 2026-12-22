@@ -228,6 +228,17 @@ pub fn exec_child_and_exit(mut cmd: Command) -> ! {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        {
+            // When launched under the headless Windows supervisor (`glade-boardw.exe`),
+            // propagate `CREATE_NO_WINDOW` across outer-launcher re-dispatch and
+            // bundled `runtime\node.exe` spawns so Windows never allocates a blank console.
+            if env::var_os("GLADE_BOARD_HEADLESS").is_some_and(|v| v == "1") {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+        }
         match cmd.status() {
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(err) => {

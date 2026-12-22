@@ -928,6 +928,58 @@ fn verify_extracted_version_tree(
     })
 }
 
+fn replace_windows_outer_exe(
+    launcher_dir: &Path,
+    src_binary: &Path,
+    dest_name: &str,
+) -> Result<(), String> {
+    let dest_path = launcher_dir.join(dest_name);
+    let stem = dest_name.strip_suffix(".exe").unwrap_or(dest_name);
+    let tmp = launcher_dir.join(format!(
+        ".{stem}.tmp-{}-{}.exe",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    fs::copy(src_binary, &tmp).map_err(|e| {
+        format!(
+            "failed to copy {} -> {}: {e}",
+            src_binary.display(),
+            tmp.display()
+        )
+    })?;
+
+    if dest_path.exists() {
+        let old = launcher_dir.join(format!("{dest_name}.old.{}", Uuid::new_v4().simple()));
+        match fs::rename(&dest_path, &old) {
+            Ok(()) => {
+                if let Err(err) = fs::rename(&tmp, &dest_path) {
+                    let _ = fs::rename(&old, &dest_path);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!(
+                        "failed to promote {}: {err}",
+                        dest_path.display()
+                    ));
+                }
+                let _ = fs::remove_file(&old);
+            }
+            Err(_) => {
+                // Existing outer launcher is locked; it already dispatches via current.json.
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    } else {
+        fs::rename(&tmp, &dest_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!(
+                "failed to promote {} -> {}: {e}",
+                tmp.display(),
+                dest_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn install_outer_launcher(
     paths: &ManagedInstallPaths,
     target_binary: &Path,
@@ -946,57 +998,32 @@ fn install_outer_launcher(
     if let Ok(entries) = fs::read_dir(&paths.launcher_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("glade-board.exe.old.") || name.starts_with(".glade-board.tmp-") {
+            if name.starts_with("glade-board.exe.old.")
+                || name.starts_with("glade-boardw.exe.old.")
+                || name.starts_with(".glade-board.tmp-")
+                || name.starts_with(".glade-boardw.tmp-")
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
 
     if platform.is_windows() {
-        let tmp = paths.launcher_dir.join(format!(
-            ".glade-board.tmp-{}-{}.exe",
-            std::process::id(),
-            Uuid::new_v4().simple()
-        ));
-        fs::copy(target_binary, &tmp).map_err(|e| {
-            format!(
-                "failed to copy {} -> {}: {e}",
-                target_binary.display(),
-                tmp.display()
-            )
-        })?;
-
-        if paths.launcher_path.exists() {
-            let old = paths.launcher_dir.join(format!(
-                "glade-board.exe.old.{}",
-                Uuid::new_v4().simple()
-            ));
-            match fs::rename(&paths.launcher_path, &old) {
-                Ok(()) => {
-                    if let Err(err) = fs::rename(&tmp, &paths.launcher_path) {
-                        let _ = fs::rename(&old, &paths.launcher_path);
-                        let _ = fs::remove_file(&tmp);
-                        return Err(format!(
-                            "failed to promote {}: {err}",
-                            paths.launcher_path.display()
-                        ));
-                    }
-                    let _ = fs::remove_file(&old);
-                }
-                Err(_) => {
-                    // Existing outer launcher is locked; it already dispatches via current.json.
-                    let _ = fs::remove_file(&tmp);
-                }
+        let dest_name = paths
+            .launcher_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "glade-board.exe".to_string());
+        replace_windows_outer_exe(&paths.launcher_dir, target_binary, &dest_name)?;
+        if let Some(target_dir) = target_binary.parent() {
+            let headless_src = target_dir.join("glade-boardw.exe");
+            if headless_src.is_file() {
+                replace_windows_outer_exe(
+                    &paths.launcher_dir,
+                    &headless_src,
+                    "glade-boardw.exe",
+                )?;
             }
-        } else {
-            fs::rename(&tmp, &paths.launcher_path).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!(
-                    "failed to promote {} -> {}: {e}",
-                    tmp.display(),
-                    paths.launcher_path.display()
-                )
-            })?;
         }
         return Ok(());
     }
@@ -1973,6 +2000,10 @@ mod tests {
         zip.start_file(format!("bin/{}", platform.binary_filename()), opts)
             .unwrap();
         zip.write_all(binary_bytes).unwrap();
+        if platform.is_windows() {
+            zip.start_file("bin/glade-boardw.exe", opts).unwrap();
+            zip.write_all(b"fake-win-headless-exe").unwrap();
+        }
         zip.start_file(format!("runtime/{}", platform.node_filename()), opts)
             .unwrap();
         zip.write_all(b"fake-node-exe").unwrap();
@@ -2175,6 +2206,7 @@ mod tests {
         .unwrap();
         assert!(out.changed);
         assert!(launcher_dir.join("glade-board.exe").exists());
+        assert!(launcher_dir.join("glade-boardw.exe").exists());
         assert!(!launcher_dir.join("glade-board.cmd").exists());
     }
 

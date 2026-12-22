@@ -80,6 +80,7 @@ export function runSubprocess(
       cwd: opts.cwd,
       env: opts.env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
       ...(isWinCmd ? { shell: true } : {}),
     })
     let stdout = ''

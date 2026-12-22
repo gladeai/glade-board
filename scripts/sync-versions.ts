@@ -1,6 +1,7 @@
 // Synchronize or verify lockstep versions across:
 //   - crates/glade-worker/Cargo.toml
-//   - Cargo.lock (glade-worker package version)
+//   - crates/glade-boardw/Cargo.toml
+//   - Cargo.lock (glade-worker and glade-boardw package versions)
 //   - packages/protocol/package.json
 //   - packages/glade-board/package.json
 //   - packages/glade-board/src/mcp.ts (serverInfo.version)
@@ -29,50 +30,66 @@ const rawTarget =
       : undefined
 
 const cargoTomlPath = join(repoRoot, 'crates', 'glade-worker', 'Cargo.toml')
+const boardwCargoTomlPath = join(
+  repoRoot,
+  'crates',
+  'glade-boardw',
+  'Cargo.toml',
+)
 const cargoLockPath = join(repoRoot, 'Cargo.lock')
 const protocolPkgPath = join(repoRoot, 'packages', 'protocol', 'package.json')
 const mainPkgPath = join(repoRoot, 'packages', 'glade-board', 'package.json')
 const mcpTsPath = join(repoRoot, 'packages', 'glade-board', 'src', 'mcp.ts')
 
-function readCargoLockVersion(lockText: string): string {
-  const match =
-    /\[\[package\]\]\r?\nname = "glade-worker"\r?\nversion = "([^"]+)"/.exec(
-      lockText,
-    )
+function readCargoLockVersion(lockText: string, pkgName: string): string {
+  const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = new RegExp(
+    `\\[\\[package\\]\\]\\r?\\nname = "${escaped}"\\r?\\nversion = "([^"]+)"`,
+  ).exec(lockText)
   if (!match) {
     throw new Error(
-      `Could not find glade-worker package version in ${cargoLockPath}`,
+      `Could not find ${pkgName} package version in ${cargoLockPath}`,
     )
   }
   return match[1]!
 }
 
-function replaceCargoLockVersion(lockText: string, version: string): string {
-  const pattern =
-    /(\[\[package\]\]\r?\nname = "glade-worker"\r?\nversion = )"[^"]+"/
+function replaceCargoLockVersion(
+  lockText: string,
+  pkgName: string,
+  version: string,
+): string {
+  const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp(
+    `(\\[\\[package\\]\\]\\r?\\nname = "${escaped}"\\r?\\nversion = )"[^"]+"`,
+  )
   if (!pattern.test(lockText)) {
     throw new Error(
-      `Could not find glade-worker package version in ${cargoLockPath}`,
+      `Could not find ${pkgName} package version in ${cargoLockPath}`,
     )
   }
   return lockText.replace(pattern, `$1"${version}"`)
 }
 
-function readCargoVersion(tomlText: string): string {
+function readCargoVersion(tomlText: string, tomlPath: string): string {
   const pkgSection = /\[package\]([\s\S]*?)(?:\n\[|$)/.exec(tomlText)
   const match = pkgSection
     ? /\nversion\s*=\s*"([^"]+)"/.exec(pkgSection[1]!)
     : null
   if (!match) {
-    throw new Error(`Could not find [package].version in ${cargoTomlPath}`)
+    throw new Error(`Could not find [package].version in ${tomlPath}`)
   }
   return match[1]!
 }
 
-function replaceCargoVersion(tomlText: string, version: string): string {
+function replaceCargoVersion(
+  tomlText: string,
+  tomlPath: string,
+  version: string,
+): string {
   const pkgSection = /\[package\]([\s\S]*?)(?:\n\[|$)/.exec(tomlText)
   if (!pkgSection) {
-    throw new Error(`Could not find [package] section in ${cargoTomlPath}`)
+    throw new Error(`Could not find [package] section in ${tomlPath}`)
   }
   const updatedSection = pkgSection[1]!.replace(
     /(\nversion\s*=\s*)"[^"]+"/,
@@ -111,18 +128,41 @@ if (checkMode) {
       `packages/protocol/package.json: ${protocolPkg.version} !== ${expected}`,
     )
   }
-  const cargoVersion = readCargoVersion(await readFile(cargoTomlPath, 'utf8'))
+  const cargoVersion = readCargoVersion(
+    await readFile(cargoTomlPath, 'utf8'),
+    cargoTomlPath,
+  )
   if (cargoVersion !== expected) {
     mismatches.push(
       `crates/glade-worker/Cargo.toml: ${cargoVersion} !== ${expected}`,
     )
   }
+  const boardwCargoVersion = readCargoVersion(
+    await readFile(boardwCargoTomlPath, 'utf8'),
+    boardwCargoTomlPath,
+  )
+  if (boardwCargoVersion !== expected) {
+    mismatches.push(
+      `crates/glade-boardw/Cargo.toml: ${boardwCargoVersion} !== ${expected}`,
+    )
+  }
+  const cargoLockTextForCheck = await readFile(cargoLockPath, 'utf8')
   const cargoLockVersion = readCargoLockVersion(
-    await readFile(cargoLockPath, 'utf8'),
+    cargoLockTextForCheck,
+    'glade-worker',
   )
   if (cargoLockVersion !== expected) {
     mismatches.push(
       `Cargo.lock (glade-worker): ${cargoLockVersion} !== ${expected}`,
+    )
+  }
+  const boardwLockVersion = readCargoLockVersion(
+    cargoLockTextForCheck,
+    'glade-boardw',
+  )
+  if (boardwLockVersion !== expected) {
+    mismatches.push(
+      `Cargo.lock (glade-boardw): ${boardwLockVersion} !== ${expected}`,
     )
   }
   const mcpText = await readFile(mcpTsPath, 'utf8')
@@ -159,14 +199,29 @@ if (!STRICT_SEMVER.test(nextVersion)) {
   )
 }
 
-// 1. crates/glade-worker/Cargo.toml + Cargo.lock
+// 1. crates/glade-worker/Cargo.toml + crates/glade-boardw/Cargo.toml + Cargo.lock
 const cargoText = await readFile(cargoTomlPath, 'utf8')
-await writeFile(cargoTomlPath, replaceCargoVersion(cargoText, nextVersion))
-const cargoLockText = await readFile(cargoLockPath, 'utf8')
 await writeFile(
-  cargoLockPath,
-  replaceCargoLockVersion(cargoLockText, nextVersion),
+  cargoTomlPath,
+  replaceCargoVersion(cargoText, cargoTomlPath, nextVersion),
 )
+const boardwCargoText = await readFile(boardwCargoTomlPath, 'utf8')
+await writeFile(
+  boardwCargoTomlPath,
+  replaceCargoVersion(boardwCargoText, boardwCargoTomlPath, nextVersion),
+)
+let cargoLockText = await readFile(cargoLockPath, 'utf8')
+cargoLockText = replaceCargoLockVersion(
+  cargoLockText,
+  'glade-worker',
+  nextVersion,
+)
+cargoLockText = replaceCargoLockVersion(
+  cargoLockText,
+  'glade-boardw',
+  nextVersion,
+)
+await writeFile(cargoLockPath, cargoLockText)
 
 // 2. packages/protocol/package.json
 const protocolPkg = JSON.parse(

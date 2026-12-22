@@ -231,20 +231,31 @@ try {
   [System.IO.File]::WriteAllText($StateTmp, $StateJson, (New-Object System.Text.UTF8Encoding($false)))
   Move-Item -LiteralPath $StateTmp -Destination (Join-Path $RootDir 'current.json') -Force
 
-  # Install outer native glade-board.exe launcher using Windows rename-aside so
-  # upgrading while an existing launcher is running never fails with EBUSY.
+  # Install outer native glade-board.exe (and GUI-subsystem glade-boardw.exe)
+  # launchers using Windows rename-aside so upgrading while an existing launcher
+  # is running never fails with EBUSY.
   $LauncherPath = Join-Path $BinDir 'glade-board.exe'
-  $LauncherTmp = Join-Path $BinDir ".glade-board.exe.tmp.$Nonce"
-  $LauncherOld = Join-Path $BinDir 'glade-board.exe.old'
-  Copy-Item -LiteralPath $BinaryPath -Destination $LauncherTmp -Force
-  if (Test-Path -LiteralPath $LauncherOld) {
-    Remove-Item -LiteralPath $LauncherOld -Force -ErrorAction SilentlyContinue
+  foreach ($binEntry in @(
+    @{ Src = $BinaryPath; Name = 'glade-board.exe'; Required = $true },
+    @{ Src = (Join-Path $TargetDir 'bin\glade-boardw.exe'); Name = 'glade-boardw.exe'; Required = $false }
+  )) {
+    if (-not (Test-Path -LiteralPath $binEntry.Src)) {
+      if ($binEntry.Required) { throw "Missing extracted binary: $($binEntry.Src)" }
+      continue
+    }
+    $destPath = Join-Path $BinDir $binEntry.Name
+    $tmpPath = Join-Path $BinDir (".$($binEntry.Name).tmp.$Nonce")
+    $oldPath = Join-Path $BinDir "$($binEntry.Name).old"
+    Copy-Item -LiteralPath $binEntry.Src -Destination $tmpPath -Force
+    if (Test-Path -LiteralPath $oldPath) {
+      Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $destPath) {
+      Move-Item -LiteralPath $destPath -Destination $oldPath -Force
+    }
+    Move-Item -LiteralPath $tmpPath -Destination $destPath -Force
+    Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue
   }
-  if (Test-Path -LiteralPath $LauncherPath) {
-    Move-Item -LiteralPath $LauncherPath -Destination $LauncherOld -Force
-  }
-  Move-Item -LiteralPath $LauncherTmp -Destination $LauncherPath -Force
-  Remove-Item -LiteralPath $LauncherOld -Force -ErrorAction SilentlyContinue
 
   # Clean up legacy 0.4.0 .cmd / .ps1 / .vbs shims cleanly without touching targets.toml.
   foreach ($legacy in @('glade-board.cmd', 'glade-board.ps1', 'supervisor.vbs')) {
