@@ -1,5 +1,9 @@
 import { join } from 'node:path'
 import {
+  SESSIONS_RPC_CHANNEL,
+  type SessionRegistry,
+} from '@gladeai/glade-board-protocol/sessions'
+import {
   createAgentDelegationExecutor,
   runAgentDelegationDoctor,
   type DoctorReport,
@@ -44,7 +48,7 @@ import {
 
 export const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
 export const DOCTOR_PROBE_TIMEOUT_MS = 30_000
-export const SESSION_RPC_POLL_INTERVAL_MS = 2_000
+export const SESSION_RPC_FALLBACK_INTERVAL_MS = 60_000
 
 export interface ActiveWorkerHandle {
   readonly configHash: string
@@ -74,6 +78,13 @@ export interface RunSupervisedWorkersOptions {
   readonly skipDoctor?: boolean | undefined
   readonly reprobeIntervalMs?: number | undefined
   readonly doctorTimeoutMs?: number | undefined
+  /**
+   * Slow safety fallback timer for `sessions/rpc` in case an SSE stream drops
+   * before reconnecting. Defaults to `SESSION_RPC_FALLBACK_INTERVAL_MS` (60s).
+   */
+  readonly rpcFallbackIntervalMs?: number | undefined
+  /** Optional session registry override for deterministic testing. */
+  readonly sessionRegistry?: SessionRegistry | undefined
   /**
    * Optional graceful drain signal: when aborted, stops claiming new tasks
    * immediately and waits for any in-flight provider turns to finish posting
@@ -147,13 +158,16 @@ export async function runSupervisedWorkers(
     localProjects: [],
     reconcileInFlight: false,
   }
-  const sessionRegistry = createSessionRegistry({ machineId })
+  const sessionRegistry =
+    opts.sessionRegistry ?? createSessionRegistry({ machineId })
   const answeredSessionRequests = new Set<string>()
   let lastSessionDigest: string | undefined
   let lastSessionPublishedAtMs: number | undefined
   let sessionSchemasEnsured = false
   let sessionPresenceInFlight = false
   let sessionRpcInFlight = false
+  const sessionRpcState = { pending: false }
+  let sessionRpcEventsCtrl: AbortController | null = null
   let loggedSessionPresenceError = false
   let loggedSessionRpcError = false
 
@@ -331,6 +345,11 @@ export async function runSupervisedWorkers(
       }
       state.machineName = config.board?.name
       state.sessionShare = config.sessions?.share ?? 'off'
+      if (state.sessionShare === 'off') {
+        stopSessionRpcEvents()
+      } else {
+        startSessionRpcEvents()
+      }
       state.localProjects = config.projects
         .filter((p) => Boolean(p.workspace))
         .map((p) => p.pattern)
@@ -482,26 +501,34 @@ export async function runSupervisedWorkers(
     }
   }
 
+  const canPollSessionRpc = () =>
+    state.sessionShare !== 'off' &&
+    !opts.once &&
+    !opts.signal.aborted &&
+    !opts.drainSignal?.aborted &&
+    !pendingFleetUpdate
+
   const pollSessionRpc = async () => {
-    if (
-      state.sessionShare === 'off' ||
-      sessionRpcInFlight ||
-      opts.once ||
-      opts.signal.aborted ||
-      opts.drainSignal?.aborted
-    ) {
+    if (!canPollSessionRpc()) {
+      return
+    }
+    if (sessionRpcInFlight) {
+      sessionRpcState.pending = true
       return
     }
     sessionRpcInFlight = true
     try {
-      await ensureSessionSchemasOnce()
-      await handlePendingSessionRpcRequests(raw, {
-        machineId,
-        share: state.sessionShare,
-        registry: sessionRegistry,
-        answeredRequestIds: answeredSessionRequests,
-      })
-      loggedSessionRpcError = false
+      do {
+        sessionRpcState.pending = false
+        await ensureSessionSchemasOnce()
+        await handlePendingSessionRpcRequests(raw, {
+          machineId,
+          share: state.sessionShare,
+          registry: sessionRegistry,
+          answeredRequestIds: answeredSessionRequests,
+        })
+        loggedSessionRpcError = false
+      } while (sessionRpcState.pending && canPollSessionRpc())
     } catch (err) {
       if (!loggedSessionRpcError) {
         loggedSessionRpcError = true
@@ -512,6 +539,67 @@ export async function runSupervisedWorkers(
     } finally {
       sessionRpcInFlight = false
     }
+  }
+
+  const stopSessionRpcEvents = () => {
+    if (sessionRpcEventsCtrl) {
+      sessionRpcEventsCtrl.abort()
+      sessionRpcEventsCtrl = null
+    }
+  }
+
+  const startSessionRpcEvents = () => {
+    if (
+      sessionRpcEventsCtrl ||
+      state.sessionShare === 'off' ||
+      opts.once ||
+      opts.signal.aborted ||
+      opts.drainSignal?.aborted ||
+      pendingFleetUpdate ||
+      typeof raw.events !== 'function'
+    ) {
+      return
+    }
+    const ctrl = new AbortController()
+    sessionRpcEventsCtrl = ctrl
+    void (async () => {
+      try {
+        for await (const event of raw.events(
+          { channel: SESSIONS_RPC_CHANNEL },
+          {
+            signal: ctrl.signal,
+            onState: (streamState) => {
+              if (streamState === 'live') {
+                void pollSessionRpc()
+              }
+            },
+          },
+        )) {
+          if (ctrl.signal.aborted) break
+          if (event.type === 'message.posted') {
+            const re = (
+              event as { readonly message?: { readonly re?: string | null } }
+            ).message?.re
+            if (re === null || re === undefined) {
+              void pollSessionRpc()
+            }
+          }
+        }
+      } catch (err) {
+        if (!ctrl.signal.aborted && !opts.signal.aborted) {
+          if (!loggedSessionRpcError) {
+            loggedSessionRpcError = true
+            console.error(
+              `[glade-board] session RPC SSE stream ended (safety timer remains active): ${err instanceof Error ? err.message : String(err)}`,
+            )
+          }
+        }
+      } finally {
+        if (sessionRpcEventsCtrl === ctrl) {
+          sessionRpcEventsCtrl = null
+        }
+      }
+    })()
   }
 
   const checkFleetUpdates = async () => {
@@ -578,6 +666,7 @@ export async function runSupervisedWorkers(
       timer = undefined
       fleetTimer = undefined
       sessionRpcTimer = undefined
+      stopSessionRpcEvents()
     }
 
     const startTimers = () => {
@@ -598,15 +687,14 @@ export async function runSupervisedWorkers(
         void checkFleetUpdates()
         void pollSessionPresence()
       }, fleetPollMs)
-      // Poll `sessions/rpc` on a tighter cadence so remote transcript RPCs
-      // resolve comfortably inside DEFAULT_SESSION_RPC_TIMEOUT_MS (10s).
-      const rpcPollMs = Math.min(
-        reprobeIntervalMs,
-        SESSION_RPC_POLL_INTERVAL_MS,
-      )
+      // Drive `sessions/rpc` via Board SSE (`raw.events`) for sub-second wakeups,
+      // keeping only a slow safety fallback timer in case an SSE stream drops.
+      startSessionRpcEvents()
+      const rpcFallbackMs =
+        opts.rpcFallbackIntervalMs ?? SESSION_RPC_FALLBACK_INTERVAL_MS
       sessionRpcTimer = setInterval(() => {
         void pollSessionRpc()
-      }, rpcPollMs)
+      }, rpcFallbackMs)
     }
 
     const finish = () => {

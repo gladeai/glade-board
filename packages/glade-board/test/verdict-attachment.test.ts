@@ -33,6 +33,7 @@ test('inspect verifies the worker’s UTF-8 verdict alongside a checkpoint and r
       },
       async executeTurn() {
         return {
+          kind: 'terminal',
           outcome: 'completed_turn',
           hasWrittenReply: true,
           summary: reply,

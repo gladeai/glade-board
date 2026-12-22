@@ -5,6 +5,19 @@ import type {
   ReviewDecision,
 } from '@gladeai/glade-board-protocol/collaboration'
 
+export type BoardThreadDisposition =
+  | 'accepted'
+  | 'rejected'
+  | 'needs_followup'
+  | 'consumed'
+  | 'canceled_by_coordinator'
+  | 'canceled_externally'
+  | 'cancellation_pending'
+  | 'worker_failed'
+  | 'outstanding'
+
+export type BoardThreadCancelOrigin = 'coordinator' | 'external'
+
 export interface BoardThreadSummary {
   readonly threadId: string
   readonly channel: string
@@ -17,6 +30,8 @@ export interface BoardThreadSummary {
   readonly reviewer?: AssignmentReviewer | undefined
   readonly predecessorThreadId?: string | undefined
   readonly latestDecision?: ReviewDecision | undefined
+  readonly disposition: BoardThreadDisposition
+  readonly cancelOrigin?: BoardThreadCancelOrigin | undefined
   readonly state: string
   readonly blockKind?: string | undefined
   readonly replies: number
@@ -217,6 +232,218 @@ function extractLatestDecision(
   return undefined
 }
 
+interface SummaryAuthor {
+  readonly actor?: string | undefined
+  readonly principal?: string | undefined
+  readonly profile?: string | null | undefined
+}
+
+interface SummaryBlock {
+  readonly schema?: unknown
+  readonly version?: unknown
+  readonly data?: unknown
+}
+
+function sameSummaryAuthor(
+  a: SummaryAuthor | undefined,
+  b: SummaryAuthor | undefined,
+): boolean {
+  const aPrincipal = a?.principal ?? a?.actor ?? ''
+  const bPrincipal = b?.principal ?? b?.actor ?? ''
+  const aActor = a?.actor ?? aPrincipal
+  const bActor = b?.actor ?? bPrincipal
+  const aProfile = a?.profile ?? null
+  const bProfile = b?.profile ?? null
+  return Boolean(
+    aPrincipal &&
+    aActor &&
+    aPrincipal !== 'unknown' &&
+    aPrincipal === bPrincipal &&
+    aActor === bActor &&
+    aProfile === bProfile,
+  )
+}
+
+function matchesSummaryOrigin(
+  origin: AssignmentOrigin | undefined,
+  caller: { readonly host?: unknown; readonly sessionId?: unknown } | undefined,
+): boolean {
+  const host = typeof caller?.host === 'string' ? caller.host.trim() : ''
+  const sessionId =
+    typeof caller?.sessionId === 'string' ? caller.sessionId.trim() : ''
+  return Boolean(
+    host &&
+    sessionId &&
+    origin?.host?.toLowerCase() === host.toLowerCase() &&
+    origin.sessionId === sessionId,
+  )
+}
+
+function extractVerifiedCancel(
+  rootBy: SummaryAuthor | undefined,
+  meta: {
+    readonly origin?: AssignmentOrigin | undefined
+    readonly reviewer?: AssignmentReviewer | undefined
+  },
+  last: {
+    readonly id: string
+    readonly by?: SummaryAuthor | undefined
+    readonly noSync?: boolean | undefined
+    readonly blocks?: unknown
+  } | null,
+): { readonly messageId: string; readonly reason: string } | undefined {
+  if (!last || !last.noSync || !Array.isArray(last.blocks)) return undefined
+  if (meta.reviewer !== 'coordinator' || meta.origin?.kind !== 'agent') {
+    return undefined
+  }
+  if (!sameSummaryAuthor(rootBy, last.by)) return undefined
+  for (const b of last.blocks as readonly SummaryBlock[]) {
+    if (
+      b.schema === 'glade.cancel' &&
+      (b.version === undefined || b.version === 1) &&
+      typeof b.data === 'object' &&
+      b.data !== null
+    ) {
+      const data = b.data as {
+        readonly reason?: unknown
+        readonly previousState?: unknown
+        readonly previousBlockKind?: unknown
+        readonly coordinator?: {
+          readonly host?: unknown
+          readonly sessionId?: unknown
+        }
+      }
+      if (typeof data.reason !== 'string' || data.reason.trim().length === 0) {
+        continue
+      }
+      const validPrevious =
+        data.previousState === 'ready'
+          ? !data.previousBlockKind
+          : data.previousState === 'blocked' &&
+            typeof data.previousBlockKind === 'string' &&
+            data.previousBlockKind.length > 0
+      if (!validPrevious) continue
+      if (!matchesSummaryOrigin(meta.origin, data.coordinator)) continue
+      return { messageId: last.id, reason: data.reason }
+    }
+  }
+  return undefined
+}
+
+function extractLatestVerdictOutcome(
+  last: { readonly blocks?: unknown } | null,
+): string | undefined {
+  if (!last || !Array.isArray(last.blocks)) return undefined
+  for (const b of last.blocks as readonly SummaryBlock[]) {
+    if (
+      b.schema === 'glade.verdict' &&
+      (b.version === undefined || b.version === 1) &&
+      typeof b.data === 'object' &&
+      b.data !== null
+    ) {
+      const outcome = (b.data as { readonly outcome?: unknown }).outcome
+      if (typeof outcome === 'string') return outcome
+    }
+  }
+  return undefined
+}
+
+function hasReceiptBlock(last: { readonly blocks?: unknown } | null): boolean {
+  if (!last || !Array.isArray(last.blocks)) return false
+  for (const b of last.blocks as readonly SummaryBlock[]) {
+    if (
+      b.schema === 'glade.receipt' &&
+      (b.version === undefined || b.version === 1) &&
+      typeof b.data === 'object' &&
+      b.data !== null
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function deriveSummaryDisposition(input: {
+  readonly task: {
+    readonly state: string
+    readonly blocked?:
+      | {
+          readonly kind?: string | null | undefined
+          readonly reason?: string | null | undefined
+        }
+      | null
+      | undefined
+    readonly result?: string | null | undefined
+    readonly reason?: string | null | undefined
+  }
+  readonly rootBy: SummaryAuthor | undefined
+  readonly meta: {
+    readonly origin?: AssignmentOrigin | undefined
+    readonly reviewer?: AssignmentReviewer | undefined
+  }
+  readonly last: {
+    readonly id: string
+    readonly by?: SummaryAuthor | undefined
+    readonly noSync?: boolean | undefined
+    readonly blocks?: unknown
+  } | null
+  readonly latestDecision: ReviewDecision | undefined
+}): {
+  readonly disposition: BoardThreadDisposition
+  readonly cancelOrigin?: BoardThreadCancelOrigin | undefined
+} {
+  const { task, rootBy, meta, last, latestDecision } = input
+  const verifiedCancel = extractVerifiedCancel(rootBy, meta, last)
+
+  if (task.state === 'canceled') {
+    const expectedReason = verifiedCancel
+      ? `[glade.cancel@1:${verifiedCancel.messageId}] ${verifiedCancel.reason}`
+      : undefined
+    if (expectedReason && task.reason === expectedReason) {
+      return {
+        disposition: 'canceled_by_coordinator',
+        cancelOrigin: 'coordinator',
+      }
+    }
+    return {
+      disposition: 'canceled_externally',
+      cancelOrigin: 'external',
+    }
+  }
+
+  if (
+    task.blocked?.kind === 'cancel_pending' ||
+    (task.state === 'blocked' && verifiedCancel !== undefined)
+  ) {
+    return {
+      disposition: 'cancellation_pending',
+      cancelOrigin: 'coordinator',
+    }
+  }
+
+  if (latestDecision) {
+    return { disposition: latestDecision }
+  }
+
+  const latestVerdictOutcome = extractLatestVerdictOutcome(last)
+  if (
+    task.state === 'failed' ||
+    latestVerdictOutcome === 'failed' ||
+    latestVerdictOutcome === 'constraint_mismatch'
+  ) {
+    return { disposition: 'worker_failed' }
+  }
+
+  if (
+    hasReceiptBlock(last) ||
+    (task.state === 'completed' && task.result === 'Consumed via board_inspect')
+  ) {
+    return { disposition: 'consumed' }
+  }
+
+  return { disposition: 'outstanding' }
+}
+
 function extractHeadline(text: unknown, fallbackId: string): string {
   if (typeof text !== 'string') return `Board #${fallbackId}`
   const line = text
@@ -250,17 +477,25 @@ export async function listBoardThreads(
         readonly text?: string
         readonly labels?: Readonly<Record<string, string>>
         readonly blocks?: unknown
+        readonly by?: SummaryAuthor
         readonly createdAt: string
         readonly editedAt?: string | null
         readonly task?: {
           readonly state?: string
           readonly for?: string | null
-          readonly blocked?: { readonly kind?: string | null } | null
+          readonly blocked?: {
+            readonly kind?: string | null
+            readonly reason?: string | null
+          } | null
+          readonly result?: string | null
+          readonly reason?: string | null
         } | null
       }
       readonly replies: number
       readonly last: {
         readonly id: string
+        readonly by?: SummaryAuthor
+        readonly noSync?: boolean
         readonly blocks?: unknown
         readonly createdAt: string
         readonly editedAt?: string | null
@@ -335,6 +570,18 @@ export async function listBoardThreads(
           ? taskColleague
           : (meta.colleague ?? taskColleague)
       const latestDecision = extractLatestDecision(msg.labels, entry.last)
+      const { disposition, cancelOrigin } = deriveSummaryDisposition({
+        task: {
+          state: task.state,
+          blocked: task.blocked,
+          result: task.result,
+          reason: task.reason,
+        },
+        rootBy: msg.by,
+        meta,
+        last: entry.last,
+        latestDecision,
+      })
       const updatedAt = latest.editedAt ?? latest.createdAt ?? msg.createdAt
 
       out.push({
@@ -351,6 +598,8 @@ export async function listBoardThreads(
           ? { predecessorThreadId: meta.predecessorThreadId }
           : {}),
         ...(latestDecision ? { latestDecision } : {}),
+        disposition,
+        ...(cancelOrigin ? { cancelOrigin } : {}),
         state: task.state,
         ...(task.blocked?.kind ? { blockKind: task.blocked.kind } : {}),
         replies: entry.replies,

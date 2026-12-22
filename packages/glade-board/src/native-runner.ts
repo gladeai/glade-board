@@ -85,6 +85,16 @@ export async function runNativeProviderTurn(opts: {
   }
   cliArgs.push('--task', taskFile, '--run-dir', subRunDir)
 
+  if (signal.aborted) {
+    return {
+      kind: 'not_sent',
+      outcome: 'interrupted',
+      hasWrittenReply: false,
+      retryable: true,
+      summary: 'Turn aborted before invoking native runner.',
+    }
+  }
+
   const res = await runSubprocess(binaryPath, cliArgs, {
     cwd: workspace,
     env,
@@ -93,8 +103,18 @@ export async function runNativeProviderTurn(opts: {
   if (codexResume && (signal.aborted || res.code !== 0)) {
     const detail =
       res.stderr.trim() || `glade-worker exited with code ${String(res.code)}.`
+    if (signal.aborted) {
+      return {
+        kind: 'uncertain',
+        outcome: 'interrupted',
+        hasWrittenReply: false,
+        summary: `Codex continuation did not complete: ${detail}`,
+        error: detail,
+      }
+    }
     return {
-      outcome: signal.aborted ? 'interrupted' : 'failed',
+      kind: 'terminal',
+      outcome: 'failed',
       hasWrittenReply: false,
       summary: `Codex continuation did not complete: ${detail}`,
       error: detail,
@@ -106,16 +126,28 @@ export async function runNativeProviderTurn(opts: {
   )?.trim()
 
   if (signal.aborted) {
+    if (finalText && finalText.length > 0) {
+      return {
+        kind: 'terminal',
+        outcome: 'interrupted',
+        hasWrittenReply: true,
+        summary: finalText,
+        conversationRef: opaqueRunRef,
+        error: res.stderr.trim() || 'Interrupted',
+      }
+    }
     return {
+      kind: 'uncertain',
       outcome: 'interrupted',
-      hasWrittenReply: Boolean(finalText && finalText.length > 0),
-      summary: finalText ?? 'Turn interrupted.',
+      hasWrittenReply: false,
+      summary: 'Turn interrupted before a final reply was confirmed.',
       conversationRef: opaqueRunRef,
       error: res.stderr.trim() || 'Interrupted',
     }
   }
   if (res.code !== 0) {
     return {
+      kind: 'terminal',
       outcome: 'failed',
       hasWrittenReply: Boolean(finalText && finalText.length > 0),
       summary:
@@ -126,6 +158,7 @@ export async function runNativeProviderTurn(opts: {
     }
   }
   return {
+    kind: 'terminal',
     outcome: 'completed_turn',
     hasWrittenReply: Boolean(finalText && finalText.length > 0),
     summary:

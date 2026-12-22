@@ -13,6 +13,7 @@ import { runSubprocess, sanitizedEnv } from './subprocess.ts'
 import {
   classifyTargetDomain,
   loadTargetsConfig,
+  resolveColleagueViaWorker,
   resolveProjectPolicy,
   type DelegationTarget,
   type ProjectPolicy,
@@ -358,7 +359,6 @@ export function createAgentDelegationExecutor(
         cfg.projects,
         boardPolicies,
       )
-      const effectiveCfg = { ...cfg, projects: effectiveProjects }
 
       const targetDomain = classifyTargetDomain(target)
       if (effectiveProjects.length === 0) {
@@ -375,17 +375,16 @@ export function createAgentDelegationExecutor(
         }
       }
 
-      const policy = resolveProjectPolicy(effectiveCfg, projectName)
-      if (!policy) {
+      const resolved = await resolveColleagueViaWorker({
+        configPath,
+        project: projectName,
+        colleague: target.name,
+        boardPolicies,
+      })
+      if (!resolved.ok) {
         return {
           allowed: false as const,
-          reason: `Project "${projectName}" is not listed in worker targets.toml [projects.*] policy (fail-closed).`,
-        }
-      }
-      if (targetDomain && !policy.allowedDomains.includes(targetDomain)) {
-        return {
-          allowed: false as const,
-          reason: `Worker target "${target.name}" (${targetDomain}) is not allowed for project "${projectName}" (allowed: ${policy.allowedDomains.join(', ')}).`,
+          reason: resolved.message,
         }
       }
       lastAuthorizedConfig = cfg
@@ -443,6 +442,7 @@ export function createAgentDelegationExecutor(
           await mkdir(runDir, { mode: 0o700 })
         } catch (err) {
           return {
+            kind: 'not_sent',
             outcome: 'failed',
             hasWrittenReply: false,
             summary: err instanceof Error ? err.message : String(err),
@@ -477,6 +477,7 @@ export function createAgentDelegationExecutor(
       })
       if (!resolvedWs.ok) {
         return {
+          kind: 'not_sent',
           outcome: 'failed',
           hasWrittenReply: false,
           summary: `${resolvedWs.reason} ${resolvedWs.remediation}`,
@@ -513,6 +514,7 @@ export function createAgentDelegationExecutor(
           workspace = materialized.worktreeDir
         } catch (err) {
           return {
+            kind: 'not_sent',
             outcome: 'failed',
             hasWrittenReply: false,
             summary: `Failed to materialize isolated worktree: ${err instanceof Error ? err.message : String(err)}`,
@@ -579,6 +581,7 @@ export function createAgentDelegationExecutor(
         }
 
         return {
+          kind: 'not_sent',
           outcome: 'failed',
           hasWrittenReply: false,
           summary: `Unsupported target configuration for "${target.name}".`,
@@ -591,6 +594,7 @@ export function createAgentDelegationExecutor(
         if (
           materialized &&
           !signal.aborted &&
+          turnResult.kind === 'terminal' &&
           turnResult.outcome === 'completed_turn'
         ) {
           try {
@@ -606,6 +610,7 @@ export function createAgentDelegationExecutor(
             }
           } catch (err) {
             return {
+              kind: 'terminal',
               outcome: 'failed',
               hasWrittenReply: turnResult.hasWrittenReply,
               summary: `Worker completed turn but checkpoint export was refused: ${err instanceof Error ? err.message : String(err)}`,

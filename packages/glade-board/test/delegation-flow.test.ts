@@ -294,9 +294,9 @@ test('runWorkerTask parks requiresReconciliation outcomes on needs_reconciliatio
       },
       async executeTurn() {
         return {
+          kind: 'uncertain',
           outcome: 'interrupted',
           hasWrittenReply: false,
-          requiresReconciliation: true,
           summary: 'Detached AHP owner still running after poll deadline.',
           conversationRef: '{"threadKey":"t1","assignmentRef":{"id":"a1"}}',
         }
@@ -357,6 +357,7 @@ test('runWorkerTask aborts before dispatch if lease expired during preflight', a
       async executeTurn() {
         executeCalled = true
         return {
+          kind: 'terminal',
           outcome: 'completed_turn',
           hasWrittenReply: true,
           summary: 'should not run',

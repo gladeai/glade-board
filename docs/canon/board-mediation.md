@@ -1,33 +1,154 @@
 # Board Mediation & Cross-Agent Delegation
 
-Present-tense reference for `@gladeai/glade-board-protocol` (also re-exported at `@gladeai/glade-board/protocol`), `@gladeai/glade-board`, and `glade-worker` inside [`gladeai/glade-board`](https://github.com/gladeai/glade-board).
+Normative present-tense specification for `@gladeai/glade-board-protocol` (re-exported at `@gladeai/glade-board/protocol`), `@gladeai/glade-board`, and `glade-worker` inside [`gladeai/glade-board`](https://github.com/gladeai/glade-board).
 
-## Layer & Package Split
+---
 
-- **`@gladeai/glade-board-protocol`** (browser-safe, zero Node.js dependencies; re-exported via `@gladeai/glade-board/protocol`):
-  - **`/board`** — static channel-access requirements (`Board.channel`, `Board.read`, `boardAccessOf`), versioned block formatting (`formatBoardBlock`), read-only `BoardReads`, and the portable `BoardHandle` / `BoardClaimProof` / `HeldBoardTask` / `BoardAttachment` contract.
-  - **`/protocol`** — typed protocol primitives (`defineProtocol`, `protocolBoardSchemas`, `formatProtocolFrame`, `reduceProtocolThread`).
-  - **`/collaboration`** — `gladeDelegationProtocol` (built with `defineProtocol` over single-source `StandardSchemaV1 & StandardJSONSchemaV1` schemas for `glade.assignment@1`, `glade.delivery@1`, `glade.verdict@1`, `glade.receipt@1`, `glade.review@1`, `glade.steer@1`, and `glade.cancel@1`), Board JSON Schema registrations (`COLLABORATION_BOARD_SCHEMAS`), strict constraint/steering/dispatch guards (`checkTargetConstraints`, `evaluateSteer`, `canDispatchAssignment`), idempotent thread operations (`createAssignment`, `postDelivery`, `postVerdictAndHold`, `recordReviewAndSettle`, `continueOnThread`), and a diagnostic thread reader (`readCollaborationThread`).
-  - **`/panel`** — `multiSeatPanelProtocol` (`panel@1`, built with `defineProtocol`) for structured multi-seat architectural design reviews (`panel.panel-open@1`, `panel.seat-verdict@1`, `panel.rebuttal-request@1`, `panel.synthesis@1`), Board JSON Schema registrations (`MULTI_SEAT_PANEL_BOARD_SCHEMAS`), pure thread reduction (`readMultiSeatPanelThread`), and idempotent Board helpers (`openMultiSeatPanel`, `postSeatVerdict`, `postPanelRebuttal`, `postPanelSynthesis`).
-- **`@gladeai/glade-board`** (Node >= 24, `@vercel/board ^0.86.1`): thin TypeScript coordination layer that projects `BoardHandle` onto [▲ board](https://vercel.com/docs/board) (`createVercelBoardHandle`, `ensureCollaborationSchemas`), provides one-command setup, a versioned managed install with lockstep `glade-board update`, owner-authenticated `glade-board fleet update` (`glade.fleet-update@1` on `delegation/control`), supervised workers (`glade-board setup | update | fleet update | fleet status | up | status | logs | stop | init | project add | targets | worker | delegate | inspect | review | cancel | unblock | fetch | publish | mcp`), TTL-bounded worker presence (`delegation/workers`), startup claim reconciliation (`sweepPersistedClaims`), the projected web inspector, and a stdio MCP caller surface (`glade-board mcp`).
-- **`glade-worker`** (`crates/glade-worker`, distributed via lockstep `@gladeai/glade-board-<os>-<arch>` optional packages): unified native Rust engine owning machine-local mechanics — `targets.toml` configuration and billing policy evaluation, `doctor` and usage probes, environment variable scrubbing, host execution across VS Code (AHP), Claude Code, Antigravity, and Codex, and Git worktree checkpoints.
+## 1. Layer & Package Split
 
-## Core Invariants
+| Layer | Package / Binary | Responsibility |
+| --- | --- | --- |
+| **Pure protocol** | `@gladeai/glade-board-protocol` | Browser-safe, zero-Node.js contracts: `BoardHandle`, `defineProtocol`, `gladeDelegationProtocol` (`glade.*@1`), `multiSeatPanelProtocol` (`panel@1`), `sessions` schemas, and pure round decisions (`selectCurrentRound`, `decideDispatch`, `decideRecovery`, `decideConsumption`, `decideCancellation`, `deriveDisposition`). |
+| **Board coordinator & supervisor** | `@gladeai/glade-board` | Node `>= 24` runtime projecting `BoardHandle` onto [`@vercel/board`](https://vercel.com/docs/board): schema registration, owner-verified record channels (`records.ts`), supervised worker loops, Board SSE `sessions/rpc` wakeups, `BoardCoordinator`, `listBoardThreads` summaries, projected web inspector, CLI, and stdio MCP server (`glade-board mcp`). |
+| **Native machine engine** | `glade-worker` (`crates/glade-worker`) | Authoritative Rust engine distributed via lockstep `@gladeai/glade-board-<os>-<arch>` packages. Sole parser and resolver for `targets.toml` and billing/project policies (`glade-worker config load|resolve --json`), `doctor` probes, environment scrubbing, harness execution (VS Code AHP, Claude Code, Antigravity, Codex), and Git worktree checkpoints. |
 
-1. **Author-immutable blocks carry authority; labels are routing hints only.** All protocol state (`assignment`, `delivery`, `verdict`, `receipt`, `review`, `steer`, `cancel`) is read strictly from validated message blocks. `readCollaborationThread` surfaces schema, version, dangling-review, and self-review anomalies as explicit `diagnostics`.
-2. **Explicit fencing proofs and lease-fenced writes.** `tasks.claim` returns `{ taskId, epoch, token, expiresAt, held }`, renewals schedule from granted `expiresAt`, and workers re-verify ownership before writing `answered` or `glade.verdict@1` (returning `lease_lost` instead of posting an obsolete verdict). On restart, `sweepPersistedClaims` reconciles any claim files left on disk.
-3. **Idempotent writes and `replay: 'never'` enforcement.** Protocol block writes supply deterministic `idempotencyKey`s. `canDispatchAssignment` refuses blind re-dispatch whenever an existing attempt for the same `assignmentId` reached `started`, `sent_unanswered`, `answered`, or already has a verdict (only `not_sent` or no prior attempt permits dispatch). Workers repair missing holds (`awaiting_review` / `needs_reconciliation`).
-4. **Worker completion is distinct from independent review.** Workers post `glade.verdict@1` and place the task in `blocked` (`kind: 'awaiting_review'`). Coordinators verify the verdict outcome and latest-round match directly from the thread's immutable block before settling (`assign → unblock → claim → complete/fail`), and active multi-round reviews stay on one thread via `continueOnThread` (`needs_followup` + Round N `glade.assignment@1` pinned to Round 1's `machine` + `unblock`).
-5. **Strict machine, target, workspace, and domain boundaries.** `runWorkerTask` releases tasks pinned to another `machine`, enforces worker-side `[projects.*].allowed_domains` and `checkTargetConstraints` before invoking any harness, resolves execution directories strictly from the worker's `[projects.*].workspace` (never falling back to `$HOME`), strips conflicting API-key and endpoint env vars, and rejects mismatches with a `constraint_mismatch` verdict rather than quietly substituting models, accounts, or workspaces.
+`targets.toml` and billing policy resolution MUST NOT be duplicated in TypeScript. If `glade-worker` is unavailable, config loading and colleague resolution fail explicitly rather than falling back to a divergent implementation.
 
-## Current round and cancellation
+---
 
-`selectCurrentRound(readCollaborationThread(thread))` scopes execution evidence to the latest assignment and binds receipts and reviews to its verdict message. `decideDispatch`, `decideRecovery`, `decideConsumption`, and `decideCancellation` are pure decisions over this evidence. `deriveDisposition` reports coordinator intent separately from Board scheduling and worker outcome. A post-read rejection can coexist with a completed task; a canceled assignment can retain a failed worker verdict.
+## 2. Protocol Frames & Authority
 
-`BoardCoordinator.cancel` and `board_cancel` abandon an outstanding coordinator-owned agent assignment. A ready task is reserved with an owner-level `cancel_pending` hold; an existing `missing_workspace`, `needs_reconciliation`, or eligible `awaiting_review` hold stays in place. Only `failed` verdicts can be canceled, and `awaiting_review` requires one. The caller must match the assignment author, host, session and latest assignment ID. A claim, receipt, review or successor prevents cancellation. Abandoning uncertain delivery does not stop a remote process or imply that it never ran.
+Author-immutable validated message blocks carry protocol authority. Message labels (e.g., `glade.decision`, `glade.machine`) are routing and indexing hints only and never override block state. `readCollaborationThread` records schema, version, dangling-review, and self-review anomalies as explicit `diagnostics`.
 
-After validating the hold, the coordinator posts a `noSync` cancellation keyed by thread and assignment, verifies the persisted frame and hold, and confirms native cancellation with a reason referencing the frame. A pending operation can be retried with the same reason. Canceled tasks appear in `recent` and `canceled`, not in `active` or `open`. Cancellation is never a review decision.
+| Schema | Posted By | `noSync` | Idempotency Key | Authoritative Meaning |
+| --- | --- | --- | --- | --- |
+| `glade.assignment@1` | Coordinator (task root or round reply) | `false` | `assign-<uuid>` / caller-supplied `assignmentId` | Defines the round's task contract: project, workspace mode, target profile & constraints, `replay` policy, provenance (`origin`), `reviewer`, optional `reviewPolicy`, `predecessor`, and `inputCheckpoint`. |
+| `glade.delivery@1` | Worker (holding active claim) | `true` | `<threadId>:<assignmentId>:<attemptId>:<transportState>` | Attests transport progression (`started`, `not_sent`, `sent_unanswered`, `answered`) with machine, host, account, and model attestation. |
+| `glade.verdict@1` | Worker (lease-fenced) | `false` | `<threadId>:<assignmentId>:<attemptId>:verdict` | Records terminal worker outcome (`completed_turn`, `failed`, `constraint_mismatch`), `contributionId`, `hasWrittenReply`, optional `checkpoint`, and optional `verdictAttachment`. |
+| `glade.receipt@1` | Coordinator (read-to-settle) | `true` | `<threadId>:<assignmentId>:<verdictMessageId>:receipt` | Records that the owning coordinator read a `completed_turn` verdict with a written reply (`reviewer: 'coordinator'`). |
+| `glade.review@1` | Reviewer (human or coordinator, never self) | `false` | `<threadId>:<assignmentId>:<verdictMessageId>:<decision>` | Independent judgment (`accepted`, `rejected`, `needs_followup`) bound to `verdictMessageId` and `contributionId`. |
+| `glade.steer@1` | Coordinator | `false` | Caller/round-scoped | In-flight or follow-up steering directive evaluated by `evaluateSteer`. |
+| `glade.cancel@1` | Original coordinator author | `true` | `<threadId>:<assignmentId>:cancel` | Coordinator abandonment proof bound to `assignmentId`, `previousState`, `previousBlockKind`, optional `verdictMessageId`/`attemptId`, and coordinator `origin`. |
 
-## Large verdicts
+---
 
-For replies over 10,000 characters, `postVerdictAndHold` keeps a short inline preview and uploads the UTF-8 Markdown as `verdict.md` alongside any checkpoint. The optional `glade.verdict@1` field `verdictAttachment` carries the attachment ID, name, byte size, SHA-256 and character count. Without upload support, or over the 2 MiB byte limit, the preview indicates truncation. Inspection verifies the attachment against the verdict message and digest before replacing the preview; failed verification preserves the preview and reports a diagnostic.
+## 3. Task Lifecycle & Hold Authority
+
+Board task state coordinates scheduling and mutual exclusion; protocol blocks record immutable execution and judgment evidence.
+
+| Board State | `blockKind` | Who Enters | Fencing Required | Meaning & Allowed Next Transitions |
+| --- | --- | --- | --- | --- |
+| `ready` | — | Coordinator (`createAssignment`, `continueOnThread`, `unblock`) or Worker (`release`) | Claim release requires lease proof | Queued for an eligible worker to `claim`, or for the owning coordinator to reserve via `cancel_pending`. |
+| `claimed` | — | Worker (`tasks.claim`) | Grants `{ epoch, token, expiresAt }` | Single active worker holds an exclusive lease. Worker renews from `expiresAt`; lease-fenced `block`/`complete`/`fail`/`release` required. |
+| `blocked` | `awaiting_review` | Worker (`postVerdictAndHold` / `recoverClaim`) | Lease-fenced | Worker recorded a verdict (`completed_turn` or `failed`) and yielded to independent review, read-to-settle consumption, or cancellation (for `failed` verdicts only). |
+| `blocked` | `needs_reconciliation` | Worker (on `uncertain` delivery or `replay: 'never'` recovery) | Lease-fenced | Prior attempt reached `started` or `sent_unanswered` without a verdict. Blind re-dispatch is forbidden; human/coordinator must inspect or abandon via `glade.cancel@1`. |
+| `blocked` | `missing_workspace` | Worker (when `workspaceMode: 'required'` and no local checkout) | Lease-fenced | Eligible worker has no local workspace path for the project; operator may configure workspace and `unblock`, or coordinator may cancel. |
+| `blocked` | `cancel_pending` | Owning coordinator (Phase 1 of `cancelRound`) | Owner-level `tasks.block` | Atomically excludes workers from claiming a `ready` task while Phase 2 (`glade.cancel@1`) and Phase 3 (`tasks.cancel`) complete. `assertNotCanceling` forbids `unblock` or round mutations. |
+| `completed` | — | Coordinator (`recordReviewAndSettle` on `accepted`, `settleConsumedThread` on `glade.receipt@1`) or Worker (`auto_complete`) | Lease-fenced | Task scheduling is closed. A post-read `glade.review@1` (`rejected` or `accepted`) MAY still be appended on a read-settled thread without mutating Board state. |
+| `failed` | — | Coordinator (`recordReviewAndSettle` on `rejected`) or Worker (`constraint_mismatch`) | Lease-fenced | Terminal failure. Distinguished in projections by whether a `rejected` review exists (`rejected`) or not (`worker_failed`). |
+| `canceled` | — | Coordinator (Phase 3 of `cancelRound`) or external Board operator | Owner-level `tasks.cancel` | Abandoned. Excluded from `active` and `open` queries; visible in `recent` and `canceled`. Never treated as a review decision. |
+
+---
+
+## 4. Replay & Fencing Invariants
+
+1. **Explicit fencing proofs:** `tasks.claim` returns `{ taskId, epoch, token, expiresAt, held }`. Workers persist claim proofs on disk (`FileClaimStore`) before touching the thread and remove them only after convergence completes.
+2. **Lease-fenced terminal writes:** Workers re-verify lease ownership (`held.renew`) immediately before publishing `answered` or `glade.verdict@1`. A lost lease aborts publication (`status: 'lease_lost'`) so an expired worker cannot overwrite a newer attempt.
+3. **`replay: 'never'` enforcement (`decideDispatch`):** `selectCurrentRound(view)` scopes deliveries, verdicts, receipts, reviews, and cancellations to the latest `glade.assignment@1`. `decideDispatch(round)` allows execution ONLY when:
+   - no `glade.verdict@1` exists for the current `assignmentId`, AND
+   - every existing `glade.delivery@1` attempt for the current `assignmentId` settled in `transportState: 'not_sent'`.
+   Any attempt remaining in `started`, `sent_unanswered`, or `answered` blocks re-dispatch with `reason: 'uncertain_delivery'`.
+4. **Strict target, machine, workspace, and domain boundaries:** Workers release tasks pinned to another `machine`, enforce `[projects.*].allowed_domains` and `checkTargetConstraints` before invoking any harness, resolve workspaces strictly from `[projects.*].workspace` (never falling back to `$HOME`), scrub conflicting API-key and endpoint environment variables, and emit a `constraint_mismatch` verdict + `failed` task state on mismatch rather than silently substituting models, accounts, or workspaces.
+
+---
+
+## 5. Discriminated Runner Outcomes & Unified Partial-Write Recovery
+
+All execution backends (`native-runner.ts`, `ahp-runner.ts`, `executor.ts`) return a discriminated `TurnExecutionResult` to `worker.ts` rather than encoding transport uncertainty in ad-hoc error strings:
+
+| `kind` | Transport Meaning | Worker Action |
+| --- | --- | --- |
+| `'not_sent'` | Harness was never dispatched (spawn failure, pre-dispatch rejection, missing binary/auth, or `constraint_mismatch`). | Records `glade.delivery@1` (`transportState: 'not_sent'`). If `retryable: true`, releases the claim (`status: 'released_not_sent'`) so a healthy worker can cleanly claim and dispatch under `replay: 'never'`. Otherwise posts a `failed` or `constraint_mismatch` verdict and holds/fails. |
+| `'uncertain'` | Request may have reached the remote harness (timeout, dropped connection, mid-turn process kill) and cannot be safely replayed. | Records `glade.delivery@1` (`transportState: 'sent_unanswered'`) and holds the task in `needs_reconciliation`. |
+| `'terminal'` | Harness finished with a definitive result (`completed_turn`, `failed`, or `constraint_mismatch`). | Re-verifies lease, records `answered`, uploads any worktree checkpoint, and executes `postVerdictAndHold` (or `fail` for `constraint_mismatch`, `complete` for `auto_complete`). |
+
+### Unified Post-Verdict & Partial-Write Recovery (`decideRecovery` + `recoverClaim`)
+
+All four recovery paths in `worker.ts` — startup `sweepPersistedClaims`, stale persisted-proof takeover, `replay: 'never'` guard (`checkReplay`), and catch-block partial-write failures after dispatch — delegate to a single decision function `decideRecovery(round, assignmentId)` and executor `recoverClaim`:
+
+| `decideRecovery` Action | Trigger Condition | `recoverClaim` Transition |
+| --- | --- | --- |
+| `'release'` | Stale proof (`round.assignmentId !== assignmentId`), `round.cancellation` exists, or `decideDispatch(round).allowed === true` (no prior sent attempt). | `held.release()` |
+| `'needs_reconciliation'` | `decideDispatch` reports `uncertain_delivery` (`started` / `sent_unanswered` / `answered` without a verdict). | `held.block(..., { kind: 'needs_reconciliation' })` |
+| `'fail'` | Current round has a `constraint_mismatch` verdict. | `held.fail(...)` |
+| `'complete'` | `assignment.reviewPolicy === 'auto_complete'` and current round has a `completed_turn` verdict. | `held.complete(...)` |
+| `'awaiting_review'` | Current round has a `completed_turn` or `failed` verdict requiring review or consumption. | `held.block(..., { kind: 'awaiting_review' })`, then checks `decideConsumption` to converge any already-recorded `glade.receipt@1`. |
+
+---
+
+## 6. Provenance, Read-to-Settle Consumption & Continuations
+
+- **Provenance:** `glade.assignment@1` records `origin` (`{ kind: 'human' | 'agent', host?, sessionId?, label? }`) and `reviewer` (`'human' | 'coordinator'`). Human-reviewed threads stay in the human inbox until reviewed; coordinator-reviewed threads settle automatically when consumed by their owning coordinator.
+- **Read-to-settle (`decideConsumption`):** When `board_inspect` / `BoardCoordinator.inspect({ settle: true, consumer })` reads a `reviewer: 'coordinator'` thread with a `completed_turn` verdict and `hasWrittenReply: true`, no existing `review`, no `cancellation`, and task state `ready`, `claimed`, or `blocked(awaiting_review)`:
+  - Host and session mismatches (`origin.host` / `origin.sessionId` vs. `consumer`) skip settlement (`settlementSkipped: 'host_mismatch' | 'session_mismatch'`) so observer agents cannot prematurely close another session's delegation.
+  - Matching consumers record `glade.receipt@1` and converge the Board task to `completed` (`result: 'Consumed via board_inspect'`).
+  - If the task is still `claimed` while the receipt is written (`decideConsumption === 'wait'`), the worker's `convergeAfterHold` completes convergence once its hold lands.
+- **Multi-round continuations:**
+  - Active threads (`awaiting_review`) continue in place via `continueOnThread` (`needs_followup` review, Round N `glade.assignment@1` pinned to Round 1's `machine`, unset `glade.decision`, `unblock`).
+  - Already-settled threads continue via `continueInLinkedTask`, stamping `glade.decision = 'needs_followup'` on Round 1 and creating a linked Round 2 task referencing `predecessor.threadId`.
+
+---
+
+## 7. `glade.cancel@1` 3-Phase Race-Safe Cancellation
+
+`BoardCoordinator.cancel` and `cancelRound` abandon an outstanding coordinator-owned agent assignment without racing an active worker claim:
+
+1. **Eligibility (`decideCancellation`):** Requires the exact original author (`sameAuthor`), `reviewer === 'coordinator'`, `origin.kind === 'agent'`, matching `origin.host` and `origin.sessionId`, latest `assignmentId`, a trimmed reason of 1–900 characters, no malformed blocks, no receipt/review, and no non-`failed` verdicts. Only `ready` tasks or `blocked` tasks in `cancel_pending`, `missing_workspace`, `needs_reconciliation`, or `awaiting_review` (with a `failed` verdict) are eligible. An active `claimed` task is refused.
+2. **Phase 1 — Reserve (`ready` only):** `board.tasks.block(threadId, '[cancel:<sha256(assignmentId)>] <reason>', { kind: 'cancel_pending' })`. Because native `tasks.cancel` can terminate a racing claim, reserving via an owner-level block atomically excludes claimants before posting the cancellation frame. Existing eligible holds remain in place.
+3. **Phase 2 — Post frame:** Posts `noSync: true` `glade.cancel@1` with deterministic idempotency key `<threadId>:<assignmentId>:cancel`, capturing `previousState`, `previousBlockKind`, `verdictMessageId`, and `attemptId`.
+4. **Phase 3 — Confirm native cancellation:** Verifies the persisted frame and hold, then calls `board.tasks.cancel(threadId, '[glade.cancel@1:<cancelMessageId>] <reason>')`.
+5. **Retry & safety:** Every phase re-reads the thread to verify persisted progress; a partial failure leaves `cancellation_pending` and can be retried idempotently with the same `assignmentId` and `reason`. Abandoning an `uncertain` delivery does not terminate a remote harness process or assert that it never executed.
+
+---
+
+## 8. Strict Owner-Only Record Channels
+
+Non-task operational records stored in Board channels are verified through a single shared reader (`packages/glade-board/src/records.ts`). Every accepted record MUST satisfy all of the following fail-closed invariants:
+
+- `board.me()` resolves a non-empty, non-`'unknown'` `actor` and `principal` with `profile === null` (agent-profile handles cannot read or authorize owner records).
+- `msg.by.actor === ownerActor && msg.by.profile === null` (rejects both foreign teammates on a shared Board and agent profiles impersonating the owner via `board.as(profile)`).
+- `msg.deleted === false`, `msg.from === null` (rejects externally synced bridge messages), `msg.editedAt === null` (prevents post-hoc mutation), and `msg.re === null` for root channel records.
+
+| Channel | Module | `requirePerson` | Purpose |
+| --- | --- | --- | --- |
+| `delegation/control` | `fleet.ts` | `true` | Owner-authenticated `glade.fleet-update@1` rollout directives and `glade.fleet-update-status@1` replies. |
+| `delegation/workers` | `presence.ts` | `false` | TTL-bounded machine readiness snapshots (`GLADE_WORKER_PRESENCE_V1`). |
+| `delegation/policies` | `policies.ts` | `false` | Account-wide `[projects.*]` billing policies (`GLADE_PROJECT_POLICY_V1`; machine-local `workspace` paths are never synced). |
+| `sessions/presence`, `sessions/triage`, `sessions/rpc` | `sessions/registry.ts` | `true` on `sessions/rpc`; `false` on presence/triage | Cross-machine session discovery, triage records, and transcript RPCs. |
+
+The supervisor drives `sessions/rpc` handling via `@vercel/board` SSE (`raw.events({ channel: 'sessions/rpc' })`) for sub-second wakeups on root `message.posted` events and stream `live` transitions, coalescing concurrent wakeups and keeping only a 60-second safety fallback timer (`SESSION_RPC_FALLBACK_INTERVAL_MS`).
+
+---
+
+## 9. Worktree Checkpoints & Large Verdict Attachments
+
+- **Worktree checkpoints (`workspaceMode: 'worktree'`):** Inbound (`--dirty`) and outbound worker diffs are packaged by `glade-worker` as thin Git bundles (`4 MiB` v1 limit), refusing blocked secret paths, uploaded as Board attachments, and referenced by `{ attachmentId, baseOid, commitOid, treeOid, sha256, files, diffstat }` in `glade.assignment@1` (`inputCheckpoint`) or `glade.verdict@1` (`checkpoint`).
+- **Large verdicts:** Replies exceeding 10,000 characters store an inline preview in `glade.verdict@1` and upload the full UTF-8 Markdown as `verdict.md` (up to `2 MiB`) referenced by `verdictAttachment: { id, name, size, sha256, totalChars }`. Inspection verifies attachment binding to the verdict message, content type (`text/markdown`), byte length, SHA-256 digest, UTF-8 validity, and character count before expanding; any verification error preserves the inline preview and emits `verdict_attachment_error`.
+
+---
+
+## 10. 5-Way Projection & `BoardThreadSummary` Disposition Semantics
+
+Full thread inspection (`deriveDisposition(selectCurrentRound(view))`) and O(1) list views (`listBoardThreads` returning `BoardThreadSummary` from `board.tasks.list({ latest: true })` with zero N+1 `board.thread()` fetches) separate coordinator intent from Board task scheduling and worker outcome:
+
+| `disposition` | `cancelOrigin` | Full-Thread / List-Summary Condition |
+| --- | --- | --- |
+| `canceled_by_coordinator` | `'coordinator'` | `state === 'canceled'` AND verified `noSync` `glade.cancel@1` by the original coordinator author/origin whose `[glade.cancel@1:<msgId>] <reason>` exactly equals `task.reason`. |
+| `canceled_externally` | `'external'` | `state === 'canceled'` without a matching verified `glade.cancel@1` reason (e.g., manual Board cancellation or spoofed reason). |
+| `cancellation_pending` | `'coordinator'` | `blockKind === 'cancel_pending'`, OR `state === 'blocked'` with a verified `glade.cancel@1` posted while awaiting Phase 3 `tasks.cancel`. |
+| `rejected` | — | Latest review decision is `'rejected'` (takes precedence over both `state === 'failed'` and post-read `state === 'completed'`). |
+| `worker_failed` | — | Not canceled or rejected, AND either `state === 'failed'` (e.g., `constraint_mismatch`) OR latest `glade.verdict@1` has `outcome` `'failed'` or `'constraint_mismatch'` (e.g., awaiting review after a failed turn). |
+| `accepted` | — | Latest review decision is `'accepted'`. |
+| `needs_followup` | — | Latest review decision is `'needs_followup'` (e.g., Round 1 settled and linked to Round 2). |
+| `consumed` | — | Verified `glade.receipt@1` (or `state === 'completed'` with `result === 'Consumed via board_inspect'`) and no subsequent review. |
+| `outstanding` | — | All other states (`ready`, `claimed`, `blocked` awaiting review with a `completed_turn` verdict, `missing_workspace`, or `needs_reconciliation`). |

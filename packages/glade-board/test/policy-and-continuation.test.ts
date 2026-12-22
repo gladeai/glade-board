@@ -24,14 +24,17 @@ import {
   type WorkerPresenceRecord,
 } from '../src/presence.ts'
 import { addProjectPolicy, initTargetsToml } from '../src/setup.ts'
-import {
-  parseTargetsConfig,
-  resolveColleagueForProject,
-} from '../src/targets.ts'
+import { loadTargetsConfig, resolveColleagueViaWorker } from '../src/targets.ts'
 
 describe('targets.toml policies, aliases, and setup helpers', () => {
-  it('parses real TOML (comments, multiline arrays, Windows paths), resolves aliases, and fails closed', () => {
-    const config = parseTargetsConfig(`
+  it('parses real TOML (comments, multiline arrays, Windows paths), resolves aliases, and fails closed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-board-policy-parse-'))
+    const configPath = join(dir, 'targets.toml')
+    const badPath = join(dir, 'bad.toml')
+    try {
+      await writeFile(
+        configPath,
+        `
 [targets.work-analyst]
 backend = "ahp"
 domain = "work"
@@ -56,59 +59,65 @@ prefer_domain = "work"
 allowed_domains = ["personal", "work"]
 prefer_domain = "personal"
 workspace = "C:\\\\Users\\\\dev\\\\repo"
-`)
+`,
+      )
 
-    const ossAnalyst = resolveColleagueForProject(
-      config,
-      'oss-org/daily',
-      'analyst',
-    )
-    assert.equal(ossAnalyst.ok, true)
-    if (ossAnalyst.ok) {
-      assert.equal(ossAnalyst.targetName, 'personal-gemini')
-      assert.equal(ossAnalyst.domain, 'personal')
-      assert.equal(ossAnalyst.resolvedViaAlias, true)
-      assert.equal(ossAnalyst.policy?.workspace, 'C:\\Users\\dev\\repo')
-    }
+      const ossAnalyst = await resolveColleagueViaWorker({
+        configPath,
+        project: 'oss-org/daily',
+        colleague: 'analyst',
+      })
+      assert.equal(ossAnalyst.ok, true)
+      if (ossAnalyst.ok) {
+        assert.equal(ossAnalyst.targetName, 'personal-gemini')
+        assert.equal(ossAnalyst.domain, 'personal')
+        assert.equal(ossAnalyst.resolvedViaAlias, true)
+        assert.equal(ossAnalyst.policy?.workspace, 'C:\\Users\\dev\\repo')
+      }
 
-    const workAnalyst = resolveColleagueForProject(
-      config,
-      'acme-work/app',
-      'analyst',
-    )
-    assert.equal(workAnalyst.ok, true)
-    if (workAnalyst.ok) {
-      assert.equal(workAnalyst.targetName, 'work-analyst')
-      assert.equal(workAnalyst.domain, 'work')
-    }
+      const workAnalyst = await resolveColleagueViaWorker({
+        configPath,
+        project: 'acme-work/app',
+        colleague: 'analyst',
+      })
+      assert.equal(workAnalyst.ok, true)
+      if (workAnalyst.ok) {
+        assert.equal(workAnalyst.targetName, 'work-analyst')
+        assert.equal(workAnalyst.domain, 'work')
+      }
 
-    const deniedPersonalOnWork = resolveColleagueForProject(
-      config,
-      'acme-work/app',
-      'personal-gemini',
-    )
-    assert.equal(deniedPersonalOnWork.ok, false)
-    if (!deniedPersonalOnWork.ok) {
-      assert.equal(deniedPersonalOnWork.code, 'domain_not_allowed')
-    }
+      const deniedPersonalOnWork = await resolveColleagueViaWorker({
+        configPath,
+        project: 'acme-work/app',
+        colleague: 'personal-gemini',
+      })
+      assert.equal(deniedPersonalOnWork.ok, false)
+      if (!deniedPersonalOnWork.ok) {
+        assert.equal(deniedPersonalOnWork.code, 'domain_not_allowed')
+      }
 
-    const unlisted = resolveColleagueForProject(
-      config,
-      'unknown-org/secret',
-      'analyst',
-    )
-    assert.equal(unlisted.ok, false)
-    if (!unlisted.ok) {
-      assert.equal(unlisted.code, 'unlisted_project')
-      assert.match(unlisted.remediation, /glade-board project add/)
-    }
+      const unlisted = await resolveColleagueViaWorker({
+        configPath,
+        project: 'unknown-org/secret',
+        colleague: 'analyst',
+      })
+      assert.equal(unlisted.ok, false)
+      if (!unlisted.ok) {
+        assert.equal(unlisted.code, 'unlisted_project')
+        assert.match(unlisted.remediation, /glade-board project add/)
+      }
 
-    assert.throws(() =>
-      parseTargetsConfig(`
+      await writeFile(
+        badPath,
+        `
 [projects."bad/*"]
 allowed_domains = []
-`),
-    )
+`,
+      )
+      await assert.rejects(() => loadTargetsConfig(badPath))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('scaffolds targets.toml with initTargetsToml and updates policies atomically with addProjectPolicy', async () => {
@@ -123,13 +132,11 @@ allowed_domains = []
         allowedDomains: ['personal', 'work'],
         preferDomain: 'personal',
       })
-      const raw = await readFile(configPath, 'utf8')
-      const parsed = parseTargetsConfig(raw)
-      const resolved = resolveColleagueForProject(
-        parsed,
-        'example-org/demo',
-        'reviewer',
-      )
+      const resolved = await resolveColleagueViaWorker({
+        configPath,
+        project: 'example-org/demo',
+        colleague: 'reviewer',
+      })
       assert.equal(resolved.ok, true)
       if (resolved.ok) {
         assert.equal(resolved.targetName, 'personal-claude')
@@ -447,7 +454,10 @@ workspace = ${JSON.stringify(dir)}
     const dir = await mkdtemp(join(tmpdir(), 'glade-board-failclosed-'))
     try {
       // 1. Empty [projects.*] table: role alias must NOT silently default to work.
-      const emptyPoliciesConfig = parseTargetsConfig(`
+      const emptyPoliciesPath = join(dir, 'empty-policies.toml')
+      await writeFile(
+        emptyPoliciesPath,
+        `
 [targets.work-fable]
 backend = "ahp"
 domain = "work"
@@ -459,12 +469,13 @@ domain = "personal"
 [aliases.fable]
 work = "work-fable"
 personal = "personal-claude"
-`)
-      const aliasNoPolicy = resolveColleagueForProject(
-        emptyPoliciesConfig,
-        'wycats/personal-repo',
-        'fable',
+`,
       )
+      const aliasNoPolicy = await resolveColleagueViaWorker({
+        configPath: emptyPoliciesPath,
+        project: 'wycats/personal-repo',
+        colleague: 'fable',
+      })
       assert.equal(aliasNoPolicy.ok, false)
       if (!aliasNoPolicy.ok) {
         assert.equal(aliasNoPolicy.code, 'unlisted_project')
@@ -472,11 +483,11 @@ personal = "personal-claude"
       }
 
       // Explicit target name still resolves when no [projects.*] table exists.
-      const explicitNoPolicy = resolveColleagueForProject(
-        emptyPoliciesConfig,
-        'wycats/personal-repo',
-        'personal-claude',
-      )
+      const explicitNoPolicy = await resolveColleagueViaWorker({
+        configPath: emptyPoliciesPath,
+        project: 'wycats/personal-repo',
+        colleague: 'personal-claude',
+      })
       assert.equal(explicitNoPolicy.ok, true)
 
       // 2. Worker-side checkProjectPolicy: missing targets.toml fails closed.
