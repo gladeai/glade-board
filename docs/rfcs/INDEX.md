@@ -4,9 +4,9 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 0 | 5 | 0 | 0 |
+| 1 | 0 | 1 | 5 | 0 | 0 |
 
-## Proposals (Stage 1)
+## Accepted (Stage 2)
 
 - [0008: Lease-Bound Desktop Grants and Human Handoff](0008-lease-bound-desktop-grants-and-human-handoff.md)
 
