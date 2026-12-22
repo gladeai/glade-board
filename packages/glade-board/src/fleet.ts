@@ -13,6 +13,11 @@ import {
   type NpmRunner,
 } from './install.ts'
 import { resolveLocalBoardPaths } from './local.ts'
+import {
+  readOwnerChannelRecords,
+  readOwnerThreadReplies,
+  type RawBoardRecordMessage,
+} from './records.ts'
 
 export const FLEET_CONTROL_CHANNEL = 'delegation/control'
 export const GLADE_FLEET_UPDATE_SCHEMA = 'glade.fleet-update@1' as const
@@ -292,30 +297,8 @@ function parseFleetStatusPayload(
   }
 }
 
-interface RawBoardMessage {
-  readonly id: string
-  readonly thread?: string | undefined
-  readonly re?: string | null | undefined
-  readonly createdAt?: string | undefined
-  readonly editedAt?: string | null | undefined
-  readonly deleted?: boolean | undefined
-  readonly from?: string | null | undefined
-  readonly by?: {
-    readonly principal?: string | undefined
-    readonly profile?: string | null | undefined
-  }
-  readonly author?: {
-    readonly kind?: string | undefined
-  } | null
-  readonly blocks?: readonly {
-    readonly schema?: string | undefined
-    readonly version?: number | undefined
-    readonly data?: unknown
-  }[]
-}
-
 function extractVerifiedBlock(
-  msg: RawBoardMessage,
+  msg: RawBoardRecordMessage,
   schema: `${string}@${number}`,
 ): unknown | undefined {
   // Trust ONLY server-validated structured `msg.blocks` (never regex-scrape
@@ -602,19 +585,22 @@ export async function postFleetUpdateStatus(
   })
 }
 
-/** Read recent root `glade.fleet-update@1` directives from `delegation/control`. */
+/** Read recent owner-verified root `glade.fleet-update@1` directives from `delegation/control`. */
 export async function readRecentFleetUpdates(
   board: VercelBoard,
   opts: { readonly limit?: number | undefined } = {},
 ): Promise<readonly FleetUpdateDirective[]> {
   try {
-    const page = await board.channel(FLEET_CONTROL_CHANNEL).messages({
-      limit: opts.limit ?? 20,
-    })
+    const messages = await readOwnerChannelRecords(
+      board,
+      FLEET_CONTROL_CHANNEL,
+      {
+        limit: opts.limit ?? 20,
+        requirePerson: true,
+      },
+    )
     const out: FleetUpdateDirective[] = []
-    for (const raw of (page.messages ?? []) as readonly RawBoardMessage[]) {
-      // Only root messages in delegation/control are directives (never replies).
-      if (raw.re !== null && raw.re !== undefined) continue
+    for (const raw of messages) {
       const value = extractVerifiedBlock(raw, GLADE_FLEET_UPDATE_SCHEMA)
       if (!value) continue
       const parsed = parseFleetUpdatePayload(value)
@@ -640,15 +626,16 @@ export async function readRecentFleetUpdates(
   }
 }
 
-/** Read per-machine latest status replies from a fleet-update thread. */
+/** Read owner-verified per-machine latest status replies from a fleet-update thread. */
 export async function readFleetUpdateStatuses(
   board: VercelBoard,
   threadId: string,
 ): Promise<readonly GladeFleetUpdateStatusV1[]> {
   try {
-    const thread = await board.thread(threadId)
     const latestByMachine = new Map<string, GladeFleetUpdateStatusV1>()
-    const replies = (thread.replies ?? []) as readonly RawBoardMessage[]
+    const replies = await readOwnerThreadReplies(board, threadId, {
+      requirePerson: true,
+    })
     for (const raw of replies) {
       const value = extractVerifiedBlock(raw, GLADE_FLEET_STATUS_SCHEMA)
       if (!value) continue

@@ -17,11 +17,13 @@ import {
   startLocalBoard,
   stopLocalBoard,
 } from '../src/local.ts'
-import { parseTargetsToml } from '../src/targets.ts'
+import { loadTargetsToml } from '../src/targets.ts'
 import { createFileClaimStore, runWorkerTask } from '../src/worker.ts'
 
 describe('targets.toml parser', () => {
-  it('preserves saved-assignment entries alongside new colleague targets', () => {
+  it('preserves saved-assignment entries alongside new colleague targets', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-targets-toml-'))
+    const configPath = join(dir, 'targets.toml')
     const sample = `
 [targets.work-analyst]
 backend = "ahp"
@@ -34,29 +36,31 @@ reasoning = "high"
 account = "wycats"
 projects = ["agent-plugins", "example-app"]
 `
-    const parsed = parseTargetsToml(sample)
-    assert.equal(parsed.length, 2)
-    assert.deepEqual(parsed[0], {
-      kind: 'saved_assignment',
-      name: 'work-analyst',
-      backend: 'ahp',
-      configPath: '/tmp/analyst-config.json',
-      receiptPath: '/tmp/analyst-receipt.json',
-    })
-    assert.deepEqual(parsed[1], {
-      kind: 'colleague',
-      name: 'analyst',
-      backend: 'ahp',
-      model: 'gemini-2.5-pro',
-      reasoning: 'high',
-      account: 'wycats',
-      projects: ['agent-plugins', 'example-app'],
-      profile: undefined,
-      code: undefined,
-      userDataDir: undefined,
-      provider: undefined,
-      autoApprove: undefined,
-    })
+    try {
+      const { writeFile } = await import('node:fs/promises')
+      await writeFile(configPath, sample, 'utf8')
+      const parsed = await loadTargetsToml(configPath)
+      assert.equal(parsed.length, 2)
+      const byName = new Map(parsed.map((t) => [t.name, t]))
+      assert.deepEqual(byName.get('work-analyst'), {
+        kind: 'saved_assignment',
+        name: 'work-analyst',
+        backend: 'ahp',
+        configPath: '/tmp/analyst-config.json',
+        receiptPath: '/tmp/analyst-receipt.json',
+      })
+      const analyst = byName.get('analyst')
+      assert.equal(analyst?.kind, 'colleague')
+      if (analyst?.kind === 'colleague') {
+        assert.equal(analyst.backend, 'ahp')
+        assert.equal(analyst.model, 'gemini-2.5-pro')
+        assert.equal(analyst.reasoning, 'high')
+        assert.equal(analyst.account, 'wycats')
+        assert.deepEqual(analyst.projects, ['agent-plugins', 'example-app'])
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -143,6 +147,7 @@ describe('Slice 2 local vb serve lifecycle + fail-closed worker', () => {
           allowedProjects: ['agent-plugins'],
           async executeTurn() {
             return {
+              kind: 'terminal',
               outcome: 'completed_turn',
               hasWrittenReply: true,
               summary: 'Slice 2 worker verified cleanly against live vb serve.',

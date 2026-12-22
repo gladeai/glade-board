@@ -28,6 +28,7 @@ import {
   type WireSessionSummary,
 } from '@gladeai/glade-board-protocol/sessions'
 import { defaultMachineId } from '../presence.ts'
+import { readOwnerChannelRecords, readOwnerThreadReplies } from '../records.ts'
 import { createAntigravityProvider } from './antigravity.ts'
 import { createClaudeCodeProvider } from './claude-code.ts'
 import { createCodexProvider } from './codex.ts'
@@ -336,10 +337,12 @@ export function createSessionRegistry(
 
 function extractBlockData<T>(
   msg: {
-    readonly blocks?: readonly {
-      readonly schema?: string
-      readonly data?: unknown
-    }[]
+    readonly blocks?:
+      | readonly {
+          readonly schema?: string | undefined
+          readonly data?: unknown
+        }[]
+      | undefined
   },
   schemaPrefix: string,
 ): T | null {
@@ -435,11 +438,13 @@ export function createBoardSessionBridge(
       const localMachineId = listOpts?.localMachineId ?? ''
       const nowMs = listOpts?.nowMs ?? Date.now()
       const diagnostics: ProviderDiagnostic[] = []
-      const page = await raw
-        .channel(SESSIONS_PRESENCE_CHANNEL)
-        .messages({ limit: 50 })
+      const messages = await readOwnerChannelRecords(
+        raw,
+        SESSIONS_PRESENCE_CHANNEL,
+        { limit: 50 },
+      )
       const newestByMachine = new Map<string, GladeSessionsV1>()
-      for (const msg of page.messages ?? []) {
+      for (const msg of messages) {
         const data = extractBlockData<GladeSessionsV1>(msg, 'glade.sessions')
         if (!data || !data.machineId || data.machineId === localMachineId) {
           continue
@@ -464,12 +469,6 @@ export function createBoardSessionBridge(
       ref: SessionRef,
       readOpts?: ReadTranscriptOptions,
     ): Promise<TranscriptResult> {
-      const me = await raw.me().catch(() => null)
-      const ownerPrincipal =
-        me && typeof (me as { principal?: unknown }).principal === 'string'
-          ? (me as { principal: string }).principal
-          : null
-
       const requestId = `sreq-${randomUUID().slice(0, 12)}`
       const reqPayload: GladeSessionTranscriptRequestV1 = {
         requestId,
@@ -503,12 +502,10 @@ export function createBoardSessionBridge(
 
       const deadline = Date.now() + rpcTimeoutMs
       while (Date.now() < deadline) {
-        const thread = await raw.thread(threadId, { limit: 20 })
-        for (const reply of thread.replies ?? []) {
-          if (ownerPrincipal) {
-            const by = (reply as { by?: { principal?: string } }).by
-            if (by?.principal && by.principal !== ownerPrincipal) continue
-          }
+        const replies = await readOwnerThreadReplies(raw, threadId, {
+          limit: 20,
+        })
+        for (const reply of replies) {
           const data = extractBlockData<GladeSessionTranscriptPageV1>(
             reply,
             'glade.session-transcript-page',
@@ -571,11 +568,13 @@ export function createBoardSessionBridge(
     },
 
     async readTriageMap(opts?: { readonly limit?: number | undefined }) {
-      const page = await raw.channel(SESSIONS_TRIAGE_CHANNEL).messages({
-        limit: opts?.limit ?? 100,
-      })
+      const messages = await readOwnerChannelRecords(
+        raw,
+        SESSIONS_TRIAGE_CHANNEL,
+        { limit: opts?.limit ?? 100 },
+      )
       const byKey = new Map<string, GladeSessionTriageV1>()
-      for (const msg of page.messages ?? []) {
+      for (const msg of messages) {
         const data = extractBlockData<GladeSessionTriageV1>(
           msg,
           'glade.session-triage',
@@ -622,38 +621,12 @@ export async function handlePendingSessionRpcRequests(
 ): Promise<number> {
   if (opts.share === 'off') return 0
   const nowMs = opts.nowMs ?? Date.now()
-  const me = (await raw.me()) as {
-    readonly principal?: string
-    readonly kind?: string
-  }
-  if (!me?.principal || me.kind !== 'person') return 0
-
-  const page = await raw.channel(SESSIONS_RPC_CHANNEL).messages({ limit: 30 })
+  const messages = await readOwnerChannelRecords(raw, SESSIONS_RPC_CHANNEL, {
+    limit: 30,
+    requirePerson: true,
+  })
   let handled = 0
-  for (const rawMsg of page.messages ?? []) {
-    const msg = rawMsg as {
-      readonly id: string
-      readonly re?: string | null
-      readonly createdAt?: string
-      readonly editedAt?: string | null
-      readonly from?: string | null
-      readonly deleted?: boolean
-      readonly by?: {
-        readonly principal?: string
-        readonly profile?: string | null
-      }
-      readonly blocks?: readonly {
-        readonly schema?: string
-        readonly data?: unknown
-      }[]
-    }
-    if (msg.deleted) continue
-    if (msg.re !== null && msg.re !== undefined) continue
-    if (msg.editedAt !== null && msg.editedAt !== undefined) continue
-    if (msg.from !== null && msg.from !== undefined) continue
-    if (msg.by?.principal !== me.principal) continue
-    if (msg.by?.profile !== null && msg.by?.profile !== undefined) continue
-
+  for (const msg of messages) {
     const req = extractBlockData<GladeSessionTranscriptRequestV1>(
       msg,
       'glade.session-transcript-request',

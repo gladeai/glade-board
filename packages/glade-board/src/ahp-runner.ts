@@ -161,6 +161,7 @@ export async function runAhpColleagueTurn(opts: {
   )
   if (hasPredecessor && prevRef === null) {
     return {
+      kind: 'not_sent',
       outcome: 'failed',
       hasWrittenReply: false,
       summary:
@@ -178,6 +179,7 @@ export async function runAhpColleagueTurn(opts: {
     const previous = assignment.predecessor
     if (!readThread) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary:
@@ -190,6 +192,7 @@ export async function runAhpColleagueTurn(opts: {
       predecessorThread = await readThread(previous.threadId)
     } catch (err) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary: `Failed to read AHP predecessor thread "${previous.threadId}": ${err instanceof Error ? err.message : String(err)}`,
@@ -204,6 +207,7 @@ export async function runAhpColleagueTurn(opts: {
       matchingVerdicts.length !== 1
     ) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary:
@@ -224,6 +228,7 @@ export async function runAhpColleagueTurn(opts: {
     )
     if (matchingAssignments.length !== 1 || matchingDeliveries.length !== 1) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary:
@@ -247,6 +252,7 @@ export async function runAhpColleagueTurn(opts: {
         delivery.attested.machine !== effectiveMachine)
     ) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary:
@@ -264,6 +270,7 @@ export async function runAhpColleagueTurn(opts: {
     )
     if (!hasBoundReview) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary:
@@ -316,6 +323,7 @@ export async function runAhpColleagueTurn(opts: {
     })
     if (psRes.code !== 0) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary: 'Failed to discover live VS Code AHP host.',
@@ -333,6 +341,7 @@ export async function runAhpColleagueTurn(opts: {
     }
     if (!instanceId) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary: 'No live VS Code AHP editor instance found.',
@@ -344,6 +353,7 @@ export async function runAhpColleagueTurn(opts: {
     const modelId = target.model
     if (!modelId) {
       return {
+        kind: 'not_sent',
         outcome: 'failed',
         hasWrittenReply: false,
         summary: `AHP colleague target "${target.name}" is missing an explicit model ID.`,
@@ -401,6 +411,7 @@ export async function runAhpColleagueTurn(opts: {
   )
   if (prepRes.code !== 0) {
     return {
+      kind: 'not_sent',
       outcome: 'failed',
       hasWrittenReply: false,
       summary: 'AHP action prepare failed.',
@@ -413,8 +424,10 @@ export async function runAhpColleagueTurn(opts: {
   for (let attempt = 1; attempt <= maxPrePromptAttempts; attempt += 1) {
     if (signal.aborted) {
       return {
+        kind: 'not_sent',
         outcome: 'interrupted',
         hasWrittenReply: false,
+        retryable: true,
         summary: 'AHP launch aborted before dispatch.',
       }
     }
@@ -448,6 +461,7 @@ export async function runAhpColleagueTurn(opts: {
       )
       if (retryPrep.code !== 0) {
         return {
+          kind: 'not_sent',
           outcome: 'failed',
           hasWrittenReply: false,
           summary: 'AHP action prepare failed on retry.',
@@ -470,11 +484,21 @@ export async function runAhpColleagueTurn(opts: {
         ),
       )
     }
-    if (!launchRes || signal.aborted) {
+    if (!launchRes) {
       return {
+        kind: 'not_sent',
         outcome: 'interrupted',
         hasWrittenReply: false,
-        summary: 'AHP launch aborted while queued or in flight.',
+        retryable: true,
+        summary: 'AHP launch aborted while queued before dispatch.',
+      }
+    }
+    if (signal.aborted) {
+      return {
+        kind: 'uncertain',
+        outcome: 'interrupted',
+        hasWrittenReply: false,
+        summary: 'AHP launch aborted while in flight; delivery is uncertain.',
       }
     }
     let parsedStatus: string | undefined
@@ -506,9 +530,11 @@ export async function runAhpColleagueTurn(opts: {
   }
   if (!launchRes) {
     return {
+      kind: 'not_sent',
       outcome: 'interrupted',
       hasWrittenReply: false,
-      summary: 'AHP launch aborted.',
+      retryable: true,
+      summary: 'AHP launch aborted before dispatch.',
     }
   }
   if (launchRes.code !== 0) {
@@ -518,13 +544,19 @@ export async function runAhpColleagueTurn(opts: {
         'provider_unconfigured',
         "Run 'Vercel: Configure' in VS Code, then retry.",
       )
+      return {
+        kind: 'not_sent',
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: "Provider unconfigured: run 'Vercel: Configure' in VS Code.",
+        error: errText,
+      }
     }
     return {
+      kind: 'uncertain',
       outcome: 'failed',
       hasWrittenReply: false,
-      summary: isProviderSetupGateError(errText)
-        ? "Provider unconfigured: run 'Vercel: Configure' in VS Code."
-        : 'AHP action launch failed.',
+      summary: 'AHP action launch failed with uncertain dispatch state.',
       error: errText,
     }
   }
@@ -542,6 +574,26 @@ export async function runAhpColleagueTurn(opts: {
     // verdict; poll `action result` using the returned action reference.
     if (launched.status === 'uncertain' && launched.action) {
       assignmentRef = launched.action
+    } else if (
+      launched.status === 'not-dispatched' ||
+      launched.status === 'rejected'
+    ) {
+      const reason =
+        launched.reason ??
+        `AHP action launch returned status "${launched.status}".`
+      if (isProviderSetupGateError(reason)) {
+        onProviderDegraded?.(
+          'provider_unconfigured',
+          "Run 'Vercel: Configure' in VS Code, then retry.",
+        )
+      }
+      return {
+        kind: 'not_sent',
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: reason,
+        error: launched.reason,
+      }
     } else if (launched.status !== 'accepted' || !launched.assignment) {
       const reason =
         launched.reason ??
@@ -553,6 +605,7 @@ export async function runAhpColleagueTurn(opts: {
         )
       }
       return {
+        kind: 'uncertain',
         outcome: 'failed',
         hasWrittenReply: false,
         summary: reason,
@@ -563,6 +616,7 @@ export async function runAhpColleagueTurn(opts: {
     }
   } catch {
     return {
+      kind: 'uncertain',
       outcome: 'failed',
       hasWrittenReply: false,
       summary: 'Failed to parse AHP action launch response.',
@@ -621,6 +675,7 @@ export async function runAhpColleagueTurn(opts: {
             )
           }
           return {
+            kind: 'not_sent',
             outcome: 'failed',
             hasWrittenReply: false,
             summary: reason,
@@ -639,6 +694,7 @@ export async function runAhpColleagueTurn(opts: {
               errPart?.error?.message ??
               `AHP colleague turn ended with completion status "${completionStatus}".`
             return {
+              kind: 'terminal',
               outcome:
                 completionStatus === 'interrupted' ? 'interrupted' : 'failed',
               hasWrittenReply: false,
@@ -658,6 +714,7 @@ export async function runAhpColleagueTurn(opts: {
                 .join('\n\n')
                 .trim()
             return {
+              kind: 'terminal',
               outcome: 'completed_turn',
               hasWrittenReply: reply.length > 0,
               summary: reply || 'AHP colleague turn completed.',
@@ -675,6 +732,7 @@ export async function runAhpColleagueTurn(opts: {
             )
           }
           return {
+            kind: 'terminal',
             outcome: 'failed',
             hasWrittenReply: false,
             summary: errMsg,
@@ -690,9 +748,9 @@ export async function runAhpColleagueTurn(opts: {
   }
 
   return {
+    kind: 'uncertain',
     outcome: 'interrupted',
     hasWrittenReply: false,
-    requiresReconciliation: true,
     summary:
       'AHP colleague turn outcome remains uncertain after polling expired; detached owner may still finish (requires reconciliation).',
     conversationRef: serializedConversationRef,
@@ -710,6 +768,15 @@ export async function runAhpSavedAssignmentTurn(opts: {
 }): Promise<TurnExecutionResult> {
   const { target, binaryPath, configPath, taskFile, workspace, env, signal } =
     opts
+  if (signal.aborted) {
+    return {
+      kind: 'not_sent',
+      outcome: 'interrupted',
+      hasWrittenReply: false,
+      retryable: true,
+      summary: 'AHP turn aborted before submission.',
+    }
+  }
   const cliArgs: string[] = []
   if (configPath) cliArgs.push('--config', configPath)
   cliArgs.push('--target', target.name, 'submit', taskFile)
@@ -720,6 +787,7 @@ export async function runAhpSavedAssignmentTurn(opts: {
   })
   if (signal.aborted) {
     return {
+      kind: 'uncertain',
       outcome: 'interrupted',
       hasWrittenReply: false,
       summary: 'AHP turn interrupted.',
@@ -728,6 +796,7 @@ export async function runAhpSavedAssignmentTurn(opts: {
   }
   if (res.code !== 0) {
     return {
+      kind: 'terminal',
       outcome: 'failed',
       hasWrittenReply: false,
       summary: `glade-worker exited with code ${String(res.code)}.`,
@@ -736,6 +805,7 @@ export async function runAhpSavedAssignmentTurn(opts: {
   }
   const reply = res.stdout.trim()
   return {
+    kind: 'terminal',
     outcome: 'completed_turn',
     hasWrittenReply: reply.length > 0,
     summary: reply || 'AHP turn completed without written stdout.',

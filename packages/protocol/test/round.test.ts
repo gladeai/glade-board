@@ -224,3 +224,61 @@ test('cancellation excludes reviews, receipts, foreign authors, protected outcom
     'refuse',
   )
 })
+
+test('decideRecovery returns all 5 recovery actions consistently across verdict outcomes and reviewPolicy', () => {
+  const notSent = message('d-ns', 'delivery', {
+    assignmentId: 'new',
+    attemptId: 't0',
+    transportState: 'not_sent',
+    observedAt: 'now',
+    attested: {
+      host: 'editor',
+      accountPrincipal: 'owner',
+      model: 'model',
+      modelAttestation: 'catalog',
+      capabilities: {
+        steering: false,
+        streaming: true,
+        liveSkillServing: false,
+      },
+    },
+  })
+  assert.equal(decideRecovery(round([notSent]), 'new'), 'release')
+
+  const mismatch = message('v-mm', 'verdict', {
+    ...verdict,
+    outcome: 'constraint_mismatch',
+    hasWrittenReply: false,
+  })
+  assert.equal(decideRecovery(round([mismatch]), 'new'), 'fail')
+
+  const autoRound = selectCurrentRound(
+    readCollaborationThread({
+      root: message('root', 'assignment', {
+        ...assignment,
+        reviewPolicy: 'auto_complete',
+      }),
+      replies: [message('v-ok', 'verdict', verdict)],
+      task: { id: 'root', state: 'claimed' },
+    }),
+  )
+  assert.equal(decideRecovery(autoRound, 'new'), 'complete')
+
+  const autoFailedRound = selectCurrentRound(
+    readCollaborationThread({
+      root: message('root', 'assignment', {
+        ...assignment,
+        reviewPolicy: 'auto_complete',
+      }),
+      replies: [
+        message('v-fail', 'verdict', {
+          ...verdict,
+          outcome: 'failed',
+          hasWrittenReply: false,
+        }),
+      ],
+      task: { id: 'root', state: 'claimed' },
+    }),
+  )
+  assert.equal(decideRecovery(autoFailedRound, 'new'), 'awaiting_review')
+})

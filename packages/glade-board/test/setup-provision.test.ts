@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -20,7 +20,6 @@ import { isScrubbedEnvKey, sanitizedEnv } from '../src/subprocess.ts'
 import {
   classifyTargetDomain,
   loadTargetsConfig,
-  parseTargetsConfig,
   resolveColleagueViaWorker,
 } from '../src/targets.ts'
 import { renderBoardSummary } from '../src/ui.ts'
@@ -64,8 +63,8 @@ describe('one-command setup primitives', () => {
     try {
       await initTargetsToml({ configPath })
       await setBoardConnection({ configPath, team: 'example-team' })
-      const parsed = parseTargetsConfig(await readFile(configPath, 'utf8'))
-      assert.deepEqual(parsed.board, { team: 'example-team', url: undefined })
+      const parsed = await loadTargetsConfig(configPath)
+      assert.deepEqual(parsed.board, { team: 'example-team' })
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -74,8 +73,7 @@ describe('one-command setup primitives', () => {
   it('parses a name-only board and keeps the name and connection across setup updates', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'glade-board-name-'))
     const configPath = join(dir, 'targets.toml')
-    const readBoard = async () =>
-      parseTargetsConfig(await readFile(configPath, 'utf8')).board
+    const readBoard = async () => (await loadTargetsConfig(configPath)).board
     try {
       await setBoardConnection({ configPath, name: 'Office PC' })
       assert.equal((await readBoard())?.name, 'Office PC')
@@ -84,12 +82,10 @@ describe('one-command setup primitives', () => {
       assert.deepEqual(await readBoard(), {
         name: 'Desktop',
         url: 'http://localhost:4090',
-        team: undefined,
       })
       await setBoardConnection({ configPath, team: 'new-team' })
       assert.deepEqual(await readBoard(), {
         name: 'Desktop',
-        url: undefined,
         team: 'new-team',
       })
     } finally {
@@ -175,7 +171,7 @@ model = "gemini-2.5-pro"
         { from: 'legacy-claude', to: 'personal-claude' },
         { from: 'personal-old', to: 'personal-gemini' },
       ])
-      const parsed = parseTargetsConfig(await readFile(configPath, 'utf8'))
+      const parsed = await loadTargetsConfig(configPath)
       assert.deepEqual(parsed.targets.map((t) => t.name).sort(), [
         'personal-claude',
         'personal-gemini',
@@ -448,7 +444,7 @@ publish = "never"
         preferDomain: 'personal',
         workspace: '/projects/app',
       })
-      const parsed = parseTargetsConfig(await readFile(configPath, 'utf8'))
+      const parsed = await loadTargetsConfig(configPath)
       assert.deepEqual(parsed.projects[0], {
         pattern: 'example/app',
         allowedDomains: ['personal'],

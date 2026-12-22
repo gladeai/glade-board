@@ -21,6 +21,7 @@ import {
   type GladeAssignmentV1,
   type GladeCheckpointRef,
   type GladeVerdictV1,
+  type RecoveryAction,
 } from '@gladeai/glade-board-protocol/collaboration'
 import type { ExportedCheckpoint } from './worktree.ts'
 
@@ -89,21 +90,59 @@ export function createFileClaimStore(dir: string): ClaimStore {
   }
 }
 
-async function recoverClaim(
+function truncateRecoveryReason(text: string, max = 980): string {
+  const trimmed = text.trim()
+  if (trimmed.length <= max) return trimmed
+  return `${trimmed.slice(0, max - 3)}...`
+}
+
+/**
+ * Unified claim recovery driven strictly by `selectCurrentRound` and
+ * `decideRecovery` in `@gladeai/glade-board-protocol/round`.
+ *
+ * Used by every recovery path in `worker.ts`:
+ * 1. Startup sweep of persisted claims (`sweepPersistedClaims`)
+ * 2. Stale persisted proof for a superseded round
+ * 3. Preflight and dispatch-boundary replay guards (`checkReplay`)
+ * 4. Post-dispatch partial-write failure recovery
+ */
+export async function recoverClaim(
   board: BoardHandle,
   held: HeldBoardTask,
   view: CollaborationThreadView,
   assignmentId: string,
-) {
-  const action = decideRecovery(selectCurrentRound(view), assignmentId)
-  if (action === 'release') return held.release()
+): Promise<RecoveryAction> {
+  const round = selectCurrentRound(view)
+  const action = decideRecovery(round, assignmentId)
+  if (action === 'release') {
+    await held.release()
+    return action
+  }
+  if (action === 'fail') {
+    const verdict = round.verdict?.data
+    const reason = truncateRecoveryReason(
+      verdict?.error ??
+        `Constraint mismatch: ${verdict?.summary || 'recovered failed verdict'}`,
+    )
+    await held.fail(reason)
+    return action
+  }
+  if (action === 'complete') {
+    const reason = truncateRecoveryReason(
+      round.verdict?.data.summary || 'Recovered auto-complete verdict.',
+    )
+    await held.complete(reason)
+    return action
+  }
   const reason =
     action === 'awaiting_review'
       ? 'Recovered verdict; ready for independent review.'
       : 'Previous attempt left uncertain delivery; requires explicit reconciliation.'
   await held.block(reason, { kind: action })
-  if (action === 'awaiting_review')
+  if (action === 'awaiting_review') {
     await convergeAfterHold(board, view.threadId, assignmentId)
+  }
+  return action
 }
 
 /**
@@ -141,22 +180,47 @@ export async function sweepPersistedClaims(opts: {
   return swept
 }
 
-export interface TurnExecutionResult {
+export interface TerminalTurnExecutionResult {
+  readonly kind: 'terminal'
   readonly outcome: 'completed_turn' | 'interrupted' | 'failed'
   readonly hasWrittenReply: boolean
   readonly summary: string
   readonly conversationRef?: string | undefined
   readonly artifactRefs?: readonly string[] | undefined
   readonly checkpointExport?: ExportedCheckpoint | undefined
-  /**
-   * When true, the underlying host action outcome is still unresolved (e.g.
-   * an AHP detached owner did not reach a terminal result before polling
-   * expired). `runWorkerTask` must record `sent_unanswered` and park on
-   * `needs_reconciliation` rather than posting a terminal `answered` + verdict.
-   */
-  readonly requiresReconciliation?: boolean | undefined
   readonly error?: string | undefined
 }
+
+export interface UncertainTurnExecutionResult {
+  readonly kind: 'uncertain'
+  readonly outcome: 'interrupted' | 'failed'
+  readonly hasWrittenReply: false
+  readonly summary: string
+  readonly conversationRef?: string | undefined
+  readonly error?: string | undefined
+}
+
+export interface NotSentTurnExecutionResult {
+  readonly kind: 'not_sent'
+  readonly outcome: 'failed' | 'interrupted'
+  readonly hasWrittenReply: false
+  readonly summary: string
+  readonly error?: string | undefined
+  /**
+   * When true (e.g. worker aborted/drained before any prompt was sent),
+   * `runWorkerTask` records `transportState: 'not_sent'` and releases the
+   * claim so another worker can safely execute the assignment under
+   * `replay: 'never'`. When false/omitted (permanent pre-send failure such as
+   * malformed predecessor ref or missing model), `runWorkerTask` records
+   * `transportState: 'not_sent'` and posts a terminal `failed` verdict.
+   */
+  readonly retryable?: boolean | undefined
+}
+
+export type TurnExecutionResult =
+  | TerminalTurnExecutionResult
+  | UncertainTurnExecutionResult
+  | NotSentTurnExecutionResult
 
 export interface DelegationExecutor {
   readonly profile: string
@@ -221,6 +285,7 @@ export interface RunWorkerTaskOutcome {
   readonly status:
     | 'verdict_posted'
     | 'needs_reconciliation'
+    | 'released_not_sent'
     | 'constraint_mismatch'
     | 'project_denied'
     | 'skipped_uncertain'
@@ -296,7 +361,9 @@ export async function runWorkerTask(
 
   const assignmentId = latestAssignment.assignmentId
   if (persistedProof && persistedProof.assignmentId !== assignmentId) {
-    await held!.release().catch(() => undefined)
+    await recoverClaim(board, held!, view, persistedProof.assignmentId).catch(
+      () => undefined,
+    )
     await claimStore?.remove(taskId, executor.profile)
     return {
       taskId,
@@ -563,6 +630,17 @@ export async function runWorkerTask(
       })
   }, renewIntervalMs)
 
+  const recoverAfterPartialWrite = async () => {
+    try {
+      const latestView = readCollaborationThread(
+        await workerHandle.readThread(taskId),
+      )
+      await recoverClaim(board, held!, latestView, assignmentId)
+    } catch {
+      // Best-effort recovery; lease expiry or next sweep will reconcile.
+    }
+  }
+
   let result: TurnExecutionResult
   try {
     result = await executor.executeTurn({
@@ -586,7 +664,8 @@ export async function runWorkerTask(
         transportState: 'sent_unanswered',
         attested: executor.attested,
         observedAt: new Date().toISOString(),
-      })
+      }).catch(() => undefined)
+      await recoverAfterPartialWrite()
     }
     await claimStore?.remove(taskId, executor.profile)
     throw err
@@ -617,7 +696,7 @@ export async function runWorkerTask(
   }
 
   try {
-    if (result.requiresReconciliation) {
+    if (result.kind === 'uncertain') {
       await postDelivery(workerHandle, taskId, {
         assignmentId,
         attemptId,
@@ -628,7 +707,7 @@ export async function runWorkerTask(
         lastChangedAt: new Date().toISOString(),
       })
       const reason =
-        result.summary.trim().slice(0, 977) ||
+        truncateRecoveryReason(result.summary) ||
         'Host action outcome remains uncertain; requires explicit reconciliation.'
       await held!.block(reason, { kind: 'needs_reconciliation' })
       await claimStore?.remove(taskId, executor.profile)
@@ -637,6 +716,50 @@ export async function runWorkerTask(
         assignmentId,
         attemptId,
         status: 'needs_reconciliation',
+      }
+    }
+
+    if (result.kind === 'not_sent') {
+      await postDelivery(workerHandle, taskId, {
+        assignmentId,
+        attemptId,
+        transportState: 'not_sent',
+        attested: executor.attested,
+        observedAt: new Date().toISOString(),
+        lastChangedAt: new Date().toISOString(),
+      })
+      if (result.retryable) {
+        await held!.release()
+        await claimStore?.remove(taskId, executor.profile)
+        return {
+          taskId,
+          assignmentId,
+          attemptId,
+          status: 'released_not_sent',
+        }
+      }
+      const verdict: GladeVerdictV1 = {
+        assignmentId,
+        attemptId,
+        contributionId: `contrib-${attemptId}`,
+        outcome: result.outcome,
+        hasWrittenReply: false,
+        summary: result.summary,
+        error: result.error,
+      }
+      const verdictMsg = await postVerdictAndHold(
+        workerHandle,
+        held!,
+        taskId,
+        verdict,
+      )
+      await claimStore?.remove(taskId, executor.profile)
+      return {
+        taskId,
+        assignmentId,
+        attemptId,
+        status: 'verdict_posted',
+        verdictMessageId: verdictMsg.id,
       }
     }
 
@@ -715,6 +838,12 @@ export async function runWorkerTask(
       status: 'verdict_posted',
       verdictMessageId: verdictMsg.id,
     }
+  } catch (err) {
+    if (!leaseLost) {
+      await recoverAfterPartialWrite()
+    }
+    await claimStore?.remove(taskId, executor.profile)
+    throw err
   } finally {
     clearInterval(renewTimer)
   }

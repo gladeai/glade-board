@@ -328,7 +328,9 @@ export function createBoardCoordinator(
       let config: TargetsConfig = { targets: [], aliases: [], projects: [] }
       let configError: string | undefined
       try {
-        config = await loadTargetsConfig(configPath)
+        config = await loadTargetsConfig(configPath, {
+          binaryPath: options.binaryPath,
+        })
       } catch (err) {
         configError = err instanceof Error ? err.message : String(err)
       }
@@ -609,7 +611,9 @@ export function createBoardCoordinator(
       let missingLocalConfig = false
 
       try {
-        localConfig = await loadTargetsConfig(configPath)
+        localConfig = await loadTargetsConfig(configPath, {
+          binaryPath: options.binaryPath,
+        })
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | null)?.code
         if (code !== 'ENOENT') {
@@ -639,6 +643,7 @@ export function createBoardCoordinator(
           project,
           colleague: requestedColleague,
           boardPolicies,
+          binaryPath: options.binaryPath,
         })
         if (!selection.ok) {
           return {

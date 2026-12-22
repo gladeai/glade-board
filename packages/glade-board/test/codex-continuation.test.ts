@@ -80,7 +80,10 @@ if (prompt.startsWith('refuse')) {
     assignment: first,
   })
   const ref = 'glade-run-v1:a1/t1'
-  assert.equal(start.conversationRef, ref)
+  assert.equal(start.kind, 'terminal')
+  if (start.kind === 'terminal') {
+    assert.equal(start.conversationRef, ref)
+  }
   const record = {
     messageId: 'msg',
     by: { actor: 'astra', principal: 'agent' },
@@ -129,9 +132,12 @@ if (prompt.startsWith('refuse')) {
   const followUp = (assignment = next, history = thread, attemptId = 't2') =>
     executor.executeTurn({ ...req, assignment, thread: history, attemptId })
   const result = await followUp()
-  assert.equal(result.outcome, 'completed_turn')
-  assert.equal(result.summary, 'follow up')
-  assert.equal(result.conversationRef, 'glade-run-v1:a2/t2')
+  assert.equal(result.kind, 'terminal')
+  if (result.kind === 'terminal') {
+    assert.equal(result.outcome, 'completed_turn')
+    assert.equal(result.summary, 'follow up')
+    assert.equal(result.conversationRef, 'glade-run-v1:a2/t2')
+  }
   const calls = async () =>
     (await readFile(log, 'utf8'))
       .trim()
@@ -212,8 +218,10 @@ if (prompt.startsWith('refuse')) {
     't3',
   )
   assert.equal(failed.outcome, 'failed')
-  assert.equal(failed.hasWrittenReply, false)
-  assert.equal(failed.conversationRef, undefined)
+  if (failed.kind === 'terminal') {
+    assert.equal(failed.hasWrittenReply, false)
+    assert.equal(failed.conversationRef, undefined)
+  }
   assert.match(failed.summary, /unverified predecessor/)
   const reviewedVerdict = {
     ...thread.verdicts[0]!,

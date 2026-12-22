@@ -813,6 +813,11 @@ async function main(): Promise<void> {
         )
         if (verbose && status.pid) console.log(`  pid: ${String(status.pid)}`)
         if (verbose && status.logFile) console.log(`  log: ${status.logFile}`)
+      } else if (status.source === 'team') {
+        console.log(`unreachable (hosted team: ${status.team ?? 'unknown'})`)
+        if (status.error) console.log(`  error: ${status.error}`)
+        if (status.hint) console.log(`  hint: ${status.hint}`)
+        process.exitCode = 1
       } else {
         console.log('stopped')
         if (status.stalePid) {

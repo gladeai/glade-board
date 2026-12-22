@@ -123,8 +123,18 @@ export function decideDispatch(round: {
   return { allowed: true }
 }
 
+export type RecoveryAction =
+  | 'release'
+  | 'needs_reconciliation'
+  | 'awaiting_review'
+  | 'complete'
+  | 'fail'
+
 /** A stale lease proof must never repair a different round. */
-export function decideRecovery(round: CurrentRound, assignmentId: string) {
+export function decideRecovery(
+  round: CurrentRound,
+  assignmentId: string,
+): RecoveryAction {
   if (
     round.assignment?.data.assignmentId !== assignmentId ||
     round.cancellation
@@ -132,9 +142,15 @@ export function decideRecovery(round: CurrentRound, assignmentId: string) {
     return 'release'
   const readiness = decideDispatch(round)
   if (readiness.allowed) return 'release'
-  return readiness.reason === 'uncertain_delivery'
-    ? 'needs_reconciliation'
-    : 'awaiting_review'
+  if (readiness.reason === 'uncertain_delivery') return 'needs_reconciliation'
+  const verdict = round.verdict
+  if (verdict?.data.outcome === 'constraint_mismatch') return 'fail'
+  if (
+    round.assignment.data.reviewPolicy === 'auto_complete' &&
+    verdict?.data.outcome === 'completed_turn'
+  )
+    return 'complete'
+  return 'awaiting_review'
 }
 
 export function decideConsumption(round: CurrentRound) {

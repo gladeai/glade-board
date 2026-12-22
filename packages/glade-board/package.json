@@ -64,6 +64,10 @@
       "types": "./dist/policies.d.ts",
       "default": "./dist/policies.js"
     },
+    "./records": {
+      "types": "./dist/records.d.ts",
+      "default": "./dist/records.js"
+    },
     "./threads": {
       "types": "./dist/threads.d.ts",
       "default": "./dist/threads.js"

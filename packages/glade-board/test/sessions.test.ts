@@ -42,19 +42,26 @@ import {
   type IndexedTurn,
   type SessionSummary,
 } from '../src/sessions.ts'
-import { parseTargetsConfig } from '../src/targets.ts'
+import { loadTargetsConfig } from '../src/targets.ts'
 
 describe('sessions providers and Board remoting', () => {
-  it('parses [sessions].share in targets.toml', () => {
-    const cfg = parseTargetsConfig(`
-[sessions]
-share = "transcripts"
-`)
-    assert.equal(cfg.sessions?.share, 'transcripts')
-    assert.throws(
-      () => parseTargetsConfig(`[sessions]\nshare = "everything"\n`),
-      /Invalid \[sessions\]\.share/,
-    )
+  it('parses [sessions].share in targets.toml', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'glade-sessions-toml-'))
+    try {
+      const okPath = join(dir, 'ok.toml')
+      writeFileSync(okPath, '[sessions]\nshare = "transcripts"\n')
+      const cfg = await loadTargetsConfig(okPath)
+      assert.equal(cfg.sessions?.share, 'transcripts')
+
+      const badPath = join(dir, 'bad.toml')
+      writeFileSync(badPath, '[sessions]\nshare = "everything"\n')
+      await assert.rejects(
+        () => loadTargetsConfig(badPath),
+        /Invalid \[sessions\]\.share/,
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('parses Antigravity, Codex, and Copilot transcripts cleanly', () => {
@@ -225,7 +232,12 @@ share = "transcripts"
 
     const mockBoard = {
       async me() {
-        return { principal: 'user:owner', kind: 'person' }
+        return {
+          actor: 'user:owner',
+          principal: 'user:owner',
+          kind: 'person',
+          profile: null,
+        }
       },
       async post(channel: string, input: { text: string }) {
         posted.push({ channel, text: input.text })
@@ -247,7 +259,11 @@ share = "transcripts"
                   createdAt: nowIso,
                   editedAt: null,
                   from: null,
-                  by: { principal: 'user:owner', profile: 'work-astra' },
+                  by: {
+                    actor: 'user:owner+work-astra',
+                    principal: 'user:owner',
+                    profile: 'work-astra',
+                  },
                   blocks: [
                     {
                       schema: 'glade.session-transcript-request',
@@ -268,7 +284,11 @@ share = "transcripts"
                   createdAt: nowIso,
                   editedAt: null,
                   from: null,
-                  by: { principal: 'user:owner', profile: null },
+                  by: {
+                    actor: 'user:owner',
+                    principal: 'user:owner',
+                    profile: null,
+                  },
                   blocks: [
                     {
                       schema: 'glade.session-transcript-request',

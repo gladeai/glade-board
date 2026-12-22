@@ -334,6 +334,7 @@ test('runWorkerTask uploads worktree checkpoint attachment onto Board verdict an
         })
         assert.ok(checkpointExport)
         return {
+          kind: 'terminal',
           outcome: 'completed_turn',
           hasWrittenReply: true,
           summary: 'Updated hello.txt in isolated worktree.',
@@ -462,6 +463,7 @@ test('fetchThreadCheckpoint and publishThreadCheckpoint honor publish policy and
         })
         assert.ok(checkpointExport)
         return {
+          kind: 'terminal',
           outcome: 'completed_turn',
           hasWrittenReply: true,
           summary: 'Ready to promote.',
@@ -798,6 +800,7 @@ test('--dirty delegation ships unpushed commits + dirty edits, executes on remot
         })
         assert.ok(checkpointExport)
         return {
+          kind: 'terminal',
           outcome: 'completed_turn',
           hasWrittenReply: true,
           summary: 'Extended caller dirty edits in isolated worktree.',

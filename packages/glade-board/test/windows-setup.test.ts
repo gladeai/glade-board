@@ -19,10 +19,7 @@ import {
   restartBoardService,
 } from '../src/service.ts'
 import { initTargetsToml, seedBoardProjectPolicies } from '../src/setup.ts'
-import {
-  loadTargetsConfig,
-  resolveColleagueForProject,
-} from '../src/targets.ts'
+import { loadTargetsConfig, resolveColleagueViaWorker } from '../src/targets.ts'
 
 async function fixture(t: TestContext) {
   const rootDir = await mkdtemp(join(tmpdir(), "Board's test & "))
@@ -366,17 +363,45 @@ it('reports the observed task state and surfaces restart failures after registra
 it('keeps starter policies local on first setup and reruns, while seeding real policies', async (t) => {
   const { rootDir } = await fixture(t)
   const configPath = join(rootDir, 'targets.toml')
-  const posts: { text: string }[] = []
+  const posts: {
+    id: string
+    text: string
+    by: { actor: string; principal: string; profile: null }
+    from: null
+    editedAt: null
+    re: null
+    deleted: boolean
+  }[] = []
   const board = {
+    me: async () => ({
+      actor: 'user:owner',
+      principal: 'user:owner',
+      kind: 'person',
+      profile: null,
+    }),
     channel: () => ({ messages: async () => ({ messages: posts }) }),
     post: async (_channel: string, message: { text: string }) =>
-      posts.push(message),
+      posts.push({
+        id: `msg_${posts.length + 1}`,
+        text: message.text,
+        by: { actor: 'user:owner', principal: 'user:owner', profile: null },
+        from: null,
+        editedAt: null,
+        re: null,
+        deleted: false,
+      }),
   } as unknown as Board
   await initTargetsToml({ configPath })
   const config = await loadTargetsConfig(configPath)
   for (const target of ['reviewer', 'personal-claude']) {
     assert.equal(
-      resolveColleagueForProject(config, 'acme/private', target).ok,
+      (
+        await resolveColleagueViaWorker({
+          configPath,
+          project: 'acme/private',
+          colleague: target,
+        })
+      ).ok,
       false,
     )
   }

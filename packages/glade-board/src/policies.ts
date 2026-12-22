@@ -1,4 +1,5 @@
 import type { Board as VercelBoard } from '@vercel/board'
+import { readOwnerChannelRecords } from './records.ts'
 import type { BillingDomain, ProjectPolicy } from './targets.ts'
 
 export const PROJECT_POLICY_CHANNEL = 'delegation/policies'
@@ -71,10 +72,11 @@ export async function readBoardProjectPolicies(
   board: VercelBoard,
 ): Promise<readonly ProjectPolicy[]> {
   try {
-    const page = await board.channel(PROJECT_POLICY_CHANNEL).messages({
-      limit: 100,
-    })
-    const messages = page.messages ?? []
+    const messages = await readOwnerChannelRecords(
+      board,
+      PROJECT_POLICY_CHANNEL,
+      { limit: 100 },
+    )
     const latestByPattern = new Map<string, BoardProjectPolicyRecord>()
     for (const msg of messages) {
       const text = typeof msg.text === 'string' ? msg.text : ''

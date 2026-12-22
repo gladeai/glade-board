@@ -1,6 +1,7 @@
 import { hostname } from 'node:os'
 import type { Board as VercelBoard } from '@vercel/board'
 import type { DoctorTargetHealth } from './executor.ts'
+import { readOwnerChannelRecords } from './records.ts'
 
 export const WORKER_PRESENCE_CHANNEL = 'delegation/workers'
 export const WORKER_PRESENCE_PREFIX = 'GLADE_WORKER_PRESENCE_V1 '
@@ -94,10 +95,11 @@ export async function readWorkerPresence(
   opts: ReadWorkerPresenceOptions = {},
 ): Promise<readonly WorkerPresenceRecord[]> {
   try {
-    const page = await board.channel(WORKER_PRESENCE_CHANNEL).messages({
-      limit: 50,
-    })
-    const messages = page.messages ?? []
+    const messages = await readOwnerChannelRecords(
+      board,
+      WORKER_PRESENCE_CHANNEL,
+      { limit: 50 },
+    )
     const latestByMachine = new Map<string, WorkerPresenceRecord>()
     for (const msg of messages) {
       const text = typeof msg.text === 'string' ? msg.text : ''

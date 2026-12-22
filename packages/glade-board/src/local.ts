@@ -30,6 +30,8 @@ export interface LocalBoardOptions {
   readonly host?: string | undefined
   readonly tailscaleHost?: string | undefined
   readonly configPath?: string | undefined
+  /** Optional probe override for deterministic hosted-team status testing. */
+  readonly probeTeamBoard?: ((team: string) => Promise<void>) | undefined
 }
 
 export const DEFAULT_LOCAL_BOARD_PORT = 4100
@@ -121,6 +123,11 @@ export type LocalBoardStatus =
     }
   | {
       readonly running: false
+      readonly source?: 'team' | 'env' | 'managed' | undefined
+      readonly team?: string | undefined
+      readonly url?: string | undefined
+      readonly error?: string | undefined
+      readonly hint?: string | undefined
       readonly stalePid?: number | undefined
       readonly stateFile: string
       readonly logFile: string
@@ -147,8 +154,12 @@ export async function localBoardStatus(
   const envTeam = process.env.GLADE_BOARD_TEAM?.trim() || configTeam
   if (envTeam) {
     try {
-      const raw = createVercelBoard({ team: envTeam })
-      await raw.me()
+      if (options.probeTeamBoard) {
+        await options.probeTeamBoard(envTeam)
+      } else {
+        const raw = createVercelBoard({ team: envTeam })
+        await raw.me()
+      }
       return {
         running: true,
         source: 'team',
@@ -156,12 +167,19 @@ export async function localBoardStatus(
         inspectorUrl: `https://vercel.com/${envTeam}/~/board`,
         team: envTeam,
       }
-    } catch {
+    } catch (err) {
       // Fail closed: when a hosted team Board is explicitly configured, never
-      // silently drop down to a leftover local SQLite Board.
+      // silently drop down to a leftover local SQLite Board, and preserve the
+      // hosted auth/reachability failure so callers report the real error.
       const paths = resolveLocalBoardPaths(options.rootDir)
+      const detail = err instanceof Error ? err.message : String(err)
       return {
         running: false,
+        source: 'team',
+        team: envTeam,
+        url: `vercel-team://${envTeam}`,
+        error: detail,
+        hint: `Authenticate with Vercel (\`vercel login\`) or verify access to team "${envTeam}".`,
         stateFile: paths.stateFile,
         logFile: paths.logFile,
       }
@@ -449,6 +467,16 @@ export async function requireBoardUrl(
 ): Promise<string> {
   const status = await localBoardStatus(options)
   if (status.running) return status.url
+  if (status.source === 'team') {
+    const teamLabel = status.team ?? 'configured team'
+    const detail = status.error ? `: ${status.error}` : ''
+    const hint =
+      status.hint ??
+      `Authenticate with Vercel (\`vercel login\`) or verify access to team "${teamLabel}".`
+    throw new Error(
+      `Hosted Vercel Board for team "${teamLabel}" is unreachable or unauthorized${detail}. ${hint}`,
+    )
+  }
   throw new Error(
     `No local Board is running (checked BOARD_URL and ${status.stateFile}). Start one explicitly with: glade-board up`,
   )
