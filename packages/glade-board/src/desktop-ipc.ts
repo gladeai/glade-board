@@ -1,0 +1,1621 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { chmod, mkdir, rm } from 'node:fs/promises'
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http'
+import { connect as netConnect } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import {
+  DESKTOP_DEFAULT_GRANT_TTL_MS,
+  DESKTOP_MAX_PENDING_REQUESTS_PER_ATTEMPT,
+  DESKTOP_MAX_TOTAL_REQUESTS_PER_ATTEMPT,
+  DESKTOP_MAX_WAIT_SLICE_MS,
+  DESKTOP_MIN_WAIT_SLICE_MS,
+  DESKTOP_REQUEST_TTL_MS,
+  DESKTOP_SAME_USER_NARROWING_NOTICE,
+  checkNonGrantableTarget,
+  computeDesktopRequestDigest,
+  desktopAttemptKey,
+  evaluateBrowserHandoffPostcondition,
+  extractCanonicalOriginFromUrl,
+  gladeDesktopRequestSchema,
+  type DesktopActiveGrantSnapshot,
+  type DesktopBrokerSession,
+  type DesktopConfirmationSurface,
+  type DesktopDecisionOutcome,
+  type DesktopGrantAuditSummary,
+  type DesktopGrantEndReason,
+  type DesktopHandoffInboxSnapshot,
+  type DesktopLocalDecisionInput,
+  type DesktopLocalDecisionResult,
+  type DesktopLocalRevokeResult,
+  type DesktopPendingRequestSnapshot,
+  type DesktopWaitStatus,
+  type GladeDesktopDecisionV1,
+  type GladeDesktopGrantEndV1,
+  type GladeDesktopGrantV1,
+  type GladeDesktopRequestV1,
+} from '@gladeai/glade-board-protocol/desktop'
+import {
+  DesktopAuditWal,
+  resolveDesktopAuditWalPath,
+  type DesktopWalBoardPoster,
+} from './desktop-wal.ts'
+import { resolveLocalBoardPaths } from './local.ts'
+
+const MAX_IPC_BODY_BYTES = 256 * 1024
+const VALID_CONFIRMATION_SURFACES = new Set<DesktopConfirmationSurface>([
+  'workbench-local',
+  'inspector-local',
+  'cli-local',
+])
+const VALID_DECISIONS = new Set<DesktopDecisionOutcome>([
+  'approved',
+  'denied',
+  'resumed',
+])
+
+export class DesktopControlIpcError extends Error {
+  readonly statusCode: number
+  readonly code: string
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message)
+    this.name = 'DesktopControlIpcError'
+    this.statusCode = statusCode
+    this.code = code
+  }
+}
+
+function sameSecret(a: string, b: string): boolean {
+  const ba = Buffer.from(a)
+  const bb = Buffer.from(b)
+  return ba.length === bb.length && timingSafeEqual(ba, bb)
+}
+
+/**
+ * Resolve the user-private local confirmation IPC endpoint:
+ * - Unix: mode-0600 Unix domain socket under `<rootDir>/desktop/control.sock`
+ *   (falling back to a short hashed path in `tmpdir()` if the workspace path
+ *   would exceed macOS's 104-byte `sun_path` limit).
+ * - Windows: per-home named pipe `\\.\pipe\glade-board-desktop-<hash>`.
+ */
+export function resolveDesktopControlSocketPath(options?: {
+  readonly rootDir?: string | undefined
+  readonly socketPath?: string | undefined
+}): string {
+  const explicit =
+    options?.socketPath?.trim() ||
+    process.env.GLADE_DESKTOP_CONTROL_SOCKET?.trim()
+  if (explicit) return explicit
+
+  const { rootDir } = resolveLocalBoardPaths(options?.rootDir)
+  if (process.platform === 'win32') {
+    const hash = createHash('sha256').update(rootDir).digest('hex').slice(0, 16)
+    return `\\\\.\\pipe\\glade-board-desktop-${hash}`
+  }
+
+  const candidate = join(rootDir, 'desktop', 'control.sock')
+  if (Buffer.byteLength(candidate, 'utf8') <= 96) {
+    return candidate
+  }
+  const hash = createHash('sha256').update(rootDir).digest('hex').slice(0, 16)
+  return join(tmpdir(), `glade-desktop-${hash}.sock`)
+}
+
+function probeUnixSocketActive(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = netConnect({ path: socketPath })
+    const timer = setTimeout(() => {
+      sock.destroy()
+      resolve(false)
+    }, 300)
+    sock.once('connect', () => {
+      clearTimeout(timer)
+      sock.destroy()
+      resolve(true)
+    })
+    sock.once('error', () => {
+      clearTimeout(timer)
+      resolve(false)
+    })
+  })
+}
+
+export interface DesktopAttemptRegistration {
+  readonly threadId: string
+  readonly assignmentId: string
+  readonly attemptId: string
+  readonly leaseEpoch: number
+  readonly project: string
+  readonly colleague: string
+  readonly persona: string
+  readonly extraDeniedOrigins?: readonly string[] | undefined
+  /**
+   * Verify and renew the active Board lease before unfreezing a handoff or
+   * expanding origins. Rejecting triggers fail-closed `lease_lost` revocation.
+   */
+  readonly heldRenew: () => Promise<void>
+  /**
+   * Called after an `expand` request has been locally approved, WAL-fsynced,
+   * and lease-verified. Returns the updated live allowed origins.
+   */
+  readonly onExpandApproved?:
+    | ((
+        addOrigins: readonly string[],
+        decisionMessageId: string,
+      ) => Promise<readonly string[]>)
+    | undefined
+}
+
+export interface DesktopAttachedGrant {
+  readonly grantId: string
+  readonly session: DesktopBrokerSession
+  readonly issuedAt?: string | undefined
+  readonly ttlMs?: number | undefined
+  readonly grantFrame?: GladeDesktopGrantV1 | undefined
+}
+
+interface InternalGrantRecord {
+  readonly grantId: string
+  readonly attemptKey: string
+  readonly session: DesktopBrokerSession
+  readonly issuedAt: string
+  readonly ttlMs: number
+  readonly monotonicExpiresAtMs: number
+  revoked: boolean
+}
+
+export interface DesktopRequestSettlement {
+  readonly status: Exclude<DesktopWaitStatus, 'pending'>
+  readonly decision?: DesktopDecisionOutcome | undefined
+  readonly decisionMessageId?: string | null | undefined
+  readonly landedUrl?: string | undefined
+  readonly landedOrigin?: string | undefined
+  readonly epoch?: number | undefined
+  readonly allowedOrigins?: readonly string[] | undefined
+  readonly reason?: string | undefined
+}
+
+interface InternalPendingRequest {
+  readonly requestMessageId: string
+  readonly requestId: string
+  readonly requestDigest: string
+  readonly brokerNonce: string
+  readonly attemptKey: string
+  readonly request: GladeDesktopRequestV1
+  readonly monotonicCreatedAtMs: number
+  readonly monotonicExpiresAtMs: number
+  settled: DesktopRequestSettlement | null
+  inFlightDecision: boolean
+  readonly waiters: Set<(settlement: DesktopRequestSettlement) => void>
+}
+
+interface InternalAttemptRecord {
+  readonly attemptKey: string
+  readonly registration: DesktopAttemptRegistration
+  totalRequestCount: number
+  humanRevoked: boolean
+  activeGrant: InternalGrantRecord | null
+  pendingRequest: InternalPendingRequest | null
+}
+
+export interface DesktopHandoffControlHubOptions {
+  readonly rootDir?: string | undefined
+  readonly walPath?: string | undefined
+  readonly wal?: DesktopAuditWal | undefined
+  readonly poster?: DesktopWalBoardPoster | undefined
+  readonly nowMonotonicMs?: (() => number) | undefined
+  readonly nowWallIso?: (() => string) | undefined
+  readonly outboxRetryDelayMs?: number | undefined
+}
+
+/**
+ * Single-writer local confirmation hub for RFC 0008.
+ *
+ * Holds unguessable per-request `brokerNonce` values strictly in broker
+ * memory, enforces monotonic request/grant TTLs and per-attempt budgets,
+ * fsyncs every local decision and terminal grant-end record to the mode-0600
+ * audit WAL before acting, and runs `held.renew()` in parallel with posting
+ * `glade-desktop.decision@1` to `desktop/control`.
+ */
+export class DesktopHandoffControlHub {
+  readonly wal: DesktopAuditWal
+  private poster: DesktopWalBoardPoster | undefined
+  private readonly nowMonotonicMs: () => number
+  private readonly nowWallIso: () => string
+  private readonly outboxRetryDelayMs: number
+  private readonly attempts = new Map<string, InternalAttemptRecord>()
+  private readonly grantsById = new Map<string, InternalGrantRecord>()
+  private readonly requestsByMessageId = new Map<
+    string,
+    InternalPendingRequest
+  >()
+  private readonly requestsByRequestId = new Map<
+    string,
+    InternalPendingRequest
+  >()
+  private outboxTimer: ReturnType<typeof setTimeout> | null = null
+  private closed = false
+
+  constructor(options: DesktopHandoffControlHubOptions = {}) {
+    this.wal =
+      options.wal ??
+      new DesktopAuditWal(
+        options.walPath ?? resolveDesktopAuditWalPath(options.rootDir),
+      )
+    this.poster = options.poster
+    this.nowMonotonicMs = options.nowMonotonicMs ?? (() => performance.now())
+    this.nowWallIso = options.nowWallIso ?? (() => new Date().toISOString())
+    this.outboxRetryDelayMs = options.outboxRetryDelayMs ?? 1_500
+  }
+
+  setBoardPoster(poster: DesktopWalBoardPoster | undefined): void {
+    this.poster = poster
+    if (poster && !this.closed) {
+      this.scheduleOutboxFlush()
+    }
+  }
+
+  async flushOutbox(): Promise<{
+    readonly flushed: number
+    readonly remaining: number
+    readonly lastError?: string | undefined
+  }> {
+    if (!this.poster) {
+      const pending = await this.wal.pendingEntries()
+      return { flushed: 0, remaining: pending.length }
+    }
+    return this.wal.flushPending(this.poster)
+  }
+
+  private scheduleOutboxFlush(): void {
+    if (this.closed || !this.poster || this.outboxTimer !== null) return
+    this.outboxTimer = setTimeout(() => {
+      this.outboxTimer = null
+      if (this.closed || !this.poster) return
+      void this.wal
+        .flushPending(this.poster)
+        .then((res) => {
+          if (res.remaining > 0 && !this.closed) {
+            this.scheduleOutboxFlush()
+          }
+        })
+        .catch(() => {
+          if (!this.closed) this.scheduleOutboxFlush()
+        })
+    }, this.outboxRetryDelayMs)
+    this.outboxTimer.unref?.()
+  }
+
+  registerAttempt(registration: DesktopAttemptRegistration): string {
+    const key = desktopAttemptKey(
+      registration.assignmentId,
+      registration.attemptId,
+    )
+    const existing = this.attempts.get(key)
+    if (existing) {
+      return key
+    }
+    this.attempts.set(key, {
+      attemptKey: key,
+      registration,
+      totalRequestCount: 0,
+      humanRevoked: false,
+      activeGrant: null,
+      pendingRequest: null,
+    })
+    return key
+  }
+
+  isAttemptHumanRevoked(assignmentId: string, attemptId: string): boolean {
+    const key = desktopAttemptKey(assignmentId, attemptId)
+    return this.attempts.get(key)?.humanRevoked === true
+  }
+
+  async attachGrant(
+    attemptKey: string,
+    grant: DesktopAttachedGrant,
+  ): Promise<void> {
+    const attempt = this.attempts.get(attemptKey)
+    if (!attempt) {
+      throw new DesktopControlIpcError(
+        404,
+        'attempt_not_found',
+        `Unknown desktop attempt "${attemptKey}".`,
+      )
+    }
+    if (attempt.humanRevoked) {
+      throw new DesktopControlIpcError(
+        403,
+        'attempt_revoked',
+        `Desktop authority was revoked by the human for attempt "${attemptKey}".`,
+      )
+    }
+    if (attempt.activeGrant && !attempt.activeGrant.revoked) {
+      throw new DesktopControlIpcError(
+        409,
+        'single_grant_violation',
+        `Attempt "${attemptKey}" already holds active grant "${attempt.activeGrant.grantId}".`,
+      )
+    }
+
+    const ttlMs = grant.ttlMs ?? DESKTOP_DEFAULT_GRANT_TTL_MS
+    const issuedAt = grant.issuedAt ?? this.nowWallIso()
+    const record: InternalGrantRecord = {
+      grantId: grant.grantId,
+      attemptKey,
+      session: grant.session,
+      issuedAt,
+      ttlMs,
+      monotonicExpiresAtMs: this.nowMonotonicMs() + ttlMs,
+      revoked: false,
+    }
+    attempt.activeGrant = record
+    this.grantsById.set(grant.grantId, record)
+
+    if (grant.grantFrame) {
+      const walEntry = await this.wal.appendGrantStart(
+        grant.grantFrame,
+        issuedAt,
+      )
+      if (this.poster) {
+        try {
+          await this.wal.flushEntry(this.poster, walEntry)
+        } catch {
+          this.scheduleOutboxFlush()
+        }
+      }
+    }
+  }
+
+  private settlePendingRequest(
+    pending: InternalPendingRequest,
+    settlement: DesktopRequestSettlement,
+  ): void {
+    if (pending.settled !== null) return
+    pending.settled = settlement
+    const attempt = this.attempts.get(pending.attemptKey)
+    if (attempt && attempt.pendingRequest === pending) {
+      attempt.pendingRequest = null
+    }
+    for (const notify of pending.waiters) {
+      notify(settlement)
+    }
+    pending.waiters.clear()
+  }
+
+  private sweepExpired(): void {
+    const now = this.nowMonotonicMs()
+    for (const attempt of this.attempts.values()) {
+      const pending = attempt.pendingRequest
+      if (
+        pending &&
+        pending.settled === null &&
+        !pending.inFlightDecision &&
+        now >= pending.monotonicExpiresAtMs
+      ) {
+        this.settlePendingRequest(pending, {
+          status: 'timeout',
+          reason: 'Desktop confirmation request TTL expired.',
+        })
+      }
+      const grant = attempt.activeGrant
+      if (grant && !grant.revoked && now >= grant.monotonicExpiresAtMs) {
+        void this.revokeGrantInternal(grant.grantId, 'ttl_expired').catch(
+          () => {},
+        )
+      }
+    }
+  }
+
+  /**
+   * Register a worker's `glade-desktop.request@1` in the local confirmation
+   * inbox. Enforces revocation latching, per-attempt budgets (max 1 pending,
+   * max 8 total), v1 surface/kind restrictions, and permanent non-grantable
+   * denylist checks before minting a per-request `brokerNonce`.
+   */
+  async submitAgentRequest(input: {
+    readonly requestMessageId: string
+    readonly request: GladeDesktopRequestV1
+  }): Promise<
+    | {
+        readonly status: 'pending'
+        readonly requestId: string
+        readonly requestMessageId: string
+        readonly requestDigest: string
+      }
+    | {
+        readonly status: 'declined' | 'revoked'
+        readonly reason: string
+      }
+  > {
+    this.sweepExpired()
+
+    const validated = gladeDesktopRequestSchema['~standard'].validate(
+      input.request,
+    )
+    if ('then' in validated || validated.issues !== undefined) {
+      const msg =
+        'issues' in validated && validated.issues
+          ? validated.issues.map((i) => i.message).join('; ')
+          : 'Invalid request payload.'
+      return { status: 'declined', reason: msg }
+    }
+    const req = validated.value
+    const attemptKey = desktopAttemptKey(req.assignmentId, req.attemptId)
+    const attempt = this.attempts.get(attemptKey)
+    if (!attempt) {
+      return {
+        status: 'declined',
+        reason: `Unknown desktop attempt "${attemptKey}".`,
+      }
+    }
+    if (attempt.registration.leaseEpoch !== req.leaseEpoch) {
+      return {
+        status: 'declined',
+        reason: `Stale leaseEpoch ${String(req.leaseEpoch)} (expected ${String(attempt.registration.leaseEpoch)}).`,
+      }
+    }
+    if (attempt.humanRevoked) {
+      return {
+        status: 'revoked',
+        reason:
+          'Desktop authority was revoked by the human for this attempt; no further requests are permitted.',
+      }
+    }
+    if (req.kind === 'foreground' || req.surface !== 'browser-origin') {
+      return {
+        status: 'declined',
+        reason: `Request kind "${req.kind}" on surface "${req.surface}" is unsupported in v1 browser-only broker.`,
+      }
+    }
+
+    // Per-attempt request budgets (RFC 0008 anti-prompt-fatigue limits)
+    if (attempt.totalRequestCount >= DESKTOP_MAX_TOTAL_REQUESTS_PER_ATTEMPT) {
+      return {
+        status: 'declined',
+        reason: `Attempt exceeded maximum of ${String(DESKTOP_MAX_TOTAL_REQUESTS_PER_ATTEMPT)} desktop requests.`,
+      }
+    }
+    if (
+      attempt.pendingRequest !== null &&
+      DESKTOP_MAX_PENDING_REQUESTS_PER_ATTEMPT <= 1
+    ) {
+      return {
+        status: 'declined',
+        reason:
+          'An unresolved desktop request is already pending for this attempt; wait for or cancel it first.',
+      }
+    }
+
+    // Non-grantable denylist checks (silent auto-decline without prompting)
+    const extraDenied = attempt.registration.extraDeniedOrigins ?? []
+    if (req.kind === 'expand' && req.addOrigins) {
+      for (const origin of req.addOrigins) {
+        const deny = checkNonGrantableTarget(origin, extraDenied)
+        if (deny.denied) {
+          attempt.totalRequestCount += 1
+          return { status: 'declined', reason: deny.reason }
+        }
+      }
+    }
+    if (req.kind === 'handoff' && req.postcondition) {
+      if (req.postcondition.type === 'origin_matches') {
+        const deny = checkNonGrantableTarget(
+          req.postcondition.origin,
+          extraDenied,
+        )
+        if (deny.denied) {
+          attempt.totalRequestCount += 1
+          return { status: 'declined', reason: deny.reason }
+        }
+      } else if (req.postcondition.type === 'url_matches') {
+        const baseTarget = req.postcondition.pattern.replace(/\*.*$/, '')
+        const deny = checkNonGrantableTarget(baseTarget, extraDenied)
+        if (deny.denied) {
+          attempt.totalRequestCount += 1
+          return { status: 'declined', reason: deny.reason }
+        }
+      }
+    }
+
+    const requestDigest = await computeDesktopRequestDigest(req)
+    const brokerNonce = randomBytes(24).toString('base64url')
+    const nowMono = this.nowMonotonicMs()
+    const wallSpanMs = Math.max(
+      1_000,
+      Math.min(
+        DESKTOP_REQUEST_TTL_MS,
+        Date.parse(req.expiresAt) - Date.parse(req.requestedAt),
+      ),
+    )
+
+    const pending: InternalPendingRequest = {
+      requestMessageId: input.requestMessageId,
+      requestId: req.requestId,
+      requestDigest,
+      brokerNonce,
+      attemptKey,
+      request: req,
+      monotonicCreatedAtMs: nowMono,
+      monotonicExpiresAtMs: nowMono + wallSpanMs,
+      settled: null,
+      inFlightDecision: false,
+      waiters: new Set(),
+    }
+
+    attempt.totalRequestCount += 1
+    attempt.pendingRequest = pending
+    this.requestsByMessageId.set(input.requestMessageId, pending)
+    this.requestsByRequestId.set(req.requestId, pending)
+
+    return {
+      status: 'pending',
+      requestId: req.requestId,
+      requestMessageId: input.requestMessageId,
+      requestDigest,
+    }
+  }
+
+  /**
+   * Bounded long-poll backing `desktop_wait`.
+   */
+  async waitForRequest(
+    attemptKey: string,
+    requestId: string,
+    waitMs?: number,
+  ): Promise<
+    | { readonly status: 'pending'; readonly retryAfterMs: number }
+    | DesktopRequestSettlement
+  > {
+    this.sweepExpired()
+    const pending = this.requestsByRequestId.get(requestId)
+    if (!pending || pending.attemptKey !== attemptKey) {
+      return {
+        status: 'declined',
+        reason: `Unknown requestId "${requestId}" for attempt "${attemptKey}".`,
+      }
+    }
+    if (pending.settled !== null) {
+      return pending.settled
+    }
+
+    const clampedWait = Math.max(
+      DESKTOP_MIN_WAIT_SLICE_MS,
+      Math.min(DESKTOP_MAX_WAIT_SLICE_MS, waitMs ?? DESKTOP_MAX_WAIT_SLICE_MS),
+    )
+    const remainingMs = Math.max(
+      0,
+      pending.monotonicExpiresAtMs - this.nowMonotonicMs(),
+    )
+    if (remainingMs <= 0) {
+      this.sweepExpired()
+      return (
+        pending.settled ?? {
+          status: 'timeout',
+          reason: 'Desktop confirmation request TTL expired.',
+        }
+      )
+    }
+
+    const sliceMs = Math.min(clampedWait, remainingMs)
+    return new Promise((resolve) => {
+      const onSettled = (settlement: DesktopRequestSettlement) => {
+        clearTimeout(timer)
+        resolve(settlement)
+      }
+      const timer = setTimeout(() => {
+        pending.waiters.delete(onSettled)
+        this.sweepExpired()
+        if (pending.settled !== null) {
+          resolve(pending.settled)
+          return
+        }
+        resolve({
+          status: 'pending',
+          retryAfterMs: Math.min(
+            1_000,
+            Math.max(
+              100,
+              Math.ceil(pending.monotonicExpiresAtMs - this.nowMonotonicMs()),
+            ),
+          ),
+        })
+      }, sliceMs)
+      pending.waiters.add(onSettled)
+    })
+  }
+
+  /**
+   * Handle `desktop_cancel` from the delegated agent. Canceling a pending
+   * `handoff` removes it from the inbox and settles `desktop_wait` as
+   * `declined`, while NEVER lifting the browser handoff freeze.
+   */
+  async cancelAgentTarget(
+    attemptKey: string,
+    target:
+      | { readonly requestId: string }
+      | { readonly grantId: string }
+      | { readonly scope: 'grant' },
+  ): Promise<{ readonly canceled: boolean; readonly detail: string }> {
+    this.sweepExpired()
+    const attempt = this.attempts.get(attemptKey)
+    if (!attempt) {
+      return { canceled: false, detail: `Unknown attempt "${attemptKey}".` }
+    }
+
+    if ('requestId' in target) {
+      const pending = attempt.pendingRequest
+      if (!pending || pending.requestId !== target.requestId) {
+        return {
+          canceled: false,
+          detail: `No pending request "${target.requestId}" on attempt "${attemptKey}".`,
+        }
+      }
+      this.settlePendingRequest(pending, {
+        status: 'declined',
+        reason: 'Canceled by agent via desktop_cancel.',
+      })
+      return {
+        canceled: true,
+        detail:
+          pending.request.kind === 'handoff'
+            ? `Canceled pending handoff request "${target.requestId}" (handoff freeze remains active until human resume or grant end).`
+            : `Canceled pending request "${target.requestId}".`,
+      }
+    }
+
+    const grant = attempt.activeGrant
+    if (
+      !grant ||
+      grant.revoked ||
+      ('grantId' in target && grant.grantId !== target.grantId)
+    ) {
+      return {
+        canceled: false,
+        detail: `No matching active grant for attempt "${attemptKey}".`,
+      }
+    }
+    await this.revokeGrantInternal(grant.grantId, 'agent_canceled')
+    return {
+      canceled: true,
+      detail: `Terminated grant "${grant.grantId}" (endReason: agent_canceled).`,
+    }
+  }
+
+  /**
+   * Tear down an attempt on turn exit, lease loss, or task cancellation.
+   */
+  async endAttempt(
+    attemptKey: string,
+    reason: DesktopGrantEndReason,
+  ): Promise<void> {
+    const attempt = this.attempts.get(attemptKey)
+    if (!attempt) return
+    if (attempt.pendingRequest && attempt.pendingRequest.settled === null) {
+      this.settlePendingRequest(attempt.pendingRequest, {
+        status: reason === 'lease_lost' ? 'lease_lost' : 'revoked',
+        reason: `Attempt ended (${reason}).`,
+      })
+    }
+    if (attempt.activeGrant && !attempt.activeGrant.revoked) {
+      await this.revokeGrantInternal(attempt.activeGrant.grantId, reason)
+    }
+  }
+
+  /**
+   * Build the local confirmation inbox snapshot served ONLY over the
+   * mode-0600 local confirmation socket.
+   */
+  getInboxSnapshot(): DesktopHandoffInboxSnapshot {
+    this.sweepExpired()
+    const nowMono = this.nowMonotonicMs()
+    const nowWallMs = Date.parse(this.nowWallIso())
+
+    const grants: DesktopActiveGrantSnapshot[] = []
+    const requests: DesktopPendingRequestSnapshot[] = []
+
+    for (const attempt of this.attempts.values()) {
+      const reg = attempt.registration
+      const grant = attempt.activeGrant
+      if (grant && !grant.revoked && grant.session.state() !== 'revoked') {
+        const remainingMs = Math.max(
+          0,
+          Math.round(grant.monotonicExpiresAtMs - nowMono),
+        )
+        grants.push({
+          grantId: grant.grantId,
+          threadId: reg.threadId,
+          assignmentId: reg.assignmentId,
+          attemptId: reg.attemptId,
+          leaseEpoch: reg.leaseEpoch,
+          project: reg.project,
+          colleague: reg.colleague,
+          persona: grant.session.persona,
+          surface: 'browser-origin',
+          profileTier: 'dedicated',
+          state: grant.session.state(),
+          epoch: grant.session.epoch(),
+          allowedOrigins: grant.session.allowedOrigins(),
+          originatingPageUrl: grant.session.originatingPageUrl(),
+          issuedAt: grant.issuedAt,
+          expiresAt: new Date(nowWallMs + remainingMs).toISOString(),
+          remainingMs,
+          backend: grant.session.backend,
+        })
+      }
+
+      const pending = attempt.pendingRequest
+      if (pending && pending.settled === null) {
+        const remainingMs = Math.max(
+          0,
+          Math.round(pending.monotonicExpiresAtMs - nowMono),
+        )
+        const session = grant && !grant.revoked ? grant.session : null
+        requests.push({
+          requestMessageId: pending.requestMessageId,
+          requestId: pending.requestId,
+          requestDigest: pending.requestDigest,
+          brokerNonce: pending.brokerNonce,
+          threadId: pending.request.threadId,
+          assignmentId: pending.request.assignmentId,
+          attemptId: pending.request.attemptId,
+          leaseEpoch: pending.request.leaseEpoch,
+          kind: pending.request.kind,
+          surface: pending.request.surface,
+          project: reg.project,
+          colleague: reg.colleague,
+          persona: session ? session.persona : reg.persona,
+          originatingPageUrl: session ? session.originatingPageUrl() : null,
+          blockedNavigation: session
+            ? session.lastBlockedMainFrameNavigation()
+            : null,
+          ...(pending.request.addOrigins !== undefined
+            ? { addOrigins: pending.request.addOrigins }
+            : {}),
+          ...(pending.request.postcondition !== undefined
+            ? { postcondition: pending.request.postcondition }
+            : {}),
+          requestedAt: pending.request.requestedAt,
+          expiresAt: pending.request.expiresAt,
+          remainingMs,
+          untrustedAgentReason: pending.request.reason,
+        })
+      }
+    }
+
+    return {
+      narrowingNotice: DESKTOP_SAME_USER_NARROWING_NOTICE,
+      grants,
+      requests,
+    }
+  }
+
+  /**
+   * Process a local human confirmation decision (`approved` | `denied` |
+   * `resumed`) verified by per-request `brokerNonce` and RFC 8785
+   * `requestDigest`.
+   */
+  async submitLocalDecision(
+    input: DesktopLocalDecisionInput,
+  ): Promise<DesktopLocalDecisionResult> {
+    this.sweepExpired()
+
+    if (
+      typeof input.requestMessageId !== 'string' ||
+      input.requestMessageId.length === 0 ||
+      typeof input.requestDigest !== 'string' ||
+      input.requestDigest.length === 0 ||
+      typeof input.brokerNonce !== 'string' ||
+      input.brokerNonce.length === 0
+    ) {
+      throw new DesktopControlIpcError(
+        400,
+        'invalid_decision_payload',
+        'requestMessageId, requestDigest, and brokerNonce are required.',
+      )
+    }
+    if (!VALID_DECISIONS.has(input.decision)) {
+      throw new DesktopControlIpcError(
+        400,
+        'invalid_decision',
+        `Unsupported decision "${String(input.decision)}".`,
+      )
+    }
+    if (!VALID_CONFIRMATION_SURFACES.has(input.confirmationSurface)) {
+      throw new DesktopControlIpcError(
+        400,
+        'invalid_confirmation_surface',
+        `Unsupported confirmationSurface "${String(input.confirmationSurface)}".`,
+      )
+    }
+
+    const pending = this.requestsByMessageId.get(input.requestMessageId)
+    if (!pending) {
+      throw new DesktopControlIpcError(
+        404,
+        'request_not_found',
+        `No pending desktop request found for requestMessageId "${input.requestMessageId}".`,
+      )
+    }
+
+    if (
+      !sameSecret(input.brokerNonce, pending.brokerNonce) ||
+      !sameSecret(input.requestDigest, pending.requestDigest)
+    ) {
+      throw new DesktopControlIpcError(
+        403,
+        'invalid_local_proof',
+        'Local confirmation proof (brokerNonce or requestDigest) did not match.',
+      )
+    }
+
+    if (pending.settled !== null) {
+      throw new DesktopControlIpcError(
+        409,
+        'request_already_settled',
+        `Request "${pending.requestId}" already settled as "${pending.settled.status}".`,
+      )
+    }
+    if (pending.inFlightDecision) {
+      throw new DesktopControlIpcError(
+        409,
+        'decision_in_flight',
+        `Request "${pending.requestId}" already has a confirmation in flight.`,
+      )
+    }
+    if (this.nowMonotonicMs() >= pending.monotonicExpiresAtMs) {
+      this.settlePendingRequest(pending, {
+        status: 'timeout',
+        reason: 'Desktop confirmation request TTL expired.',
+      })
+      throw new DesktopControlIpcError(
+        410,
+        'request_expired',
+        `Request "${pending.requestId}" expired before confirmation.`,
+      )
+    }
+
+    const attempt = this.attempts.get(pending.attemptKey)
+    if (!attempt) {
+      throw new DesktopControlIpcError(
+        404,
+        'attempt_not_found',
+        `Attempt "${pending.attemptKey}" is no longer active.`,
+      )
+    }
+    if (attempt.humanRevoked) {
+      throw new DesktopControlIpcError(
+        409,
+        'attempt_revoked',
+        `Desktop authority for attempt "${pending.attemptKey}" was revoked.`,
+      )
+    }
+    if (attempt.registration.leaseEpoch !== pending.request.leaseEpoch) {
+      throw new DesktopControlIpcError(
+        409,
+        'lease_epoch_mismatch',
+        `Request leaseEpoch ${String(pending.request.leaseEpoch)} does not match active leaseEpoch ${String(attempt.registration.leaseEpoch)}.`,
+      )
+    }
+
+    // Validate decision outcome matches request kind.
+    if (pending.request.kind === 'handoff') {
+      if (input.decision !== 'resumed' && input.decision !== 'denied') {
+        throw new DesktopControlIpcError(
+          400,
+          'decision_kind_mismatch',
+          `Handoff request "${pending.requestId}" only accepts "resumed" or "denied" (got "${input.decision}").`,
+        )
+      }
+    } else if (pending.request.kind === 'expand') {
+      if (input.decision !== 'approved' && input.decision !== 'denied') {
+        throw new DesktopControlIpcError(
+          400,
+          'decision_kind_mismatch',
+          `Expand request "${pending.requestId}" only accepts "approved" or "denied" (got "${input.decision}").`,
+        )
+      }
+    } else {
+      throw new DesktopControlIpcError(
+        400,
+        'unsupported_request_kind',
+        `Unsupported request kind "${pending.request.kind}" in v1.`,
+      )
+    }
+
+    pending.inFlightDecision = true
+    try {
+      // 1. Denied (for either `handoff` or `expand`)
+      if (input.decision === 'denied') {
+        const decisionFrame = this.buildDecisionFrame(pending, input)
+        const walEntry = await this.wal.appendDecision({
+          brokerNonce: pending.brokerNonce,
+          frame: decisionFrame,
+          recordedAt: decisionFrame.decidedAt,
+        })
+        let decisionMessageId: string | null = null
+        let outboxQueued = false
+        if (this.poster) {
+          try {
+            decisionMessageId = await this.wal.flushEntry(this.poster, walEntry)
+          } catch {
+            outboxQueued = true
+            this.scheduleOutboxFlush()
+          }
+        }
+        this.settlePendingRequest(pending, {
+          status: 'declined',
+          decision: 'denied',
+          decisionMessageId,
+          reason: input.notes ?? 'Denied by local human operator.',
+        })
+        return {
+          status: 'declined',
+          decision: 'denied',
+          requestId: pending.requestId,
+          requestMessageId: pending.requestMessageId,
+          decisionMessageId,
+          outboxQueued,
+        }
+      }
+
+      // 2. Handoff Resume (`handoff` + `resumed`)
+      if (pending.request.kind === 'handoff') {
+        const grant = attempt.activeGrant
+        if (!grant || grant.revoked) {
+          throw new DesktopControlIpcError(
+            409,
+            'no_active_grant',
+            `No active browser grant found to resume for attempt "${pending.attemptKey}".`,
+          )
+        }
+        const postcondition = pending.request.postcondition
+        if (!postcondition) {
+          throw new DesktopControlIpcError(
+            400,
+            'missing_postcondition',
+            `Handoff request "${pending.requestId}" is missing a postcondition.`,
+          )
+        }
+
+        // Pre-check originating page origin + postcondition BEFORE consuming
+        // the request or emitting a terminal `resumed` decision so early
+        // clicks return `unsatisfied` and keep the freeze active.
+        const currentUrl = grant.session.originatingPageUrl()
+        if (!currentUrl) {
+          return {
+            status: 'unsatisfied',
+            requestId: pending.requestId,
+            requestMessageId: pending.requestMessageId,
+            reason: 'Originating browser page was closed.',
+          }
+        }
+        const extraDenied = attempt.registration.extraDeniedOrigins ?? []
+        const currentOrigin =
+          extractCanonicalOriginFromUrl(currentUrl) ?? undefined
+        const postCheck = evaluateBrowserHandoffPostcondition(
+          postcondition,
+          currentUrl,
+          grant.session.allowedOrigins(),
+          extraDenied,
+        )
+        if (!postCheck.ok) {
+          return {
+            status: 'unsatisfied',
+            requestId: pending.requestId,
+            requestMessageId: pending.requestMessageId,
+            reason: postCheck.reason,
+            ...(currentOrigin ? { currentOrigin } : {}),
+          }
+        }
+
+        // Fsync local audit WAL (<1ms), then run `held.renew()` in parallel
+        // with posting `glade-desktop.decision@1` (RFC 0008 write-ahead audit).
+        const decisionFrame = this.buildDecisionFrame(pending, input)
+        const walEntry = await this.wal.appendDecision({
+          brokerNonce: pending.brokerNonce,
+          frame: decisionFrame,
+          recordedAt: decisionFrame.decidedAt,
+        })
+        const [renewRes, postRes] = await Promise.allSettled([
+          attempt.registration.heldRenew(),
+          this.poster
+            ? this.wal.flushEntry(this.poster, walEntry)
+            : Promise.resolve<string | null>(null),
+        ])
+
+        if (renewRes.status === 'rejected') {
+          await this.endAttempt(pending.attemptKey, 'lease_lost')
+          throw new DesktopControlIpcError(
+            409,
+            'lease_lost',
+            `Board lease renewal failed during resume: ${renewRes.reason instanceof Error ? renewRes.reason.message : String(renewRes.reason)}`,
+          )
+        }
+
+        let decisionMessageId: string | null = null
+        let outboxQueued = false
+        if (postRes.status === 'fulfilled') {
+          decisionMessageId = postRes.value
+        } else {
+          outboxQueued = true
+          this.scheduleOutboxFlush()
+        }
+
+        const resumeResult = await grant.session.resumeHandoff(postcondition)
+        if (resumeResult.status === 'unsatisfied') {
+          return {
+            status: 'unsatisfied',
+            requestId: pending.requestId,
+            requestMessageId: pending.requestMessageId,
+            reason: resumeResult.reason,
+            ...(resumeResult.currentOrigin
+              ? { currentOrigin: resumeResult.currentOrigin }
+              : {}),
+          }
+        }
+
+        this.settlePendingRequest(pending, {
+          status: 'satisfied',
+          decision: 'resumed',
+          decisionMessageId,
+          landedUrl: resumeResult.landedUrl,
+          landedOrigin: resumeResult.landedOrigin,
+          epoch: resumeResult.epoch,
+        })
+        return {
+          status: 'satisfied',
+          decision: 'resumed',
+          requestId: pending.requestId,
+          requestMessageId: pending.requestMessageId,
+          decisionMessageId,
+          outboxQueued,
+          landedUrl: resumeResult.landedUrl,
+          landedOrigin: resumeResult.landedOrigin,
+          epoch: resumeResult.epoch,
+        }
+      }
+
+      // 3. Origin Expansion (`expand` + `approved`)
+      const addOrigins = pending.request.addOrigins ?? []
+      if (addOrigins.length === 0) {
+        throw new DesktopControlIpcError(
+          400,
+          'missing_add_origins',
+          `Expand request "${pending.requestId}" has no addOrigins.`,
+        )
+      }
+
+      const decisionFrame = this.buildDecisionFrame(pending, input)
+      const walEntry = await this.wal.appendDecision({
+        brokerNonce: pending.brokerNonce,
+        frame: decisionFrame,
+        recordedAt: decisionFrame.decidedAt,
+      })
+      const [renewRes, postRes] = await Promise.allSettled([
+        attempt.registration.heldRenew(),
+        this.poster
+          ? this.wal.flushEntry(this.poster, walEntry)
+          : Promise.resolve<string | null>(null),
+      ])
+
+      if (renewRes.status === 'rejected') {
+        await this.endAttempt(pending.attemptKey, 'lease_lost')
+        throw new DesktopControlIpcError(
+          409,
+          'lease_lost',
+          `Board lease renewal failed during expand approval: ${renewRes.reason instanceof Error ? renewRes.reason.message : String(renewRes.reason)}`,
+        )
+      }
+
+      let decisionMessageId: string | null = null
+      let outboxQueued = false
+      if (postRes.status === 'fulfilled') {
+        decisionMessageId = postRes.value
+      } else {
+        outboxQueued = true
+        this.scheduleOutboxFlush()
+      }
+
+      let updatedOrigins: readonly string[]
+      if (attempt.registration.onExpandApproved) {
+        updatedOrigins = await attempt.registration.onExpandApproved(
+          addOrigins,
+          decisionMessageId ?? walEntry.idempotencyKey,
+        )
+      } else if (attempt.activeGrant && !attempt.activeGrant.revoked) {
+        updatedOrigins = attempt.activeGrant.session.expandOrigins(addOrigins)
+      } else {
+        throw new DesktopControlIpcError(
+          409,
+          'no_active_grant',
+          `No active browser grant or bootstrap handler registered for attempt "${pending.attemptKey}".`,
+        )
+      }
+
+      this.settlePendingRequest(pending, {
+        status: 'satisfied',
+        decision: 'approved',
+        decisionMessageId,
+        allowedOrigins: updatedOrigins,
+      })
+      return {
+        status: 'satisfied',
+        decision: 'approved',
+        requestId: pending.requestId,
+        requestMessageId: pending.requestMessageId,
+        decisionMessageId,
+        outboxQueued,
+        allowedOrigins: updatedOrigins,
+      }
+    } finally {
+      pending.inFlightDecision = false
+    }
+  }
+
+  private buildDecisionFrame(
+    pending: InternalPendingRequest,
+    input: DesktopLocalDecisionInput,
+  ): GladeDesktopDecisionV1 {
+    return {
+      requestMessageId: pending.requestMessageId,
+      requestDigest: pending.requestDigest,
+      threadId: pending.request.threadId,
+      assignmentId: pending.request.assignmentId,
+      attemptId: pending.request.attemptId,
+      leaseEpoch: pending.request.leaseEpoch,
+      decision: input.decision,
+      confirmationSurface: input.confirmationSurface,
+      decidedAt: this.nowWallIso(),
+      ...(input.notes !== undefined && input.notes.trim().length > 0
+        ? { notes: input.notes.trim() }
+        : {}),
+    }
+  }
+
+  /**
+   * Human-triggered revocation via local IPC (`glade-board handoff revoke` or
+   * loopback inspector). Latches revocation for the remainder of the attempt.
+   */
+  async revokeGrant(grantId: string): Promise<DesktopLocalRevokeResult> {
+    const result = await this.revokeGrantInternal(grantId, 'human_revoked')
+    if (!result) {
+      throw new DesktopControlIpcError(
+        404,
+        'grant_not_found',
+        `No active desktop grant found for grantId "${grantId}".`,
+      )
+    }
+    return {
+      grantId,
+      endReason: 'human_revoked',
+      grantEndMessageId: result.grantEndMessageId,
+      outboxQueued: result.outboxQueued,
+      auditSummary: result.auditSummary,
+    }
+  }
+
+  private async revokeGrantInternal(
+    grantId: string,
+    endReason: DesktopGrantEndReason,
+  ): Promise<{
+    readonly grantEndMessageId: string | null
+    readonly outboxQueued: boolean
+    readonly auditSummary: DesktopGrantAuditSummary
+  } | null> {
+    const grant = this.grantsById.get(grantId)
+    if (!grant || grant.revoked) return null
+    grant.revoked = true
+
+    const attempt = this.attempts.get(grant.attemptKey)
+    if (attempt) {
+      if (endReason === 'human_revoked') {
+        attempt.humanRevoked = true
+      }
+      if (attempt.pendingRequest && attempt.pendingRequest.settled === null) {
+        this.settlePendingRequest(attempt.pendingRequest, {
+          status: endReason === 'lease_lost' ? 'lease_lost' : 'revoked',
+          reason: `Grant "${grantId}" revoked (${endReason}).`,
+        })
+      }
+    }
+
+    const auditSummary = await grant.session.revoke(endReason)
+    const reg = attempt?.registration
+    const endedAt = this.nowWallIso()
+    let grantEndMessageId: string | null = null
+    let outboxQueued = false
+
+    if (reg) {
+      // Flush any buffered decisions ahead of `grant-end` so audit order stays intact.
+      if (this.poster) {
+        await this.wal.flushPending(this.poster).catch(() => {})
+      }
+      const grantEndFrame: GladeDesktopGrantEndV1 = {
+        grantId: grant.grantId,
+        threadId: reg.threadId,
+        assignmentId: reg.assignmentId,
+        attemptId: reg.attemptId,
+        leaseEpoch: reg.leaseEpoch,
+        endReason,
+        endedAt,
+        actionCounts: auditSummary.actionCounts,
+        auditDigest: auditSummary.auditDigest,
+      }
+      const walEntry = await this.wal.appendGrantEnd(grantEndFrame, endedAt)
+      if (this.poster) {
+        try {
+          grantEndMessageId = await this.wal.flushEntry(this.poster, walEntry)
+        } catch {
+          outboxQueued = true
+          this.scheduleOutboxFlush()
+        }
+      }
+    }
+
+    return { grantEndMessageId, outboxQueued, auditSummary }
+  }
+
+  close(): void {
+    this.closed = true
+    if (this.outboxTimer !== null) {
+      clearTimeout(this.outboxTimer)
+      this.outboxTimer = null
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Local mode-0600 HTTP-over-Unix-Socket / Named-Pipe IPC server & client
+// ---------------------------------------------------------------------------
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > MAX_IPC_BODY_BYTES) {
+        reject(
+          new DesktopControlIpcError(
+            413,
+            'payload_too_large',
+            'IPC request payload exceeds limit.',
+          ),
+        )
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (raw.length === 0) {
+        resolve({})
+        return
+      }
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        reject(
+          new DesktopControlIpcError(
+            400,
+            'invalid_json',
+            'IPC request body is not valid JSON.',
+          ),
+        )
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(JSON.stringify(payload))
+}
+
+export interface RunningDesktopControlIpcServer {
+  readonly socketPath: string
+  close(): Promise<void>
+}
+
+export async function startDesktopControlIpcServer(options: {
+  readonly hub: DesktopHandoffControlHub
+  readonly rootDir?: string | undefined
+  readonly socketPath?: string | undefined
+}): Promise<RunningDesktopControlIpcServer> {
+  const socketPath = resolveDesktopControlSocketPath({
+    rootDir: options.rootDir,
+    socketPath: options.socketPath,
+  })
+
+  if (process.platform !== 'win32') {
+    await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 })
+    const active = await probeUnixSocketActive(socketPath)
+    if (active) {
+      throw new DesktopControlIpcError(
+        409,
+        'socket_in_use',
+        `Desktop control socket is already active at "${socketPath}".`,
+      )
+    }
+    await rm(socketPath, { force: true }).catch(() => {})
+  }
+
+  const server: Server = createServer((req, res) => {
+    void (async () => {
+      let url: URL
+      try {
+        url = new URL(req.url ?? '/', 'http://desktop-ipc.local')
+      } catch {
+        sendJson(res, 400, {
+          error: { code: 'bad_request', message: 'Malformed IPC request URL.' },
+        })
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/v1/health') {
+        const inbox = options.hub.getInboxSnapshot()
+        sendJson(res, 200, {
+          ok: true,
+          pid: process.pid,
+          activeGrants: inbox.grants.length,
+          pendingRequests: inbox.requests.length,
+        })
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/v1/inbox') {
+        sendJson(res, 200, options.hub.getInboxSnapshot())
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/decisions') {
+        const body = (await readJsonBody(
+          req,
+        )) as Partial<DesktopLocalDecisionInput>
+        const result = await options.hub.submitLocalDecision(
+          body as DesktopLocalDecisionInput,
+        )
+        sendJson(res, 200, result)
+        return
+      }
+
+      const revokeMatch = /^\/v1\/grants\/([^/]+)\/revoke$/.exec(url.pathname)
+      if (req.method === 'POST' && revokeMatch) {
+        const grantId = decodeURIComponent(revokeMatch[1]!)
+        const result = await options.hub.revokeGrant(grantId)
+        sendJson(res, 200, result)
+        return
+      }
+
+      sendJson(res, 404, {
+        error: { code: 'not_found', message: `Unknown route ${url.pathname}` },
+      })
+    })().catch((err: unknown) => {
+      if (res.headersSent) {
+        res.end()
+        return
+      }
+      if (err instanceof DesktopControlIpcError) {
+        sendJson(res, err.statusCode, {
+          error: { code: err.code, message: err.message },
+        })
+        return
+      }
+      sendJson(res, 500, {
+        error: {
+          code: 'internal_error',
+          message: err instanceof Error ? err.message : String(err),
+        },
+      })
+    })
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off('listening', onListening)
+      reject(err)
+    }
+    const onListening = () => {
+      server.off('error', onError)
+      resolve()
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(socketPath)
+  })
+
+  if (process.platform !== 'win32') {
+    await chmod(socketPath, 0o600)
+  }
+
+  return {
+    socketPath,
+    async close(): Promise<void> {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      })
+      if (process.platform !== 'win32') {
+        await rm(socketPath, { force: true }).catch(() => {})
+      }
+    },
+  }
+}
+
+export interface DesktopControlIpcClient {
+  readonly socketPath: string
+  health(): Promise<{
+    readonly ok: boolean
+    readonly pid: number
+    readonly activeGrants: number
+    readonly pendingRequests: number
+  }>
+  getInbox(): Promise<DesktopHandoffInboxSnapshot>
+  submitDecision(
+    input: DesktopLocalDecisionInput,
+  ): Promise<DesktopLocalDecisionResult>
+  revokeGrant(grantId: string): Promise<DesktopLocalRevokeResult>
+}
+
+function sendIpcJsonRequest<T>(
+  socketPath: string,
+  method: 'GET' | 'POST',
+  path: string,
+  body?: unknown,
+  timeoutMs = 15_000,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const payload =
+      body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null
+    const req = httpRequest(
+      {
+        socketPath,
+        method,
+        path,
+        headers: {
+          accept: 'application/json',
+          ...(payload !== null
+            ? {
+                'content-type': 'application/json; charset=utf-8',
+                'content-length': String(payload.length),
+              }
+            : {}),
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => chunks.push(chunk))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          let parsed: unknown
+          try {
+            parsed = text.length > 0 ? JSON.parse(text) : {}
+          } catch {
+            reject(
+              new DesktopControlIpcError(
+                res.statusCode ?? 500,
+                'invalid_response',
+                `Desktop control IPC returned invalid JSON (${String(res.statusCode)}).`,
+              ),
+            )
+            return
+          }
+          const status = res.statusCode ?? 500
+          if (status >= 200 && status < 300) {
+            resolve(parsed as T)
+            return
+          }
+          const errObj = (
+            parsed as { error?: { code?: string; message?: string } }
+          )?.error
+          reject(
+            new DesktopControlIpcError(
+              status,
+              errObj?.code ?? 'ipc_error',
+              errObj?.message ??
+                `Desktop control IPC failed with status ${String(status)}.`,
+            ),
+          )
+        })
+      },
+    )
+    req.on('timeout', () => {
+      req.destroy(
+        new DesktopControlIpcError(
+          504,
+          'ipc_timeout',
+          `Timed out waiting for desktop control socket at "${socketPath}".`,
+        ),
+      )
+    })
+    req.on('error', (err: NodeJS.ErrnoException) => {
+      if (err instanceof DesktopControlIpcError) {
+        reject(err)
+        return
+      }
+      if (err.code === 'ENOENT' || err.code === 'ECONNREFUSED') {
+        reject(
+          new DesktopControlIpcError(
+            503,
+            'broker_unavailable',
+            `No local desktop broker control socket is listening at "${socketPath}". Start a worker supervisor with [desktop] mode = "browser" first.`,
+          ),
+        )
+        return
+      }
+      reject(
+        new DesktopControlIpcError(
+          502,
+          err.code ?? 'ipc_transport_error',
+          err.message,
+        ),
+      )
+    })
+    if (payload !== null) {
+      req.write(payload)
+    }
+    req.end()
+  })
+}
+
+export function createDesktopControlIpcClient(options?: {
+  readonly rootDir?: string | undefined
+  readonly socketPath?: string | undefined
+  readonly timeoutMs?: number | undefined
+}): DesktopControlIpcClient {
+  const socketPath = resolveDesktopControlSocketPath(options)
+  const timeoutMs = options?.timeoutMs ?? 15_000
+  return {
+    socketPath,
+    health() {
+      return sendIpcJsonRequest(
+        socketPath,
+        'GET',
+        '/v1/health',
+        undefined,
+        timeoutMs,
+      )
+    },
+    getInbox() {
+      return sendIpcJsonRequest(
+        socketPath,
+        'GET',
+        '/v1/inbox',
+        undefined,
+        timeoutMs,
+      )
+    },
+    submitDecision(input) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        '/v1/decisions',
+        input,
+        timeoutMs,
+      )
+    },
+    revokeGrant(grantId) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        `/v1/grants/${encodeURIComponent(grantId)}/revoke`,
+        {},
+        timeoutMs,
+      )
+    },
+  }
+}

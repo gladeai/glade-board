@@ -1177,7 +1177,7 @@ const nativeDesktopScopeJsonSchema = {
       maxItems: 64,
       items: { type: 'string', minLength: 1, maxLength: 256 },
     },
-    manifestDigest: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+    manifestDigest: { type: 'string', minLength: 64, maxLength: 64 },
   },
 } as const
 
@@ -1395,7 +1395,7 @@ export const gladeDesktopDecisionSchema = makeSchema<GladeDesktopDecisionV1>(
     ],
     properties: {
       requestMessageId: { type: 'string', minLength: 1, maxLength: 256 },
-      requestDigest: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      requestDigest: { type: 'string', minLength: 64, maxLength: 64 },
       threadId: { type: 'string', minLength: 1, maxLength: 256 },
       assignmentId: { type: 'string', minLength: 1, maxLength: 256 },
       attemptId: { type: 'string', minLength: 1, maxLength: 256 },
@@ -1714,7 +1714,7 @@ export const gladeDesktopGrantEndSchema = makeSchema<GladeDesktopGrantEndV1>(
         type: 'object',
         additionalProperties: { type: 'integer', minimum: 0 },
       },
-      auditDigest: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      auditDigest: { type: 'string', minLength: 64, maxLength: 64 },
     },
   },
   (input) => {
@@ -2101,4 +2101,117 @@ export interface DesktopBroker {
     options: DesktopBrokerOpenBrowserSessionOptions,
   ): Promise<DesktopBrokerSession>
   closeAll(reason?: DesktopGrantEndReason): Promise<void>
+}
+
+// ---------------------------------------------------------------------------
+// Local confirmation inbox & IPC DTOs (RFC 0008, browser-safe contract)
+// ---------------------------------------------------------------------------
+
+export const DESKTOP_SAME_USER_NARROWING_NOTICE =
+  'Same-user narrowed browser session (not an OS sandbox).' as const
+
+export interface DesktopActiveGrantSnapshot {
+  readonly grantId: string
+  readonly threadId: string
+  readonly assignmentId: string
+  readonly attemptId: string
+  readonly leaseEpoch: number
+  readonly project: string
+  readonly colleague: string
+  readonly persona: string
+  readonly surface: DesktopSurface
+  readonly profileTier: BrowserProfileTier
+  readonly state: DesktopBrokerSessionState
+  readonly epoch: number
+  readonly allowedOrigins: readonly string[]
+  readonly originatingPageUrl: string | null
+  readonly issuedAt: string
+  readonly expiresAt: string
+  readonly remainingMs: number
+  readonly backend: VerifiedBackendAttestation
+}
+
+export interface DesktopPendingRequestSnapshot {
+  readonly requestMessageId: string
+  readonly requestId: string
+  readonly requestDigest: string
+  /**
+   * Unguessable per-request broker nonce held strictly in broker memory and
+   * served only over the mode-0600 local confirmation socket.
+   */
+  readonly brokerNonce: string
+  readonly threadId: string
+  readonly assignmentId: string
+  readonly attemptId: string
+  readonly leaseEpoch: number
+  readonly kind: DesktopRequestKind
+  readonly surface: DesktopSurface
+  readonly project: string
+  readonly colleague: string
+  readonly persona: string
+  readonly originatingPageUrl: string | null
+  readonly blockedNavigation: DesktopBlockedNavigationProvenance | null
+  readonly addOrigins?: readonly string[] | undefined
+  readonly postcondition?: HandoffPostcondition | undefined
+  readonly requestedAt: string
+  readonly expiresAt: string
+  readonly remainingMs: number
+  /**
+   * Untrusted agent-supplied explanation. Confirmation UIs and CLIs MUST render
+   * this visually separated from broker-derived facts and explicitly labeled as
+   * untrusted agent text.
+   */
+  readonly untrustedAgentReason: string
+}
+
+export interface DesktopHandoffInboxSnapshot {
+  readonly narrowingNotice: string
+  readonly grants: readonly DesktopActiveGrantSnapshot[]
+  readonly requests: readonly DesktopPendingRequestSnapshot[]
+}
+
+export interface DesktopLocalDecisionInput {
+  readonly requestMessageId: string
+  readonly requestDigest: string
+  readonly brokerNonce: string
+  readonly decision: DesktopDecisionOutcome
+  readonly confirmationSurface: DesktopConfirmationSurface
+  readonly notes?: string | undefined
+}
+
+export type DesktopLocalDecisionResult =
+  | {
+      readonly status: 'satisfied'
+      readonly decision: DesktopDecisionOutcome
+      readonly requestId: string
+      readonly requestMessageId: string
+      readonly decisionMessageId: string | null
+      readonly outboxQueued: boolean
+      readonly landedUrl?: string | undefined
+      readonly landedOrigin?: string | undefined
+      readonly epoch?: number | undefined
+      readonly allowedOrigins?: readonly string[] | undefined
+    }
+  | {
+      readonly status: 'declined'
+      readonly decision: 'denied'
+      readonly requestId: string
+      readonly requestMessageId: string
+      readonly decisionMessageId: string | null
+      readonly outboxQueued: boolean
+    }
+  | {
+      readonly status: 'unsatisfied'
+      readonly requestId: string
+      readonly requestMessageId: string
+      readonly reason: string
+      readonly currentOrigin?: string | undefined
+    }
+
+export interface DesktopLocalRevokeResult {
+  readonly grantId: string
+  readonly endReason: 'human_revoked'
+  readonly grantEndMessageId: string | null
+  readonly outboxQueued: boolean
+  readonly auditSummary: DesktopGrantAuditSummary
 }

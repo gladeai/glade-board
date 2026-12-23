@@ -20,6 +20,7 @@ import {
   waitForFleetUpdateRollout,
 } from './fleet.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
+import { runHandoffCliCommand } from './handoff-cli.ts'
 import { startDelegationInspector } from './inspect.ts'
 import {
   classifyRuntimeOrigin,
@@ -215,6 +216,7 @@ Commands:
   unblock <threadId> [--dir <home>] [--config <path>]             Unblock a held Board delegation task (e.g. after resolving a missing_workspace hold)
   fetch <threadId> [--round <n>] [--ref <name>] [--repo <path>]   Download and import a Board worktree checkpoint into refs/glade/<thread>/r<n>
   publish <threadId> [--branch <name>] [--pr] [--repo <path>]     Explicitly push a fetched Board checkpoint to origin (and optionally open a PR)
+  handoff list|approve|deny|resume|revoke [...]                   Inspect active desktop grants and confirm, resume, or revoke local browser handoffs over the mode-0600 broker socket
   mcp [--dir <home>] [--config <path>]                            Run the stdio MCP server for Board delegation callers
 `)
 }
@@ -1270,6 +1272,7 @@ async function main(): Promise<void> {
         const connected = connectBoardAtUrl(boardUrl)
         const running = await startDelegationInspector({
           board: connected.raw,
+          rootDir,
           ...(port !== undefined ? { port } : {}),
           ...(hosts.length > 0 ? { hosts } : {}),
         })
@@ -1493,6 +1496,10 @@ async function main(): Promise<void> {
       if (res.prUrl) {
         console.log(`  PR:     ${res.prUrl}`)
       }
+      break
+    }
+    case 'handoff': {
+      await runHandoffCliCommand(args.slice(1), { rootDir })
       break
     }
     case 'mcp': {

@@ -115,6 +115,18 @@
     "./sessions": {
       "types": "./dist/sessions.d.ts",
       "default": "./dist/sessions.js"
+    },
+    "./desktop-wal": {
+      "types": "./dist/desktop-wal.d.ts",
+      "default": "./dist/desktop-wal.js"
+    },
+    "./desktop-ipc": {
+      "types": "./dist/desktop-ipc.d.ts",
+      "default": "./dist/desktop-ipc.js"
+    },
+    "./handoff-cli": {
+      "types": "./dist/handoff-cli.d.ts",
+      "default": "./dist/handoff-cli.js"
     }
   },
   "files": [
