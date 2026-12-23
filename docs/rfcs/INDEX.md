@@ -4,7 +4,7 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0 | 1 | 5 | 0 | 0 |
+| 2 | 0 | 1 | 5 | 0 | 0 |
 
 ## Accepted (Stage 2)
 
@@ -21,3 +21,4 @@
 ## Ideas (Stage 0)
 
 - [Capability-Based Harness Targeting and Cross-Machine Top-Level Sessions](ideas/capability-targeting-and-top-level-sessions.md)
+- [Plan ↔ Board Integration & Delegated Attention / Approvals](ideas/plan-board-delegated-approvals.md)
