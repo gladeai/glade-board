@@ -11,6 +11,40 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const VERIFIED_PLAYWRIGHT_MCP_VERSIONS: &[&str] = &["0.0.88"];
+pub const REQUIRED_BROWSER_FEATURES: &[&str] = &[
+    "playwright-mcp-embed",
+    "private-pipe-launch",
+    "cdp-fetch-origin-fence",
+    "tool-and-arg-allowlist",
+    "blind-handoff",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopBackendAttestation {
+    pub name: String,
+    pub version: String,
+    pub verified_features: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopHealth {
+    pub mode: String,
+    pub confirmation: String,
+    pub ready: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<DesktopBackendAttestation>,
+    pub verified_features: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    pub details: Value,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoctorReport {
@@ -19,6 +53,8 @@ pub struct DoctorReport {
     pub config_exists: bool,
     pub config_error: Option<String>,
     pub targets: Vec<TargetHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopHealth>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -117,16 +153,59 @@ pub fn run(config_path: Option<&Path>, target_filter: Option<&str>, json_output:
         None => default_config_path(),
     };
 
-    let (config_exists, config_error, targets_map) = match &resolved_path {
+    let (config_exists, config_error, targets_map, desktop) = match &resolved_path {
         Some(path) if path.exists() => match fs::read_to_string(path) {
             Ok(raw) => match toml::from_str::<LooseConfig>(&raw) {
-                Ok(parsed) => (true, None, parsed.targets),
-                Err(err) => (true, Some(format!("invalid {}: {}", path.display(), err.message())), BTreeMap::new()),
+                Ok(parsed) => match crate::config::parse_desktop_config_from_toml(&raw) {
+                    Ok(desktop_cfg) => (
+                        true,
+                        None,
+                        parsed.targets,
+                        Some(check_desktop_health(desktop_cfg.as_ref())),
+                    ),
+                    Err(err) => (
+                        true,
+                        Some(format!("invalid [desktop] in {}: {err}", path.display())),
+                        parsed.targets,
+                        Some(DesktopHealth {
+                            mode: "unknown".into(),
+                            confirmation: "local-only".into(),
+                            ready: false,
+                            status: "degraded".into(),
+                            backend: None,
+                            verified_features: Vec::new(),
+                            reason: Some("desktop_config_invalid".into()),
+                            remediation: Some(err),
+                            details: json!({}),
+                        }),
+                    ),
+                },
+                Err(err) => (
+                    true,
+                    Some(format!("invalid {}: {}", path.display(), err.message())),
+                    BTreeMap::new(),
+                    None,
+                ),
             },
-            Err(err) => (true, Some(format!("cannot read {}: {err}", path.display())), BTreeMap::new()),
+            Err(err) => (
+                true,
+                Some(format!("cannot read {}: {err}", path.display())),
+                BTreeMap::new(),
+                None,
+            ),
         },
-        Some(_) => (false, None, BTreeMap::new()),
-        None => (false, Some("could not determine default targets.toml path".into()), BTreeMap::new()),
+        Some(_) => (
+            false,
+            None,
+            BTreeMap::new(),
+            Some(check_desktop_health(None)),
+        ),
+        None => (
+            false,
+            Some("could not determine default targets.toml path".into()),
+            BTreeMap::new(),
+            None,
+        ),
     };
 
     let filtered: Vec<(String, LooseTarget)> = targets_map
@@ -166,6 +245,7 @@ pub fn run(config_path: Option<&Path>, target_filter: Option<&str>, json_output:
         config_exists,
         config_error,
         targets,
+        desktop,
     };
 
     if json_output {
@@ -1093,6 +1173,608 @@ fn check_codex_model_cache(cache_file: &Path, requested_model: &str) -> Result<(
     Ok(())
 }
 
+fn desktop_degraded(
+    cfg: &crate::config::DesktopConfig,
+    reason: impl Into<String>,
+    remediation: impl Into<String>,
+    details: Value,
+) -> DesktopHealth {
+    DesktopHealth {
+        mode: cfg.mode.as_str().into(),
+        confirmation: cfg.confirmation.as_str().into(),
+        ready: false,
+        status: "degraded".into(),
+        backend: None,
+        verified_features: Vec::new(),
+        reason: Some(reason.into()),
+        remediation: Some(remediation.into()),
+        details,
+    }
+}
+
+fn desktop_config_summary(cfg: &crate::config::DesktopConfig) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "standingGrantCount".into(),
+        json!(cfg.standing_grants.len()),
+    );
+    map.insert("profileRuleCount".into(), json!(cfg.profile_rules.len()));
+    map.insert(
+        "defaultGrantTtlSeconds".into(),
+        json!(cfg.default_grant_ttl_seconds),
+    );
+    map
+}
+
+fn is_valid_feature_slug(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_safe_relative_subpath(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::Normal(_)
+        )
+    })
+}
+
+fn resolve_package_entrypoint(pkg_json: &Value, default_entry: &str) -> String {
+    if let Some(exports) = pkg_json.get("exports") {
+        if let Some(s) = exports.as_str() {
+            return s.to_string();
+        }
+        if let Some(root) = exports.get(".") {
+            if let Some(s) = root.as_str() {
+                return s.to_string();
+            }
+            if let Some(s) = root
+                .get("import")
+                .or_else(|| root.get("default"))
+                .or_else(|| root.get("require"))
+                .and_then(Value::as_str)
+            {
+                return s.to_string();
+            }
+        }
+    }
+    pkg_json
+        .get("main")
+        .and_then(Value::as_str)
+        .unwrap_or(default_entry)
+        .to_string()
+}
+
+fn is_named_package_dir(dir: &Path, expected_name: &str) -> bool {
+    let pkg_path = dir.join("package.json");
+    let Ok(raw) = fs::read_to_string(&pkg_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    parsed.get("name").and_then(Value::as_str) == Some(expected_name)
+}
+
+fn locate_desktop_package_dir(desktop_pkg_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = desktop_pkg_override {
+        return dir.join("package.json").is_file().then(|| dir.to_path_buf());
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let exe_paths: Vec<PathBuf> = env::current_exe()
+        .ok()
+        .map(|raw| {
+            let mut list = vec![raw.clone()];
+            if let Ok(canon) = fs::canonicalize(&raw)
+                && canon != raw
+            {
+                list.push(canon);
+            }
+            list
+        })
+        .unwrap_or_default();
+
+    // 1. Sibling release archive runtime relative to active binary (`../runtime/node_modules/...`).
+    for exe in &exe_paths {
+        if let Some(bin_dir) = exe.parent() {
+            candidates.push(
+                bin_dir
+                    .join("runtime")
+                    .join("node_modules")
+                    .join("@gladeai")
+                    .join("glade-board-desktop"),
+            );
+            if let Some(version_root) = bin_dir.parent() {
+                candidates.push(
+                    version_root
+                        .join("runtime")
+                        .join("node_modules")
+                        .join("@gladeai")
+                        .join("glade-board-desktop"),
+                );
+                if let Some(grandparent) = version_root.parent() {
+                    candidates.push(
+                        grandparent
+                            .join("runtime")
+                            .join("node_modules")
+                            .join("@gladeai")
+                            .join("glade-board-desktop"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Managed install `current.json` runtime sibling.
+    let mut managed_roots = Vec::new();
+    if let Some(env_home) = env::var_os("GLADE_BOARD_HOME").filter(|v| !v.is_empty()) {
+        managed_roots.push(PathBuf::from(env_home));
+    }
+    let home = crate::service::user_home_dir();
+    let default_root = crate::service::os_default_glade_board_home(
+        crate::service::ServicePlatform::current(),
+        &home,
+    );
+    if !managed_roots.iter().any(|r| r == &default_root) {
+        managed_roots.push(default_root);
+    }
+    for root in managed_roots {
+        if let Some(state) = crate::install::read_managed_install_state(&root.join("current.json"))
+        {
+            if !state.cli_path.is_empty()
+                && let Some(runtime_dir) = Path::new(&state.cli_path).parent()
+            {
+                candidates.push(
+                    runtime_dir
+                        .join("node_modules")
+                        .join("@gladeai")
+                        .join("glade-board-desktop"),
+                );
+            }
+            if !state.version.is_empty() {
+                candidates.push(
+                    root.join("versions")
+                        .join(&state.version)
+                        .join("runtime")
+                        .join("node_modules")
+                        .join("@gladeai")
+                        .join("glade-board-desktop"),
+                );
+            }
+        }
+    }
+
+    // 3. Workspace checkout (`packages/desktop` or hoisted `node_modules/@gladeai/glade-board-desktop`).
+    let mut search_starts: Vec<PathBuf> = exe_paths
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
+    if let Ok(cwd) = env::current_dir() {
+        search_starts.push(cwd);
+    }
+    for start in search_starts {
+        for ancestor in start.ancestors() {
+            candidates.push(ancestor.join("packages").join("desktop"));
+            candidates.push(
+                ancestor
+                    .join("node_modules")
+                    .join("@gladeai")
+                    .join("glade-board-desktop"),
+            );
+        }
+    }
+
+    for candidate in candidates {
+        if is_named_package_dir(&candidate, "@gladeai/glade-board-desktop") {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_node_module_dir(start_dirs: &[PathBuf], rel_module_path: &[&str]) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    for dir in start_dirs {
+        roots.push(dir.clone());
+        if let Ok(canon) = fs::canonicalize(dir)
+            && canon != *dir
+        {
+            roots.push(canon);
+        }
+    }
+    for root in roots {
+        for ancestor in root.ancestors() {
+            let mut candidate = ancestor.join("node_modules");
+            for seg in rel_module_path {
+                candidate.push(seg);
+            }
+            if candidate.join("package.json").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn detect_branded_chrome(chrome_bin_override: Option<&Path>) -> Option<&'static str> {
+    if let Some(explicit) = chrome_bin_override {
+        return is_executable_file(explicit).then_some("override");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let system_chrome =
+            Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        if is_executable_file(system_chrome) {
+            return Some("macos-application");
+        }
+        if let Some(home) = env::var_os("HOME") {
+            let user_chrome = PathBuf::from(home)
+                .join("Applications")
+                .join("Google Chrome.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("Google Chrome");
+            if is_executable_file(&user_chrome) {
+                return Some("macos-user-application");
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    {
+        let roots = [
+            env::var_os("ProgramFiles"),
+            env::var_os("ProgramFiles(x86)"),
+            env::var_os("LocalAppData"),
+        ];
+        for root in roots.into_iter().flatten() {
+            let candidate = PathBuf::from(root)
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe");
+            if is_executable_file(&candidate) {
+                return Some("windows-standard");
+            }
+        }
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for path in [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/opt/google/chrome/chrome",
+        ] {
+            if is_executable_file(Path::new(path)) {
+                return Some("linux-standard");
+            }
+        }
+        if let Some(path_env) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_env) {
+                for name in ["google-chrome", "google-chrome-stable"] {
+                    if is_executable_file(&dir.join(name)) {
+                        return Some("linux-path");
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Fast static desktop capability and readiness probe (RFC 0008).
+/// Never launches Chrome, steals focus, or leaks local filesystem paths into
+/// the returned report.
+pub fn check_desktop_health(desktop: Option<&crate::config::DesktopConfig>) -> DesktopHealth {
+    let pkg_override = env::var_os("GLADE_DESKTOP_PACKAGE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let chrome_override = env::var_os("GLADE_CHROME_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    check_desktop_health_with_overrides(
+        desktop,
+        pkg_override.as_deref(),
+        chrome_override.as_deref(),
+    )
+}
+
+pub fn check_desktop_health_with_overrides(
+    desktop: Option<&crate::config::DesktopConfig>,
+    desktop_pkg_override: Option<&Path>,
+    chrome_bin_override: Option<&Path>,
+) -> DesktopHealth {
+    let Some(cfg) = desktop else {
+        return DesktopHealth {
+            mode: "off".into(),
+            confirmation: "local-only".into(),
+            ready: false,
+            status: "disabled".into(),
+            backend: None,
+            verified_features: Vec::new(),
+            reason: Some("desktop_disabled".into()),
+            remediation: None,
+            details: json!({}),
+        };
+    };
+
+    let mut summary = desktop_config_summary(cfg);
+    if cfg.mode == crate::config::DesktopMode::Off {
+        return DesktopHealth {
+            mode: cfg.mode.as_str().into(),
+            confirmation: cfg.confirmation.as_str().into(),
+            ready: false,
+            status: "disabled".into(),
+            backend: None,
+            verified_features: Vec::new(),
+            reason: Some("desktop_disabled".into()),
+            remediation: None,
+            details: Value::Object(summary),
+        };
+    }
+
+    if cfg.mode == crate::config::DesktopMode::Desktop {
+        return desktop_degraded(
+            cfg,
+            "desktop_mode_unsupported_v1",
+            "Phase 2 native desktop mode (`mode = \"desktop\"`) is not supported in v1; set `[desktop].mode = \"browser\"` or `\"off\"`.",
+            Value::Object(summary),
+        );
+    }
+
+    // 1. Locate `@gladeai/glade-board-desktop`.
+    let Some(pkg_dir) = locate_desktop_package_dir(desktop_pkg_override) else {
+        return desktop_degraded(
+            cfg,
+            "desktop_package_missing",
+            "Install `@gladeai/glade-board-desktop` (bundled in the release archive or workspace `packages/desktop`) before enabling `[desktop].mode = \"browser\"`.",
+            Value::Object(summary),
+        );
+    };
+
+    // 2. Validate `@gladeai/glade-board-desktop/package.json`, entrypoint, and declared features.
+    let pkg_json: Value = match fs::read_to_string(pkg_dir.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+    {
+        Some(v) => v,
+        None => {
+            return desktop_degraded(
+                cfg,
+                "desktop_package_invalid",
+                "Repair or reinstall `@gladeai/glade-board-desktop`; its package.json could not be parsed.",
+                Value::Object(summary),
+            );
+        }
+    };
+
+    let pkg_name = pkg_json.get("name").and_then(Value::as_str);
+    let pkg_version = pkg_json
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty());
+    let (Some("@gladeai/glade-board-desktop"), Some(desktop_pkg_version)) = (pkg_name, pkg_version)
+    else {
+        return desktop_degraded(
+            cfg,
+            "desktop_package_invalid",
+            "Package metadata for `@gladeai/glade-board-desktop` is missing a valid name or version.",
+            Value::Object(summary),
+        );
+    };
+    summary.insert(
+        "desktopPackageVersion".into(),
+        json!(desktop_pkg_version),
+    );
+
+    let desktop_entry = resolve_package_entrypoint(&pkg_json, "dist/index.js");
+    if !is_safe_relative_subpath(&desktop_entry) || !pkg_dir.join(&desktop_entry).is_file() {
+        return desktop_degraded(
+            cfg,
+            "desktop_entrypoint_missing",
+            "Build or reinstall `@gladeai/glade-board-desktop`; its compiled entrypoint is missing.",
+            Value::Object(summary),
+        );
+    }
+
+    let declared_features: Vec<String> = pkg_json
+        .get("gladeDesktop")
+        .and_then(|g| g.get("verifiedFeatures"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut out = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str()
+                    && is_valid_feature_slug(s)
+                    && !out.iter().any(|existing| existing == s)
+                {
+                    out.push(s.to_string());
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
+    let missing_features: Vec<&str> = REQUIRED_BROWSER_FEATURES
+        .iter()
+        .copied()
+        .filter(|req| !declared_features.iter().any(|f| f == req))
+        .collect();
+    if !missing_features.is_empty() {
+        summary.insert("missingFeatures".into(), json!(missing_features));
+        return desktop_degraded(
+            cfg,
+            format!("missing_required_features:{}", missing_features.join(",")),
+            "Upgrade `@gladeai/glade-board-desktop` so it declares all required browser security features.",
+            Value::Object(summary),
+        );
+    }
+
+    // 3. Locate and verify pinned `@playwright/mcp` and `playwright-core`.
+    let Some(mcp_dir) = find_node_module_dir(&[pkg_dir.clone()], &["@playwright", "mcp"]) else {
+        return desktop_degraded(
+            cfg,
+            "playwright_mcp_missing",
+            format!(
+                "Install verified `@playwright/mcp` ({}) alongside `@gladeai/glade-board-desktop`.",
+                VERIFIED_PLAYWRIGHT_MCP_VERSIONS.join(", ")
+            ),
+            Value::Object(summary),
+        );
+    };
+
+    let mcp_json: Value = match fs::read_to_string(mcp_dir.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+    {
+        Some(v) => v,
+        None => {
+            return desktop_degraded(
+                cfg,
+                "playwright_mcp_invalid",
+                "Reinstall `@playwright/mcp`; its package.json could not be parsed.",
+                Value::Object(summary),
+            );
+        }
+    };
+    let mcp_name = mcp_json.get("name").and_then(Value::as_str);
+    let mcp_version = mcp_json
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty());
+    let (Some("@playwright/mcp"), Some(mcp_version)) = (mcp_name, mcp_version) else {
+        return desktop_degraded(
+            cfg,
+            "playwright_mcp_invalid",
+            "Reinstall `@playwright/mcp`; its package metadata is invalid.",
+            Value::Object(summary),
+        );
+    };
+    summary.insert("playwrightMcpVersion".into(), json!(mcp_version));
+
+    if !VERIFIED_PLAYWRIGHT_MCP_VERSIONS.contains(&mcp_version) {
+        return desktop_degraded(
+            cfg,
+            format!("playwright_mcp_version_unverified:{mcp_version}"),
+            format!(
+                "Pin `@playwright/mcp` to a verified version ({}) or run the live contract test suite before updating the allowlist.",
+                VERIFIED_PLAYWRIGHT_MCP_VERSIONS.join(", ")
+            ),
+            Value::Object(summary),
+        );
+    }
+
+    let mcp_entry = resolve_package_entrypoint(&mcp_json, "index.js");
+    let mcp_entry_source = if is_safe_relative_subpath(&mcp_entry) {
+        fs::read_to_string(mcp_dir.join(&mcp_entry)).ok()
+    } else {
+        None
+    };
+    if !mcp_entry_source
+        .as_deref()
+        .is_some_and(|src| src.contains("createConnection"))
+    {
+        return desktop_degraded(
+            cfg,
+            "playwright_mcp_embed_missing",
+            "Installed `@playwright/mcp` entrypoint does not export `createConnection` for in-process broker embedding.",
+            Value::Object(summary),
+        );
+    }
+
+    let Some(pw_core_dir) =
+        find_node_module_dir(&[mcp_dir.clone(), pkg_dir.clone()], &["playwright-core"])
+    else {
+        return desktop_degraded(
+            cfg,
+            "playwright_core_missing",
+            "Reinstall `@gladeai/glade-board-desktop` so `playwright-core` is present next to `@playwright/mcp`.",
+            Value::Object(summary),
+        );
+    };
+    let pw_core_version = fs::read_to_string(pw_core_dir.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|v| v.get("name").and_then(Value::as_str) == Some("playwright-core"))
+        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_owned));
+    let Some(pw_core_version) = pw_core_version.filter(|v| !v.trim().is_empty()) else {
+        return desktop_degraded(
+            cfg,
+            "playwright_core_missing",
+            "Installed `playwright-core` package metadata is missing or unreadable.",
+            Value::Object(summary),
+        );
+    };
+    summary.insert("playwrightCoreVersion".into(), json!(pw_core_version));
+
+    // 4. Verify branded Chrome binary is present on disk (no launch, no focus).
+    let Some(chrome_source) = detect_branded_chrome(chrome_bin_override) else {
+        summary.insert("chromeFound".into(), json!(false));
+        return desktop_degraded(
+            cfg,
+            "branded_chrome_missing",
+            "Install Google Chrome (branded Chrome; Chromium for Testing is not used for authenticated dedicated personas) or set `GLADE_CHROME_BIN` to the Chrome executable.",
+            Value::Object(summary),
+        );
+    };
+    summary.insert("chromeFound".into(), json!(true));
+    summary.insert("chromeSource".into(), json!(chrome_source));
+
+    let backend = DesktopBackendAttestation {
+        name: "@playwright/mcp".into(),
+        version: mcp_version.to_string(),
+        verified_features: declared_features.clone(),
+    };
+    DesktopHealth {
+        mode: cfg.mode.as_str().into(),
+        confirmation: cfg.confirmation.as_str().into(),
+        ready: true,
+        status: "ready".into(),
+        backend: Some(backend),
+        verified_features: declared_features,
+        reason: None,
+        remediation: None,
+        details: Value::Object(summary),
+    }
+}
+
 fn format_human_report(report: &DoctorReport) -> String {
     let mut out = format!("glade-worker doctor (v{})\n", report.version);
     if let Some(path) = &report.config_path {
@@ -1144,6 +1826,34 @@ fn format_human_report(report: &DoctorReport) -> String {
             if let Some(fix) = &t.remediation {
                 out.push_str(&format!("          fix:    {fix}\n"));
             }
+        }
+    }
+    if let Some(desktop) = &report.desktop {
+        let badge = match desktop.status.as_str() {
+            "ready" => "READY",
+            "disabled" => "DISABLED",
+            _ => "DEGRADED",
+        };
+        let backend_label = desktop
+            .backend
+            .as_ref()
+            .map(|b| format!("{}@{}", b.name, b.version))
+            .unwrap_or_else(|| "-".into());
+        out.push_str(&format!(
+            "Desktop:\n  [{badge}] mode={} confirmation={} backend={backend_label}\n",
+            desktop.mode, desktop.confirmation
+        ));
+        if !desktop.verified_features.is_empty() {
+            out.push_str(&format!(
+                "          features: {}\n",
+                desktop.verified_features.join(", ")
+            ));
+        }
+        if let Some(reason) = &desktop.reason {
+            out.push_str(&format!("          reason:   {reason}\n"));
+        }
+        if let Some(fix) = &desktop.remediation {
+            out.push_str(&format!("          fix:      {fix}\n"));
         }
     }
     out
@@ -1244,5 +1954,286 @@ Weekly quota: 59% remaining, resets in 3d 4h
         };
         let err = run_command_with_timeout(cmd, Duration::from_millis(150)).unwrap_err();
         assert!(err.contains("timed out"), "unexpected error: {err}");
+    }
+
+    fn write_desktop_fixture(
+        root: &Path,
+        features: &[&str],
+        mcp_version: &str,
+        mcp_exports_create_connection: bool,
+        include_pw_core: bool,
+    ) -> (PathBuf, PathBuf) {
+        let pkg_dir = root.join("desktop-pkg");
+        fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        fs::write(pkg_dir.join("dist/index.js"), "export const broker = true;\n").unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "@gladeai/glade-board-desktop",
+                "version": "0.1.0",
+                "exports": { ".": { "import": "./dist/index.js" } },
+                "gladeDesktop": { "verifiedFeatures": features }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mcp_dir = pkg_dir.join("node_modules/@playwright/mcp");
+        fs::create_dir_all(&mcp_dir).unwrap();
+        fs::write(
+            mcp_dir.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "@playwright/mcp",
+                "version": mcp_version,
+                "main": "index.js"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            mcp_dir.join("index.js"),
+            if mcp_exports_create_connection {
+                "module.exports = { createConnection: () => null };\n"
+            } else {
+                "module.exports = {};\n"
+            },
+        )
+        .unwrap();
+
+        if include_pw_core {
+            let pw_dir = pkg_dir.join("node_modules/playwright-core");
+            fs::create_dir_all(&pw_dir).unwrap();
+            fs::write(
+                pw_dir.join("package.json"),
+                serde_json::to_string_pretty(&json!({
+                    "name": "playwright-core",
+                    "version": "1.67.0-alpha-2026-12-17"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let chrome_bin = root.join("fake-chrome");
+        fs::write(&chrome_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&chrome_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&chrome_bin, perms).unwrap();
+        }
+
+        (pkg_dir, chrome_bin)
+    }
+
+    fn browser_mode_config() -> crate::config::DesktopConfig {
+        crate::config::parse_desktop_config_from_toml(
+            r#"
+[desktop]
+mode = "browser"
+confirmation = "local-only"
+profile_root = "/sensitive/local/profile/root"
+
+[[desktop.standing_grants]]
+id = "local-dev"
+project = "org/app"
+surface = "browser-origin"
+allowed_origins = ["http://localhost:3000"]
+"#,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn desktop_doctor_reports_disabled_and_unsupported_desktop_mode() {
+        let none_health = check_desktop_health_with_overrides(None, None, None);
+        assert!(!none_health.ready);
+        assert_eq!(none_health.status, "disabled");
+        assert_eq!(none_health.mode, "off");
+        assert_eq!(none_health.reason.as_deref(), Some("desktop_disabled"));
+
+        let off_cfg = crate::config::parse_desktop_config_from_toml("[desktop]\nmode = \"off\"\n")
+            .unwrap()
+            .unwrap();
+        let off_health = check_desktop_health_with_overrides(Some(&off_cfg), None, None);
+        assert!(!off_health.ready);
+        assert_eq!(off_health.status, "disabled");
+
+        let native_cfg =
+            crate::config::parse_desktop_config_from_toml("[desktop]\nmode = \"desktop\"\n")
+                .unwrap()
+                .unwrap();
+        let native_health = check_desktop_health_with_overrides(Some(&native_cfg), None, None);
+        assert!(!native_health.ready);
+        assert_eq!(native_health.status, "degraded");
+        assert_eq!(
+            native_health.reason.as_deref(),
+            Some("desktop_mode_unsupported_v1")
+        );
+    }
+
+    #[test]
+    fn desktop_doctor_verifies_pinned_backend_features_and_redacts_local_paths() {
+        let dir = tempdir().unwrap();
+        let cfg = browser_mode_config();
+        let (pkg_dir, chrome_bin) =
+            write_desktop_fixture(dir.path(), REQUIRED_BROWSER_FEATURES, "0.0.88", true, true);
+
+        let ready =
+            check_desktop_health_with_overrides(Some(&cfg), Some(&pkg_dir), Some(&chrome_bin));
+        assert!(ready.ready, "expected ready, got: {ready:?}");
+        assert_eq!(ready.status, "ready");
+        assert_eq!(ready.verified_features.len(), REQUIRED_BROWSER_FEATURES.len());
+        let backend = ready.backend.as_ref().expect("backend attestation");
+        assert_eq!(backend.name, "@playwright/mcp");
+        assert_eq!(backend.version, "0.0.88");
+        assert_eq!(backend.verified_features, ready.verified_features);
+
+        // Serialized health report must never leak local profile_root, package dir, or Chrome binary path.
+        let serialized = serde_json::to_string(&ready).unwrap();
+        assert!(!serialized.contains("/sensitive/local/profile/root"));
+        assert!(!serialized.contains(&pkg_dir.display().to_string()));
+        assert!(!serialized.contains(&chrome_bin.display().to_string()));
+    }
+
+    #[test]
+    fn desktop_doctor_fails_closed_on_missing_package_unverified_version_features_and_chrome() {
+        let dir = tempdir().unwrap();
+        let cfg = browser_mode_config();
+
+        // Missing desktop package override
+        let missing_pkg = check_desktop_health_with_overrides(
+            Some(&cfg),
+            Some(&dir.path().join("does-not-exist")),
+            None,
+        );
+        assert!(!missing_pkg.ready);
+        assert_eq!(
+            missing_pkg.reason.as_deref(),
+            Some("desktop_package_missing")
+        );
+
+        // Unverified @playwright/mcp version (0.0.89 not in allowlist)
+        let dir_ver = tempdir().unwrap();
+        let (pkg_dir, chrome_bin) = write_desktop_fixture(
+            dir_ver.path(),
+            REQUIRED_BROWSER_FEATURES,
+            "0.0.89",
+            true,
+            true,
+        );
+        let unverified =
+            check_desktop_health_with_overrides(Some(&cfg), Some(&pkg_dir), Some(&chrome_bin));
+        assert!(!unverified.ready);
+        assert_eq!(
+            unverified.reason.as_deref(),
+            Some("playwright_mcp_version_unverified:0.0.89")
+        );
+
+        // Missing required feature
+        let dir_feat = tempdir().unwrap();
+        let (pkg_dir, chrome_bin) = write_desktop_fixture(
+            dir_feat.path(),
+            &["playwright-mcp-embed", "private-pipe-launch"],
+            "0.0.88",
+            true,
+            true,
+        );
+        let missing_feat =
+            check_desktop_health_with_overrides(Some(&cfg), Some(&pkg_dir), Some(&chrome_bin));
+        assert!(!missing_feat.ready);
+        assert_eq!(
+            missing_feat.reason.as_deref(),
+            Some("missing_required_features:cdp-fetch-origin-fence,tool-and-arg-allowlist,blind-handoff")
+        );
+        assert!(missing_feat.verified_features.is_empty());
+
+        // Missing createConnection export
+        let dir_embed = tempdir().unwrap();
+        let (pkg_dir, chrome_bin) = write_desktop_fixture(
+            dir_embed.path(),
+            REQUIRED_BROWSER_FEATURES,
+            "0.0.88",
+            false,
+            true,
+        );
+        let missing_embed =
+            check_desktop_health_with_overrides(Some(&cfg), Some(&pkg_dir), Some(&chrome_bin));
+        assert!(!missing_embed.ready);
+        assert_eq!(
+            missing_embed.reason.as_deref(),
+            Some("playwright_mcp_embed_missing")
+        );
+
+        // Missing playwright-core
+        let dir_pw = tempdir().unwrap();
+        let (pkg_dir, chrome_bin) = write_desktop_fixture(
+            dir_pw.path(),
+            REQUIRED_BROWSER_FEATURES,
+            "0.0.88",
+            true,
+            false,
+        );
+        let missing_pw =
+            check_desktop_health_with_overrides(Some(&cfg), Some(&pkg_dir), Some(&chrome_bin));
+        assert!(!missing_pw.ready);
+        assert_eq!(missing_pw.reason.as_deref(), Some("playwright_core_missing"));
+
+        // Missing branded Chrome binary
+        let dir_chrome = tempdir().unwrap();
+        let (pkg_dir, _) = write_desktop_fixture(
+            dir_chrome.path(),
+            REQUIRED_BROWSER_FEATURES,
+            "0.0.88",
+            true,
+            true,
+        );
+        let missing_chrome = check_desktop_health_with_overrides(
+            Some(&cfg),
+            Some(&pkg_dir),
+            Some(&dir_chrome.path().join("no-such-chrome")),
+        );
+        assert!(!missing_chrome.ready);
+        assert_eq!(
+            missing_chrome.reason.as_deref(),
+            Some("branded_chrome_missing")
+        );
+    }
+
+    #[test]
+    fn doctor_run_fails_closed_on_invalid_desktop_config() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("targets.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+[desktop]
+mode = "browser"
+
+[[desktop.standing_grants]]
+id = "bad"
+project = "org/app"
+surface = "browser-origin"
+allowed_origins = ["https://1password.com"]
+"#,
+        )
+        .unwrap();
+
+        let json_str = run(Some(&cfg_path), None, true).unwrap();
+        let parsed: Value = serde_json::from_str(&json_str).unwrap();
+        assert!(
+            parsed["configError"]
+                .as_str()
+                .is_some_and(|s| s.contains("1password.com")),
+            "expected configError mentioning 1password.com, got: {parsed}"
+        );
+        assert_eq!(parsed["desktop"]["ready"], json!(false));
+        assert_eq!(parsed["desktop"]["status"], json!("degraded"));
+        assert_eq!(
+            parsed["desktop"]["reason"],
+            json!("desktop_config_invalid")
+        );
     }
 }

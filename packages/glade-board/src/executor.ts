@@ -1,6 +1,7 @@
 import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/glade-board-protocol/collaboration'
+import type { VerifiedBackendAttestation } from '@gladeai/glade-board-protocol/desktop'
 import { runAhpColleagueTurn, runAhpSavedAssignmentTurn } from './ahp-runner.ts'
 import {
   resolveCodexPredecessor,
@@ -16,6 +17,8 @@ import {
   resolveColleagueViaWorker,
   resolveProjectPolicy,
   type DelegationTarget,
+  type DesktopConfirmationMode,
+  type DesktopMode,
   type ProjectPolicy,
   type TargetsConfig,
 } from './targets.ts'
@@ -69,12 +72,25 @@ export interface DoctorTargetHealth {
   readonly details?: Record<string, unknown> | undefined
 }
 
+export interface DoctorDesktopHealth {
+  readonly mode: DesktopMode | 'unknown'
+  readonly confirmation: DesktopConfirmationMode
+  readonly ready: boolean
+  readonly status: 'disabled' | 'ready' | 'degraded'
+  readonly backend?: VerifiedBackendAttestation | undefined
+  readonly verifiedFeatures: readonly string[]
+  readonly reason?: string | undefined
+  readonly remediation?: string | undefined
+  readonly details?: Record<string, unknown> | undefined
+}
+
 export interface DoctorReport {
   readonly version: string
   readonly configPath?: string | undefined
   readonly configExists: boolean
   readonly configError?: string | undefined
   readonly targets: readonly DoctorTargetHealth[]
+  readonly desktop?: DoctorDesktopHealth | undefined
 }
 
 export async function resolveAgentDelegationBinary(
@@ -92,6 +108,7 @@ export async function runAgentDelegationDoctor(opts: {
   readonly binaryPath?: string | undefined
   readonly configPath?: string | undefined
   readonly targetName?: string | undefined
+  readonly env?: NodeJS.ProcessEnv | undefined
   readonly signal?: AbortSignal | undefined
 }): Promise<DoctorReport> {
   const binaryPath = await resolveGladeWorkerBinary({
@@ -103,7 +120,7 @@ export async function runAgentDelegationDoctor(opts: {
   if (opts.targetName) args.push('--target', opts.targetName)
 
   const res = await runSubprocess(binaryPath, args, {
-    env: process.env,
+    env: opts.env ?? process.env,
     signal: opts.signal,
   })
   if (res.code !== 0) {

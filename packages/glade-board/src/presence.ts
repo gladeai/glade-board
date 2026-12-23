@@ -1,12 +1,40 @@
 import { hostname } from 'node:os'
 import type { Board as VercelBoard } from '@vercel/board'
-import type { DoctorTargetHealth } from './executor.ts'
+import type { VerifiedBackendAttestation } from '@gladeai/glade-board-protocol/desktop'
+import type { DoctorDesktopHealth, DoctorTargetHealth } from './executor.ts'
 import { readOwnerChannelRecords } from './records.ts'
 
 export const WORKER_PRESENCE_CHANNEL = 'delegation/workers'
 export const WORKER_PRESENCE_PREFIX = 'GLADE_WORKER_PRESENCE_V1 '
 /** Default freshness window for machine presence heartbeats (5 minutes). */
 export const DEFAULT_PRESENCE_TTL_MS = 5 * 60_000
+
+/**
+ * Redacted machine-level desktop capability advertisement published in
+ * `delegation/workers` presence records. Deliberately omits local filesystem
+ * paths, profile roots, and remediation diagnostics.
+ */
+export interface WorkerDesktopPresence {
+  readonly mode: DoctorDesktopHealth['mode']
+  readonly ready: boolean
+  readonly status: DoctorDesktopHealth['status']
+  readonly backend?: VerifiedBackendAttestation | undefined
+  readonly verifiedFeatures: readonly string[]
+  readonly reason?: string | undefined
+}
+
+export function toWorkerDesktopPresence(
+  health: DoctorDesktopHealth,
+): WorkerDesktopPresence {
+  return {
+    mode: health.mode,
+    ready: health.ready,
+    status: health.status,
+    ...(health.backend ? { backend: health.backend } : {}),
+    verifiedFeatures: [...health.verifiedFeatures],
+    ...(health.reason ? { reason: health.reason } : {}),
+  }
+}
 
 export interface WorkerPresenceRecord {
   readonly schemaVersion: 1
@@ -19,6 +47,7 @@ export interface WorkerPresenceRecord {
   readonly delegationVersion?: string | undefined
   readonly projects?: readonly string[] | undefined
   readonly targets: readonly DoctorTargetHealth[]
+  readonly desktop?: WorkerDesktopPresence | undefined
 }
 
 export interface ReadWorkerPresenceOptions {

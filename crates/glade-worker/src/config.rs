@@ -4,6 +4,7 @@
 //! Exposes the `glade-worker config <subcommand>` CLI surface:
 //! - `config load [--config PATH] --json`
 //! - `config resolve [--config PATH] --project <p> --colleague <c> [--board-policies-json <json>] --json`
+//! - `config resolve-desktop [--config PATH] --project <p> --json`
 //! - `config project-add [--config PATH] [--name <pattern>] [--cwd <path>] [--repo <owner/repo>]
 //!     [--workspace <path>] [--publish <never|on-request>] [--allowed <work,personal>]
 //!     [--prefer <work|personal>] [--personal | --work | --both] [--default-colleague <c>]
@@ -216,6 +217,155 @@ pub struct SessionSharingConfig {
     pub share: SessionShareMode,
 }
 
+pub const DEFAULT_DESKTOP_GRANT_TTL_SECONDS: u64 = 900;
+pub const MAX_DESKTOP_GRANT_TTL_SECONDS: u64 = 86_400;
+pub const DEFAULT_DESKTOP_PROFILE_ROOT: &str = "desktop-profiles";
+
+pub const NON_GRANTABLE_SCHEMES: &[&str] = &[
+    "chrome",
+    "chrome-untrusted",
+    "edge",
+    "about",
+    "chrome-extension",
+    "moz-extension",
+    "devtools",
+    "view-source",
+    "file",
+    "data",
+    "javascript",
+    "blob",
+];
+
+pub const NON_GRANTABLE_HOSTNAMES: &[&str] = &[
+    "workbench.localhost",
+    "1password.com",
+    "1password.eu",
+    "1password.ca",
+    "vault.bitwarden.com",
+    "vault.bitwarden.eu",
+    "passwords.google.com",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopMode {
+    Off,
+    Browser,
+    Desktop,
+}
+
+impl DesktopMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Browser => "browser",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "browser" => Some(Self::Browser),
+            "desktop" => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopConfirmationMode {
+    #[serde(rename = "local-only")]
+    LocalOnly,
+}
+
+impl DesktopConfirmationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local-only",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "local-only" => Some(Self::LocalOnly),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopSurface {
+    #[serde(rename = "browser-origin")]
+    BrowserOrigin,
+    #[serde(rename = "desktop")]
+    Desktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserProfileTier {
+    Dedicated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowserDownloadPolicy {
+    #[serde(rename = "isolated-dir")]
+    IsolatedDir,
+    #[serde(rename = "disabled")]
+    Disabled,
+}
+
+impl BrowserDownloadPolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "isolated-dir" => Some(Self::IsolatedDir),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopProfileRule {
+    pub project: String,
+    pub profile: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopStandingGrant {
+    pub id: String,
+    pub project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub surface: DesktopSurface,
+    pub profile_tier: BrowserProfileTier,
+    pub allowed_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoff_origins: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_policy: Option<BrowserDownloadPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopConfig {
+    pub mode: DesktopMode,
+    pub confirmation: DesktopConfirmationMode,
+    pub default_grant_ttl_seconds: u64,
+    pub profile_root: String,
+    #[serde(default)]
+    pub extra_denied_origins: Vec<String>,
+    #[serde(default)]
+    pub profile_rules: Vec<DesktopProfileRule>,
+    #[serde(default)]
+    pub standing_grants: Vec<DesktopStandingGrant>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetsConfig {
@@ -223,6 +373,8 @@ pub struct TargetsConfig {
     pub board: Option<BoardConnectionConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sessions: Option<SessionSharingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopConfig>,
     pub targets: Vec<DelegationTarget>,
     pub aliases: Vec<AliasMapping>,
     pub projects: Vec<ProjectPolicy>,
@@ -491,13 +643,564 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
         None => None,
     };
 
+    let desktop = match doc.get("desktop") {
+        Some(raw_desktop) => {
+            let Some(desktop_table) = raw_desktop.as_table() else {
+                return Err("Invalid [desktop]: expected a TOML table.".into());
+            };
+            Some(parse_desktop_config_from_table(desktop_table)?)
+        }
+        None => None,
+    };
+
     Ok(TargetsConfig {
         board,
         sessions,
+        desktop,
         targets,
         aliases,
         projects,
     })
+}
+
+fn has_ascii_control(raw: &str) -> bool {
+    raw.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+/// Validate a safe named browser persona slug (`profile`), forbidding path
+/// traversal or separator characters.
+pub fn is_valid_persona_slug(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || raw.contains("..") {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Parse a strict canonical HTTP(S) origin (`scheme://host[:port]`) with no
+/// trailing slash, path, query, fragment, control characters, backslashes, or
+/// embedded credentials, returning the normalized lowercase origin.
+pub fn parse_canonical_origin(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw != raw.trim() || has_ascii_control(raw) {
+        return Err(format!(
+            "Origin \"{raw}\" must be a trimmed non-empty http(s) origin without control characters."
+        ));
+    }
+    let Some((raw_scheme, _)) = raw.split_once(':') else {
+        return Err(format!("Origin \"{raw}\" must include an explicit http:// or https:// scheme."));
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if NON_GRANTABLE_SCHEMES.contains(&scheme.as_str()) {
+        return Err(format!(
+            "Scheme \"{scheme}:\" is permanently non-grantable."
+        ));
+    }
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "Origin \"{raw}\" uses unsupported scheme \"{scheme}:\"; only http:// and https:// are permitted."
+        ));
+    }
+    let prefix = format!("{scheme}://");
+    if !raw.to_ascii_lowercase().starts_with(&prefix) {
+        return Err(format!(
+            "Origin \"{raw}\" must use standard scheme://host[:port] authority syntax."
+        ));
+    }
+    let authority = &raw[prefix.len()..];
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | '@' | '\\'))
+    {
+        return Err(format!(
+            "Origin \"{raw}\" must be a bare scheme://host[:port] without paths, queries, fragments, or credentials."
+        ));
+    }
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| format!("Origin \"{raw}\" is not a valid URL."))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Origin \"{raw}\" must not contain embedded credentials."
+        ));
+    }
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "Origin \"{raw}\" must not include a path, query, or fragment."
+        ));
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return Err(format!("Origin \"{raw}\" has an opaque origin."));
+    }
+    Ok(origin)
+}
+
+fn matches_hostname_or_subdomain(hostname: &str, suffix: &str) -> bool {
+    let host = hostname.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    let target = suffix.to_ascii_lowercase();
+    host == target || host.ends_with(&format!(".{target}"))
+}
+
+/// Verify a canonical HTTP(S) origin does not hit the compiled-in permanent
+/// non-grantable denylist or operator-configured `extra_denied_origins`.
+pub fn check_non_grantable_origin(
+    canonical_origin: &str,
+    extra_denied_origins: &[String],
+) -> Result<(), String> {
+    let parsed = url::Url::parse(canonical_origin)
+        .map_err(|_| format!("Origin \"{canonical_origin}\" is not a valid URL."))?;
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("Origin \"{canonical_origin}\" is missing a host."));
+    };
+    for suffix in NON_GRANTABLE_HOSTNAMES {
+        if matches_hostname_or_subdomain(host, suffix) {
+            return Err(format!(
+                "Origin \"{canonical_origin}\" matches permanently non-grantable target \"{suffix}\"."
+            ));
+        }
+    }
+    if extra_denied_origins.iter().any(|d| d == canonical_origin) {
+        return Err(format!(
+            "Origin \"{canonical_origin}\" is explicitly denied by [desktop].extra_denied_origins."
+        ));
+    }
+    Ok(())
+}
+
+fn parse_origin_array(
+    value: Option<&toml::Value>,
+    label: &str,
+    allow_empty: bool,
+    enforce_denylist: bool,
+    extra_denied: &[String],
+) -> Result<Vec<String>, String> {
+    let Some(raw) = value else {
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err(format!("Invalid {label}: expected a non-empty array of http(s) origins."))
+        };
+    };
+    let Some(arr) = raw.as_array() else {
+        return Err(format!("Invalid {label}: expected an array of strings."));
+    };
+    if !allow_empty && arr.is_empty() {
+        return Err(format!("Invalid {label}: must contain at least one origin."));
+    }
+    if arr.len() > 64 {
+        return Err(format!("Invalid {label}: may contain at most 64 origins."));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("Invalid {label}: entries must be strings."));
+        };
+        let canonical = parse_canonical_origin(s)
+            .map_err(|e| format!("Invalid {label}: {e}"))?;
+        if enforce_denylist {
+            check_non_grantable_origin(&canonical, extra_denied)
+                .map_err(|e| format!("Invalid {label}: {e}"))?;
+        }
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_positive_ttl_seconds(
+    value: &toml::Value,
+    label: &str,
+) -> Result<u64, String> {
+    let Some(v) = value.as_integer() else {
+        return Err(format!("Invalid {label}: expected a positive integer."));
+    };
+    if v < 1 || (v as u64) > MAX_DESKTOP_GRANT_TTL_SECONDS {
+        return Err(format!(
+            "Invalid {label}: must be between 1 and {MAX_DESKTOP_GRANT_TTL_SECONDS} seconds."
+        ));
+    }
+    Ok(v as u64)
+}
+
+fn check_allowed_table_keys(
+    table: &TomlMap<String, toml::Value>,
+    allowed: &[&str],
+    label: &str,
+) -> Result<(), String> {
+    for key in table.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("Invalid {label}: unknown field \"{key}\"."));
+        }
+    }
+    Ok(())
+}
+
+/// Parse and validate `[desktop]` from a TOML table fail-closed (RFC 0008).
+pub fn parse_desktop_config_from_table(
+    table: &TomlMap<String, toml::Value>,
+) -> Result<DesktopConfig, String> {
+    check_allowed_table_keys(
+        table,
+        &[
+            "mode",
+            "confirmation",
+            "default_grant_ttl_seconds",
+            "profile_root",
+            "extra_denied_origins",
+            "profile_rules",
+            "standing_grants",
+        ],
+        "[desktop]",
+    )?;
+
+    let mode = match table.get("mode") {
+        None => DesktopMode::Off,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "Invalid [desktop].mode: expected a string.".to_owned())?;
+            DesktopMode::parse(raw).ok_or_else(|| {
+                format!("Invalid [desktop].mode \"{raw}\": expected \"off\", \"browser\", or \"desktop\".")
+            })?
+        }
+    };
+
+    let confirmation = match table.get("confirmation") {
+        None => DesktopConfirmationMode::LocalOnly,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                "Invalid [desktop].confirmation: expected a string.".to_owned()
+            })?;
+            DesktopConfirmationMode::parse(raw).ok_or_else(|| {
+                format!(
+                    "Invalid [desktop].confirmation \"{raw}\": only \"local-only\" is supported in v1."
+                )
+            })?
+        }
+    };
+
+    let default_grant_ttl_seconds = match table.get("default_grant_ttl_seconds") {
+        None => DEFAULT_DESKTOP_GRANT_TTL_SECONDS,
+        Some(v) => parse_positive_ttl_seconds(v, "[desktop].default_grant_ttl_seconds")?,
+    };
+
+    let profile_root = match table.get("profile_root") {
+        None => DEFAULT_DESKTOP_PROFILE_ROOT.to_owned(),
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                "Invalid [desktop].profile_root: expected a non-empty string.".to_owned()
+            })?;
+            if raw.trim().is_empty() || has_ascii_control(raw) {
+                return Err(
+                    "Invalid [desktop].profile_root: must be a non-empty path without control characters."
+                        .into(),
+                );
+            }
+            raw.to_owned()
+        }
+    };
+
+    let extra_denied_origins = parse_origin_array(
+        table.get("extra_denied_origins"),
+        "[desktop].extra_denied_origins",
+        true,
+        false,
+        &[],
+    )?;
+
+    let mut profile_rules = Vec::new();
+    if let Some(raw_rules) = table.get("profile_rules") {
+        let Some(arr) = raw_rules.as_array() else {
+            return Err("Invalid [desktop.profile_rules]: expected an array of tables.".into());
+        };
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(rule_table) = item.as_table() else {
+                return Err(format!(
+                    "Invalid [desktop.profile_rules][{idx}]: expected a TOML table."
+                ));
+            };
+            check_allowed_table_keys(
+                rule_table,
+                &["project", "profile"],
+                &format!("[desktop.profile_rules][{idx}]"),
+            )?;
+            let project = rule_table
+                .get("project")
+                .and_then(toml::Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !has_ascii_control(s))
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid [desktop.profile_rules][{idx}]: non-empty string \"project\" is required."
+                    )
+                })?
+                .to_owned();
+            let profile = rule_table
+                .get("profile")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid [desktop.profile_rules][{idx}]: string \"profile\" is required."
+                    )
+                })?;
+            if !is_valid_persona_slug(profile) {
+                return Err(format!(
+                    "Invalid [desktop.profile_rules][{idx}]: profile \"{profile}\" must match [a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}} without \"..\"."
+                ));
+            }
+            profile_rules.push(DesktopProfileRule {
+                project,
+                profile: profile.to_owned(),
+            });
+        }
+    }
+
+    let mut standing_grants = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    if let Some(raw_grants) = table.get("standing_grants") {
+        let Some(arr) = raw_grants.as_array() else {
+            return Err("Invalid [desktop.standing_grants]: expected an array of tables.".into());
+        };
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(grant_table) = item.as_table() else {
+                return Err(format!(
+                    "Invalid [desktop.standing_grants][{idx}]: expected a TOML table."
+                ));
+            };
+            let label = format!("[desktop.standing_grants][{idx}]");
+            if grant_table.contains_key("mode") {
+                return Err(format!(
+                    "Invalid {label}: foreground or native desktop modes cannot be configured in standing_grants; elevated tiers always require per-attempt human confirmation."
+                ));
+            }
+            check_allowed_table_keys(
+                grant_table,
+                &[
+                    "id",
+                    "project",
+                    "profile",
+                    "surface",
+                    "profile_tier",
+                    "allowed_origins",
+                    "handoff_origins",
+                    "download_policy",
+                    "ttl_seconds",
+                ],
+                &label,
+            )?;
+
+            let id = grant_table
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .filter(|s| !s.trim().is_empty() && s.len() <= 128 && !has_ascii_control(s))
+                .ok_or_else(|| format!("Invalid {label}: non-empty string \"id\" is required."))?
+                .to_owned();
+            if !seen_ids.insert(id.clone()) {
+                return Err(format!(
+                    "Invalid {label}: duplicate standing grant id \"{id}\"."
+                ));
+            }
+
+            let project = grant_table
+                .get("project")
+                .and_then(toml::Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !has_ascii_control(s))
+                .ok_or_else(|| {
+                    format!("Invalid [desktop.standing_grants] \"{id}\": non-empty string \"project\" is required.")
+                })?
+                .to_owned();
+
+            let profile = match grant_table.get("profile") {
+                None => None,
+                Some(v) => {
+                    let raw = v.as_str().ok_or_else(|| {
+                        format!(
+                            "Invalid [desktop.standing_grants] \"{id}\": profile must be a string."
+                        )
+                    })?;
+                    if !is_valid_persona_slug(raw) {
+                        return Err(format!(
+                            "Invalid [desktop.standing_grants] \"{id}\": profile \"{raw}\" must match [a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}} without \"..\"."
+                        ));
+                    }
+                    Some(raw.to_owned())
+                }
+            };
+
+            let surface_raw = grant_table
+                .get("surface")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid [desktop.standing_grants] \"{id}\": string \"surface\" is required."
+                    )
+                })?;
+            let surface = match surface_raw {
+                "browser-origin" => DesktopSurface::BrowserOrigin,
+                "desktop" => {
+                    return Err(format!(
+                        "Invalid [desktop.standing_grants] \"{id}\": surface \"desktop\" (Phase 2 native desktop) cannot be placed in standing_grants in v1."
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "Invalid [desktop.standing_grants] \"{id}\": unsupported surface \"{other}\"; expected \"browser-origin\"."
+                    ));
+                }
+            };
+
+            let profile_tier = match grant_table.get("profile_tier") {
+                None => BrowserProfileTier::Dedicated,
+                Some(v) => {
+                    let raw = v.as_str().ok_or_else(|| {
+                        format!(
+                            "Invalid [desktop.standing_grants] \"{id}\": profile_tier must be a string."
+                        )
+                    })?;
+                    if raw != "dedicated" {
+                        return Err(format!(
+                            "Invalid [desktop.standing_grants] \"{id}\": profile_tier \"{raw}\" is not permitted in standing_grants; only \"dedicated\" is supported in v1."
+                        ));
+                    }
+                    BrowserProfileTier::Dedicated
+                }
+            };
+
+            let allowed_origins = parse_origin_array(
+                grant_table.get("allowed_origins"),
+                &format!("[desktop.standing_grants] \"{id}\".allowed_origins"),
+                false,
+                true,
+                &extra_denied_origins,
+            )?;
+
+            let handoff_origins = parse_origin_array(
+                grant_table.get("handoff_origins"),
+                &format!("[desktop.standing_grants] \"{id}\".handoff_origins"),
+                true,
+                true,
+                &extra_denied_origins,
+            )?;
+
+            let download_policy = match grant_table.get("download_policy") {
+                None => None,
+                Some(v) => {
+                    let raw = v.as_str().ok_or_else(|| {
+                        format!(
+                            "Invalid [desktop.standing_grants] \"{id}\": download_policy must be a string."
+                        )
+                    })?;
+                    let parsed = BrowserDownloadPolicy::parse(raw).ok_or_else(|| {
+                        format!(
+                            "Invalid [desktop.standing_grants] \"{id}\": download_policy \"{raw}\" must be \"isolated-dir\" or \"disabled\"."
+                        )
+                    })?;
+                    Some(parsed)
+                }
+            };
+
+            let ttl_seconds = match grant_table.get("ttl_seconds") {
+                None => None,
+                Some(v) => Some(parse_positive_ttl_seconds(
+                    v,
+                    &format!("[desktop.standing_grants] \"{id}\".ttl_seconds"),
+                )?),
+            };
+
+            standing_grants.push(DesktopStandingGrant {
+                id,
+                project,
+                profile,
+                surface,
+                profile_tier,
+                allowed_origins,
+                handoff_origins,
+                download_policy,
+                ttl_seconds,
+            });
+        }
+    }
+
+    Ok(DesktopConfig {
+        mode,
+        confirmation,
+        default_grant_ttl_seconds,
+        profile_root,
+        extra_denied_origins,
+        profile_rules,
+        standing_grants,
+    })
+}
+
+/// Parse only the `[desktop]` section from raw `targets.toml` text, returning
+/// `Ok(None)` when `[desktop]` is absent and `Err(...)` fail-closed on invalid
+/// desktop policy syntax or denylist violations.
+pub fn parse_desktop_config_from_toml(source: &str) -> Result<Option<DesktopConfig>, String> {
+    let root: toml::Value = toml::from_str(source).map_err(|e| e.message().to_owned())?;
+    let Some(doc) = root.as_table() else {
+        return Err("targets.toml root must be a TOML table".into());
+    };
+    match doc.get("desktop") {
+        Some(raw) => {
+            let Some(table) = raw.as_table() else {
+                return Err("Invalid [desktop]: expected a TOML table.".into());
+            };
+            parse_desktop_config_from_table(table).map(Some)
+        }
+        None => Ok(None),
+    }
+}
+
+/// Resolve the most specific standing grant matching `project_name` (exact
+/// pattern match beats wildcard `*`; longest wildcard prefix wins).
+pub fn resolve_desktop_standing_grant<'a>(
+    desktop: &'a DesktopConfig,
+    project_name: &str,
+) -> Option<&'a DesktopStandingGrant> {
+    if let Some(exact) = desktop
+        .standing_grants
+        .iter()
+        .find(|g| g.project == project_name)
+    {
+        return Some(exact);
+    }
+    desktop
+        .standing_grants
+        .iter()
+        .filter(|g| g.project.ends_with('*') && matches_project_pattern(project_name, &g.project))
+        .max_by_key(|g| g.project.len())
+}
+
+/// Resolve the named browser persona for `project_name`: an explicit `profile`
+/// on the matching standing grant takes precedence over the most specific
+/// `[[desktop.profile_rules]]` entry; `None` signals per-project fallback.
+pub fn resolve_desktop_persona<'a>(
+    desktop: &'a DesktopConfig,
+    project_name: &str,
+    standing_grant: Option<&'a DesktopStandingGrant>,
+) -> Option<&'a str> {
+    if let Some(profile) = standing_grant.and_then(|g| g.profile.as_deref()) {
+        return Some(profile);
+    }
+    if let Some(exact) = desktop
+        .profile_rules
+        .iter()
+        .find(|r| r.project == project_name)
+    {
+        return Some(exact.profile.as_str());
+    }
+    desktop
+        .profile_rules
+        .iter()
+        .filter(|r| r.project.ends_with('*') && matches_project_pattern(project_name, &r.project))
+        .max_by_key(|r| r.project.len())
+        .map(|r| r.profile.as_str())
 }
 
 pub fn matches_project_pattern(project_name: &str, pattern: &str) -> bool {
@@ -1255,7 +1958,7 @@ fn parse_allowed_domains_csv(raw: &str) -> Result<Vec<BillingDomain>, String> {
 pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "Usage: glade-worker config <load|resolve|project-add|init|set-board|align> [options]"
+            "Usage: glade-worker config <load|resolve|resolve-desktop|project-add|init|set-board|align> [options]"
                 .into(),
         );
     };
@@ -1263,6 +1966,7 @@ pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, Str
     match sub.as_str() {
         "load" => cmd_load(initial_config, rest),
         "resolve" => cmd_resolve(initial_config, rest),
+        "resolve-desktop" => cmd_resolve_desktop(initial_config, rest),
         "project-add" => cmd_project_add(initial_config, rest),
         "init" => cmd_init(initial_config, rest),
         "set-board" => cmd_set_board(initial_config, rest),
@@ -1271,6 +1975,7 @@ pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, Str
             "Usage:\n\
              glade-worker config load [--config PATH] --json\n\
              glade-worker config resolve [--config PATH] --project <p> --colleague <c> [--board-policies-json <json>] --json\n\
+             glade-worker config resolve-desktop [--config PATH] --project <p> --json\n\
              glade-worker config project-add [--config PATH] [--name <pattern>] [--cwd <path>] [--repo <owner/repo>] [--workspace <path>] [--publish <never|on-request>] [--allowed <work,personal>] [--prefer <work|personal>] [--personal|--work|--both] [--default-colleague <c>] [--allowed-colleague <c>...] [--json]\n\
              glade-worker config init [--config PATH] [--force] [--json]\n\
              glade-worker config set-board [--config PATH] [--name <label>] [--team <slug>] [--url <url>] [--json]\n\
@@ -1370,6 +2075,57 @@ fn cmd_resolve(initial_config: Option<&Path>, args: &[String]) -> Result<String,
     let selection = resolve_colleague_for_project(&config, &project, &colleague);
     serde_json::to_string_pretty(&selection)
         .map_err(|e| format!("failed to serialize resolution: {e}"))
+}
+
+fn cmd_resolve_desktop(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
+    let mut config_override = initial_config.map(Path::to_path_buf);
+    let mut project: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--config" => {
+                let val = args.get(i + 1).ok_or("--config requires a value")?;
+                config_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--project" => {
+                let val = args.get(i + 1).ok_or("--project requires a value")?;
+                project = Some(val.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown config resolve-desktop argument: {other}")),
+        }
+    }
+    let project = project.ok_or("--project is required")?;
+    let path = resolve_config_path(config_override.as_deref())?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("ENOENT: cannot read {}: {e}", path.display()));
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let config = parse_targets_config(&raw)?;
+    let Some(desktop) = config.desktop.as_ref() else {
+        return serde_json::to_string_pretty(&json!({
+            "mode": "off",
+            "confirmation": "local-only",
+            "standingGrant": null,
+            "persona": null,
+        }))
+        .map_err(|e| format!("failed to serialize resolve-desktop result: {e}"));
+    };
+    let grant = resolve_desktop_standing_grant(desktop, &project);
+    let persona = resolve_desktop_persona(desktop, &project, grant);
+    serde_json::to_string_pretty(&json!({
+        "mode": desktop.mode,
+        "confirmation": desktop.confirmation,
+        "defaultGrantTtlSeconds": desktop.default_grant_ttl_seconds,
+        "standingGrant": grant,
+        "persona": persona,
+    }))
+    .map_err(|e| format!("failed to serialize resolve-desktop result: {e}"))
 }
 
 fn cmd_project_add(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
@@ -1898,5 +2654,249 @@ model = "gemini-2.5-pro"
             ]
         );
         assert!(aligned.added_aliases.contains(&"claude".to_owned()));
+    }
+
+    #[test]
+    fn parses_desktop_standing_grants_profile_rules_and_resolves_personas() {
+        let cfg = parse_targets_config(
+            r#"
+[desktop]
+mode = "browser"
+confirmation = "local-only"
+default_grant_ttl_seconds = 600
+profile_root = "desktop-profiles"
+extra_denied_origins = ["https://Admin.Internal.Example:443"]
+
+[[desktop.profile_rules]]
+project = "acme/*"
+profile = "work-dev"
+
+[[desktop.profile_rules]]
+project = "acme/special"
+profile = "work-special"
+
+[[desktop.standing_grants]]
+id = "acme-billing"
+project = "acme/billing-ops"
+profile = "billing"
+surface = "browser-origin"
+profile_tier = "dedicated"
+allowed_origins = ["https://Billing.Example.com:443", "https://billing.example.com"]
+handoff_origins = ["https://login.example.com"]
+download_policy = "isolated-dir"
+ttl_seconds = 300
+
+[[desktop.standing_grants]]
+id = "acme-wildcard"
+project = "acme/*"
+surface = "browser-origin"
+profile_tier = "dedicated"
+allowed_origins = ["https://docs.example.com"]
+"#,
+        )
+        .unwrap();
+
+        let desktop = cfg.desktop.as_ref().expect("desktop config parsed");
+        assert_eq!(desktop.mode, DesktopMode::Browser);
+        assert_eq!(desktop.confirmation, DesktopConfirmationMode::LocalOnly);
+        assert_eq!(desktop.default_grant_ttl_seconds, 600);
+        assert_eq!(desktop.profile_root, "desktop-profiles");
+        assert_eq!(
+            desktop.extra_denied_origins,
+            vec!["https://admin.internal.example".to_owned()]
+        );
+        assert_eq!(desktop.standing_grants.len(), 2);
+        assert_eq!(
+            desktop.standing_grants[0].allowed_origins,
+            vec!["https://billing.example.com".to_owned()]
+        );
+        assert_eq!(
+            desktop.standing_grants[0].handoff_origins,
+            vec!["https://login.example.com".to_owned()]
+        );
+        assert_eq!(
+            desktop.standing_grants[0].download_policy,
+            Some(BrowserDownloadPolicy::IsolatedDir)
+        );
+        assert_eq!(desktop.standing_grants[0].ttl_seconds, Some(300));
+
+        // Exact grant beats wildcard; standing grant profile beats profile_rules.
+        let billing_grant = resolve_desktop_standing_grant(desktop, "acme/billing-ops").unwrap();
+        assert_eq!(billing_grant.id, "acme-billing");
+        assert_eq!(
+            resolve_desktop_persona(desktop, "acme/billing-ops", Some(billing_grant)),
+            Some("billing")
+        );
+
+        // Exact profile rule beats wildcard rule; standing grant without profile inherits rule.
+        let special_grant = resolve_desktop_standing_grant(desktop, "acme/special").unwrap();
+        assert_eq!(special_grant.id, "acme-wildcard");
+        assert_eq!(
+            resolve_desktop_persona(desktop, "acme/special", Some(special_grant)),
+            Some("work-special")
+        );
+        assert_eq!(
+            resolve_desktop_persona(desktop, "acme/app", Some(special_grant)),
+            Some("work-dev")
+        );
+        // Unmatched project falls back to None (per-project isolated dir).
+        assert_eq!(resolve_desktop_persona(desktop, "other/repo", None), None);
+    }
+
+    #[test]
+    fn desktop_config_rejects_denylisted_origins_elevated_tiers_and_unknown_fields() {
+        for (case, toml_src) in [
+            (
+                "remote confirmation",
+                r#"
+[desktop]
+mode = "browser"
+confirmation = "remote"
+"#,
+            ),
+            (
+                "unknown field in [desktop]",
+                r#"
+[desktop]
+mode = "browser"
+extra_denied_origin = ["https://x.example"]
+"#,
+            ),
+            (
+                "workbench.localhost in standing grant",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.standing_grants]]
+id = "bad-workbench"
+project = "acme/app"
+surface = "browser-origin"
+profile_tier = "dedicated"
+allowed_origins = ["https://sub.workbench.localhost"]
+"#,
+            ),
+            (
+                "1password in standing grant",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.standing_grants]]
+id = "bad-vault"
+project = "acme/app"
+surface = "browser-origin"
+profile_tier = "dedicated"
+allowed_origins = ["https://my.1password.com"]
+"#,
+            ),
+            (
+                "chrome:// scheme in standing grant",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.standing_grants]]
+id = "bad-scheme"
+project = "acme/app"
+surface = "browser-origin"
+profile_tier = "dedicated"
+allowed_origins = ["chrome://settings"]
+"#,
+            ),
+            (
+                "origin listed in extra_denied_origins",
+                r#"
+[desktop]
+mode = "browser"
+extra_denied_origins = ["https://admin.internal.example"]
+[[desktop.standing_grants]]
+id = "bad-extra-denied"
+project = "acme/app"
+surface = "browser-origin"
+profile_tier = "dedicated"
+allowed_origins = ["https://admin.internal.example"]
+"#,
+            ),
+            (
+                "elevated live_tab_attach profile_tier in standing grant",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.standing_grants]]
+id = "bad-tier"
+project = "acme/app"
+surface = "browser-origin"
+profile_tier = "live_tab_attach"
+allowed_origins = ["https://billing.example.com"]
+"#,
+            ),
+            (
+                "Phase 2 desktop surface in standing grant",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.standing_grants]]
+id = "bad-surface"
+project = "acme/app"
+surface = "desktop"
+allowed_origins = ["https://billing.example.com"]
+"#,
+            ),
+            (
+                "foreground mode in standing grant",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.standing_grants]]
+id = "bad-foreground"
+project = "acme/app"
+surface = "browser-origin"
+mode = "foreground"
+allowed_origins = ["https://billing.example.com"]
+"#,
+            ),
+            (
+                "path traversal in persona slug",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.profile_rules]]
+project = "acme/*"
+profile = "../escape"
+"#,
+            ),
+            (
+                "duplicate standing grant id",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.standing_grants]]
+id = "dup"
+project = "acme/a"
+surface = "browser-origin"
+allowed_origins = ["https://a.example.com"]
+[[desktop.standing_grants]]
+id = "dup"
+project = "acme/b"
+surface = "browser-origin"
+allowed_origins = ["https://b.example.com"]
+"#,
+            ),
+            (
+                "origin with trailing slash or backslash",
+                r#"
+[desktop]
+mode = "browser"
+[[desktop.standing_grants]]
+id = "bad-origin"
+project = "acme/a"
+surface = "browser-origin"
+allowed_origins = ["https://a.example.com/"]
+"#,
+            ),
+        ] {
+            assert!(
+                parse_targets_config(toml_src).is_err(),
+                "expected failure for case: {case}"
+            );
+        }
     }
 }
