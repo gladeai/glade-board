@@ -5,4 +5,5 @@ target/
 *.tgz
 .vercel/
 .env.local
+/.exo3/
 packages/npm-platforms/*/bin/
