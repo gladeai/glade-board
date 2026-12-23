@@ -1,5 +1,6 @@
 packages:
   - packages/protocol
+  - packages/desktop
   - packages/glade-board
 
 linkWorkspacePackages: true
@@ -7,3 +8,6 @@ linkWorkspacePackages: true
 minimumReleaseAgeExclude:
   - '@vercel/board'
   - '@gladeai/*'
+  - '@playwright/mcp'
+  - 'playwright'
+  - 'playwright-core'

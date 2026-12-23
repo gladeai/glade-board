@@ -1,0 +1,1021 @@
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import {
+  checkNonGrantableTarget,
+  evaluateBrowserHandoffPostcondition,
+  extractCanonicalOriginFromUrl,
+  parseCanonicalOrigin,
+  validateDesktopGrantScope,
+  type DesktopBlockedNavigationProvenance,
+  type DesktopBroker,
+  type DesktopBrokerHandoffResumeResult,
+  type DesktopBrokerOpenBrowserSessionOptions,
+  type DesktopBrokerSession,
+  type DesktopBrokerSessionState,
+  type DesktopGrantAuditSummary,
+  type DesktopGrantEndReason,
+  type DesktopMcpToolDefinition,
+  type DesktopMcpToolResult,
+  type HandoffPostcondition,
+  type VerifiedBackendAttestation,
+} from '@gladeai/glade-board-protocol/desktop'
+import { chromium, type BrowserContext, type Page } from 'playwright-core'
+import { GrantAuditLog } from './audit.ts'
+import { DesktopBrokerError, isDesktopBrokerError } from './errors.ts'
+import { BrowserOriginFence } from './origin-fence.ts'
+import {
+  acquirePersonaLock,
+  resolvePersonaPaths,
+  type PersonaLockHandle,
+} from './persona-lock.ts'
+import {
+  filterUpstreamToolDefinitions,
+  sanitizeToolResult,
+  validateBrowserToolCall,
+} from './tool-policy.ts'
+import {
+  InProcessMcpClient,
+  loadPlaywrightMcp,
+  readPlaywrightMcpVersion,
+} from './transport.ts'
+
+export const REQUIRED_BROWSER_FEATURES: readonly string[] = Object.freeze([
+  'playwright-mcp-embed',
+  'private-pipe-launch',
+  'cdp-fetch-origin-fence',
+  'tool-and-arg-allowlist',
+  'blind-handoff',
+])
+
+const DISPOSAL_DRAIN_TIMEOUT_MS = 3_000
+const DISPOSAL_DRAIN_POLL_MS = 10
+const INFLIGHT_QUIESCE_TIMEOUT_MS = 5_000
+
+/**
+ * Audited explicit Chromium launch flags used when launching headed macOS
+ * Chrome with `--no-startup-window` for zero-focus startup (preserving
+ * Playwright's safe automation flags while omitting `--use-mock-keychain`,
+ * `--password-store=basic`, and `about:blank`).
+ */
+const AUDITED_ZERO_FOCUS_CHROME_ARGS: readonly string[] = Object.freeze([
+  '--disable-field-trial-config',
+  '--disable-background-networking',
+  '--disable-background-timer-throttling',
+  '--disable-backgrounding-occluded-windows',
+  '--disable-back-forward-cache',
+  '--disable-breakpad',
+  '--disable-client-side-phishing-detection',
+  '--disable-component-extensions-with-background-pages',
+  '--disable-component-update',
+  '--no-default-browser-check',
+  '--disable-default-apps',
+  '--disable-dev-shm-usage',
+  '--allow-pre-commit-input',
+  '--disable-hang-monitor',
+  '--disable-ipc-flooding-protection',
+  '--disable-popup-blocking',
+  '--disable-prompt-on-repost',
+  '--disable-renderer-backgrounding',
+  '--force-color-profile=srgb',
+  '--metrics-recording-only',
+  '--no-first-run',
+  '--no-service-autorun',
+  '--disable-search-engine-choice-screen',
+  '--disable-infobars',
+  '--disable-sync',
+  '--do-not-de-elevate',
+])
+
+export interface BuiltChromeLaunchOptions {
+  readonly zeroFocusWindowViaCdp: boolean
+  readonly playwrightOptions: Parameters<
+    typeof chromium.launchPersistentContext
+  >[1]
+}
+
+/**
+ * Build private-pipe branded Chrome launch options. Strips mock-keychain flags
+ * so platform authenticators (Touch ID / Keychain passkeys) remain available,
+ * isolates or disables downloads, blocks service workers, and never opens a
+ * loopback `--remote-debugging-port`.
+ */
+export function buildChromeLaunchOptions(input: {
+  readonly userDataDir: string
+  readonly headless: boolean
+  readonly zeroFocusStartup: boolean
+  readonly allowExtensions: boolean
+  readonly downloadPolicy: 'isolated-dir' | 'disabled'
+  readonly downloadsDir?: string | undefined
+  readonly executablePath?: string | undefined
+}): BuiltChromeLaunchOptions {
+  const zeroFocusWindowViaCdp = !input.headless && input.zeroFocusStartup
+  const baseOptions: Record<string, unknown> = {
+    headless: input.headless,
+    chromiumSandbox: true,
+    serviceWorkers: 'block',
+    acceptDownloads: input.downloadPolicy === 'isolated-dir',
+    ...(input.downloadPolicy === 'isolated-dir' &&
+    input.downloadsDir !== undefined
+      ? { downloadsPath: input.downloadsDir }
+      : {}),
+    ...(input.executablePath !== undefined
+      ? { executablePath: input.executablePath }
+      : { channel: 'chrome' }),
+  }
+
+  if (zeroFocusWindowViaCdp) {
+    const args = [
+      ...AUDITED_ZERO_FOCUS_CHROME_ARGS,
+      ...(input.allowExtensions ? [] : ['--disable-extensions']),
+      `--user-data-dir=${input.userDataDir}`,
+      '--remote-debugging-pipe',
+      '--no-startup-window',
+    ]
+    return {
+      zeroFocusWindowViaCdp: true,
+      playwrightOptions: {
+        ...baseOptions,
+        ignoreDefaultArgs: true,
+        args,
+      } as Parameters<typeof chromium.launchPersistentContext>[1],
+    }
+  }
+
+  const ignoreDefaultArgs = ['--use-mock-keychain', '--password-store=basic']
+  if (input.allowExtensions) {
+    ignoreDefaultArgs.push('--disable-extensions')
+  }
+
+  return {
+    zeroFocusWindowViaCdp: false,
+    playwrightOptions: {
+      ...baseOptions,
+      ignoreDefaultArgs,
+    } as Parameters<typeof chromium.launchPersistentContext>[1],
+  }
+}
+
+async function ensureInitialPage(
+  context: BrowserContext,
+  zeroFocusWindowViaCdp: boolean,
+): Promise<Page> {
+  const existing = context.pages().find((p) => !p.isClosed())
+  if (existing) return existing
+
+  if (zeroFocusWindowViaCdp) {
+    const browser = context.browser()
+    if (browser) {
+      const cdp = await browser.newBrowserCDPSession()
+      try {
+        const pagePromise = context.waitForEvent('page', { timeout: 10_000 })
+        await cdp.send('Target.createTarget', {
+          url: 'about:blank',
+          newWindow: true,
+          background: true,
+        })
+        return await pagePromise
+      } finally {
+        await cdp.detach().catch(() => {})
+      }
+    }
+  }
+  return await context.newPage()
+}
+
+function validateHandoffOrigins(
+  rawOrigins: readonly string[] | undefined,
+  extraDeniedOrigins: readonly string[],
+): ReadonlySet<string> {
+  const out = new Set<string>()
+  for (const raw of rawOrigins ?? []) {
+    const canonical = parseCanonicalOrigin(raw)
+    if (canonical === null) {
+      throw new DesktopBrokerError(
+        'origin_denied',
+        `Handoff origin "${raw}" must be a canonical HTTP(S) origin.`,
+      )
+    }
+    const deny = checkNonGrantableTarget(canonical, extraDeniedOrigins)
+    if (deny.denied) {
+      throw new DesktopBrokerError('origin_denied', deny.reason)
+    }
+    out.add(canonical)
+  }
+  return out
+}
+
+interface ListenerCountable {
+  listenerCount(event: string): number
+}
+
+function getListenerCount(target: object, event: string): number {
+  const candidate = target as Partial<ListenerCountable>
+  return typeof candidate.listenerCount === 'function'
+    ? candidate.listenerCount(event)
+    : 0
+}
+
+class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
+  readonly grantId: string
+  readonly persona: string
+  readonly backend: VerifiedBackendAttestation
+
+  private readonly context: BrowserContext
+  private readonly personaLock: PersonaLockHandle
+  private readonly originFence: BrowserOriginFence
+  private readonly audit: GrantAuditLog
+  private readonly handoffOrigins: ReadonlySet<string>
+  private readonly outputBaseDir: string
+  private readonly ownsOutputBaseDir: boolean
+  private readonly redactPaths: readonly string[]
+  private readonly onSessionClosed: () => void
+
+  private originatingPage: Page | null
+  private mcpClient: InProcessMcpClient | null = null
+  private sessionState: DesktopBrokerSessionState = 'ready'
+  private currentEpoch = 0
+  private admissionGeneration = 0
+  private baselineListeners = 0
+  private readonly activeCalls = new Set<Promise<unknown>>()
+  private revokePromise: Promise<DesktopGrantAuditSummary> | null = null
+  private cachedTools: readonly DesktopMcpToolDefinition[] | null = null
+
+  constructor(init: {
+    readonly grantId: string
+    readonly persona: string
+    readonly backend: VerifiedBackendAttestation
+    readonly context: BrowserContext
+    readonly personaLock: PersonaLockHandle
+    readonly originFence: BrowserOriginFence
+    readonly audit: GrantAuditLog
+    readonly handoffOrigins: ReadonlySet<string>
+    readonly outputBaseDir: string
+    readonly ownsOutputBaseDir: boolean
+    readonly redactPaths: readonly string[]
+    readonly initialPage: Page
+    readonly onSessionClosed: () => void
+  }) {
+    this.grantId = init.grantId
+    this.persona = init.persona
+    this.backend = init.backend
+    this.context = init.context
+    this.personaLock = init.personaLock
+    this.originFence = init.originFence
+    this.audit = init.audit
+    this.handoffOrigins = init.handoffOrigins
+    this.outputBaseDir = init.outputBaseDir
+    this.ownsOutputBaseDir = init.ownsOutputBaseDir
+    this.redactPaths = init.redactPaths
+    this.originatingPage = init.initialPage
+    this.onSessionClosed = init.onSessionClosed
+
+    this.context.on('close', () => {
+      if (this.sessionState !== 'revoked' && this.revokePromise === null) {
+        this.sessionState = 'revoked'
+        this.admissionGeneration += 1
+        void this.revoke('backend_crashed').catch(() => {})
+      }
+    })
+  }
+
+  private countUpstreamListeners(): number {
+    let total = getListenerCount(this.context, 'page')
+    for (const page of this.context.pages()) {
+      if (!page.isClosed()) {
+        total += getListenerCount(page, 'download')
+      }
+    }
+    return total
+  }
+
+  async connectInitialUpstream(): Promise<void> {
+    this.baselineListeners = this.countUpstreamListeners()
+    await this.attachFreshUpstream()
+  }
+
+  private async attachFreshUpstream(): Promise<void> {
+    const nextEpoch = this.currentEpoch + 1
+    const epochDir = join(this.outputBaseDir, `epoch-${String(nextEpoch)}`)
+    await mkdir(epochDir, { recursive: true, mode: 0o700 })
+
+    const mcp = loadPlaywrightMcp()
+    const server = await mcp.createConnection(
+      {
+        capabilities: ['core'],
+        webmcp: false,
+        outputDir: epochDir,
+        ignoreRoots: true,
+      },
+      async () => this.context,
+    )
+    const client = await InProcessMcpClient.connect(server, {
+      name: '@gladeai/glade-board-desktop',
+      version: this.backend.version,
+    })
+    this.mcpClient = client
+    this.currentEpoch = nextEpoch
+    this.cachedTools = null
+  }
+
+  private async disconnectUpstreamAndDrain(): Promise<void> {
+    const old = this.mcpClient
+    this.mcpClient = null
+    if (!old) return
+
+    await old.close()
+
+    // Upstream `@playwright/mcp` starts `BrowserBackend.dispose()` from
+    // `transport.onclose` without awaiting it. Explicitly wait until context
+    // `page` and page `download` listeners drain back to baseline before
+    // handing Chrome to the human.
+    const deadline = performance.now() + DISPOSAL_DRAIN_TIMEOUT_MS
+    while (this.countUpstreamListeners() > this.baselineListeners) {
+      if (performance.now() >= deadline) {
+        throw new DesktopBrokerError(
+          'internal_error',
+          'Timed out waiting for upstream @playwright/mcp listeners to drain during suspension.',
+        )
+      }
+      await sleep(DISPOSAL_DRAIN_POLL_MS)
+    }
+  }
+
+  private async awaitInFlightQuiescence(): Promise<void> {
+    if (this.activeCalls.size === 0) return
+    const pending = Array.from(this.activeCalls)
+    await Promise.race([
+      Promise.allSettled(pending),
+      sleep(INFLIGHT_QUIESCE_TIMEOUT_MS),
+    ])
+  }
+
+  private activePage(): Page | null {
+    if (this.originatingPage && !this.originatingPage.isClosed()) {
+      return this.originatingPage
+    }
+    const fallback = this.context.pages().find((p) => !p.isClosed()) ?? null
+    this.originatingPage = fallback
+    return fallback
+  }
+
+  state(): DesktopBrokerSessionState {
+    return this.sessionState
+  }
+
+  epoch(): number {
+    return this.currentEpoch
+  }
+
+  allowedOrigins(): readonly string[] {
+    return this.originFence.allowedOriginsList()
+  }
+
+  lastBlockedMainFrameNavigation(): DesktopBlockedNavigationProvenance | null {
+    return this.originFence.lastBlockedMainFrameNavigation()
+  }
+
+  originatingPageUrl(): string | null {
+    const page = this.activePage()
+    return page ? page.url() : null
+  }
+
+  async listTools(): Promise<readonly DesktopMcpToolDefinition[]> {
+    if (this.cachedTools !== null) {
+      return this.cachedTools
+    }
+    if (this.sessionState === 'revoked') {
+      throw new DesktopBrokerError('grant_revoked', 'Desktop grant is revoked.')
+    }
+    if (this.sessionState === 'suspended' || !this.mcpClient) {
+      throw new DesktopBrokerError(
+        'handoff_suspended',
+        'Desktop session is suspended for human handoff.',
+      )
+    }
+    const upstream = await this.mcpClient.listTools()
+    this.cachedTools = filterUpstreamToolDefinitions(upstream)
+    return this.cachedTools
+  }
+
+  async callTool(
+    name: string,
+    args?: Readonly<Record<string, unknown>>,
+  ): Promise<DesktopMcpToolResult> {
+    if (this.sessionState === 'revoked') {
+      this.audit.record({
+        event: 'tool_call',
+        tool: name,
+        outcome: 'denied',
+        code: 'grant_revoked',
+      })
+      throw new DesktopBrokerError('grant_revoked', 'Desktop grant is revoked.')
+    }
+    if (this.sessionState === 'suspended' || !this.mcpClient) {
+      this.audit.record({
+        event: 'tool_call',
+        tool: name,
+        outcome: 'denied',
+        code: 'handoff_suspended',
+      })
+      throw new DesktopBrokerError(
+        'handoff_suspended',
+        'Desktop session is suspended for human handoff.',
+      )
+    }
+
+    const callEpoch = this.currentEpoch
+    const callGeneration = this.admissionGeneration
+    const client = this.mcpClient
+
+    let validated: ReturnType<typeof validateBrowserToolCall>
+    try {
+      validated = validateBrowserToolCall(name, args, {
+        epoch: callEpoch,
+        allowedOrigins: this.originFence.allowedOriginsSet(),
+        extraDeniedOrigins: this.originFence.extraDeniedOriginsList(),
+      })
+    } catch (error) {
+      this.audit.record({
+        event: 'tool_denied',
+        tool: name,
+        outcome: 'denied',
+        code: isDesktopBrokerError(error) ? error.code : 'tool_denied',
+      })
+      throw error
+    }
+
+    // Pre-call main-frame scope verification for non-navigation tools so an
+    // observation tool cannot read a page that somehow drifted out of scope.
+    if (validated.name !== 'browser_navigate') {
+      const currentPage = this.activePage()
+      if (currentPage) {
+        this.originFence.verifyPageMainFrameInScope(currentPage)
+      }
+    }
+
+    const blockedSeqBefore = this.originFence.blockedMainFrameNavigationSeq()
+    const preCallPage = this.activePage()
+    let sawErrorPageCommit = false
+    const onFrameNav = (frame: unknown): void => {
+      if (
+        preCallPage &&
+        frame === preCallPage.mainFrame() &&
+        preCallPage.url().startsWith('chrome-error://')
+      ) {
+        sawErrorPageCommit = true
+      }
+    }
+    preCallPage?.on('framenavigated', onFrameNav)
+
+    const pending = client.callTool(validated.name, validated.arguments)
+    this.activeCalls.add(pending)
+    try {
+      const rawResult = await pending
+
+      // Suppress response if handoff or revocation fenced admission while
+      // this call was in flight (never return post-fence observation data).
+      if (this.admissionGeneration !== callGeneration) {
+        const code =
+          this.state() === 'revoked' ? 'grant_revoked' : 'handoff_suspended'
+        this.audit.record({
+          event: 'tool_suppressed',
+          tool: validated.name,
+          outcome: 'denied',
+          code,
+        })
+        throw new DesktopBrokerError(
+          code,
+          code === 'grant_revoked'
+            ? 'Tool call aborted because grant was revoked.'
+            : 'Tool call suppressed because human handoff began.',
+        )
+      }
+
+      // If upstream failed a navigation because the broker's CDP Fetch fence
+      // blocked a main-frame hop (e.g. pre-hop 302/307 to an unapproved
+      // origin), wait briefly for Chromium's asynchronous `chrome-error://`
+      // commit to settle so the next navigation never races it, then surface
+      // a structured `origin_denied` error without leaking query parameters.
+      if (
+        rawResult.isError === true &&
+        this.originFence.blockedMainFrameNavigationSeq() > blockedSeqBefore
+      ) {
+        const currentPage = this.activePage()
+        if (currentPage && !currentPage.isClosed() && !sawErrorPageCommit) {
+          await currentPage
+            .waitForEvent('framenavigated', {
+              predicate: (frame) => frame === currentPage.mainFrame(),
+              timeout: 500,
+            })
+            .catch(() => {})
+        }
+        const prov = this.originFence.lastBlockedMainFrameNavigation()
+        this.audit.record({
+          event: 'tool_blocked',
+          tool: validated.name,
+          outcome: 'blocked',
+          urlOrOrigin: prov?.targetOrigin,
+          code: 'origin_denied',
+        })
+        throw new DesktopBrokerError(
+          'origin_denied',
+          `Navigation blocked by origin fence (${prov?.targetOrigin ?? 'disallowed origin'}).`,
+          prov
+            ? {
+                provenance: {
+                  kind: prov.kind,
+                  targetOrigin: prov.targetOrigin,
+                  ...(prov.statusCode !== undefined
+                    ? { statusCode: prov.statusCode }
+                    : {}),
+                },
+              }
+            : undefined,
+        )
+      }
+
+      // Pre-response main-frame origin verification before returning any
+      // observation to the worker.
+      const currentPage = this.activePage()
+      if (currentPage) {
+        try {
+          this.originFence.verifyPageMainFrameInScope(currentPage)
+        } catch (error) {
+          this.audit.record({
+            event: 'tool_blocked',
+            tool: validated.name,
+            outcome: 'blocked',
+            code: isDesktopBrokerError(error) ? error.code : 'origin_denied',
+          })
+          throw error
+        }
+      }
+
+      const sanitized = sanitizeToolResult(rawResult, {
+        epoch: callEpoch,
+        allowedOrigins: this.originFence.allowedOriginsSet(),
+        extraDeniedOrigins: this.originFence.extraDeniedOriginsList(),
+        redactPaths: this.redactPaths,
+      })
+      this.audit.record({
+        event: 'tool_call',
+        tool: validated.name,
+        outcome: sanitized.isError ? 'error' : 'allowed',
+        urlOrOrigin:
+          validated.targetUrl ??
+          (currentPage && !currentPage.isClosed()
+            ? currentPage.url()
+            : undefined),
+      })
+      return sanitized
+    } finally {
+      preCallPage?.off('framenavigated', onFrameNav)
+      this.activeCalls.delete(pending)
+    }
+  }
+
+  expandOrigins(addOrigins: readonly string[]): readonly string[] {
+    if (this.sessionState === 'revoked') {
+      throw new DesktopBrokerError('grant_revoked', 'Desktop grant is revoked.')
+    }
+    const updated = this.originFence.expandOrigins(addOrigins)
+    this.audit.record({
+      event: 'origin_expanded',
+      outcome: 'lifecycle',
+    })
+    return updated
+  }
+
+  private isAutoNavigateUrlAuthorized(rawUrl: string): boolean {
+    const deny = checkNonGrantableTarget(
+      rawUrl,
+      this.originFence.extraDeniedOriginsList(),
+    )
+    if (deny.denied) return false
+
+    const lastBlocked = this.originFence.lastBlockedMainFrameNavigation()
+    if (
+      lastBlocked !== null &&
+      lastBlocked.kind === 'server-3xx-from-allowed' &&
+      lastBlocked.targetUrl === rawUrl
+    ) {
+      return true
+    }
+
+    const origin = extractCanonicalOriginFromUrl(rawUrl)
+    return origin !== null && this.handoffOrigins.has(origin)
+  }
+
+  async beginHandoff(options?: {
+    readonly autoNavigateUrl?: string | undefined
+  }): Promise<void> {
+    if (this.sessionState === 'revoked') {
+      throw new DesktopBrokerError('grant_revoked', 'Desktop grant is revoked.')
+    }
+
+    const alreadySuspended = this.sessionState === 'suspended'
+    if (!alreadySuspended) {
+      // 1. Synchronous admission fence & in-flight suppression.
+      this.sessionState = 'suspended'
+      this.admissionGeneration += 1
+      this.originatingPage = this.activePage()
+
+      // 2. Quiesce in-flight calls and drain upstream MCP backend listeners
+      //    while keeping the broker-owned BrowserContext open.
+      await this.awaitInFlightQuiescence()
+      await this.disconnectUpstreamAndDrain()
+
+      // 3. Switch CDP origin fence to human-passthrough mode.
+      this.originFence.setMode('human-passthrough')
+      this.audit.record({
+        event: 'handoff_begin',
+        outcome: 'lifecycle',
+      })
+    }
+
+    if (options?.autoNavigateUrl !== undefined) {
+      if (this.isAutoNavigateUrlAuthorized(options.autoNavigateUrl)) {
+        const page = this.activePage()
+        if (page && !page.isClosed()) {
+          await page.goto(options.autoNavigateUrl, {
+            waitUntil: 'domcontentloaded',
+          })
+          this.audit.record({
+            event: 'handoff_auto_nav',
+            outcome: 'allowed',
+            urlOrOrigin: options.autoNavigateUrl,
+          })
+        }
+      } else {
+        this.audit.record({
+          event: 'handoff_auto_nav_denied',
+          outcome: 'denied',
+          urlOrOrigin: options.autoNavigateUrl,
+        })
+      }
+    }
+  }
+
+  async resumeHandoff(
+    postcondition: HandoffPostcondition,
+    options?: { readonly rotatePage?: boolean | undefined },
+  ): Promise<DesktopBrokerHandoffResumeResult> {
+    if (this.sessionState === 'revoked') {
+      throw new DesktopBrokerError('grant_revoked', 'Desktop grant is revoked.')
+    }
+    if (this.sessionState !== 'suspended') {
+      throw new DesktopBrokerError(
+        'internal_error',
+        'Cannot resume handoff when session is not suspended.',
+      )
+    }
+
+    const originating = this.originatingPage
+    if (!originating || originating.isClosed()) {
+      this.audit.record({
+        event: 'handoff_resume_unsatisfied',
+        outcome: 'denied',
+        code: 'originating_page_closed',
+      })
+      return {
+        status: 'unsatisfied',
+        reason: 'Originating page was closed during handoff.',
+      }
+    }
+
+    const currentUrl = originating.url()
+    const currentOrigin = extractCanonicalOriginFromUrl(currentUrl) ?? undefined
+    const check = evaluateBrowserHandoffPostcondition(
+      postcondition,
+      currentUrl,
+      this.originFence.allowedOriginsSet(),
+      this.originFence.extraDeniedOriginsList(),
+    )
+    if (!check.ok) {
+      this.audit.record({
+        event: 'handoff_resume_unsatisfied',
+        outcome: 'denied',
+        code: 'handoff_postcondition_unsatisfied',
+        ...(currentOrigin !== undefined ? { urlOrOrigin: currentOrigin } : {}),
+      })
+      return {
+        status: 'unsatisfied',
+        reason: check.reason,
+        ...(currentOrigin !== undefined ? { currentOrigin } : {}),
+      }
+    }
+
+    // Close any lingering out-of-scope transient tabs/popups before lifting freeze.
+    for (const page of this.context.pages()) {
+      if (page === originating || page.isClosed()) continue
+      const tabUrl = page.url()
+      const tabDeny = checkNonGrantableTarget(
+        tabUrl,
+        this.originFence.extraDeniedOriginsList(),
+      )
+      if (
+        tabUrl !== 'about:blank' &&
+        (tabDeny.denied ||
+          !this.originFence.allowedOriginsSet().has(tabDeny.origin))
+      ) {
+        await page.close().catch(() => {})
+      }
+    }
+
+    // Return origin fence to strict enforcement before rotating & re-attaching.
+    this.originFence.setMode('strict')
+
+    let activeLandingPage = originating
+    const shouldRotate = options?.rotatePage !== false
+    if (shouldRotate) {
+      const cleanPage = await this.context.newPage()
+      try {
+        await cleanPage.goto(currentUrl, { waitUntil: 'domcontentloaded' })
+      } catch (error) {
+        await cleanPage.close().catch(() => {})
+        this.originFence.setMode('human-passthrough')
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Clean page navigation failed.'
+        this.audit.record({
+          event: 'handoff_resume_unsatisfied',
+          outcome: 'error',
+          code: 'handoff_postcondition_unsatisfied',
+        })
+        return {
+          status: 'unsatisfied',
+          reason: `Clean page rotation failed: ${message}`,
+          ...(currentOrigin !== undefined ? { currentOrigin } : {}),
+        }
+      }
+
+      const rotatedUrl = cleanPage.url()
+      const rotatedCheck = evaluateBrowserHandoffPostcondition(
+        postcondition,
+        rotatedUrl,
+        this.originFence.allowedOriginsSet(),
+        this.originFence.extraDeniedOriginsList(),
+      )
+      if (!rotatedCheck.ok) {
+        await cleanPage.close().catch(() => {})
+        this.originFence.setMode('human-passthrough')
+        const rotatedOrigin =
+          extractCanonicalOriginFromUrl(rotatedUrl) ?? undefined
+        this.audit.record({
+          event: 'handoff_resume_unsatisfied',
+          outcome: 'denied',
+          code: 'handoff_postcondition_unsatisfied',
+          ...(rotatedOrigin !== undefined
+            ? { urlOrOrigin: rotatedOrigin }
+            : {}),
+        })
+        return {
+          status: 'unsatisfied',
+          reason: rotatedCheck.reason,
+          ...(rotatedOrigin !== undefined
+            ? { currentOrigin: rotatedOrigin }
+            : {}),
+        }
+      }
+
+      await originating.close().catch(() => {})
+      this.originatingPage = cleanPage
+      activeLandingPage = cleanPage
+    }
+
+    const landedUrl = activeLandingPage.url()
+    const landedOrigin =
+      extractCanonicalOriginFromUrl(landedUrl) ?? currentOrigin ?? ''
+
+    // Re-snapshot listener baseline after clean-page rotation and connect a
+    // brand-new @playwright/mcp session with a fresh per-epoch outputDir.
+    this.baselineListeners = this.countUpstreamListeners()
+    await this.attachFreshUpstream()
+    this.originFence.clearLastBlockedMainFrameNavigation()
+    this.sessionState = 'ready'
+    this.audit.record({
+      event: 'handoff_resume',
+      outcome: 'lifecycle',
+      urlOrOrigin: landedUrl,
+    })
+
+    return {
+      status: 'satisfied',
+      landedUrl,
+      landedOrigin,
+      epoch: this.currentEpoch,
+    }
+  }
+
+  async auditSummary(): Promise<DesktopGrantAuditSummary> {
+    return this.audit.summary()
+  }
+
+  revoke(reason: DesktopGrantEndReason): Promise<DesktopGrantAuditSummary> {
+    if (this.revokePromise !== null) {
+      return this.revokePromise
+    }
+
+    // Synchronous admission fence before any async teardown awaits.
+    this.sessionState = 'revoked'
+    this.admissionGeneration += 1
+
+    this.revokePromise = (async () => {
+      try {
+        await this.awaitInFlightQuiescence()
+        const old = this.mcpClient
+        this.mcpClient = null
+        if (old) {
+          await old.close().catch(() => {})
+        }
+        await this.originFence.detach().catch(() => {})
+        await this.context.close().catch(() => {})
+      } finally {
+        await this.personaLock.release().catch(() => {})
+        if (this.ownsOutputBaseDir) {
+          await rm(this.outputBaseDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 3,
+          }).catch(() => {})
+        }
+        this.onSessionClosed()
+      }
+      this.audit.record({
+        event: 'grant_end',
+        outcome: 'lifecycle',
+        code: reason,
+      })
+      return this.audit.summary()
+    })()
+
+    return this.revokePromise
+  }
+}
+
+export function createPlaywrightDesktopBroker(): DesktopBroker {
+  const mcpVersion = readPlaywrightMcpVersion()
+  const backend: VerifiedBackendAttestation = Object.freeze({
+    name: '@playwright/mcp',
+    version: mcpVersion,
+    verifiedFeatures: REQUIRED_BROWSER_FEATURES,
+  })
+  const openSessions = new Set<DesktopBrokerSession>()
+
+  return {
+    backend,
+
+    async openBrowserSession(
+      options: DesktopBrokerOpenBrowserSessionOptions,
+    ): Promise<DesktopBrokerSession> {
+      const validatedScope = validateDesktopGrantScope(options.scope)
+      if (
+        typeof validatedScope === 'string' ||
+        validatedScope.surface !== 'browser-origin'
+      ) {
+        throw new DesktopBrokerError(
+          'origin_denied',
+          typeof validatedScope === 'string'
+            ? validatedScope
+            : 'Browser broker requires surface "browser-origin".',
+        )
+      }
+
+      const extraDeniedOrigins = options.extraDeniedOrigins ?? []
+      const handoffOrigins = validateHandoffOrigins(
+        options.handoffOrigins,
+        extraDeniedOrigins,
+      )
+      const paths = resolvePersonaPaths({
+        profileRoot: options.profileRoot,
+        project: options.project,
+        persona: options.persona,
+      })
+      const personaLock = await acquirePersonaLock(paths, {
+        grantId: options.grantId,
+      })
+
+      const downloadPolicy = validatedScope.downloadPolicy ?? 'isolated-dir'
+      const ownsOutputBaseDir = options.outputBaseDir === undefined
+      let outputBaseDir: string | null = null
+      let context: BrowserContext | null = null
+      let originFence: BrowserOriginFence | null = null
+
+      try {
+        outputBaseDir =
+          options.outputBaseDir ??
+          (await mkdtemp(join(tmpdir(), 'glade-desktop-mcp-')))
+        await mkdir(outputBaseDir, { recursive: true, mode: 0o700 })
+
+        const downloadsDir =
+          downloadPolicy === 'isolated-dir'
+            ? (options.downloadsDir ?? join(outputBaseDir, 'downloads'))
+            : undefined
+        if (downloadsDir !== undefined) {
+          await mkdir(downloadsDir, { recursive: true, mode: 0o700 })
+        }
+
+        const headless = options.headless ?? false
+        const zeroFocusStartup =
+          options.zeroFocusStartup ??
+          (!headless && process.platform === 'darwin')
+        const launch = buildChromeLaunchOptions({
+          userDataDir: paths.userDataDir,
+          headless,
+          zeroFocusStartup,
+          allowExtensions: options.allowExtensions ?? false,
+          downloadPolicy,
+          downloadsDir,
+          executablePath: options.executablePath,
+        })
+
+        context = await chromium.launchPersistentContext(
+          paths.userDataDir,
+          launch.playwrightOptions,
+        )
+
+        const audit = new GrantAuditLog(options.grantId)
+        originFence = new BrowserOriginFence({
+          context,
+          allowedOrigins: validatedScope.allowedOrigins,
+          extraDeniedOrigins,
+          callbacks: {
+            onBlockedNavigation: (prov) => {
+              audit.record({
+                event: 'blocked_navigation',
+                outcome: 'blocked',
+                urlOrOrigin: prov.targetOrigin,
+                code: prov.kind,
+              })
+            },
+            onBlockedRequest: (info) => {
+              audit.record({
+                event: 'blocked_request',
+                outcome: 'blocked',
+                urlOrOrigin: info.url,
+                code: info.reason,
+              })
+            },
+          },
+        })
+        await originFence.attach()
+
+        const initialPage = await ensureInitialPage(
+          context,
+          launch.zeroFocusWindowViaCdp,
+        )
+
+        let sessionRef: DesktopBrokerSession | null = null
+        const session = new PlaywrightDesktopBrokerSession({
+          grantId: options.grantId,
+          persona: paths.persona,
+          backend,
+          context,
+          personaLock,
+          originFence,
+          audit,
+          handoffOrigins,
+          outputBaseDir,
+          ownsOutputBaseDir,
+          redactPaths: [
+            paths.personaDir,
+            paths.userDataDir,
+            outputBaseDir,
+            ...(downloadsDir !== undefined ? [downloadsDir] : []),
+          ],
+          initialPage,
+          onSessionClosed: () => {
+            if (sessionRef) {
+              openSessions.delete(sessionRef)
+            }
+          },
+        })
+        sessionRef = session
+        await session.connectInitialUpstream()
+        audit.record({ event: 'grant_start', outcome: 'lifecycle' })
+        openSessions.add(session)
+        return session
+      } catch (error) {
+        await originFence?.detach().catch(() => {})
+        await context?.close().catch(() => {})
+        await personaLock.release().catch(() => {})
+        if (ownsOutputBaseDir && outputBaseDir !== null) {
+          await rm(outputBaseDir, { recursive: true, force: true }).catch(
+            () => {},
+          )
+        }
+        throw error
+      }
+    },
+
+    async closeAll(
+      reason: DesktopGrantEndReason = 'worker_aborted',
+    ): Promise<void> {
+      const sessions = Array.from(openSessions)
+      await Promise.allSettled(sessions.map((s) => s.revoke(reason)))
+    },
+  }
+}

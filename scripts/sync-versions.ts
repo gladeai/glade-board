@@ -3,6 +3,7 @@
 //   - crates/glade-boardw/Cargo.toml
 //   - Cargo.lock (glade-worker and glade-boardw package versions)
 //   - packages/protocol/package.json
+//   - packages/desktop/package.json
 //   - packages/glade-board/package.json
 //   - packages/glade-board/src/mcp.ts (serverInfo.version)
 //
@@ -38,6 +39,7 @@ const boardwCargoTomlPath = join(
 )
 const cargoLockPath = join(repoRoot, 'Cargo.lock')
 const protocolPkgPath = join(repoRoot, 'packages', 'protocol', 'package.json')
+const desktopPkgPath = join(repoRoot, 'packages', 'desktop', 'package.json')
 const mainPkgPath = join(repoRoot, 'packages', 'glade-board', 'package.json')
 const mcpTsPath = join(repoRoot, 'packages', 'glade-board', 'src', 'mcp.ts')
 
@@ -126,6 +128,14 @@ if (checkMode) {
   if (protocolPkg.version !== expected) {
     mismatches.push(
       `packages/protocol/package.json: ${protocolPkg.version} !== ${expected}`,
+    )
+  }
+  const desktopPkg = JSON.parse(await readFile(desktopPkgPath, 'utf8')) as {
+    readonly version: string
+  }
+  if (desktopPkg.version !== expected) {
+    mismatches.push(
+      `packages/desktop/package.json: ${desktopPkg.version} !== ${expected}`,
     )
   }
   const cargoVersion = readCargoVersion(
@@ -230,7 +240,15 @@ const protocolPkg = JSON.parse(
 protocolPkg.version = nextVersion
 await writeFile(protocolPkgPath, `${JSON.stringify(protocolPkg, null, 2)}\n`)
 
-// 3. packages/glade-board/package.json
+// 3. packages/desktop/package.json
+const desktopPkg = JSON.parse(await readFile(desktopPkgPath, 'utf8')) as Record<
+  string,
+  unknown
+>
+desktopPkg.version = nextVersion
+await writeFile(desktopPkgPath, `${JSON.stringify(desktopPkg, null, 2)}\n`)
+
+// 4. packages/glade-board/package.json
 const mainPkg = JSON.parse(await readFile(mainPkgPath, 'utf8')) as Record<
   string,
   unknown
@@ -238,7 +256,7 @@ const mainPkg = JSON.parse(await readFile(mainPkgPath, 'utf8')) as Record<
 mainPkg.version = nextVersion
 await writeFile(mainPkgPath, `${JSON.stringify(mainPkg, null, 2)}\n`)
 
-// 4. packages/glade-board/src/mcp.ts
+// 5. packages/glade-board/src/mcp.ts
 const mcpText = await readFile(mcpTsPath, 'utf8')
 const updatedMcp = mcpText.replace(
   /(serverInfo:\s*\{\s*name:\s*'@gladeai\/glade-board',\s*version:\s*')[^']+(')/,

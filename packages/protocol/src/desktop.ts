@@ -1979,3 +1979,126 @@ export function formatDesktopGrantEndBlock(
 ): string {
   return formatProtocolFrame(gladeDesktopProtocol, 'grant-end', data)
 }
+
+// ---------------------------------------------------------------------------
+// Narrow acyclic DesktopBroker port (RFC 0008, browser-safe contract)
+// ---------------------------------------------------------------------------
+
+export interface DesktopMcpToolDefinition {
+  readonly name: string
+  readonly description?: string | undefined
+  readonly inputSchema: Readonly<Record<string, unknown>>
+}
+
+export type DesktopMcpContentItem =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image'
+      readonly data: string
+      readonly mimeType: string
+    }
+  | {
+      readonly type: string
+      readonly [key: string]: unknown
+    }
+
+export interface DesktopMcpToolResult {
+  readonly content: readonly DesktopMcpContentItem[]
+  readonly isError?: boolean | undefined
+}
+
+export type DesktopBlockedNavigationKind =
+  | 'server-3xx-from-allowed'
+  | 'agent-direct-navigation'
+
+export interface DesktopBlockedNavigationProvenance {
+  readonly kind: DesktopBlockedNavigationKind
+  readonly sourceUrl?: string | undefined
+  readonly targetUrl: string
+  readonly targetOrigin: string
+  readonly statusCode?: number | undefined
+  readonly observedAt: string
+}
+
+export type DesktopBrokerErrorCode =
+  | 'no_active_grant'
+  | 'handoff_suspended'
+  | 'grant_revoked'
+  | 'tool_denied'
+  | 'origin_denied'
+  | 'stale_ref'
+  | 'persona_locked'
+  | 'handoff_postcondition_unsatisfied'
+  | 'originating_page_closed'
+  | 'browser_crashed'
+  | 'internal_error'
+
+export type DesktopBrokerSessionState = 'ready' | 'suspended' | 'revoked'
+
+export interface DesktopGrantAuditSummary {
+  readonly actionCounts: Readonly<Record<string, number>>
+  readonly auditDigest: string
+}
+
+export type DesktopBrokerHandoffResumeResult =
+  | {
+      readonly status: 'satisfied'
+      readonly landedUrl: string
+      readonly landedOrigin: string
+      readonly epoch: number
+    }
+  | {
+      readonly status: 'unsatisfied'
+      readonly reason: string
+      readonly currentOrigin?: string | undefined
+    }
+
+export interface DesktopBrokerOpenBrowserSessionOptions {
+  readonly grantId: string
+  readonly project: string
+  readonly profileRoot: string
+  readonly persona?: string | undefined
+  readonly scope: BrowserOriginGrantScope
+  readonly handoffOrigins?: readonly string[] | undefined
+  readonly extraDeniedOrigins?: readonly string[] | undefined
+  readonly allowExtensions?: boolean | undefined
+  readonly headless?: boolean | undefined
+  readonly zeroFocusStartup?: boolean | undefined
+  readonly executablePath?: string | undefined
+  readonly outputBaseDir?: string | undefined
+  readonly downloadsDir?: string | undefined
+}
+
+export interface DesktopBrokerSession {
+  readonly grantId: string
+  readonly persona: string
+  readonly backend: VerifiedBackendAttestation
+  state(): DesktopBrokerSessionState
+  epoch(): number
+  allowedOrigins(): readonly string[]
+  lastBlockedMainFrameNavigation(): DesktopBlockedNavigationProvenance | null
+  originatingPageUrl(): string | null
+  listTools(): Promise<readonly DesktopMcpToolDefinition[]>
+  callTool(
+    name: string,
+    args?: Readonly<Record<string, unknown>>,
+  ): Promise<DesktopMcpToolResult>
+  expandOrigins(addOrigins: readonly string[]): readonly string[]
+  beginHandoff(options?: {
+    readonly autoNavigateUrl?: string | undefined
+  }): Promise<void>
+  resumeHandoff(
+    postcondition: HandoffPostcondition,
+    options?: { readonly rotatePage?: boolean | undefined },
+  ): Promise<DesktopBrokerHandoffResumeResult>
+  auditSummary(): Promise<DesktopGrantAuditSummary>
+  revoke(reason: DesktopGrantEndReason): Promise<DesktopGrantAuditSummary>
+}
+
+export interface DesktopBroker {
+  readonly backend: VerifiedBackendAttestation
+  openBrowserSession(
+    options: DesktopBrokerOpenBrowserSessionOptions,
+  ): Promise<DesktopBrokerSession>
+  closeAll(reason?: DesktopGrantEndReason): Promise<void>
+}

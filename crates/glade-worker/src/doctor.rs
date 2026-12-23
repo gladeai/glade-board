@@ -2078,8 +2078,14 @@ allowed_origins = ["http://localhost:3000"]
     fn desktop_doctor_verifies_pinned_backend_features_and_redacts_local_paths() {
         let dir = tempdir().unwrap();
         let cfg = browser_mode_config();
-        let (pkg_dir, chrome_bin) =
-            write_desktop_fixture(dir.path(), REQUIRED_BROWSER_FEATURES, "0.0.88", true, true);
+        let verified_ver = VERIFIED_PLAYWRIGHT_MCP_VERSIONS[0];
+        let (pkg_dir, chrome_bin) = write_desktop_fixture(
+            dir.path(),
+            REQUIRED_BROWSER_FEATURES,
+            verified_ver,
+            true,
+            true,
+        );
 
         let ready =
             check_desktop_health_with_overrides(Some(&cfg), Some(&pkg_dir), Some(&chrome_bin));
@@ -2088,7 +2094,7 @@ allowed_origins = ["http://localhost:3000"]
         assert_eq!(ready.verified_features.len(), REQUIRED_BROWSER_FEATURES.len());
         let backend = ready.backend.as_ref().expect("backend attestation");
         assert_eq!(backend.name, "@playwright/mcp");
-        assert_eq!(backend.version, "0.0.88");
+        assert_eq!(backend.version, verified_ver);
         assert_eq!(backend.verified_features, ready.verified_features);
 
         // Serialized health report must never leak local profile_root, package dir, or Chrome binary path.
@@ -2102,6 +2108,7 @@ allowed_origins = ["http://localhost:3000"]
     fn desktop_doctor_fails_closed_on_missing_package_unverified_version_features_and_chrome() {
         let dir = tempdir().unwrap();
         let cfg = browser_mode_config();
+        let verified_ver = VERIFIED_PLAYWRIGHT_MCP_VERSIONS[0];
 
         // Missing desktop package override
         let missing_pkg = check_desktop_health_with_overrides(
@@ -2115,12 +2122,12 @@ allowed_origins = ["http://localhost:3000"]
             Some("desktop_package_missing")
         );
 
-        // Unverified @playwright/mcp version (0.0.89 not in allowlist)
+        // Unverified @playwright/mcp version not in allowlist
         let dir_ver = tempdir().unwrap();
         let (pkg_dir, chrome_bin) = write_desktop_fixture(
             dir_ver.path(),
             REQUIRED_BROWSER_FEATURES,
-            "0.0.89",
+            "99.0.0-unverified",
             true,
             true,
         );
@@ -2129,7 +2136,7 @@ allowed_origins = ["http://localhost:3000"]
         assert!(!unverified.ready);
         assert_eq!(
             unverified.reason.as_deref(),
-            Some("playwright_mcp_version_unverified:0.0.89")
+            Some("playwright_mcp_version_unverified:99.0.0-unverified")
         );
 
         // Missing required feature
@@ -2137,7 +2144,7 @@ allowed_origins = ["http://localhost:3000"]
         let (pkg_dir, chrome_bin) = write_desktop_fixture(
             dir_feat.path(),
             &["playwright-mcp-embed", "private-pipe-launch"],
-            "0.0.88",
+            verified_ver,
             true,
             true,
         );
@@ -2155,7 +2162,7 @@ allowed_origins = ["http://localhost:3000"]
         let (pkg_dir, chrome_bin) = write_desktop_fixture(
             dir_embed.path(),
             REQUIRED_BROWSER_FEATURES,
-            "0.0.88",
+            verified_ver,
             false,
             true,
         );
@@ -2172,7 +2179,7 @@ allowed_origins = ["http://localhost:3000"]
         let (pkg_dir, chrome_bin) = write_desktop_fixture(
             dir_pw.path(),
             REQUIRED_BROWSER_FEATURES,
-            "0.0.88",
+            verified_ver,
             true,
             false,
         );
@@ -2186,7 +2193,7 @@ allowed_origins = ["http://localhost:3000"]
         let (pkg_dir, _) = write_desktop_fixture(
             dir_chrome.path(),
             REQUIRED_BROWSER_FEATURES,
-            "0.0.88",
+            verified_ver,
             true,
             true,
         );
