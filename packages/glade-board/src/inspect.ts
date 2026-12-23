@@ -9,6 +9,15 @@ import {
 import type { AddressInfo } from 'node:net'
 import { fileURLToPath } from 'node:url'
 import type { Board } from '@vercel/board'
+import {
+  DESKTOP_SAME_USER_NARROWING_NOTICE,
+  type DesktopLocalDecisionInput,
+} from '@gladeai/glade-board-protocol/desktop'
+import {
+  createDesktopControlIpcClient,
+  DesktopControlIpcError,
+  type DesktopControlIpcClient,
+} from './desktop-ipc.ts'
 
 const DEFAULT_INSPECT_PORT = 4747
 const BODY_LIMIT = 1024 * 1024
@@ -36,7 +45,11 @@ const CSP = [
 const attr = (v: string) =>
   v.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
-function shellHtml(token: string, profile: unknown): string {
+function shellHtml(
+  token: string,
+  profile: unknown,
+  desktopLocal: boolean,
+): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -46,6 +59,7 @@ function shellHtml(token: string, profile: unknown): string {
 <meta name="inspect-token" content="${attr(token)}">
 <meta name="inspect-profile" content="${attr(JSON.stringify(profile ?? null))}">
 <meta name="inspect-base" content="">
+<meta name="inspect-desktop-local" content="${desktopLocal ? '1' : '0'}">
 <title>board</title>
 </head>
 <body>
@@ -53,6 +67,10 @@ function shellHtml(token: string, profile: unknown): string {
 <script type="module" src="/app.js"></script>
 </body>
 </html>`
+}
+
+function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
 }
 
 function sameSecret(a: string, b: string): boolean {
@@ -129,6 +147,10 @@ export interface DelegationInspectorOptions {
   readonly board: Board
   readonly port?: number
   readonly hosts?: readonly string[]
+  readonly rootDir?: string | undefined
+  readonly desktopControlSocketPath?: string | undefined
+  /** Optional local desktop control IPC client override (used by tests). */
+  readonly desktopControlClient?: DesktopControlIpcClient | undefined
   /** Override prebuilt bundle contents (used by tests). */
   readonly page?: string
 }
@@ -196,10 +218,179 @@ export async function startDelegationInspector(
     (options.hosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
   )
   const streams = new Set<AbortController>()
+  const desktopClient =
+    options.desktopControlClient ??
+    createDesktopControlIpcClient({
+      rootDir: options.rootDir,
+      socketPath: options.desktopControlSocketPath,
+    })
 
   let hosts = new Set<string>()
   let proxied = new Set<string>()
   let origins = new Set<string>()
+  let loopbackHosts = new Set<string>()
+  let loopbackOrigins = new Set<string>()
+
+  async function handleDesktopRoute(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    namedHost: string,
+    isForwarded: boolean,
+  ): Promise<void> {
+    // RFC 0008 §Single-writer local confirmation: inspector-local confirmation
+    // routes MUST accept requests strictly on non-forwarded loopback
+    // (127.0.0.1:<port> / localhost:<port>), rejecting forwarded Host headers
+    // and `--host` non-loopback bindings.
+    if (
+      isForwarded ||
+      !loopbackHosts.has(namedHost) ||
+      !isLoopbackRemoteAddress(req.socket.remoteAddress)
+    ) {
+      sendText(
+        res,
+        403,
+        'application/json',
+        JSON.stringify({
+          error: {
+            code: 'desktop_confirmation_loopback_only',
+            message:
+              'Desktop handoff confirmation is restricted to direct non-forwarded loopback (127.0.0.1 / localhost).',
+          },
+        }),
+      )
+      return
+    }
+
+    const reading = req.method === 'GET' || req.method === 'HEAD'
+    if (
+      !sameSecret(String(req.headers['x-inspect-token'] ?? ''), token) ||
+      (!reading && !loopbackOrigins.has(String(req.headers.origin ?? '')))
+    ) {
+      sendText(
+        res,
+        403,
+        'application/json',
+        JSON.stringify({
+          error: {
+            code: 'forbidden',
+            message:
+              'Desktop handoff confirmation requires a valid loopback inspector token and origin.',
+          },
+        }),
+      )
+      return
+    }
+
+    try {
+      if (req.method === 'GET' && url.pathname === '/desktop/inbox') {
+        try {
+          const inbox = await desktopClient.getInbox()
+          sendText(
+            res,
+            200,
+            'application/json',
+            JSON.stringify({ available: true, ...inbox }),
+          )
+        } catch (err) {
+          if (
+            err instanceof DesktopControlIpcError &&
+            err.code === 'broker_unavailable'
+          ) {
+            sendText(
+              res,
+              200,
+              'application/json',
+              JSON.stringify({
+                available: false,
+                narrowingNotice: DESKTOP_SAME_USER_NARROWING_NOTICE,
+                grants: [],
+                requests: [],
+              }),
+            )
+            return
+          }
+          throw err
+        }
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/desktop/decisions') {
+        const raw = await readBody(req, BODY_LIMIT)
+        let parsed: Partial<DesktopLocalDecisionInput>
+        try {
+          parsed = JSON.parse(
+            Buffer.from(raw).toString('utf8'),
+          ) as Partial<DesktopLocalDecisionInput>
+        } catch {
+          sendText(
+            res,
+            400,
+            'application/json',
+            JSON.stringify({
+              error: { code: 'invalid_json', message: 'Invalid JSON body.' },
+            }),
+          )
+          return
+        }
+        const result = await desktopClient.submitDecision({
+          requestMessageId: String(parsed.requestMessageId ?? ''),
+          requestDigest: String(parsed.requestDigest ?? ''),
+          brokerNonce: String(parsed.brokerNonce ?? ''),
+          decision: parsed.decision as DesktopLocalDecisionInput['decision'],
+          confirmationSurface: 'inspector-local',
+          ...(typeof parsed.notes === 'string' ? { notes: parsed.notes } : {}),
+        })
+        sendText(res, 200, 'application/json', JSON.stringify(result))
+        return
+      }
+
+      const revokeMatch = /^\/desktop\/grants\/([^/]+)\/revoke$/.exec(
+        url.pathname,
+      )
+      if (req.method === 'POST' && revokeMatch) {
+        const grantId = decodeURIComponent(revokeMatch[1]!)
+        const result = await desktopClient.revokeGrant(grantId)
+        sendText(res, 200, 'application/json', JSON.stringify(result))
+        return
+      }
+
+      sendText(
+        res,
+        404,
+        'application/json',
+        JSON.stringify({
+          error: {
+            code: 'not_found',
+            message: `Unknown desktop route ${url.pathname}`,
+          },
+        }),
+      )
+    } catch (err) {
+      if (err instanceof DesktopControlIpcError) {
+        sendText(
+          res,
+          err.statusCode,
+          'application/json',
+          JSON.stringify({
+            error: { code: err.code, message: err.message },
+          }),
+        )
+        return
+      }
+      sendText(
+        res,
+        502,
+        'application/json',
+        JSON.stringify({
+          error: {
+            code: 'desktop_ipc_error',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        }),
+      )
+    }
+  }
 
   async function proxy(
     req: IncomingMessage,
@@ -306,6 +497,15 @@ export async function startDelegationInspector(
       sendText(res, 421, 'text/plain; charset=utf-8', 'wrong host')
       return
     }
+    if (url.pathname === '/desktop' || url.pathname.startsWith('/desktop/')) {
+      void handleDesktopRoute(req, res, url, namedHost, isForwarded).catch(
+        () => {
+          if (res.headersSent) res.end()
+          else sendText(res, 500, 'text/plain; charset=utf-8', 'error')
+        },
+      )
+      return
+    }
     if (url.pathname === '/board' || url.pathname.startsWith('/board/')) {
       void proxy(req, res, url).catch(() => {
         if (res.headersSent) res.end()
@@ -321,11 +521,15 @@ export async function startDelegationInspector(
       sendText(res, 200, 'text/javascript; charset=utf-8', appJs)
       return
     }
+    const desktopLocal =
+      !isForwarded &&
+      loopbackHosts.has(namedHost) &&
+      isLoopbackRemoteAddress(req.socket.remoteAddress)
     sendText(
       res,
       200,
       'text/html; charset=utf-8',
-      shellHtml(token, startedProfile),
+      shellHtml(token, startedProfile, desktopLocal),
       { 'content-security-policy': CSP },
     )
   })
@@ -346,11 +550,15 @@ export async function startDelegationInspector(
   }
 
   const own = [`127.0.0.1:${port}`, `localhost:${port}`]
+  loopbackHosts = new Set(own)
+  loopbackOrigins = new Set([
+    `http://127.0.0.1:${port}`,
+    `http://localhost:${port}`,
+  ])
   hosts = new Set([...own, ...allowed])
   proxied = new Set([...allowed].filter((h) => !own.includes(h)))
   origins = new Set([
-    `http://127.0.0.1:${port}`,
-    `http://localhost:${port}`,
+    ...loopbackOrigins,
     ...[...allowed].flatMap((h) => [`http://${h}`, `https://${h}`]),
   ])
 

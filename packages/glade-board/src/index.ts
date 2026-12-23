@@ -29,6 +29,7 @@ import {
   assertNotCanceling,
   readCollaborationThread,
 } from '@gladeai/glade-board-protocol/collaboration'
+import { DESKTOP_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/desktop'
 import { SESSION_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/sessions'
 
 function toAuthor(message: MessageView): BoardAuthor {
@@ -200,6 +201,7 @@ export async function ensureCollaborationSchemas(
   for (const def of [
     ...COLLABORATION_BOARD_SCHEMAS,
     ...SESSION_BOARD_SCHEMAS,
+    ...DESKTOP_BOARD_SCHEMAS,
   ]) {
     if (existingKeys.has(def.schema)) continue
     const { name, version } = splitSchemaId(def.schema)
