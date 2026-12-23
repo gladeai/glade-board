@@ -317,11 +317,25 @@ describe('resolveDelegationProvenance (shared CLI & MCP resolver)', () => {
       'claude-code',
       'codex',
       'copilot',
+      'vscode-copilot',
     ])
     assert.equal(normalizeOriginHost('claude'), 'claude-code')
     assert.equal(normalizeOriginHost('  CLAUDE  '), 'claude-code')
     assert.equal(normalizeOriginHost('Antigravity'), 'antigravity')
     assert.equal(normalizeOriginHost('   '), undefined)
+
+    const vscodeProv = resolveDelegationProvenance({
+      surface: 'mcp',
+      flags: { originLabel: 'Delegating from VS Code' },
+      env: {
+        AI_AGENT: 'github_copilot_vscode_agent',
+        COPILOT_CLI: '1',
+        COPILOT_AGENT_SESSION_ID: 'vsc-sess-42',
+      },
+    })
+    assert.equal(vscodeProv.ok, true)
+    assert.equal(vscodeProv.origin.host, 'vscode-copilot')
+    assert.equal(vscodeProv.origin.sessionId, 'vsc-sess-42')
   })
 
   it('resolves inspect consumer identity from env, flags, and harness vars', () => {

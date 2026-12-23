@@ -379,7 +379,7 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
     }
     let size = meta.len();
     let mtime_ms = meta.modified().map(system_time_to_ms).unwrap_or(0);
-    let chunk_len = size.min(32_768);
+    let chunk_len = size.min(131_072);
     let Ok(buf) = read_byte_range(events_path, size - chunk_len, chunk_len) else {
         return (SessionStatus::Idle, None);
     };
@@ -390,6 +390,8 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
     }
 
     let mut pending_permissions: Vec<(String, String)> = Vec::new();
+    let mut pending_questions: Vec<(String, String)> = Vec::new();
+    let mut open_tools: HashSet<String> = HashSet::new();
     let mut in_turn = false;
     let mut shut_down = false;
     let mut last_error = false;
@@ -405,6 +407,12 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
         let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
         let data = ev.get("data").and_then(Value::as_object);
         match ty {
+            "user.message" => {
+                pending_questions.clear();
+                in_turn = true;
+                shut_down = false;
+                last_error = false;
+            }
             "permission.requested" => {
                 let req_id = data
                     .and_then(|d| d.get("requestId"))
@@ -429,22 +437,84 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
                     pending_permissions.retain(|(id, _)| id != req_id);
                 }
             }
+            "tool.execution_start" => {
+                let call_id = data
+                    .and_then(|d| d.get("toolCallId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let tool_name = data
+                    .and_then(|d| d.get("toolName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                in_turn = true;
+                shut_down = false;
+                last_error = false;
+                if tool_name == "ask_user" {
+                    let msg = data
+                        .and_then(|d| d.get("arguments"))
+                        .and_then(Value::as_object)
+                        .and_then(|a| a.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_with_ellipsis(&normalize_whitespace(s), 80))
+                        .unwrap_or_else(|| "Waiting for your answer".to_string());
+                    let key = if call_id.is_empty() {
+                        "ask_user".to_string()
+                    } else {
+                        call_id.to_string()
+                    };
+                    pending_questions.retain(|(id, _)| id != &key);
+                    pending_questions.push((key, msg));
+                } else if !call_id.is_empty() {
+                    open_tools.insert(call_id.to_string());
+                }
+            }
+            "tool.execution_complete" => {
+                if let Some(call_id) = data
+                    .and_then(|d| d.get("toolCallId"))
+                    .and_then(Value::as_str)
+                {
+                    open_tools.remove(call_id);
+                    pending_questions.retain(|(id, _)| id != call_id);
+                }
+                in_turn = true;
+                shut_down = false;
+            }
+            "human_response.recorded" => {
+                if let Some(call_id) = data
+                    .and_then(|d| d.get("toolCallId"))
+                    .and_then(Value::as_str)
+                {
+                    pending_questions.retain(|(id, _)| id != call_id);
+                } else {
+                    pending_questions.clear();
+                }
+            }
             "assistant.turn_start" => {
                 in_turn = true;
                 shut_down = false;
                 last_error = false;
             }
-            "assistant.turn_end" => in_turn = false,
+            "assistant.turn_end" => {
+                in_turn = false;
+                open_tools.clear();
+            }
             "session.shutdown" => {
                 shut_down = true;
                 in_turn = false;
+                open_tools.clear();
                 pending_permissions.clear();
+                pending_questions.clear();
             }
             "session.error" => last_error = true,
             _ => {}
         }
     }
 
+    if let Some((_, first_q)) = pending_questions.first() {
+        return (SessionStatus::AwaitingInput, Some(first_q.clone()));
+    }
     if let Some((_, first_tool)) = pending_permissions.first() {
         let detail = if first_tool.is_empty() {
             "Waiting for approval".to_string()
@@ -456,7 +526,7 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
     if last_error && !in_turn {
         return (SessionStatus::Failed, None);
     }
-    if in_turn && !shut_down && now - mtime_ms < RUNNING_FRESHNESS_MS {
+    if (in_turn || !open_tools.is_empty()) && !shut_down && now - mtime_ms < RUNNING_FRESHNESS_MS {
         return (SessionStatus::Running, None);
     }
     (SessionStatus::Idle, None)
@@ -819,11 +889,38 @@ impl CopilotProvider {
         Ok(out)
     }
 
+    fn is_vscode_agent_host(&self, native_id: &str) -> bool {
+        let path = self.state_dir.join(native_id).join("workspace.yaml");
+        let Ok(content) = fs::read_to_string(&path) else {
+            return false;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if let Some(val) = line
+                .strip_prefix("client_name:")
+                .or_else(|| line.strip_prefix("last_client_name:"))
+            {
+                let cleaned = val.trim().trim_matches(|c| c == '\'' || c == '"');
+                if cleaned == "vscode-agent-host" {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn build_summary(&self, row: &CachedCopilotRow, now: i64) -> Option<LocalSessionSummary> {
         let native_id = row.id.trim();
         if native_id.is_empty() || !is_safe_id(native_id, false) || self.is_noise_row(row) {
             return None;
         }
+
+        let is_vscode = self.is_vscode_agent_host(native_id);
+        let (host, host_label) = if is_vscode {
+            ("vscode-copilot", "VS Code Copilot")
+        } else {
+            ("copilot", "Copilot")
+        };
 
         let repo = row
             .repository
@@ -833,7 +930,7 @@ impl CopilotProvider {
         let project = repo
             .or_else(|| row.cwd.as_deref().and_then(resolve_git_repo_slug_from_dir))
             .or_else(|| row.cwd.as_deref().map(path_basename))
-            .unwrap_or_else(|| "Copilot".to_string());
+            .unwrap_or_else(|| host_label.to_string());
 
         let raw_title = row.summary.as_deref().unwrap_or(native_id);
         let title = truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
@@ -842,9 +939,9 @@ impl CopilotProvider {
         let (status, status_detail) = inspect_copilot_tail_status(&events_path, now);
 
         Some(LocalSessionSummary {
-            host: "copilot".to_string(),
+            host: host.to_string(),
             native_id: native_id.to_string(),
-            host_label: "Copilot".to_string(),
+            host_label: host_label.to_string(),
             title,
             project: Some(project),
             status,
@@ -979,6 +1076,7 @@ impl CopilotProvider {
 
     pub fn read_transcript(
         &mut self,
+        host: &str,
         native_id: &str,
         opts: &ReadTranscriptOptions,
     ) -> TranscriptResult<LocalTranscriptPage> {
@@ -988,7 +1086,7 @@ impl CopilotProvider {
         let (status, _) = inspect_copilot_tail_status(&authorized, now_ms());
         self.store.read_page(
             &authorized,
-            "copilot",
+            host,
             native_id,
             status == SessionStatus::Running,
             opts,
@@ -1132,11 +1230,132 @@ mod tests {
             Some("Waiting to approve deployProd")
         );
 
-        let res = provider.read_transcript("sess-1", &ReadTranscriptOptions::default());
+        let res = provider.read_transcript("copilot", "sess-1", &ReadTranscriptOptions::default());
         let TranscriptResult::Ok { page } = res else {
             panic!("expected ok");
         };
         assert_eq!(page.turns.len(), 1);
         assert_eq!(page.turns[0].text, "Check deployment");
+    }
+
+    #[test]
+    fn classifies_vscode_agent_host_tracks_ask_user_and_running_and_filters_child_state_cwd() {
+        let dir = tempdir().unwrap();
+        let copilot_dir = dir.path().join("copilot");
+        fs::create_dir_all(&copilot_dir).unwrap();
+        let db = Connection::open(copilot_dir.join("session-store.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                repository TEXT,
+                host_type TEXT,
+                branch TEXT,
+                summary TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );",
+        )
+        .unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+        db.execute(
+            "INSERT INTO sessions VALUES ('sess-vsc-ask', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', 'Mode 1 sprint', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sess-vsc-run', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', 'Active tool run', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sess-child', '/srv/demo/.copilot/session-state/parent/files', 'files', 'github', 'main', 'Child subagent', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        drop(db);
+
+        let ask_dir = copilot_dir.join("session-state").join("sess-vsc-ask");
+        fs::create_dir_all(&ask_dir).unwrap();
+        fs::write(
+            ask_dir.join("workspace.yaml"),
+            "id: sess-vsc-ask\nclient_name: vscode-agent-host\n",
+        )
+        .unwrap();
+        fs::write(
+            ask_dir.join("events.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "assistant.turn_start",
+                    "timestamp": now_iso,
+                    "data": {}
+                }),
+                json!({
+                    "type": "tool.execution_start",
+                    "timestamp": now_iso,
+                    "data": {
+                        "toolCallId": "call-ask-1",
+                        "toolName": "ask_user",
+                        "arguments": { "message": "Confirm phase scope?" }
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let run_dir = copilot_dir.join("session-state").join("sess-vsc-run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("workspace.yaml"),
+            "id: sess-vsc-run\nlast_client_name: vscode-agent-host\n",
+        )
+        .unwrap();
+        // Put a >40KB blob before tool.execution_start so assistant.turn_start is older than 32KB
+        let big_blob = json!({
+            "type": "tool.execution_complete",
+            "timestamp": now_iso,
+            "data": { "toolCallId": "call-old", "result": "x".repeat(45_000) }
+        });
+        fs::write(
+            run_dir.join("events.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({ "type": "assistant.turn_start", "timestamp": now_iso, "data": {} }),
+                big_blob,
+                json!({
+                    "type": "tool.execution_start",
+                    "timestamp": now_iso,
+                    "data": { "toolCallId": "call-bash-1", "toolName": "bash" }
+                })
+            ),
+        )
+        .unwrap();
+
+        let mut provider = CopilotProvider::new(
+            Some(copilot_dir),
+            Some(dir.path().join("runs")),
+            None,
+            HashSet::new(),
+        );
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+        assert_eq!(listed.len(), 2, "child session-state cwd should be filtered");
+
+        let ask = listed.iter().find(|s| s.native_id == "sess-vsc-ask").unwrap();
+        assert_eq!(ask.host, "vscode-copilot");
+        assert_eq!(ask.host_label, "VS Code Copilot");
+        assert_eq!(ask.status, SessionStatus::AwaitingInput);
+        assert_eq!(ask.status_detail.as_deref(), Some("Confirm phase scope?"));
+
+        let run = listed.iter().find(|s| s.native_id == "sess-vsc-run").unwrap();
+        assert_eq!(run.host, "vscode-copilot");
+        assert_eq!(run.status, SessionStatus::Running);
+
+        let TranscriptResult::Ok { page } =
+            provider.read_transcript("vscode-copilot", "sess-vsc-ask", &ReadTranscriptOptions::default())
+        else {
+            panic!("expected transcript ok");
+        };
+        assert_eq!(page.host, "vscode-copilot");
     }
 }

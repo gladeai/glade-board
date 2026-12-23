@@ -3,7 +3,10 @@ use super::{
         IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta,
         file_identity, read_byte_range,
     },
-    paths::{is_inside_root, is_noise_cwd, path_basename, resolve_git_repo_slug_from_dir},
+    paths::{
+        default_copilot_runs_dir, is_inside_root, is_noise_cwd, path_basename,
+        resolve_git_repo_slug_from_dir,
+    },
     types::{
         DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, ListSessionsOptions, LocalSessionMetadata,
         LocalSessionSummary, LocalTranscriptPage, ProviderDiagnostic, QuestionBlockMeta,
@@ -24,6 +27,7 @@ use std::{
 const HEAD_WINDOW_BYTES: u64 = 131_072;
 const TAIL_WINDOW_BYTES: u64 = 65_536;
 const RUNNING_FRESHNESS_MS: i64 = 5 * 60_000;
+const DELEGATED_RUNS_SCAN_TTL_MS: i64 = 60_000;
 const COMPACTION_PREFIX: &str = "This session is being continued from a previous conversation";
 
 fn might_be_relevant_claude_line(line: &str, include_last_prompt: bool) -> bool {
@@ -1262,14 +1266,23 @@ fn derive_project_fallback(cwd: Option<&str>) -> String {
 pub struct ClaudeCodeProvider {
     pub claude_dir: PathBuf,
     pub projects_dir: PathBuf,
+    pub runs_dir: PathBuf,
     pub exclude_ids: HashSet<String>,
     store: IncrementalJsonlStore<ClaudeCodeParser>,
     meta_cache: HashMap<PathBuf, CachedClaudeMeta>,
     session_path_index: HashMap<String, PathBuf>,
+    delegated_file_cache: HashMap<PathBuf, (i64, Option<String>)>,
+    delegated_scan_at: Option<i64>,
+    delegated_ids: HashSet<String>,
 }
 
 impl ClaudeCodeProvider {
-    pub fn new(claude_dir: Option<PathBuf>, exclude_ids: HashSet<String>) -> Self {
+    pub fn new(
+        claude_dir: Option<PathBuf>,
+        glade_board_runs_dir: Option<PathBuf>,
+        glade_board_home: Option<PathBuf>,
+        exclude_ids: HashSet<String>,
+    ) -> Self {
         let resolved = claude_dir
             .or_else(|| {
                 env::var("CLAUDE_CONFIG_DIR")
@@ -1279,14 +1292,91 @@ impl ClaudeCodeProvider {
             })
             .unwrap_or_else(|| user_home_dir().join(".claude"));
         let projects_dir = resolved.join("projects");
+        let runs_dir = default_copilot_runs_dir(
+            glade_board_runs_dir.as_deref(),
+            glade_board_home.as_deref(),
+        );
         Self {
             claude_dir: resolved,
             projects_dir,
+            runs_dir,
             exclude_ids,
             store: IncrementalJsonlStore::new(ClaudeCodeParser),
             meta_cache: HashMap::new(),
             session_path_index: HashMap::new(),
+            delegated_file_cache: HashMap::new(),
+            delegated_scan_at: None,
+            delegated_ids: HashSet::new(),
         }
+    }
+
+    fn load_delegated_claude_session_ids(&mut self, now: i64) -> &HashSet<String> {
+        if let Some(last) = self.delegated_scan_at
+            && now - last < DELEGATED_RUNS_SCAN_TTL_MS
+        {
+            return &self.delegated_ids;
+        }
+        let mut out = HashSet::new();
+        if self.runs_dir.is_dir()
+            && let Ok(assign_entries) = fs::read_dir(&self.runs_dir)
+        {
+            for assign_entry in assign_entries.flatten() {
+                let assign_name = assign_entry.file_name();
+                if !assign_name.to_string_lossy().starts_with("assign-") {
+                    continue;
+                }
+                let assign_path = assign_entry.path();
+                if !assign_path.is_dir() {
+                    continue;
+                }
+                let Ok(att_entries) = fs::read_dir(&assign_path) else {
+                    continue;
+                };
+                for att_entry in att_entries.flatten() {
+                    let runner_dir = att_entry.path().join("runner");
+                    if !runner_dir.is_dir() {
+                        continue;
+                    }
+                    for filename in ["intent.json", "state.json"] {
+                        let file_path = runner_dir.join(filename);
+                        let Ok(st) = fs::metadata(&file_path) else {
+                            continue;
+                        };
+                        if !st.is_file() {
+                            continue;
+                        }
+                        let mtime_ms = st.modified().map(system_time_to_ms).unwrap_or(0);
+                        if let Some((cached_mtime, cached_id)) =
+                            self.delegated_file_cache.get(&file_path)
+                            && *cached_mtime == mtime_ms
+                        {
+                            if let Some(id) = cached_id {
+                                out.insert(id.clone());
+                            }
+                            continue;
+                        }
+                        let extracted = fs::read(&file_path)
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                            .and_then(|val| {
+                                val.get("sessionId")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
+                        if let Some(ref id) = extracted {
+                            out.insert(id.clone());
+                        }
+                        self.delegated_file_cache
+                            .insert(file_path, (mtime_ms, extracted));
+                    }
+                }
+            }
+        }
+        self.delegated_scan_at = Some(now);
+        self.delegated_ids = out;
+        &self.delegated_ids
     }
 
     pub fn watch_paths(&self) -> Vec<PathBuf> {
@@ -1341,6 +1431,7 @@ impl ClaudeCodeProvider {
             return Ok(Vec::new());
         }
         let now = opts.now_ms.unwrap_or_else(now_ms);
+        self.load_delegated_claude_session_ids(now);
         let cutoff_ms = now - opts.max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
         let limit = opts.limit.unwrap_or(DEFAULT_LIST_LIMIT);
 
@@ -1433,7 +1524,10 @@ impl ClaudeCodeProvider {
             if meta.is_sidechain_only || !meta.has_conversation {
                 continue;
             }
-            if self.exclude_ids.contains(&item.native_id) || is_noise_cwd(meta.cwd.as_deref()) {
+            if self.exclude_ids.contains(&item.native_id)
+                || self.delegated_ids.contains(&item.native_id)
+                || is_noise_cwd(meta.cwd.as_deref())
+            {
                 continue;
             }
 
@@ -1580,8 +1674,12 @@ mod tests {
             + "\n";
         fs::write(&ask_path, lines).unwrap();
 
-        let mut provider =
-            ClaudeCodeProvider::new(Some(dir.path().to_path_buf()), HashSet::new());
+        let mut provider = ClaudeCodeProvider::new(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().join("runs")),
+            None,
+            HashSet::new(),
+        );
         let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].status, SessionStatus::AwaitingInput);
@@ -1604,5 +1702,62 @@ mod tests {
             provider.read_transcript("../escape", &ReadTranscriptOptions::default()),
             TranscriptResult::NotFound
         );
+    }
+
+    #[test]
+    fn filters_delegated_glade_board_claude_runs_from_runs_dir() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("projects").join("-srv-demo-glade-board");
+        fs::create_dir_all(&proj).unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+
+        let write_sess = |id: &str, prompt: &str| {
+            let content = format!(
+                "{}\n",
+                json!({
+                    "type": "user",
+                    "uuid": format!("u-{id}"),
+                    "cwd": "/srv/demo/glade-board",
+                    "timestamp": now_iso,
+                    "message": { "role": "user", "content": prompt }
+                })
+            );
+            fs::write(proj.join(format!("{id}.jsonl")), content).unwrap();
+        };
+        write_sess("sess-human-1", "Interactive Claude Code session");
+        write_sess("sess-delegated-intent", "Delegated worker task via intent");
+        write_sess("sess-delegated-state", "Delegated worker task via state");
+
+        let runs_dir = dir.path().join("runs");
+        let runner1 = runs_dir
+            .join("assign-aaa")
+            .join("att-1")
+            .join("runner");
+        let runner2 = runs_dir
+            .join("assign-bbb")
+            .join("att-1")
+            .join("runner");
+        fs::create_dir_all(&runner1).unwrap();
+        fs::create_dir_all(&runner2).unwrap();
+        fs::write(
+            runner1.join("intent.json"),
+            r#"{"sessionId":"sess-delegated-intent"}"#,
+        )
+        .unwrap();
+        fs::write(
+            runner2.join("state.json"),
+            r#"{"sessionId":"sess-delegated-state"}"#,
+        )
+        .unwrap();
+
+        let mut provider = ClaudeCodeProvider::new(
+            Some(dir.path().to_path_buf()),
+            Some(runs_dir),
+            None,
+            HashSet::new(),
+        );
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].native_id, "sess-human-1");
     }
 }

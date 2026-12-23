@@ -6,13 +6,44 @@ import {
   resolveInspectConsumer,
 } from './provenance.ts'
 import { MAX_CANCEL_REASON } from '@gladeai/glade-board-protocol/collaboration'
+import type {
+  ProviderDiagnostic,
+  SessionRegistry,
+} from '@gladeai/glade-board-protocol/sessions'
 import { createInterface } from 'node:readline'
 import {
   createBoardCoordinator,
   type BoardCoordinatorOptions,
 } from './coordinator.ts'
+import { connectBoardAtUrl, localBoardStatus } from './local.ts'
+import { defaultMachineId } from './presence.ts'
+import {
+  createBoardSessionBridge,
+  createSessionRegistry,
+} from './sessions/registry.ts'
 
-export type BoardMcpOptions = BoardCoordinatorOptions
+export interface BoardMcpOptions extends BoardCoordinatorOptions {
+  readonly sessionRegistry?: SessionRegistry | undefined
+  readonly allowSessionTools?: boolean | undefined
+  readonly env?: NodeJS.ProcessEnv | undefined
+  readonly machineId?: string | undefined
+}
+
+export function isDelegatedWorkerEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return (
+    env.GLADE_DELEGATED_WORKER === '1' ||
+    Boolean(env.GLADE_DESKTOP_BROKER_SOCKET?.trim())
+  )
+}
+
+function canExposeSessionTools(options: BoardMcpOptions): boolean {
+  return (
+    options.allowSessionTools ??
+    !isDelegatedWorkerEnv(options.env ?? process.env)
+  )
+}
 
 interface JsonRpcRequest {
   readonly jsonrpc: '2.0'
@@ -244,11 +275,290 @@ const TOOL_DEFINITIONS = [
   },
 ] as const
 
+const SESSION_TOOL_DEFINITIONS = [
+  {
+    name: 'session_list',
+    description:
+      'List recent local and remote top-level agent sessions across harnesses (VS Code Copilot, Antigravity, Codex, Claude Code, Copilot CLI) and machines (Mac + Windows). Read-only; available to owner interactive lead sessions only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: {
+          type: 'string',
+          description:
+            'Optional repository slug or substring filter (e.g. "gladeai/glade-board" or "workbench").',
+        },
+        host: {
+          type: 'string',
+          description: `Optional canonical host filter (${CANONICAL_HOST_IDS.map((h) => `"${h}"`).join(', ')}).`,
+        },
+        machine: {
+          type: 'string',
+          description:
+            'Optional machine ID prefix or substring filter (e.g. "mac:", "win:").',
+        },
+        status: {
+          type: 'string',
+          enum: ['running', 'awaiting_input', 'idle', 'failed'],
+          description: 'Optional session status filter.',
+        },
+        localOnly: {
+          type: 'boolean',
+          description:
+            'When true, list local machine sessions only without querying remote Board session presence (default false).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description:
+            'Maximum number of sessions to return (default 25, max 100).',
+        },
+        maxAgeHours: {
+          type: 'number',
+          minimum: 1,
+          description: 'Maximum session age in hours (default 168 = 7 days).',
+        },
+      },
+    },
+  },
+  {
+    name: 'session_read',
+    description:
+      'Read bounded transcript turns from any local or remote session discovered via session_list (including remote Mac/Windows peers over RFC 0006 sessions/rpc). Read-only; available to owner interactive lead sessions only.',
+    inputSchema: {
+      type: 'object',
+      required: ['host', 'nativeId'],
+      properties: {
+        host: {
+          type: 'string',
+          description: `Canonical session host (${CANONICAL_HOST_IDS.map((h) => `"${h}"`).join(', ')}).`,
+        },
+        nativeId: {
+          type: 'string',
+          description: 'Native conversation or session ID from session_list.',
+        },
+        machineId: {
+          type: 'string',
+          description:
+            'Optional target machineId from session_list (defaults to the local machine).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description:
+            'Maximum number of turns to return (default 20, max 100).',
+        },
+        before: {
+          type: 'string',
+          description:
+            'Optional pagination cursor from a previous session_read response.',
+        },
+        after: {
+          type: 'string',
+          description:
+            'Optional forward pagination cursor from a previous session_read response.',
+        },
+        includeActivity: {
+          type: 'boolean',
+          description:
+            'When true, include tool work blocks alongside user/assistant turns (default false).',
+        },
+      },
+    },
+  },
+] as const
+
+export function listBoardMcpTools(options: BoardMcpOptions = {}) {
+  return canExposeSessionTools(options)
+    ? [...TOOL_DEFINITIONS, ...SESSION_TOOL_DEFINITIONS]
+    : [...TOOL_DEFINITIONS]
+}
+
+async function resolveMcpSessionRegistry(
+  options: BoardMcpOptions,
+  localOnly: boolean,
+): Promise<{
+  readonly registry: SessionRegistry
+  readonly localMachineId: string
+  readonly diagnostics: ProviderDiagnostic[]
+}> {
+  const localMachineId = options.machineId ?? defaultMachineId()
+  if (options.sessionRegistry) {
+    return {
+      registry: options.sessionRegistry,
+      localMachineId,
+      diagnostics: [],
+    }
+  }
+
+  const diagnostics: ProviderDiagnostic[] = []
+  let remoteBridge: ReturnType<typeof createBoardSessionBridge> | undefined
+  if (!localOnly) {
+    try {
+      const status = await localBoardStatus({
+        rootDir: options.rootDir,
+        configPath: options.configPath,
+      })
+      if (status.url) {
+        const { raw } = connectBoardAtUrl(status.url)
+        remoteBridge = createBoardSessionBridge(raw)
+      }
+    } catch (err) {
+      diagnostics.push({
+        source: 'remote:board',
+        code: 'unavailable',
+        message: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  const registry = createSessionRegistry({
+    machineId: localMachineId,
+    gladeBoardHome: options.rootDir,
+    workerBinaryPath: options.binaryPath,
+    remoteBridge,
+  })
+  return { registry, localMachineId, diagnostics }
+}
+
 export async function handleBoardMcpToolCall(
   name: string,
   args: Record<string, unknown>,
   options: BoardMcpOptions = {},
 ): Promise<unknown> {
+  if (name === 'session_list' || name === 'session_read') {
+    if (!canExposeSessionTools(options)) {
+      return {
+        status: 'refused',
+        code: 'delegated_worker_fenced',
+        message:
+          'Read-only session tools are restricted to owner interactive leads and are disabled inside delegated worker runs.',
+      }
+    }
+
+    if (name === 'session_list') {
+      const localOnly = args.localOnly === true
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(100, Math.floor(args.limit)))
+          : 25
+      const maxAgeMs =
+        typeof args.maxAgeHours === 'number' &&
+        Number.isFinite(args.maxAgeHours) &&
+        args.maxAgeHours > 0
+          ? Math.floor(args.maxAgeHours * 3_600_000)
+          : undefined
+      const projectFilter =
+        typeof args.project === 'string' && args.project.trim().length > 0
+          ? args.project.trim().toLowerCase()
+          : undefined
+      const hostFilter =
+        typeof args.host === 'string' && args.host.trim().length > 0
+          ? normalizeOriginHost(args.host)
+          : undefined
+      const machineFilter =
+        typeof args.machine === 'string' && args.machine.trim().length > 0
+          ? args.machine.trim().toLowerCase()
+          : undefined
+      const statusFilter =
+        args.status === 'running' ||
+        args.status === 'awaiting_input' ||
+        args.status === 'idle' ||
+        args.status === 'failed'
+          ? args.status
+          : undefined
+
+      const {
+        registry,
+        localMachineId,
+        diagnostics: bridgeDiags,
+      } = await resolveMcpSessionRegistry(options, localOnly)
+      const fetchLimit =
+        projectFilter || hostFilter || machineFilter || statusFilter
+          ? Math.max(limit * 4, 80)
+          : limit
+      const listed = await registry.listSessions({
+        limit: fetchLimit,
+        ...(maxAgeMs !== undefined ? { maxAgeMs } : {}),
+      })
+      const filtered = listed.sessions
+        .filter((s) => {
+          if (hostFilter && s.ref.host.toLowerCase() !== hostFilter) {
+            return false
+          }
+          if (
+            machineFilter &&
+            !s.ref.machineId.toLowerCase().includes(machineFilter)
+          ) {
+            return false
+          }
+          if (statusFilter && s.status !== statusFilter) {
+            return false
+          }
+          if (projectFilter) {
+            const proj = (s.project ?? '').toLowerCase()
+            const cwd = (s.local?.cwd ?? '').toLowerCase()
+            if (!proj.includes(projectFilter) && !cwd.includes(projectFilter)) {
+              return false
+            }
+          }
+          return true
+        })
+        .slice(0, limit)
+      return {
+        localMachineId,
+        count: filtered.length,
+        sessions: filtered,
+        diagnostics: [...bridgeDiags, ...listed.diagnostics],
+      }
+    }
+
+    const host =
+      typeof args.host === 'string' ? normalizeOriginHost(args.host) : undefined
+    const nativeId =
+      typeof args.nativeId === 'string' ? args.nativeId.trim() : ''
+    if (!host || !nativeId) {
+      return {
+        status: 'refused',
+        code: 'invalid_arguments',
+        message: 'session_read requires non-empty host and nativeId.',
+      }
+    }
+    const requestedMachineId =
+      typeof args.machineId === 'string' && args.machineId.trim().length > 0
+        ? args.machineId.trim()
+        : undefined
+    const limit =
+      typeof args.limit === 'number' && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(100, Math.floor(args.limit)))
+        : 20
+    const before =
+      typeof args.before === 'string' && args.before.trim().length > 0
+        ? args.before.trim()
+        : undefined
+    const after =
+      typeof args.after === 'string' && args.after.trim().length > 0
+        ? args.after.trim()
+        : undefined
+    const includeActivity = args.includeActivity === true
+
+    const localMachineId = options.machineId ?? defaultMachineId()
+    const targetMachineId = requestedMachineId ?? localMachineId
+    const localOnly = targetMachineId === localMachineId
+    const { registry } = await resolveMcpSessionRegistry(options, localOnly)
+    return registry.readTranscript(
+      { machineId: targetMachineId, host, nativeId },
+      {
+        limit,
+        ...(before ? { before } : {}),
+        ...(after ? { after } : {}),
+        includeActivity,
+      },
+    )
+  }
+
   const coordinator = createBoardCoordinator(options)
 
   switch (name) {
@@ -472,7 +782,7 @@ export async function runBoardMcpServer(
         send({
           jsonrpc: '2.0',
           id: req.id,
-          result: { tools: TOOL_DEFINITIONS },
+          result: { tools: listBoardMcpTools(options) },
         })
       } else if (req.method === 'tools/call') {
         const params = req.params ?? {}

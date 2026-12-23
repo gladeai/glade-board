@@ -208,6 +208,8 @@ pub fn is_noise_cwd(cwd: Option<&str>) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("/glade-board/runs/")
         || lower.contains("\\glade-board\\runs\\")
+        || lower.contains("/.copilot/session-state/")
+        || lower.contains("\\.copilot\\session-state\\")
         || lower.contains("/.local/demo-rehearsal/")
         || lower.contains("/wb-smoke-repo-")
         || lower.contains("/var/folders/")

@@ -1079,6 +1079,174 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
     assert.equal(bad.status, 'error')
   })
 
+  it('throttles bursty presence publishes and preserves remote peers beyond 50 local frames', async () => {
+    const posted: { channel: string; text: string }[] = []
+    const nowMs = Date.parse('2026-12-23T21:00:00.000Z')
+    const nowIso = new Date(nowMs).toISOString()
+
+    // Simulate 80 recent local Mac presence frames ahead of 1 quiet remote WINBOX frame
+    const channelMessages = [
+      ...Array.from({ length: 80 }, (_, idx) => ({
+        id: `m_mac_${idx}`,
+        createdAt: new Date(nowMs - idx * 1_000).toISOString(),
+        editedAt: null,
+        from: null,
+        by: { actor: 'user:owner', principal: 'user:owner', profile: null },
+        blocks: [
+          {
+            schema: 'glade.sessions',
+            data: {
+              machineId: 'mac:Local',
+              publishedAt: new Date(nowMs - idx * 1_000).toISOString(),
+              ttlMs: 300_000,
+              sessions: [],
+            },
+          },
+        ],
+      })),
+      {
+        id: 'm_win_1',
+        createdAt: new Date(nowMs - 120_000).toISOString(),
+        editedAt: null,
+        from: null,
+        by: { actor: 'user:owner', principal: 'user:owner', profile: null },
+        blocks: [
+          {
+            schema: 'glade.sessions',
+            data: {
+              machineId: 'win:WINBOX',
+              publishedAt: new Date(nowMs - 120_000).toISOString(),
+              ttlMs: 300_000,
+              sessions: [
+                {
+                  ref: {
+                    machineId: 'win:WINBOX',
+                    host: 'vscode-copilot',
+                    nativeId: 'win-vsc-1',
+                  },
+                  hostLabel: 'VS Code Copilot',
+                  title: 'Remote VS Code chat',
+                  project: 'gladeai/glade-board',
+                  status: 'idle',
+                  updatedAt: nowIso,
+                  capabilities: {
+                    transcript: true,
+                    stream: false,
+                    reply: false,
+                    approvals: false,
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]
+
+    let requestedLimit = 0
+    const mockBoard = {
+      async me() {
+        return {
+          actor: 'user:owner',
+          principal: 'user:owner',
+          kind: 'person',
+          profile: null,
+        }
+      },
+      async post(channel: string, input: { text: string }) {
+        posted.push({ channel, text: input.text })
+        return { id: `m_pub_${posted.length}` }
+      },
+      channel() {
+        return {
+          async messages(opts?: { limit?: number }) {
+            requestedLimit = opts?.limit ?? 0
+            return { messages: channelMessages.slice(0, requestedLimit) }
+          },
+        }
+      },
+    } as unknown as VercelBoard
+
+    const bridge = createBoardSessionBridge(mockBoard)
+    const remote = await bridge.listRemoteSessions({
+      localMachineId: 'mac:Local',
+      nowMs,
+    })
+    assert.ok(requestedLimit >= 200)
+    assert.equal(remote.sessions.length, 1)
+    assert.equal(remote.sessions[0]?.ref.machineId, 'win:WINBOX')
+    assert.equal(remote.sessions[0]?.ref.host, 'vscode-copilot')
+
+    // Publishing within minPublishIntervalMs defers instead of flooding the channel
+    const first = await publishMachineSessionPresence(mockBoard, {
+      machineId: 'mac:Local',
+      sessions: [],
+      minPublishIntervalMs: 15_000,
+      nowMs,
+    })
+    assert.equal(first.published, true)
+    assert.equal(posted.length, 1)
+
+    const burst = await publishMachineSessionPresence(mockBoard, {
+      machineId: 'mac:Local',
+      sessions: [
+        {
+          ref: {
+            machineId: 'mac:Local',
+            host: 'vscode-copilot',
+            nativeId: 'vsc-burst',
+          },
+          hostLabel: 'VS Code Copilot',
+          title: 'Active turn',
+          status: 'running',
+          updatedAt: nowIso,
+          capabilities: {
+            transcript: true,
+            stream: false,
+            reply: false,
+            approvals: false,
+          },
+        },
+      ],
+      lastDigest: first.digest,
+      lastPublishedAtMs: first.publishedAtMs,
+      minPublishIntervalMs: 15_000,
+      nowMs: nowMs + 3_000,
+    })
+    assert.equal(burst.published, false)
+    assert.equal(burst.deferredMs, 12_000)
+    assert.equal(posted.length, 1)
+
+    const flushed = await publishMachineSessionPresence(mockBoard, {
+      machineId: 'mac:Local',
+      sessions: [
+        {
+          ref: {
+            machineId: 'mac:Local',
+            host: 'vscode-copilot',
+            nativeId: 'vsc-burst',
+          },
+          hostLabel: 'VS Code Copilot',
+          title: 'Active turn',
+          status: 'running',
+          updatedAt: nowIso,
+          capabilities: {
+            transcript: true,
+            stream: false,
+            reply: false,
+            approvals: false,
+          },
+        },
+      ],
+      lastDigest: burst.digest,
+      lastPublishedAtMs: burst.publishedAtMs,
+      minPublishIntervalMs: 15_000,
+      nowMs: nowMs + 15_000,
+    })
+    assert.equal(flushed.published, true)
+    assert.equal(posted.length, 2)
+  })
+
   it('drives supervisor session presence from watchSessions() snapshot + live deltas when sessionRegistry is omitted', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gb-sup-watch-'))
     const configPath = join(dir, 'targets.toml')
@@ -1195,6 +1363,7 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
         skipDoctor: true,
         disableFleetUpdate: true,
         reprobeIntervalMs: 60_000,
+        sessionPresenceMinPublishIntervalMs: 0,
         signal: ac.signal,
         watchSessions: fakeWatch,
       })

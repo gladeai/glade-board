@@ -22,7 +22,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const ALL_PROVIDERS: [&str; 4] = ["antigravity", "claude-code", "codex", "copilot"];
+pub const ALL_PROVIDERS: [&str; 5] = [
+    "antigravity",
+    "claude-code",
+    "codex",
+    "copilot",
+    "vscode-copilot",
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionsConfig {
@@ -169,7 +175,12 @@ impl SessionEngine {
 
         let antigravity =
             AntigravityProvider::new(config.antigravity_db, config.antigravity_brain_dir);
-        let claude_code = ClaudeCodeProvider::new(config.claude_dir, config.exclude_claude_ids);
+        let claude_code = ClaudeCodeProvider::new(
+            config.claude_dir,
+            config.glade_board_runs_dir.clone(),
+            config.glade_board_home.clone(),
+            config.exclude_claude_ids,
+        );
         let codex = CodexProvider::new(config.codex_dir, config.exclude_codex_ids);
         let copilot = CopilotProvider::new(
             config.copilot_dir,
@@ -213,7 +224,7 @@ impl SessionEngine {
         if self.is_enabled("codex") {
             push_all(self.codex.watch_paths());
         }
-        if self.is_enabled("copilot") {
+        if self.is_enabled("copilot") || self.is_enabled("vscode-copilot") {
             push_all(self.copilot.watch_paths());
         }
         out
@@ -224,7 +235,7 @@ impl SessionEngine {
             "antigravity" => self.antigravity.transcript_path(native_id),
             "claude-code" => self.claude_code.locate_session_file(native_id),
             "codex" => self.codex.transcript_path(native_id).ok().flatten(),
-            "copilot" => self.copilot.transcript_path(native_id),
+            "copilot" | "vscode-copilot" => self.copilot.transcript_path(native_id),
             _ => None,
         }
     }
@@ -243,7 +254,9 @@ impl SessionEngine {
                 .claude_code
                 .read_transcript_delta(native_id, prev_cursor),
             "codex" => self.codex.read_transcript_delta(native_id, prev_cursor),
-            "copilot" => self.copilot.read_transcript_delta(native_id, prev_cursor),
+            "copilot" | "vscode-copilot" => self
+                .copilot
+                .read_transcript_delta(native_id, prev_cursor),
             _ => None,
         }
     }
@@ -293,9 +306,11 @@ impl SessionEngine {
                 Err(diag) => diagnostics.push(diag),
             }
         }
-        if self.is_enabled("copilot") {
+        if self.is_enabled("copilot") || self.is_enabled("vscode-copilot") {
             match self.copilot.list_sessions(opts) {
-                Ok(items) => local_sessions.extend(items),
+                Ok(items) => {
+                    local_sessions.extend(items.into_iter().filter(|s| self.is_enabled(&s.host)));
+                }
                 Err(diag) => diagnostics.push(diag),
             }
         }
@@ -344,7 +359,7 @@ impl SessionEngine {
             "antigravity" => self.antigravity.read_transcript(native_id, opts),
             "claude-code" => self.claude_code.read_transcript(native_id, opts),
             "codex" => self.codex.read_transcript(native_id, opts),
-            "copilot" => self.copilot.read_transcript(native_id, opts),
+            "copilot" | "vscode-copilot" => self.copilot.read_transcript(provider, native_id, opts),
             _ => TranscriptResult::NotFound,
         };
         local.into_machine_result(&self.machine_id)
@@ -358,20 +373,35 @@ impl SessionEngine {
             .collect()
     }
 
+    fn known_keys_for_hosts(&self, hosts: &[&str]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for host in hosts {
+            let prefix = format!("{host}:");
+            for key in self.session_digests.keys() {
+                if let Some(id) = key.strip_prefix(&prefix) {
+                    out.push(((*host).to_string(), id.to_string()));
+                }
+            }
+        }
+        out
+    }
+
     fn apply_full_provider_snapshot(
         &mut self,
-        host: &str,
+        hosts: &[&str],
         summaries: Vec<LocalSessionSummary>,
         events: &mut Vec<WatchEvent>,
     ) {
-        let prev_ids = self.known_ids_for_host(host);
-        let mut seen_ids = HashSet::new();
+        let prev_keys = self.known_keys_for_hosts(hosts);
+        let mut seen_keys = HashSet::new();
 
         for local in summaries {
-            let native_id = local.native_id.clone();
-            seen_ids.insert(native_id.clone());
+            if !self.is_enabled(&local.host) {
+                continue;
+            }
+            let key = session_key(&local.host, &local.native_id);
+            seen_keys.insert(key.clone());
             let summary = local.into_session_summary(&self.machine_id);
-            let key = session_key(host, &native_id);
             let digest = digest_session(&summary);
             let changed = self.session_digests.get(&key) != Some(&digest);
             if changed {
@@ -380,15 +410,15 @@ impl SessionEngine {
             }
         }
 
-        for old_id in prev_ids {
-            if !seen_ids.contains(&old_id) {
-                let key = session_key(host, &old_id);
+        for (old_host, old_id) in prev_keys {
+            let key = session_key(&old_host, &old_id);
+            if !seen_keys.contains(&key) {
                 self.session_digests.remove(&key);
                 self.transcript_cursors.remove(&key);
                 events.push(WatchEvent::SessionRemoved {
                     r#ref: SessionRef {
                         machine_id: self.machine_id.clone(),
-                        host: host.to_string(),
+                        host: old_host,
                         native_id: old_id,
                     },
                 });
@@ -398,14 +428,14 @@ impl SessionEngine {
 
     fn apply_sqlite_delta(
         &mut self,
-        host: &str,
+        hosts: &[&str],
         delta: SqliteScanDelta<LocalSessionSummary>,
         events: &mut Vec<WatchEvent>,
     ) {
         match delta {
             SqliteScanDelta::Unchanged => {}
             SqliteScanDelta::Full(summaries) => {
-                self.apply_full_provider_snapshot(host, summaries, events);
+                self.apply_full_provider_snapshot(hosts, summaries, events);
             }
             SqliteScanDelta::Incremental {
                 upserted,
@@ -413,9 +443,30 @@ impl SessionEngine {
                 ..
             } => {
                 for local in upserted {
+                    if !self.is_enabled(&local.host) {
+                        continue;
+                    }
                     let native_id = local.native_id.clone();
+                    let host = local.host.clone();
+                    // If a session's host classification changed (e.g. copilot -> vscode-copilot),
+                    // remove any stale key under the sibling host.
+                    for sibling in hosts {
+                        if *sibling != host {
+                            let stale_key = session_key(sibling, &native_id);
+                            if self.session_digests.remove(&stale_key).is_some() {
+                                self.transcript_cursors.remove(&stale_key);
+                                events.push(WatchEvent::SessionRemoved {
+                                    r#ref: SessionRef {
+                                        machine_id: self.machine_id.clone(),
+                                        host: (*sibling).to_string(),
+                                        native_id: native_id.clone(),
+                                    },
+                                });
+                            }
+                        }
+                    }
                     let summary = local.into_session_summary(&self.machine_id);
-                    let key = session_key(host, &native_id);
+                    let key = session_key(&host, &native_id);
                     let digest = digest_session(&summary);
                     if self.session_digests.get(&key) != Some(&digest) {
                         self.session_digests.insert(key, digest);
@@ -423,16 +474,18 @@ impl SessionEngine {
                     }
                 }
                 for removed_id in removed_ids {
-                    let key = session_key(host, &removed_id);
-                    if self.session_digests.remove(&key).is_some() {
-                        self.transcript_cursors.remove(&key);
-                        events.push(WatchEvent::SessionRemoved {
-                            r#ref: SessionRef {
-                                machine_id: self.machine_id.clone(),
-                                host: host.to_string(),
-                                native_id: removed_id,
-                            },
-                        });
+                    for host in hosts {
+                        let key = session_key(host, &removed_id);
+                        if self.session_digests.remove(&key).is_some() {
+                            self.transcript_cursors.remove(&key);
+                            events.push(WatchEvent::SessionRemoved {
+                                r#ref: SessionRef {
+                                    machine_id: self.machine_id.clone(),
+                                    host: (*host).to_string(),
+                                    native_id: removed_id.clone(),
+                                },
+                            });
+                        }
                     }
                 }
             }
@@ -499,28 +552,31 @@ impl SessionEngine {
         if self.is_enabled("antigravity") {
             let known = self.known_ids_for_host("antigravity");
             match self.antigravity.scan_delta(opts, &known) {
-                Ok(delta) => self.apply_sqlite_delta("antigravity", delta, &mut events),
+                Ok(delta) => self.apply_sqlite_delta(&["antigravity"], delta, &mut events),
                 Err(diag) => events.push(WatchEvent::Diagnostic { diagnostic: diag }),
             }
         }
         if self.is_enabled("codex") {
             let known = self.known_ids_for_host("codex");
             match self.codex.scan_delta(opts, &known) {
-                Ok(delta) => self.apply_sqlite_delta("codex", delta, &mut events),
+                Ok(delta) => self.apply_sqlite_delta(&["codex"], delta, &mut events),
                 Err(diag) => events.push(WatchEvent::Diagnostic { diagnostic: diag }),
             }
         }
-        if self.is_enabled("copilot") {
-            let known = self.known_ids_for_host("copilot");
+        if self.is_enabled("copilot") || self.is_enabled("vscode-copilot") {
+            let mut known = self.known_ids_for_host("copilot");
+            known.extend(self.known_ids_for_host("vscode-copilot"));
             match self.copilot.scan_delta(opts, &known) {
-                Ok(delta) => self.apply_sqlite_delta("copilot", delta, &mut events),
+                Ok(delta) => {
+                    self.apply_sqlite_delta(&["copilot", "vscode-copilot"], delta, &mut events);
+                }
                 Err(diag) => events.push(WatchEvent::Diagnostic { diagnostic: diag }),
             }
         }
         if self.is_enabled("claude-code") {
             match self.claude_code.list_sessions(opts) {
                 Ok(summaries) => {
-                    self.apply_full_provider_snapshot("claude-code", summaries, &mut events);
+                    self.apply_full_provider_snapshot(&["claude-code"], summaries, &mut events);
                 }
                 Err(diag) => events.push(WatchEvent::Diagnostic { diagnostic: diag }),
             }

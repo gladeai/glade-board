@@ -481,6 +481,7 @@ export function createAgentDelegationExecutor(
       )
 
       const env = sanitizedEnv()
+      env.GLADE_DELEGATED_WORKER = '1'
       const localConfigSnapshot = lastAuthorizedConfig
       lastAuthorizedConfig = undefined
       const resolvedWs = await resolveWorkerWorkspace({
