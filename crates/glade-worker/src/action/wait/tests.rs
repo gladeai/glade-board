@@ -7,7 +7,7 @@ struct Fixture {
     store: Store,
     reference: ActionRef,
     action: ActionRecord,
-    owner_lock: Option<File>,
+    owner_lock: Option<crate::lease::FileLease>,
     health: Value,
 }
 impl Fixture {
@@ -36,6 +36,7 @@ impl Fixture {
         commit_evidence(&store, &owner.reference, &active).unwrap();
         let owner_lock = store::open_lock(&store.owner_path(&owner.reference, "lock")).unwrap();
         owner_lock.lock().unwrap();
+        let owner_lock = crate::lease::FileLease::acquired(owner_lock);
         let health = json!({"pid":std::process::id(),"connected":true,"skills":true,
             "observed":true,"resourceReads":0,"lastResourceReadAt":null,
             "pendingApprovals":0,"inputNeeded":false,"attentionDigest":null,
@@ -389,4 +390,57 @@ async fn broken_signals_do_not_hide_a_terminal_result() {
             .iter()
             .any(|n| n["key"] == "signal:oversized" && n["data"]["state"] == "too-large")
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn sequential_wait_observers_release_lock_despite_concurrent_subprocesses() {
+    use std::process::{Command, Stdio};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let mut f = Fixture::new();
+    f.health["inputNeeded"] = json!(true);
+    f.health["pendingApprovals"] = json!(1);
+    f.health["attentionDigest"] = json!("question-0");
+    f.save_health();
+
+    struct SpawnerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for SpawnerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let _spawner = SpawnerGuard {
+        stop,
+        handle: Some(std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let _ = Command::new("true")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        })),
+    };
+
+    for round in 0..40 {
+        f.health["attentionDigest"] = json!(format!("question-{round}"));
+        f.save_health();
+        let delivered = run(&f.store, f.request(None)).await.unwrap();
+        let wait = f.spawn(f.request(delivered["cursor"].as_str()));
+        tick().await;
+        wait.abort();
+        assert!(wait.await.unwrap_err().is_cancelled());
+    }
 }

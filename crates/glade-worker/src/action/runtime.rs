@@ -412,7 +412,7 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
         }
         let lifetime = store::open_lock(&store.owner_path(&reference, "lock"))?;
         match lifetime.try_lock() {
-            Ok(()) => break lifetime,
+            Ok(()) => break crate::lease::FileLease::acquired(lifetime),
             Err(std::fs::TryLockError::WouldBlock) if attempt < 3 => {
                 // A short shared status probe is not another dispatch owner.
                 drop(lifetime);
@@ -905,20 +905,20 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
         .as_ref()
         .map(|_| store::open_lock(&store.owner_path(reference, "lock")))
         .transpose()?;
-    let running = if let Some(lifetime) = &lifetime {
+    let (running, lifetime_lease) = if let Some(lifetime) = lifetime {
         match lifetime.try_lock_shared() {
-            Ok(()) => false,
-            Err(std::fs::TryLockError::WouldBlock) => true,
+            Ok(()) => (false, Some(crate::lease::FileLease::acquired(lifetime))),
+            Err(std::fs::TryLockError::WouldBlock) => (true, None),
             Err(_) => return Err("cannot inspect owner lifetime".into()),
         }
     } else {
-        false
+        (false, None)
     };
     // Shared probes cannot masquerade as live owners to one another. The
     // journal stays locked through this snapshot, so its result and owner
     // lifetime belong to the same observation.
     let record = locked.record.clone();
-    drop(lifetime);
+    drop(lifetime_lease);
     drop(locked);
     let a = record.actions.get(&reference.key);
     // Runtime resolution can fail before an owner exists. This diagnostic is
@@ -1319,6 +1319,7 @@ mod tests {
         commit_evidence(&store, &owner.reference, &active).unwrap();
         let lifetime = store::open_lock(&store.owner_path(&owner.reference, "lock")).unwrap();
         lifetime.lock().unwrap();
+        let lifetime = crate::lease::FileLease::acquired(lifetime);
         let mut health = Health {
             pid: std::process::id(),
             connected: true,
@@ -1394,6 +1395,7 @@ mod tests {
         drop(lifetime);
         let inspector = store::open_lock(&store.owner_path(&owner.reference, "lock")).unwrap();
         inspector.try_lock_shared().unwrap();
+        let inspector = crate::lease::FileLease::acquired(inspector);
         let stopped = status(&store, &owner.reference).unwrap();
         assert_eq!(stopped["submission"]["status"], "accepted");
         assert_eq!(stopped["owner"]["state"], "needs-recovery");
@@ -1486,6 +1488,7 @@ mod tests {
         assert_eq!(own(&store, req).await.unwrap(), refused);
         let lifetime = store::open_lock(&store.owner_path(&owner.reference, "lock")).unwrap();
         lifetime.lock().unwrap();
+        let _lifetime = crate::lease::FileLease::acquired(lifetime);
         health.connected = true;
         health.skills = true;
         health.save(&store, &owner.reference).unwrap();
