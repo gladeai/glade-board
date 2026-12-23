@@ -2,6 +2,11 @@ import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import type {
+  BrowserDownloadPolicy,
+  BrowserProfileTier,
+  DesktopSurface,
+} from '@gladeai/glade-board-protocol/desktop'
 import {
   resolveGladeWorkerBinary,
   type ResolveGladeWorkerBinaryOptions,
@@ -70,9 +75,40 @@ export interface SessionSharingConfig {
   readonly share: 'off' | 'summaries' | 'transcripts'
 }
 
+export type DesktopMode = 'off' | 'browser' | 'desktop'
+export type DesktopConfirmationMode = 'local-only'
+
+export interface DesktopProfileRule {
+  readonly project: string
+  readonly profile: string
+}
+
+export interface DesktopStandingGrant {
+  readonly id: string
+  readonly project: string
+  readonly profile?: string | undefined
+  readonly surface: DesktopSurface
+  readonly profileTier: BrowserProfileTier
+  readonly allowedOrigins: readonly string[]
+  readonly handoffOrigins?: readonly string[] | undefined
+  readonly downloadPolicy?: BrowserDownloadPolicy | undefined
+  readonly ttlSeconds?: number | undefined
+}
+
+export interface DesktopConfig {
+  readonly mode: DesktopMode
+  readonly confirmation: DesktopConfirmationMode
+  readonly defaultGrantTtlSeconds: number
+  readonly profileRoot: string
+  readonly extraDeniedOrigins: readonly string[]
+  readonly profileRules: readonly DesktopProfileRule[]
+  readonly standingGrants: readonly DesktopStandingGrant[]
+}
+
 export interface TargetsConfig {
   readonly board?: BoardConnectionConfig | undefined
   readonly sessions?: SessionSharingConfig | undefined
+  readonly desktop?: DesktopConfig | undefined
   readonly targets: readonly DelegationTarget[]
   readonly aliases: readonly AliasMapping[]
   readonly projects: readonly ProjectPolicy[]
@@ -269,4 +305,49 @@ export function resolveProjectPolicy(
     )
     .sort((a, b) => b.pattern.length - a.pattern.length)
   return globs[0] ?? null
+}
+
+/**
+ * Resolve the most specific standing desktop grant matching `projectName`
+ * (exact match beats wildcard `*`; longest wildcard prefix wins).
+ */
+export function resolveDesktopStandingGrant(
+  desktop: DesktopConfig | undefined,
+  projectName: string,
+): DesktopStandingGrant | null {
+  if (!desktop) return null
+  const exact = desktop.standingGrants.find((g) => g.project === projectName)
+  if (exact) return exact
+  const globs = desktop.standingGrants
+    .filter(
+      (g) =>
+        g.project.endsWith('*') &&
+        matchesProjectPattern(projectName, g.project),
+    )
+    .sort((a, b) => b.project.length - a.project.length)
+  return globs[0] ?? null
+}
+
+/**
+ * Resolve the named browser persona for `projectName`: an explicit `profile`
+ * on the matching standing grant takes precedence over the most specific
+ * `[[desktop.profile_rules]]` entry; `null` signals per-project fallback.
+ */
+export function resolveDesktopPersona(
+  desktop: DesktopConfig | undefined,
+  projectName: string,
+  standingGrant?: DesktopStandingGrant | null,
+): string | null {
+  if (!desktop) return null
+  if (standingGrant?.profile) return standingGrant.profile
+  const exact = desktop.profileRules.find((r) => r.project === projectName)
+  if (exact) return exact.profile
+  const globs = desktop.profileRules
+    .filter(
+      (r) =>
+        r.project.endsWith('*') &&
+        matchesProjectPattern(projectName, r.project),
+    )
+    .sort((a, b) => b.project.length - a.project.length)
+  return globs[0]?.profile ?? null
 }

@@ -17,6 +17,12 @@ struct Config {
     #[allow(dead_code)]
     board: Option<toml::Value>,
     #[serde(default)]
+    #[allow(dead_code)]
+    sessions: Option<toml::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    desktop: Option<toml::Value>,
+    #[serde(default)]
     targets: BTreeMap<String, Target>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -733,5 +739,37 @@ mod tests {
                 named
             );
         }
+    }
+
+    #[test]
+    fn config_permits_sessions_and_desktop_tables_while_denying_unknown_sections() {
+        let parsed: Config = toml::from_str(
+            r#"
+[sessions]
+share = "summaries"
+
+[desktop]
+mode = "browser"
+confirmation = "local-only"
+
+[targets.personal-claude]
+backend = "claude"
+model = "claude-opus-4-6"
+"#,
+        )
+        .unwrap();
+        assert!(parsed.sessions.is_some());
+        assert!(parsed.desktop.is_some());
+        assert!(parsed.targets.contains_key("personal-claude"));
+
+        assert!(
+            toml::from_str::<Config>(
+                r#"
+[unknown_section]
+flag = true
+"#,
+            )
+            .is_err()
+        );
     }
 }
