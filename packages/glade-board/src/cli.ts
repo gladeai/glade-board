@@ -9,6 +9,11 @@ import {
   fetchThreadCheckpoint,
   publishThreadCheckpoint,
 } from './checkpoint-cli.ts'
+import {
+  formatGlobalHelp,
+  parseFleetCliArgs,
+  resolveCliHelp,
+} from './cli-args.ts'
 import { cancellationOrigin } from './cancel.ts'
 import { createBoardCoordinator } from './coordinator.ts'
 import { runDesktopMcpShim } from './desktop-shim.ts'
@@ -187,39 +192,7 @@ async function readOwnPackageVersion(): Promise<string | undefined> {
 }
 
 function printHelp(): void {
-  console.log(`glade-board — manage the singleton local Board, workers, and delegation MCP
-
-Commands:
-  setup [--name <label>] [--team <slug>] [--local] [--no-service] [--config <path>]
-                                                                  One-command machine setup: verify managed glade-board install, save [board] team, register schemas, and install login service
-  update [--version <x.y.z>] [--allow-downgrade] [--no-service] [--dir <home>]
-                                                                  Install the latest (or a specific) self-contained GitHub Release into the managed install and restart the login service onto it
-  fleet update [--version <x.y.z>] [--machine <id>...] [--wait] [--timeout <sec>] [--config <path>]
-                                                                  Post an owner-authenticated fleet update directive on the Board and optionally watch per-machine rollout status
-  fleet status <threadId> [--config <path>]                       Show per-machine rollout status for a fleet update thread
-  up [--port <port>] [--dir <home>] [--tailscale <host>] [--remote] [--with-workers] [--config <path>]
-                                                                  Start local Board (or connect to BOARD_URL with --remote) and optionally supervise workers
-  status [--dir <home>] [--config <path>]                         Show Board status, local doctor health, and live Board worker presence
-  logs [--dir <home>] [--lines <n>]                               Print recent Board and supervisor logs
-  stop [--dir <home>]                                             Stop the managed local Board cleanly
-  init [--config <path>] [--force]                                Scaffold targets.toml with work/personal targets, aliases, and starter org policies
-  project add [<org/*|org/repo>] [--personal | --work | --both | --allowed <domains> --prefer <domain>] [--workspace <path>] [--config <path>]
-                                                                  Register the current Git repo (or pattern) in targets.toml; inherits synced Board billing rules on additional machines
-  targets [--config <path>]                                       List configured targets, aliases, and project policies from targets.toml
-  worker --target <name> [--channel <ch>] [--binary <path>]       Watch the Board and execute tasks for a target (gates on doctor before claiming)
-  ${formatDelegateUsage().replace(/^glade-board /, '')}
-                                                                  Create a delegated assignment on the Board from the CLI (infers --project from Git origin; resolves provenance from env/flags/TTY; --dirty attaches uncommitted edits as a thin Git bundle)
-  inspect [<threadId>] [--role owner|observer] [--json | --port <port> --host <host>]
-                                                                  Inspect a delegation thread in the terminal (--role owner settles completed coordinator-reviewed verdicts), or serve the projected web inspector UI when no threadId is given
-  cancel <threadId> --assignment-id <id> --reason <text> [--json]  Cancel an outstanding delegation from its originating coordinator session
-  review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]
-                                                                  Record an independent coordinator review on a Board verdict
-  unblock <threadId> [--dir <home>] [--config <path>]             Unblock a held Board delegation task (e.g. after resolving a missing_workspace hold)
-  fetch <threadId> [--round <n>] [--ref <name>] [--repo <path>]   Download and import a Board worktree checkpoint into refs/glade/<thread>/r<n>
-  publish <threadId> [--branch <name>] [--pr] [--repo <path>]     Explicitly push a fetched Board checkpoint to origin (and optionally open a PR)
-  handoff list|approve|deny|resume|revoke [...]                   Inspect active desktop grants and confirm, resume, or revoke local browser handoffs over the mode-0600 broker socket
-  mcp [--dir <home>] [--config <path>]                            Run the stdio MCP server for Board delegation callers
-`)
+  console.log(formatGlobalHelp())
 }
 
 function flagValue(args: readonly string[], name: string): string | undefined {
@@ -232,39 +205,24 @@ function flagValue(args: readonly string[], name: string): string | undefined {
   return next
 }
 
-function flagValues(args: readonly string[], name: string): string[] {
-  const out: string[] = []
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] !== name) continue
-    const next = args[i + 1]
-    if (next === undefined || next.startsWith('--')) {
-      throw new Error(`Flag "${name}" requires a value.`)
-    }
-    out.push(next)
-    i += 1
-  }
-  return out
-}
-
 async function runFleetCommand(
   subArgs: readonly string[],
   ctx: CliMachineContext,
 ): Promise<void> {
-  const sub = subArgs[0]
-  const rest = subArgs.slice(1)
+  const parsed = parseFleetCliArgs(subArgs)
+  if (parsed.subcommand === 'help') {
+    console.log(parsed.text)
+    return
+  }
+
   const boardUrl = await requireBoardUrl({
     rootDir: ctx.rootDir,
     configPath: ctx.configPath,
   })
   const { raw } = connectBoardAtUrl(boardUrl)
 
-  if (sub === 'update') {
-    const requestedVersion = flagValue(rest, '--version')
-    const targetMachines = flagValues(rest, '--machine')
-    const wait = rest.includes('--wait')
-    const timeoutStr = flagValue(rest, '--timeout')
-    const timeoutMs = (timeoutStr ? Number(timeoutStr) : 120) * 1000
-    const json = rest.includes('--json')
+  if (parsed.subcommand === 'update') {
+    const { requestedVersion, targetMachines, wait, timeoutMs, json } = parsed
 
     const posted = await postFleetUpdate(raw, {
       ...(requestedVersion !== undefined ? { requestedVersion } : {}),
@@ -360,35 +318,25 @@ async function runFleetCommand(
     return
   }
 
-  if (sub === 'status') {
-    const threadId = rest[0]
-    if (!threadId || threadId.startsWith('--')) {
-      throw new Error('Usage: glade-board fleet status <threadId> [--json]')
-    }
-    const statuses = await readFleetUpdateStatuses(raw, threadId)
-    if (rest.includes('--json')) {
-      console.log(JSON.stringify({ threadId, statuses }, null, 2))
-      return
-    }
-    if (statuses.length === 0) {
-      console.log(`No machine status replies yet on ${threadId}.`)
-      return
-    }
-    console.log(`Fleet update thread ${threadId}:`)
-    for (const s of statuses) {
-      const label = s.machineName
-        ? `${s.machineName} (${s.machineId})`
-        : s.machineId
-      console.log(
-        `  ${label} [${s.platform}]: ${s.phase} (${s.fromVersion ?? '?'} -> ${s.targetVersion})${s.detail ? ` — ${s.detail}` : ''}`,
-      )
-    }
+  const { threadId, json } = parsed
+  const statuses = await readFleetUpdateStatuses(raw, threadId)
+  if (json) {
+    console.log(JSON.stringify({ threadId, statuses }, null, 2))
     return
   }
-
-  throw new Error(
-    'Usage: glade-board fleet update [--version <x.y.z>] [--machine <id>...] [--wait] | glade-board fleet status <threadId>',
-  )
+  if (statuses.length === 0) {
+    console.log(`No machine status replies yet on ${threadId}.`)
+    return
+  }
+  console.log(`Fleet update thread ${threadId}:`)
+  for (const s of statuses) {
+    const label = s.machineName
+      ? `${s.machineName} (${s.machineId})`
+      : s.machineId
+    console.log(
+      `  ${label} [${s.platform}]: ${s.phase} (${s.fromVersion ?? '?'} -> ${s.targetVersion})${s.detail ? ` — ${s.detail}` : ''}`,
+    )
+  }
 }
 
 /**
@@ -509,13 +457,18 @@ function resolveCliMachineContext(args: readonly string[]): CliMachineContext {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
-  const command = args[0]
-
-  if (!command || command === '--help' || command === '-h') {
-    printHelp()
+  const help = resolveCliHelp(args)
+  if (help.kind === 'help') {
+    console.log(help.text)
     process.exit(0)
   }
+  if (help.kind === 'unknown_help_topic') {
+    console.error(`Unknown command: ${help.topic}`)
+    console.log(help.fallback)
+    process.exit(1)
+  }
 
+  const command = args[0]!
   const ctx = resolveCliMachineContext(args)
   const { rootDir, configPath } = ctx
 
