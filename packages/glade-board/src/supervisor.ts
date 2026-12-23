@@ -1,13 +1,17 @@
 import { join } from 'node:path'
+import type { DesktopBroker } from '@gladeai/glade-board-protocol/desktop'
 import {
   SESSIONS_RPC_CHANNEL,
   type SessionRef,
   type SessionRegistry,
   type SessionSummary,
 } from '@gladeai/glade-board-protocol/sessions'
+import { DesktopRuntimeHost } from './desktop-runtime.ts'
+import { createBoardHandleControlPoster } from './desktop-wal.ts'
 import {
   createAgentDelegationExecutor,
   runAgentDelegationDoctor,
+  type DoctorDesktopHealth,
   type DoctorReport,
   type DoctorTargetHealth,
 } from './executor.ts'
@@ -30,6 +34,7 @@ import {
   DEFAULT_PRESENCE_TTL_MS,
   defaultMachineId,
   publishWorkerPresence,
+  toWorkerDesktopPresence,
 } from './presence.ts'
 import { syncBoardServiceRegistration } from './service.ts'
 import {
@@ -83,6 +88,7 @@ export interface ReconcileSupervisorState {
   machineName?: string | undefined
   sessionShare: SessionSharingConfig['share']
   doctorTargets: DoctorTargetHealth[]
+  doctorDesktop?: DoctorDesktopHealth | undefined
   doctorVersion: string | undefined
   localProjects: readonly string[]
   reconcileInFlight: boolean
@@ -151,6 +157,9 @@ export interface RunSupervisedWorkersOptions {
     readonly version?: string
     readonly error?: string
   }>
+  /** Optional desktop runtime host or broker factory override for tests. */
+  readonly desktopHost?: DesktopRuntimeHost | undefined
+  readonly loadDesktopBroker?: (() => Promise<DesktopBroker>) | undefined
 }
 
 export interface RunSupervisedWorkersResult {
@@ -197,9 +206,82 @@ export async function runSupervisedWorkers(
   const state: ReconcileSupervisorState = {
     sessionShare: 'off',
     doctorTargets: [],
+    doctorDesktop: undefined,
     doctorVersion: undefined,
     localProjects: [],
     reconcileInFlight: false,
+  }
+  const ownsDesktopHost = !opts.desktopHost
+  const desktopHost =
+    opts.desktopHost ??
+    new DesktopRuntimeHost({
+      rootDir: paths.rootDir,
+      boardPoster: createBoardHandleControlPoster(handle),
+      ...(opts.loadDesktopBroker ? { loadBroker: opts.loadDesktopBroker } : {}),
+    })
+
+  const watchTaskCancellation = ({
+    taskId,
+    signal,
+    onCanceled,
+  }: {
+    readonly taskId: string
+    readonly signal: AbortSignal
+    readonly onCanceled: () => void
+  }) => {
+    if (typeof raw.events !== 'function') return
+    const checkTaskState = async () => {
+      if (signal.aborted) return
+      try {
+        const readTask = (
+          raw as {
+            readonly tasks?: {
+              readonly get?: (
+                id: string,
+              ) => Promise<{ readonly state?: string } | null>
+            }
+          }
+        ).tasks?.get
+        if (typeof readTask === 'function') {
+          const t = await readTask(taskId)
+          if (t?.state === 'canceled') {
+            onCanceled()
+          }
+        }
+      } catch {
+        // Best-effort gap reconciliation; lease renewal remains authoritative.
+      }
+    }
+    void (async () => {
+      try {
+        for await (const event of raw.events(
+          { channel: opts.channel },
+          {
+            signal,
+            onState: (streamState) => {
+              if (streamState === 'live') {
+                void checkTaskState()
+              }
+            },
+          },
+        )) {
+          if (signal.aborted) break
+          const ev = event as {
+            readonly type?: string
+            readonly taskId?: string
+            readonly task?: { readonly id?: string; readonly state?: string }
+          }
+          const evTaskId = ev.taskId ?? ev.task?.id
+          if (evTaskId !== taskId) continue
+          if (ev.type === 'task.canceled' || ev.task?.state === 'canceled') {
+            onCanceled()
+            break
+          }
+        }
+      } catch {
+        // Stream closed or aborted; lease renewal safety fence remains active.
+      }
+    })()
   }
   const useSessionWatch = !opts.sessionRegistry
   const sessionRegistry =
@@ -254,6 +336,9 @@ export async function runSupervisedWorkers(
         : {}),
       ...(state.localProjects.length > 0
         ? { projects: state.localProjects }
+        : {}),
+      ...(state.doctorDesktop
+        ? { desktop: toWorkerDesktopPresence(state.doctorDesktop) }
         : {}),
       targets,
     }).catch(() => undefined)
@@ -367,6 +452,8 @@ export async function runSupervisedWorkers(
               executor,
               existingClaim,
               claimStore,
+              desktopManager: desktopHost,
+              watchTaskCancellation,
               signal: runCtrl.signal,
             })
             const reasonSuffix = outcome.leaseLossReason
@@ -436,6 +523,13 @@ export async function runSupervisedWorkers(
         : config.targets
 
       if (opts.skipDoctor) {
+        await desktopHost
+          .syncState({ config: config.desktop })
+          .catch((err: unknown) => {
+            logError(
+              `[glade-board] failed to start desktop runtime host: ${err instanceof Error ? err.message : String(err)}`,
+            )
+          })
         for (const target of selectedTargets) {
           if (isShuttingDown()) return
           startWorkerLoop(target)
@@ -453,6 +547,7 @@ export async function runSupervisedWorkers(
       )
 
       let nextDoctorTargets: DoctorTargetHealth[] = []
+      let nextDoctorDesktop: DoctorDesktopHealth | undefined
       let doctorOk = false
       try {
         const report = await runDoctor({
@@ -466,6 +561,7 @@ export async function runSupervisedWorkers(
           )
         } else {
           nextDoctorTargets = [...report.targets]
+          nextDoctorDesktop = report.desktop
           state.doctorVersion = report.version
           doctorOk = true
         }
@@ -496,6 +592,18 @@ export async function runSupervisedWorkers(
         }
         return
       }
+
+      state.doctorDesktop = nextDoctorDesktop
+      await desktopHost
+        .syncState({
+          config: config.desktop,
+          doctor: nextDoctorDesktop,
+        })
+        .catch((err: unknown) => {
+          logError(
+            `[glade-board] desktop runtime host sync failed: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        })
 
       const selectedNames = new Set(selectedTargets.map((t) => t.name))
       const healthByName = new Map(nextDoctorTargets.map((t) => [t.name, t]))
@@ -920,11 +1028,17 @@ export async function runSupervisedWorkers(
   void pollSessionPresence()
 
   if (opts.once) {
-    // Wait until all single-shot worker loops finish their first turn.
-    while (activeWorkers.size > 0 && !opts.signal.aborted) {
-      await new Promise((r) => setTimeout(r, 100))
+    try {
+      // Wait until all single-shot worker loops finish their first turn.
+      while (activeWorkers.size > 0 && !opts.signal.aborted) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      return {}
+    } finally {
+      if (ownsDesktopHost) {
+        await desktopHost.close().catch(() => undefined)
+      }
     }
-    return {}
   }
 
   // Stay alive and periodically re-probe doctor + refresh presence heartbeats
@@ -1102,6 +1216,10 @@ export async function runSupervisedWorkers(
     opts.drainSignal?.addEventListener('abort', beginDrain, { once: true })
     opts.signal.addEventListener('abort', forceAbort, { once: true })
   })
+
+  if (ownsDesktopHost) {
+    await desktopHost.close().catch(() => undefined)
+  }
 
   return fleetUpdateResult
 }

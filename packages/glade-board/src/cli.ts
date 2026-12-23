@@ -11,6 +11,7 @@ import {
 } from './checkpoint-cli.ts'
 import { cancellationOrigin } from './cancel.ts'
 import { createBoardCoordinator } from './coordinator.ts'
+import { runDesktopMcpShim } from './desktop-shim.ts'
 import { runAgentDelegationDoctor } from './executor.ts'
 import {
   ensureFleetSchemas,
@@ -1500,6 +1501,10 @@ async function main(): Promise<void> {
     }
     case 'handoff': {
       await runHandoffCliCommand(args.slice(1), { rootDir })
+      break
+    }
+    case 'desktop-shim': {
+      await runDesktopMcpShim()
       break
     }
     case 'mcp': {

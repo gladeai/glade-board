@@ -1,4 +1,7 @@
-use crate::provider_io::{now_iso, write_json_atomic};
+use crate::{
+    desktop_mcp::DesktopMcpServerConfig,
+    provider_io::{now_iso, write_json_atomic},
+};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -23,6 +26,7 @@ pub fn run(
     let mut reviewed_failure = false;
     let mut fresh_scratch = false;
     let mut sandbox = "workspace-write".to_string();
+    let mut desktop_mcp_path: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -35,7 +39,7 @@ pub fn run(
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: glade-worker codex run --task FILE --run-dir DIR [--cwd DIR] [--model ID] [--codex-home DIR] [--sandbox MODE] [--resume-from PREVIOUS_RUN [--fresh-scratch] [--reviewed-tool-failure]]"
+                    "Usage: glade-worker codex run --task FILE --run-dir DIR [--cwd DIR] [--model ID] [--codex-home DIR] [--sandbox MODE] [--desktop-mcp FILE] [--resume-from PREVIOUS_RUN [--fresh-scratch] [--reviewed-tool-failure]]"
                 );
                 return Ok(0);
             }
@@ -48,7 +52,7 @@ pub fn run(
                 i += 1;
             }
             "--resume-from" | "--task" | "--run-dir" | "--cwd" | "--model" | "--codex-home"
-            | "--sandbox" => {
+            | "--sandbox" | "--desktop-mcp" => {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| format!("{arg} requires a value"))?;
@@ -75,6 +79,7 @@ pub fn run(
                         codex_home = Some(PathBuf::from(val));
                     }
                     "--sandbox" => sandbox = val.clone(),
+                    "--desktop-mcp" => desktop_mcp_path = Some(PathBuf::from(val)),
                     _ => unreachable!(),
                 }
                 i += 2;
@@ -98,6 +103,10 @@ pub fn run(
 
     let prompt = fs::read_to_string(&task_path)
         .map_err(|e| format!("failed to read {}: {e}", task_path.display()))?;
+    let desktop_mcp = desktop_mcp_path
+        .as_deref()
+        .map(DesktopMcpServerConfig::load_from_path)
+        .transpose()?;
 
     let effective_home = codex_home
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
@@ -165,6 +174,7 @@ pub fn run(
             "codexHome": effective_home,
             "cwd": cwd,
             "sandbox": sandbox,
+            "desktopMcp": desktop_mcp.is_some(),
             "resumedThreadId": resume_id,
             "requestedAt": now_iso(),
         }),
@@ -186,11 +196,18 @@ pub fn run(
     let mut cmd = Command::new("codex");
     let _ = crate::env::scrub_command(&mut cmd);
     cmd.env("CODEX_HOME", &effective_home);
-    // `-a never` is a top-level codex flag (must precede `exec`), and passing the
+    // `-a never` and `-c` are top-level codex flags (preceding `exec`), and passing the
     // prompt over stdin (`-`) avoids Windows `.cmd` newline mangling and non-TTY hangs.
+    cmd.args(["-a", "never"]);
+    if let Some(mcp) = &desktop_mcp {
+        for override_kv in mcp.codex_config_overrides() {
+            cmd.arg("-c").arg(override_kv);
+        }
+        for (k, v) in &mcp.env {
+            cmd.env(k, v);
+        }
+    }
     cmd.args([
-        "-a",
-        "never",
         "exec",
         "--json",
         "--skip-git-repo-check",

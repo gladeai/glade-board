@@ -1,5 +1,6 @@
-use crate::provider_io::{
-    create_exclusive, create_json_exclusive, process_alive, wait_with_timeout,
+use crate::{
+    desktop_mcp::DesktopMcpServerConfig,
+    provider_io::{create_exclusive, create_json_exclusive, process_alive, wait_with_timeout},
 };
 use serde_json::{Value, json};
 use std::{
@@ -16,7 +17,7 @@ const HELP: &str = "glade-worker google run --cwd DIR --model GEMINI_SLUG --task
 glade-worker google run --resume-from PREVIOUS_DIR --task FILE --run-dir NEW_DIR\n\
 glade-worker google review --run-dir DIR --note TEXT\n\
 glade-worker google reconcile --run-dir DIR --note TEXT\n\
-Optional: --expect FILE (repeatable), --timeout-seconds N (default 600)\n\n\
+Optional: --expect FILE (repeatable), --timeout-seconds N (default 600), --desktop-mcp FILE\n\n\
 Uses the signed-in Antigravity CLI (agy). Run agy models to see available slugs.\n\
 Review final.txt, stderr.txt and any requested files before accepting the work.";
 
@@ -304,6 +305,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     let mut task_arg: Option<PathBuf> = None;
     let mut run_dir_arg: Option<PathBuf> = None;
     let mut resume_from_arg: Option<PathBuf> = None;
+    let mut desktop_mcp_arg: Option<PathBuf> = None;
     let mut timeout_seconds: u64 = 600;
     let mut expect_args: Vec<String> = Vec::new();
 
@@ -319,6 +321,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
             "--task" => task_arg = Some(PathBuf::from(val)),
             "--run-dir" => run_dir_arg = Some(PathBuf::from(val)),
             "--resume-from" => resume_from_arg = Some(PathBuf::from(val)),
+            "--desktop-mcp" => desktop_mcp_arg = Some(PathBuf::from(val)),
             "--timeout-seconds" => {
                 timeout_seconds = val
                     .parse::<u64>()
@@ -395,6 +398,10 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     if prompt.trim().is_empty() {
         return Err("Empty task".into());
     }
+    let desktop_mcp = desktop_mcp_arg
+        .as_deref()
+        .map(DesktopMcpServerConfig::load_from_path)
+        .transpose()?;
 
     let expected: Vec<PathBuf> = expect_args.iter().map(|p| cwd.join(p)).collect();
     let dir_raw = if run_dir_raw.is_absolute() {
@@ -439,6 +446,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
         let mut intent = base.clone();
         intent["expected"] = json!(expected);
         intent["stripped"] = json!(stripped);
+        intent["desktopMcp"] = json!(desktop_mcp.is_some());
         intent["requestedAt"] = json!(chrono::Utc::now().to_rfc3339());
         write_json_exclusive(&dir, "intent.json", &intent)?;
 
@@ -466,7 +474,12 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
 
         create_exclusive(&dir.join("prompt.txt"), prompt.as_bytes())?;
 
-        let settings = json!({ "toolPermission": "request-review" }).to_string();
+        let settings = if let Some(mcp) = &desktop_mcp {
+            write_json_exclusive(&dir, "agy-settings.json", &mcp.agy_settings_json())?;
+            dir.join("agy-settings.json").display().to_string()
+        } else {
+            json!({ "toolPermission": "request-review" }).to_string()
+        };
         let timeout_arg = format!("{timeout_seconds}s");
         let mut agy_args = vec![
             "--input-format".to_string(),
@@ -511,6 +524,11 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
         let mut run_cmd = Command::new("agy");
         for k in &stripped_os {
             run_cmd.env_remove(k);
+        }
+        if let Some(mcp) = &desktop_mcp {
+            for (k, v) in &mcp.env {
+                run_cmd.env(k, v);
+            }
         }
         attempted = true;
         let mut child = run_cmd

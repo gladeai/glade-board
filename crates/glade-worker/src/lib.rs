@@ -7,6 +7,7 @@ mod capabilities;
 mod claude;
 mod codex;
 mod config;
+mod desktop_mcp;
 mod doctor;
 mod env;
 mod google;

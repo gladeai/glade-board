@@ -23,6 +23,12 @@ import {
   type GladeVerdictV1,
   type RecoveryAction,
 } from '@gladeai/glade-board-protocol/collaboration'
+import {
+  DesktopPreflightError,
+  type DesktopMcpInjection,
+  type WorkerDesktopAttemptHandle,
+  type WorkerDesktopAttemptManager,
+} from './desktop-runtime.ts'
 import type { ExportedCheckpoint } from './worktree.ts'
 
 export interface PersistedClaim {
@@ -369,6 +375,7 @@ export interface DelegationExecutor {
     readonly readThread?:
       | ((threadId: string) => Promise<CollaborationThreadView>)
       | undefined
+    readonly desktopMcp?: DesktopMcpInjection | undefined
     readonly signal: AbortSignal
   }): Promise<TurnExecutionResult>
 }
@@ -384,6 +391,20 @@ export interface RunWorkerTaskOptions {
   readonly signal?: AbortSignal | undefined
   /** Optional timing overrides for deterministic lease-renewal tests. */
   readonly leaseTimings?: LeaseRenewalTimings | undefined
+  /** Optional supervisor-hosted desktop broker manager for RFC 0008 grants. */
+  readonly desktopManager?: WorkerDesktopAttemptManager | undefined
+  /**
+   * Optional event subscription hook notifying the worker promptly when an
+   * operator externally cancels the claimed task (`board.tasks.cancel`), so
+   * desktop grants revoke immediately rather than waiting for `renewIntervalMs`.
+   */
+  readonly watchTaskCancellation?:
+    | ((opts: {
+        readonly taskId: string
+        readonly signal: AbortSignal
+        readonly onCanceled: () => void
+      }) => void)
+    | undefined
 }
 
 export interface RunWorkerTaskOutcome {
@@ -698,11 +719,32 @@ export async function runWorkerTask(
   let leaseDeadlineMs = performance.now() + initialRemainingMs
   let leaseLost = false
   let leaseLossReason: string | undefined
+  let taskCanceled = false
+  let desktopAttempt: WorkerDesktopAttemptHandle | null = null
+  let cancelWatchCtrl: AbortController | null = null
   let keeperStopped = false
   let backgroundRenewStopped = false
   let renewInFlight = false
   let renewAttemptTimer: ReturnType<typeof setTimeout> | undefined
   let fenceTimer: ReturnType<typeof setTimeout> | undefined
+
+  const resolveDesktopEndReason = (
+    fallback: 'turn_ended' | 'worker_aborted',
+  ) =>
+    taskCanceled
+      ? ('task_canceled' as const)
+      : leaseLost
+        ? ('lease_lost' as const)
+        : controller.signal.aborted
+          ? ('worker_aborted' as const)
+          : fallback
+
+  const stopCancelWatch = () => {
+    if (cancelWatchCtrl) {
+      cancelWatchCtrl.abort()
+      cancelWatchCtrl = null
+    }
+  }
 
   const logWorkerWarn = (msg: string) => {
     console.error(
@@ -741,7 +783,9 @@ export async function runWorkerTask(
     if (leaseLost) return
     leaseLost = true
     leaseLossReason = reason
+    desktopAttempt?.fenceSync(taskCanceled ? 'task_canceled' : 'lease_lost')
     stopLeaseKeeper()
+    stopCancelWatch()
     logWorkerWarn(`lease lost on task #${taskId}: ${reason}`)
     controller.abort(new Error(`Lease renewal failed: ${reason}`))
   }
@@ -972,6 +1016,71 @@ export async function runWorkerTask(
     }
   }
 
+  if (options.desktopManager) {
+    try {
+      desktopAttempt = await options.desktopManager.prepareAttempt({
+        taskId,
+        threadId: taskId,
+        assignmentId,
+        attemptId,
+        leaseEpoch: proof.epoch,
+        project: latestAssignment.project.name,
+        colleague: executor.profile,
+        heldRenew: async () => {
+          const renewed = await renewOnceWithTimeout()
+          updateLeaseDeadline(renewed)
+        },
+      })
+    } catch (err) {
+      stopLeaseKeeper()
+      if (err instanceof DesktopPreflightError) {
+        const verdictMsg = await postVerdictAndHold(
+          workerHandle,
+          held!,
+          taskId,
+          {
+            assignmentId,
+            attemptId,
+            contributionId: `contrib-${attemptId}`,
+            outcome: 'constraint_mismatch',
+            hasWrittenReply: false,
+            summary: err.message,
+            error: err.code,
+          },
+        )
+        await claimStore?.remove(taskId, executor.profile)
+        return {
+          taskId,
+          assignmentId,
+          attemptId,
+          status: 'constraint_mismatch',
+          verdictMessageId: verdictMsg.id,
+        }
+      }
+      await recoverAfterPartialWrite()
+      await claimStore?.remove(taskId, executor.profile)
+      throw err
+    }
+  }
+
+  if (options.watchTaskCancellation) {
+    const watchCtrl = new AbortController()
+    cancelWatchCtrl = watchCtrl
+    options.watchTaskCancellation({
+      taskId,
+      signal: watchCtrl.signal,
+      onCanceled: () => {
+        if (taskCanceled || leaseLost) return
+        taskCanceled = true
+        desktopAttempt?.fenceSync('task_canceled')
+        stopLeaseKeeper()
+        stopCancelWatch()
+        logWorkerWarn(`task #${taskId} was canceled externally`)
+        controller.abort(new Error('Task canceled externally.'))
+      },
+    })
+  }
+
   let result: TurnExecutionResult
   try {
     result = await executor.executeTurn({
@@ -984,11 +1093,26 @@ export async function runWorkerTask(
         : undefined,
       readThread: async (id: string) =>
         readCollaborationThread(await workerHandle.readThread(id)),
+      desktopMcp: desktopAttempt?.mcpInjection,
       signal: controller.signal,
     })
+    // RFC 0008 turn-exit revocation barrier: synchronously fence admission and
+    // await BrowserContext close + grant-end publication BEFORE verdict or
+    // checkpoint upload runs (covers terminal, uncertain, and not_sent).
+    if (desktopAttempt) {
+      const endReason = resolveDesktopEndReason('turn_ended')
+      desktopAttempt.fenceSync(endReason)
+      await desktopAttempt.revoke(endReason)
+    }
   } catch (err) {
     stopLeaseKeeper()
-    if (!leaseLost) {
+    stopCancelWatch()
+    if (desktopAttempt) {
+      const endReason = resolveDesktopEndReason('worker_aborted')
+      desktopAttempt.fenceSync(endReason)
+      await desktopAttempt.revoke(endReason).catch(() => undefined)
+    }
+    if (!leaseLost && !taskCanceled) {
       await postDelivery(workerHandle, taskId, {
         assignmentId,
         attemptId,
@@ -1004,15 +1128,22 @@ export async function runWorkerTask(
 
   // Verify lease ownership before publishing any terminal delivery or verdict.
   stopBackgroundRenewals()
-  if (leaseLost) {
+  stopCancelWatch()
+  if (leaseLost || taskCanceled) {
     stopLeaseKeeper()
+    if (desktopAttempt) {
+      const endReason = resolveDesktopEndReason('worker_aborted')
+      desktopAttempt.fenceSync(endReason)
+      await desktopAttempt.revoke(endReason).catch(() => undefined)
+    }
     await claimStore?.remove(taskId, executor.profile)
     return {
       taskId,
       assignmentId,
       attemptId,
       status: 'lease_lost',
-      leaseLossReason,
+      leaseLossReason:
+        leaseLossReason ?? (taskCanceled ? 'task_canceled' : undefined),
     }
   }
   if (!(await renewAtBoundary('pre-verdict'))) {
@@ -1178,5 +1309,11 @@ export async function runWorkerTask(
     throw err
   } finally {
     stopLeaseKeeper()
+    stopCancelWatch()
+    if (desktopAttempt) {
+      const endReason = resolveDesktopEndReason('worker_aborted')
+      desktopAttempt.fenceSync(endReason)
+      await desktopAttempt.revoke(endReason).catch(() => undefined)
+    }
   }
 }

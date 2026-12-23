@@ -527,6 +527,13 @@ impl Ahp {
                 }
             }
         }
+        if let Some(mcp_path) = route.get("desktopMcpConfig") {
+            if !mcp_path.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(RouteRejection::invalid(
+                    "action route desktopMcpConfig must be a non-empty string path",
+                ));
+            }
+        }
         Ok(())
     }
     /// Connect to exactly the named instance. A missing or ambiguous instance
@@ -2154,33 +2161,95 @@ mod tests {
         assert!(!ahp.is_connected());
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn desktop_mcp_config_validation_and_create_session_projection() {
+        let (root, mut ahp, _peer) = pair(false).await;
+        // Absent desktopMcpConfig leaves createSession params without mcpServers.
+        let base_params = ahp
+            .build_create_session_params("ahp-session:/1", "client-1")
+            .unwrap();
+        assert!(base_params.get("mcpServers").is_none());
+
+        // Malformed desktopMcpConfig fails route validation.
+        for bad in [json!(""), json!("   "), json!(null), json!(42), json!({})] {
+            let mut route = ahp.route.clone();
+            route["desktopMcpConfig"] = bad;
+            assert!(Ahp::validate_managed_route(&route).is_err());
+        }
+
+        // Valid descriptor file injects mcpServers into createSession params.
+        let mcp_path = root.path().join("desktop-mcp.json");
+        crate::provider_io::create_json_exclusive(
+            &mcp_path,
+            &json!({
+                "serverName": "glade-desktop",
+                "command": "node",
+                "args": ["cli.js", "desktop-shim"],
+                "env": {
+                    "GLADE_DESKTOP_ATTEMPT_TOKEN": "tok-ahp-1",
+                    "GLADE_DESKTOP_SHIM_SOCKET": "/tmp/shim.sock"
+                }
+            }),
+        )
+        .unwrap();
+        ahp.route["desktopMcpConfig"] = json!(mcp_path.display().to_string());
+        assert!(Ahp::validate_managed_route(&ahp.route).is_ok());
+
+        let with_mcp = ahp
+            .build_create_session_params("ahp-session:/1", "client-1")
+            .unwrap();
+        assert_eq!(with_mcp["mcpServers"]["glade-desktop"]["type"], "stdio");
+        assert_eq!(with_mcp["mcpServers"]["glade-desktop"]["command"], "node");
+        assert_eq!(
+            with_mcp["mcpServers"]["glade-desktop"]["env"]["GLADE_DESKTOP_ATTEMPT_TOKEN"],
+            "tok-ahp-1"
+        );
+
+        // Missing file fails closed.
+        ahp.route["desktopMcpConfig"] = json!(root.path().join("missing.json").display().to_string());
+        assert!(
+            ahp.build_create_session_params("ahp-session:/1", "client-1")
+                .is_err()
+        );
+    }
+}
+impl Ahp {
+    fn build_create_session_params(&mut self, session: &str, client_id: &str) -> Result<Value> {
+        let workspace = url::Url::from_file_path(&self.config.target.workspace)
+            .map_err(|_| "invalid workspace path")?;
+        let policy = self.route.get("sessionPolicy").cloned().unwrap_or_else(
+            || json!({"isolation":"folder","mode":"interactive","autoApprove":"default"}),
+        );
+        let mut create_params = json!({
+            "channel": session,
+            "provider": self.config.target.provider,
+            "workingDirectories": [workspace.as_str()],
+            "config": policy,
+            "activeClient": {
+                "clientId": client_id,
+                "displayName": "agent-delegation action owner",
+                "tools": [],
+                "customizations": self.customizations()
+            }
+        });
+        if let Some(mcp_path) = self.route.get("desktopMcpConfig").and_then(Value::as_str) {
+            let mcp = crate::desktop_mcp::DesktopMcpServerConfig::load_from_path(
+                std::path::Path::new(mcp_path),
+            )
+            .map_err(|_| self.setup_error(SetupPhase::CreateSession, SetupCode::InvalidBinding))?;
+            create_params["mcpServers"] = mcp.ahp_mcp_servers_json();
+        }
+        Ok(create_params)
+    }
 }
 impl AssignmentBackend for Ahp {
     type Intent = ActionRecord;
     type Locator = String;
     async fn create(&mut self, a: &ActionRecord, permit: SendPermit) -> Result<String> {
         let admission = permit.check(a, "create")?;
-        let workspace = url::Url::from_file_path(&self.config.target.workspace)
-            .map_err(|_| "invalid workspace path")?;
-        let policy = self.route.get("sessionPolicy").cloned().unwrap_or_else(
-            || json!({"isolation":"folder","mode":"interactive","autoApprove":"default"}),
-        );
-        self.rpc_admitted(
-            "createSession",
-            json!({
-                "channel": a.session,
-                "provider": self.config.target.provider,
-                "workingDirectories": [workspace.as_str()],
-                "config": policy,
-                "activeClient": {
-                    "clientId": a.client_id,
-                    "displayName": "agent-delegation action owner",
-                    "tools": [],
-                    "customizations": self.customizations()
-                }
-            }),
-            admission,
-        )
+        let create_params = self.build_create_session_params(&a.session, &a.client_id)?;
+        self.rpc_admitted("createSession", create_params, admission)
         .await
         .map_err(|_| self.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse))?;
         let state = self

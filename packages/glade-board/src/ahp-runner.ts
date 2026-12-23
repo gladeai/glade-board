@@ -131,6 +131,7 @@ export async function runAhpColleagueTurn(opts: {
   readonly assignment: GladeAssignmentV1
   readonly artifactLines: string
   readonly workspace: string
+  readonly desktopMcpPath?: string | undefined
   readonly env: NodeJS.ProcessEnv
   readonly signal: AbortSignal
   readonly onProviderDegraded?:
@@ -150,6 +151,7 @@ export async function runAhpColleagueTurn(opts: {
     assignment,
     artifactLines,
     workspace,
+    desktopMcpPath,
     env,
     signal,
     onProviderDegraded,
@@ -377,6 +379,7 @@ export async function runAhpColleagueTurn(opts: {
         mode: 'interactive',
         autoApprove: target.autoApprove ?? 'default',
       },
+      ...(desktopMcpPath ? { desktopMcpConfig: desktopMcpPath } : {}),
     }
     await writeFile(routePath, JSON.stringify(route, null, 2) + '\n', {
       mode: 0o600,

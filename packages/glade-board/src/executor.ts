@@ -540,7 +540,9 @@ export function createAgentDelegationExecutor(
         }
       }
 
-      const executeInWorkspace = async (): Promise<TurnExecutionResult> => {
+      const executeInWorkspace = async (
+        desktopMcpPath: string | undefined,
+      ): Promise<TurnExecutionResult> => {
         if (target.backend === 'ahp' && target.kind === 'colleague') {
           return runAhpColleagueTurn({
             target,
@@ -555,6 +557,7 @@ export function createAgentDelegationExecutor(
             assignment,
             artifactLines,
             workspace,
+            desktopMcpPath,
             env,
             signal,
             onProviderDegraded: options.onProviderDegraded,
@@ -592,6 +595,7 @@ export function createAgentDelegationExecutor(
             workspace,
             workspaceSource: resolvedWs.source,
             codexResume,
+            desktopMcpPath,
             env,
             signal,
           })
@@ -606,9 +610,30 @@ export function createAgentDelegationExecutor(
         }
       }
 
+      let desktopMcpPath: string | undefined
       let retainWorktree = false
       try {
-        const turnResult = await executeInWorkspace()
+        if (request.desktopMcp) {
+          desktopMcpPath = join(runDir, 'desktop-mcp.json')
+          await writeFile(
+            desktopMcpPath,
+            JSON.stringify(
+              {
+                serverName: request.desktopMcp.serverName,
+                command: request.desktopMcp.command,
+                args: [...request.desktopMcp.args],
+                env: {
+                  GLADE_DESKTOP_ATTEMPT_TOKEN: request.desktopMcp.attemptToken,
+                  GLADE_DESKTOP_SHIM_SOCKET: request.desktopMcp.shimSocketPath,
+                },
+              },
+              null,
+              2,
+            ) + '\n',
+            { mode: 0o600 },
+          )
+        }
+        const turnResult = await executeInWorkspace(desktopMcpPath)
         if (turnResult.kind === 'uncertain' && turnResult.retainWorktree) {
           retainWorktree = true
         }
@@ -652,6 +677,9 @@ export function createAgentDelegationExecutor(
         }
         throw err
       } finally {
+        if (desktopMcpPath) {
+          await rm(desktopMcpPath, { force: true }).catch(() => undefined)
+        }
         if (materialized) {
           if (retainWorktree) {
             console.error(
