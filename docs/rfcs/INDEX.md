@@ -4,11 +4,7 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 0 | 1 | 5 | 0 | 0 |
-
-## Accepted (Stage 2)
-
-- [0008: Lease-Bound Desktop Grants and Human Handoff](0008-lease-bound-desktop-grants-and-human-handoff.md)
+| 2 | 0 | 0 | 6 | 0 | 0 |
 
 ## Available (Stage 3)
 
@@ -17,6 +13,7 @@
 - [0005: Runtime-Managed Worktrees and Board Checkpoints](0005-worktree-checkpoints.md)
 - [0006: Portable Session Providers and Board-Mediated Remoting](0006-session-providers-and-remoting.md)
 - [0007: Read-to-Settle Consumption and Delegation Provenance](0007-read-to-settle-and-delegation-provenance.md)
+- [0008: Lease-Bound Desktop Grants and Human Handoff](0008-lease-bound-desktop-grants-and-human-handoff.md)
 
 ## Ideas (Stage 0)
 

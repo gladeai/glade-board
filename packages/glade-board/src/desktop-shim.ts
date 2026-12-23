@@ -736,7 +736,9 @@ export async function startDesktopAttemptBridgeServer(
           idempotencyKey: `desktop-req:${binding.registration.assignmentId}:${binding.registration.attemptId}:${requestId}`,
           noSync: true,
         })
-        requestMessageId = posted.id
+        if (typeof posted?.id === 'string' && posted.id.length > 0) {
+          requestMessageId = posted.id
+        }
       } catch {
         // Keep local request id so transient Board network glitches never
         // block local confirmation; decision/grant audit still flows through WAL.
