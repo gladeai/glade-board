@@ -201,6 +201,7 @@ interface InternalAttemptRecord {
   readonly registration: DesktopAttemptRegistration
   totalRequestCount: number
   humanRevoked: boolean
+  fencedReason: DesktopGrantEndReason | null
   activeGrant: InternalGrantRecord | null
   pendingRequest: InternalPendingRequest | null
 }
@@ -307,6 +308,7 @@ export class DesktopHandoffControlHub {
       registration,
       totalRequestCount: 0,
       humanRevoked: false,
+      fencedReason: null,
       activeGrant: null,
       pendingRequest: null,
     })
@@ -316,6 +318,67 @@ export class DesktopHandoffControlHub {
   isAttemptHumanRevoked(assignmentId: string, attemptId: string): boolean {
     const key = desktopAttemptKey(assignmentId, attemptId)
     return this.attempts.get(key)?.humanRevoked === true
+  }
+
+  /**
+   * Synchronously fence admission for an attempt before awaiting async browser
+   * teardown (`endAttempt`). Deterministic first-reason precedence preserves
+   * whichever terminal barrier tripped first (`task_canceled` vs `lease_lost`).
+   */
+  fenceAttemptSync(attemptKey: string, reason: DesktopGrantEndReason): void {
+    const attempt = this.attempts.get(attemptKey)
+    if (!attempt) return
+    if (attempt.fencedReason === null) {
+      attempt.fencedReason = reason
+    }
+    if (reason === 'human_revoked') {
+      attempt.humanRevoked = true
+    }
+    if (attempt.pendingRequest && attempt.pendingRequest.settled === null) {
+      this.settlePendingRequest(attempt.pendingRequest, {
+        status:
+          attempt.fencedReason === 'lease_lost' ? 'lease_lost' : 'revoked',
+        reason: `Attempt ended (${attempt.fencedReason}).`,
+      })
+    }
+  }
+
+  /**
+   * Inspect an attempt's current broker session state for the per-attempt
+   * stdio MCP bridge. Sweeps monotonic grant/request TTLs first.
+   */
+  getAttemptSessionState(attemptKey: string): {
+    readonly exists: boolean
+    readonly fencedReason: DesktopGrantEndReason | null
+    readonly humanRevoked: boolean
+    readonly activeGrant: {
+      readonly grantId: string
+      readonly session: DesktopBrokerSession
+      readonly revoked: boolean
+    } | null
+  } {
+    this.sweepExpired()
+    const attempt = this.attempts.get(attemptKey)
+    if (!attempt) {
+      return {
+        exists: false,
+        fencedReason: null,
+        humanRevoked: false,
+        activeGrant: null,
+      }
+    }
+    return {
+      exists: true,
+      fencedReason: attempt.fencedReason,
+      humanRevoked: attempt.humanRevoked,
+      activeGrant: attempt.activeGrant
+        ? {
+            grantId: attempt.activeGrant.grantId,
+            session: attempt.activeGrant.session,
+            revoked: attempt.activeGrant.revoked,
+          }
+        : null,
+    }
   }
 
   async attachGrant(
@@ -698,15 +761,36 @@ export class DesktopHandoffControlHub {
   ): Promise<void> {
     const attempt = this.attempts.get(attemptKey)
     if (!attempt) return
-    if (attempt.pendingRequest && attempt.pendingRequest.settled === null) {
-      this.settlePendingRequest(attempt.pendingRequest, {
-        status: reason === 'lease_lost' ? 'lease_lost' : 'revoked',
-        reason: `Attempt ended (${reason}).`,
-      })
-    }
+    this.fenceAttemptSync(attemptKey, reason)
+    const effectiveReason = attempt.fencedReason ?? reason
     if (attempt.activeGrant && !attempt.activeGrant.revoked) {
-      await this.revokeGrantInternal(attempt.activeGrant.grantId, reason)
+      await this.revokeGrantInternal(
+        attempt.activeGrant.grantId,
+        effectiveReason,
+      )
     }
+  }
+
+  /**
+   * Remove a finished attempt's in-memory records after `endAttempt()` settles.
+   */
+  unregisterAttempt(attemptKey: string): void {
+    const attempt = this.attempts.get(attemptKey)
+    if (!attempt) return
+    if (attempt.activeGrant) {
+      this.grantsById.delete(attempt.activeGrant.grantId)
+    }
+    for (const [msgId, req] of this.requestsByMessageId.entries()) {
+      if (req.attemptKey === attemptKey) {
+        this.requestsByMessageId.delete(msgId)
+      }
+    }
+    for (const [reqId, req] of this.requestsByRequestId.entries()) {
+      if (req.attemptKey === attemptKey) {
+        this.requestsByRequestId.delete(reqId)
+      }
+    }
+    this.attempts.delete(attemptKey)
   }
 
   /**

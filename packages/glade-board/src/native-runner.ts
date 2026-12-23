@@ -23,6 +23,7 @@ export async function runNativeProviderTurn(opts: {
     | 'default'
     | 'scratch'
   readonly codexResume?: CodexResume | undefined
+  readonly desktopMcpPath?: string | undefined
   readonly env: NodeJS.ProcessEnv
   readonly signal: AbortSignal
 }): Promise<TurnExecutionResult> {
@@ -38,6 +39,7 @@ export async function runNativeProviderTurn(opts: {
     workspace,
     workspaceSource,
     codexResume,
+    desktopMcpPath,
     env,
     signal,
   } = opts
@@ -84,6 +86,9 @@ export async function runNativeProviderTurn(opts: {
     }
   }
   cliArgs.push('--task', taskFile, '--run-dir', subRunDir)
+  if (desktopMcpPath) {
+    cliArgs.push('--desktop-mcp', desktopMcpPath)
+  }
 
   if (signal.aborted) {
     return {

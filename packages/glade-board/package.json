@@ -127,6 +127,14 @@
     "./handoff-cli": {
       "types": "./dist/handoff-cli.d.ts",
       "default": "./dist/handoff-cli.js"
+    },
+    "./desktop-shim": {
+      "types": "./dist/desktop-shim.d.ts",
+      "default": "./dist/desktop-shim.js"
+    },
+    "./desktop-runtime": {
+      "types": "./dist/desktop-runtime.d.ts",
+      "default": "./dist/desktop-runtime.js"
     }
   },
   "files": [

@@ -1,6 +1,9 @@
-use crate::provider_io::{
-    create_json_exclusive, now_iso, now_ms, process_alive, read_json_opt, wait_with_timeout,
-    write_atomic, write_json_atomic,
+use crate::{
+    desktop_mcp::DesktopMcpServerConfig,
+    provider_io::{
+        create_json_exclusive, now_iso, now_ms, process_alive, read_json_opt, wait_with_timeout,
+        write_atomic, write_json_atomic,
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +33,7 @@ const HELP: &str = "Usage: glade-worker claude <command> [options]\n\n\
   run       --run-dir ABS --cwd ABS --task FILE [--expect PATH]... [--resume-from OLD-RUN-DIR]\n\
             [--timeout-seconds N] [--shutdown-seconds N] [--max-turns N] [--max-budget-usd N]\n\
             [--tools CSV] [--allowed-tools CSV] [--background-tasks inherit|disabled] [--model ID] [--lock-dir ABS]\n\
-            [--claude-bin PATH] [--claude-prefix-arg ARG]...\n\
+            [--claude-bin PATH] [--claude-prefix-arg ARG]... [--desktop-mcp ABS]\n\
   steer     --run-dir ABS --task FILE [--id UUID] [--priority next|later|now]\n\
             [--replace-expect PATH]... [--wait-seconds N]\n\
   status    --run-dir ABS\n\
@@ -227,7 +230,8 @@ fn parse_args(cmd: &str, argv: &[String]) -> Result<ParsedArgs, String> {
                 "run",
                 "run-dir" | "cwd" | "task" | "resume-from" | "timeout-seconds"
                 | "shutdown-seconds" | "max-turns" | "max-budget-usd" | "tools"
-                | "allowed-tools" | "model" | "background-tasks" | "lock-dir" | "claude-bin",
+                | "allowed-tools" | "model" | "background-tasks" | "lock-dir" | "claude-bin"
+                | "desktop-mcp",
             )
             | ("steer", "run-dir" | "task" | "id" | "priority" | "wait-seconds")
             | ("status", "run-dir")
@@ -368,6 +372,15 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
     {
         return Err("--background-tasks must be inherit or disabled".into());
     }
+
+    let desktop_mcp = o
+        .singles
+        .get("desktop-mcp")
+        .map(|raw| {
+            let p = abs_path(raw, "--desktop-mcp")?;
+            DesktopMcpServerConfig::load_from_path(&p)
+        })
+        .transpose()?;
 
     let (cwd, model, tools, allowed_tools, claude_bin, claude_prefix, lock_dir, background_tasks, session_id, resume_from) =
         if let Some(prev_raw) = o.singles.get("resume-from") {
@@ -512,7 +525,22 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
         )
     })?;
 
-    let mcp_file = run_dir.join("empty-mcp.json");
+    let mcp_file = if desktop_mcp.is_some() {
+        run_dir.join("desktop-mcp-config.json")
+    } else {
+        run_dir.join("empty-mcp.json")
+    };
+    let effective_allowed_tools = match &desktop_mcp {
+        Some(cfg) => {
+            let pattern = cfg.claude_allowed_tool_pattern();
+            if allowed_tools.split(',').any(|t| t == pattern) {
+                allowed_tools.clone()
+            } else {
+                format!("{allowed_tools},{pattern}")
+            }
+        }
+        None => allowed_tools.clone(),
+    };
     let intent_file = run_dir.join("intent.json");
     let state_file = run_dir.join("state.json");
     let completion_file = run_dir.join("completion.json");
@@ -554,7 +582,7 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
         "--tools".to_string(),
         tools.clone(),
         "--allowedTools".to_string(),
-        allowed_tools.clone(),
+        effective_allowed_tools,
         "--permission-mode".to_string(),
         "dontAsk".to_string(),
         "--permission-prompts".to_string(),
@@ -583,6 +611,7 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
             "lockDir": lock_dir,
             "safeMode": true,
             "strictMcp": true,
+            "desktopMcp": desktop_mcp.is_some(),
             "chrome": false,
             "permissionMode": "dontAsk",
             "permissionPrompts": "none",
@@ -608,7 +637,14 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
         return Err(e);
     }
     let _ = fs::write(run_dir.join("prompt.txt"), &task_bytes);
-    let _ = fs::write(&mcp_file, "{\"mcpServers\":{}}\n");
+    if let Some(cfg) = &desktop_mcp {
+        if let Err(e) = create_json_exclusive(&mcp_file, &cfg.claude_mcp_config_json()) {
+            release_session_lock(&lock_file, &run_id);
+            return Err(e);
+        }
+    } else {
+        let _ = fs::write(&mcp_file, "{\"mcpServers\":{}}\n");
+    }
     let _ = fs::create_dir_all(run_dir.join("mailbox"));
 
     let mut failures: Vec<Value> = Vec::new();
@@ -1094,5 +1130,27 @@ mod tests {
         assert_eq!(parse_csv("Read, Write", false, "--tools").unwrap(), "Read,Write");
         assert!(parse_csv("Read,Bash(git status)", true, "--allowed-tools").is_ok());
         assert!(parse_csv("123bad", false, "--tools").is_err());
+    }
+
+    #[test]
+    fn run_args_accept_desktop_mcp_descriptor_path() {
+        let parsed = parse_args(
+            "run",
+            &[
+                "--run-dir".into(),
+                "/tmp/run".into(),
+                "--cwd".into(),
+                "/tmp/work".into(),
+                "--task".into(),
+                "/tmp/task.txt".into(),
+                "--desktop-mcp".into(),
+                "/tmp/desktop-mcp.json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.singles.get("desktop-mcp").map(String::as_str),
+            Some("/tmp/desktop-mcp.json")
+        );
     }
 }
