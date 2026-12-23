@@ -169,11 +169,11 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          # Temporarily pinned off `macos-latest` (`macos-26`) due to GitHub hosted
-          # macOS arm64 queue exhaustion (15m acquisition timeouts). Switch back to
-          # `macos-latest` once hosted macOS capacity stabilizes (`macos-15` is
-          # scheduled for deprecation Aug 2, 2027 / retirement Nov 29, 2027).
-          - macos-15
+          # Temporarily pinned to `macos-15-intel` due to GitHub hosted macOS
+          # arm64 queue exhaustion (15m acquisition timeouts on both `macos-26`
+          # and `macos-15`). Switch back to `macos-latest` once hosted macOS
+          # arm64 capacity stabilizes (matches `release.yml`).
+          - macos-15-intel
           - windows-latest
 
     steps:
