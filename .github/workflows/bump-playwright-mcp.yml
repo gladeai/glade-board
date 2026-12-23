@@ -1,0 +1,131 @@
+name: Bump and Vet @playwright/mcp
+
+on:
+  schedule:
+    # Weekly Monday 09:17 UTC check for new @playwright/mcp releases.
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      target_version:
+        description: 'Optional exact @playwright/mcp version to vet (defaults to npm latest)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bump-and-vet:
+    name: Check, vet live Chrome contract, and open PR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Check npm for newer @playwright/mcp version
+        id: check
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.target_version }}" ]; then
+            INFO="$(node scripts/bump-playwright-mcp.ts --check --target "${{ inputs.target_version }}")"
+          else
+            INFO="$(node scripts/bump-playwright-mcp.ts --check)"
+          fi
+          echo "$INFO"
+          CURRENT="$(node -e "console.log(JSON.parse(process.argv[1]).currentVersion)" "$INFO")"
+          LATEST="$(node -e "console.log(JSON.parse(process.argv[1]).latestVersion)" "$INFO")"
+          UPDATE="$(node -e "console.log(JSON.parse(process.argv[1]).updateAvailable)" "$INFO")"
+          CORE="$(node -e "console.log(JSON.parse(process.argv[1]).playwrightCoreVersion)" "$INFO")"
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "update=$UPDATE" >> "$GITHUB_OUTPUT"
+          echo "core=$CORE" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        if: steps.check.outputs.update == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        if: steps.check.outputs.update == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify branded Google Chrome is installed
+        if: steps.check.outputs.update == 'true'
+        shell: bash
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            echo "google-chrome not preinstalled; installing stable Chrome package..."
+            curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get update
+            sudo apt-get install -y /tmp/chrome.deb
+            rm -f /tmp/chrome.deb
+          fi
+          google-chrome --version
+
+      - name: Apply @playwright/mcp pin and doctor.rs allowlist bump
+        if: steps.check.outputs.update == 'true'
+        shell: bash
+        run: |
+          node scripts/bump-playwright-mcp.ts --apply "${{ steps.check.outputs.latest }}"
+          pnpm install --no-frozen-lockfile
+
+      - name: Run full verification and mandatory live Chrome/CDP/handoff contract suite
+        if: steps.check.outputs.update == 'true'
+        env:
+          GLADE_DESKTOP_REQUIRE_CHROME: '1'
+        run: |
+          pnpm verify
+
+      - name: Open or update vetted bump PR
+        if: steps.check.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          CURRENT="${{ steps.check.outputs.current }}"
+          LATEST="${{ steps.check.outputs.latest }}"
+          CORE="${{ steps.check.outputs.core }}"
+          BRANCH="chore/bump-playwright-mcp-${LATEST}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "$BRANCH" 2>/dev/null || true
+          git checkout -B "$BRANCH"
+          git add packages/desktop/package.json crates/glade-worker/src/doctor.rs pnpm-lock.yaml
+          git commit -m "chore(desktop): bump and vet @playwright/mcp to ${LATEST}"
+          git push --force-with-lease origin "$BRANCH"
+
+          TITLE="chore(desktop): bump and vet @playwright/mcp to ${LATEST}"
+          BODY="$(cat <<EOF
+          ## Summary
+          - Bumps pinned \`@playwright/mcp\` from \`${CURRENT}\` to \`${LATEST}\` (\`playwright-core\` \`${CORE}\`) in \`packages/desktop/package.json\` and \`pnpm-lock.yaml\`.
+          - Updates \`VERIFIED_PLAYWRIGHT_MCP_VERSIONS\` in \`crates/glade-worker/src/doctor.rs\`.
+
+          ## Verification
+          - \`GLADE_DESKTOP_REQUIRE_CHROME=1 pnpm verify\` passed on \`ubuntu-latest\` with branded Google Chrome, exercising:
+            - zero-SDK \`createConnection()\` embedding and positive tool/arg allowlist
+            - browser-level CDP \`Fetch.enable\` origin fence, pre-hop \`302\`/\`307\` redirect blocking, popup/iframe/denylist isolation, and WebSocket fencing
+            - blind handoff disposal drain, clean-page rotation, per-epoch \`outputDir\`, and stale-ref rejection
+          EOF
+          )"
+
+          if gh pr view "$BRANCH" >/dev/null 2>&1; then
+            gh pr edit "$BRANCH" --title "$TITLE" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          fi

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { runAgentDelegationDoctor } from '../src/executor.ts'
 import { toWorkerDesktopPresence } from '../src/presence.ts'
@@ -15,6 +17,17 @@ import {
 import { resolveGladeWorkerBinary } from '../src/worker-bin.ts'
 
 const execFileAsync = promisify(execFile)
+
+const DESKTOP_PKG_JSON = JSON.parse(
+  readFileSync(
+    fileURLToPath(new URL('../../desktop/package.json', import.meta.url)),
+    'utf8',
+  ),
+) as { readonly dependencies: Readonly<Record<string, string>> }
+const PINNED_PLAYWRIGHT_MCP_VERSION =
+  DESKTOP_PKG_JSON.dependencies['@playwright/mcp']!
+const PINNED_PLAYWRIGHT_CORE_VERSION =
+  DESKTOP_PKG_JSON.dependencies['playwright-core']!
 
 const REQUIRED_BROWSER_FEATURES = [
   'playwright-mcp-embed',
@@ -58,7 +71,7 @@ async function createDesktopFixture(opts: {
     JSON.stringify(
       {
         name: '@playwright/mcp',
-        version: opts.mcpVersion ?? '0.0.88',
+        version: opts.mcpVersion ?? PINNED_PLAYWRIGHT_MCP_VERSION,
         main: 'index.js',
       },
       null,
@@ -80,7 +93,7 @@ async function createDesktopFixture(opts: {
       JSON.stringify(
         {
           name: 'playwright-core',
-          version: '1.67.0-alpha-2026-12-17',
+          version: PINNED_PLAYWRIGHT_CORE_VERSION,
         },
         null,
         2,
@@ -306,7 +319,7 @@ remote_confirm = true
       assert.equal(offReport.desktop?.mode, 'off')
       assert.equal(offReport.desktop?.reason, 'desktop_disabled')
 
-      // 2. Ready with verified @playwright/mcp@0.0.88 fixture and branded Chrome
+      // 2. Ready with verified @playwright/mcp fixture and branded Chrome
       const readyDir = join(dir, 'ready-fixture')
       const { pkgDir, chromeBin } = await createDesktopFixture({
         root: readyDir,
@@ -343,7 +356,10 @@ allowed_origins = ["http://localhost:3000"]
       assert.equal(readyReport.desktop.ready, true)
       assert.equal(readyReport.desktop.status, 'ready')
       assert.equal(readyReport.desktop.backend?.name, '@playwright/mcp')
-      assert.equal(readyReport.desktop.backend?.version, '0.0.88')
+      assert.equal(
+        readyReport.desktop.backend?.version,
+        PINNED_PLAYWRIGHT_MCP_VERSION,
+      )
       assert.deepEqual(
         readyReport.desktop.verifiedFeatures,
         REQUIRED_BROWSER_FEATURES,
@@ -364,7 +380,7 @@ allowed_origins = ["http://localhost:3000"]
         status: 'ready',
         backend: {
           name: '@playwright/mcp',
-          version: '0.0.88',
+          version: PINNED_PLAYWRIGHT_MCP_VERSION,
           verifiedFeatures: [...REQUIRED_BROWSER_FEATURES],
         },
         verifiedFeatures: [...REQUIRED_BROWSER_FEATURES],
@@ -374,7 +390,7 @@ allowed_origins = ["http://localhost:3000"]
       const unverifiedDir = join(dir, 'unverified-fixture')
       const unverifiedFixture = await createDesktopFixture({
         root: unverifiedDir,
-        mcpVersion: '0.0.89',
+        mcpVersion: '99.0.0-unverified',
       })
       const unverifiedReport = await runAgentDelegationDoctor({
         binaryPath,
@@ -389,7 +405,7 @@ allowed_origins = ["http://localhost:3000"]
       assert.equal(unverifiedReport.desktop?.status, 'degraded')
       assert.equal(
         unverifiedReport.desktop?.reason,
-        'playwright_mcp_version_unverified:0.0.89',
+        'playwright_mcp_version_unverified:99.0.0-unverified',
       )
 
       // 4. Degraded on missing Chrome
@@ -427,6 +443,32 @@ allowed_origins = ["https://workbench.localhost"]
       assert.equal(invalidReport.desktop?.ready, false)
       assert.equal(invalidReport.desktop?.status, 'degraded')
       assert.equal(invalidReport.desktop?.reason, 'desktop_config_invalid')
+
+      // 6. Real workspace `packages/desktop` package passes doctor's static feature probe
+      const realDesktopPkgDir = fileURLToPath(
+        new URL('../../desktop', import.meta.url),
+      )
+      const realReport = await runAgentDelegationDoctor({
+        binaryPath,
+        configPath: browserPath,
+        env: {
+          ...process.env,
+          GLADE_DESKTOP_PACKAGE_DIR: realDesktopPkgDir,
+          GLADE_CHROME_BIN: chromeBin,
+        },
+      })
+      assert.equal(realReport.configError, null)
+      assert.equal(realReport.desktop?.ready, true)
+      assert.equal(realReport.desktop?.status, 'ready')
+      assert.equal(realReport.desktop?.backend?.name, '@playwright/mcp')
+      assert.equal(
+        realReport.desktop?.backend?.version,
+        PINNED_PLAYWRIGHT_MCP_VERSION,
+      )
+      assert.deepEqual(
+        realReport.desktop?.verifiedFeatures,
+        REQUIRED_BROWSER_FEATURES,
+      )
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

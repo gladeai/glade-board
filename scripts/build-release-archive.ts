@@ -190,9 +190,7 @@ async function fetchVerifiedNodeBinary(
   if (!needsDownload) {
     const cachedSha = await sha256File(cachedArchive)
     if (cachedSha !== expectedSha) {
-      console.log(
-        `==> Cached ${distName} checksum mismatch; re-downloading...`,
-      )
+      console.log(`==> Cached ${distName} checksum mismatch; re-downloading...`)
       needsDownload = true
     }
   }
@@ -323,14 +321,20 @@ function resolveDependencyPackageJson(
   }
 }
 
+interface CopyDepRoot {
+  readonly pkgJsonPath: string
+  readonly parentDestDir: string | null
+}
+
 async function copyProductionDependencies(
-  rootPkgJsonPath: string,
+  roots: readonly CopyDepRoot[],
   runtimeNodeModulesDir: string,
+  prePopulatedTopLevel?: ReadonlyMap<string, string>,
 ): Promise<number> {
   await mkdir(runtimeNodeModulesDir, { recursive: true })
 
   // Map top-level package name -> realpath already copied into runtime/node_modules/<name>
-  const topLevelCopied = new Map<string, string>()
+  const topLevelCopied = new Map<string, string>(prePopulatedTopLevel)
   // Avoid infinite cycles on (realPkgDir -> targetDestDir)
   const visitedDest = new Set<string>()
   let count = 0
@@ -388,7 +392,9 @@ async function copyProductionDependencies(
     }
   }
 
-  await walk(rootPkgJsonPath, null)
+  for (const root of roots) {
+    await walk(root.pkgJsonPath, root.parentDestDir)
+  }
   return count
 }
 
@@ -483,6 +489,9 @@ async function main(): Promise<void> {
   const boardPkgDir = join(repoRoot, 'packages', 'glade-board')
   const boardPkgJsonPath = join(boardPkgDir, 'package.json')
   const boardDistDir = join(boardPkgDir, 'dist')
+  const desktopPkgDir = join(repoRoot, 'packages', 'desktop')
+  const desktopPkgJsonPath = join(desktopPkgDir, 'package.json')
+  const desktopDistDir = join(desktopPkgDir, 'dist')
 
   const boardPkg = JSON.parse(
     await readFile(boardPkgJsonPath, 'utf8'),
@@ -511,6 +520,11 @@ async function main(): Promise<void> {
   if (!existsSync(join(boardDistDir, 'inspector', 'app.js'))) {
     throw new Error(
       `Built inspector asset not found at ${join(boardDistDir, 'inspector', 'app.js')}. Run \`pnpm build\` first.`,
+    )
+  }
+  if (!existsSync(join(desktopDistDir, 'index.js'))) {
+    throw new Error(
+      `Built desktop broker not found at ${join(desktopDistDir, 'index.js')}. Run \`pnpm build\` first.`,
     )
   }
 
@@ -578,14 +592,45 @@ async function main(): Promise<void> {
     )
     await copyRuntimeTree(boardDistDir, join(stageRuntimeDir, 'dist'))
 
-    // 4. Symlink-free dereferenced production node_modules (including @vercel/board + inspector assets)
-    const depCount = await copyProductionDependencies(
-      boardPkgJsonPath,
-      join(stageRuntimeDir, 'node_modules'),
+    // 4. Symlink-free dereferenced production node_modules (including @vercel/board,
+    //    @gladeai/glade-board-desktop, and its pinned @playwright/mcp runtime)
+    const runtimeNodeModulesDir = join(stageRuntimeDir, 'node_modules')
+    const stagedDesktopPkgDir = join(
+      runtimeNodeModulesDir,
+      '@gladeai',
+      'glade-board-desktop',
     )
+    await mkdir(stagedDesktopPkgDir, { recursive: true })
+    await copyFile(
+      desktopPkgJsonPath,
+      join(stagedDesktopPkgDir, 'package.json'),
+    )
+    if (existsSync(join(desktopPkgDir, 'LICENSE'))) {
+      await copyFile(
+        join(desktopPkgDir, 'LICENSE'),
+        join(stagedDesktopPkgDir, 'LICENSE'),
+      )
+    }
+    await copyRuntimeTree(desktopDistDir, join(stagedDesktopPkgDir, 'dist'))
+
+    const prePopulated = new Map<string, string>([
+      ['@gladeai/glade-board-desktop', realpathSync(desktopPkgDir)],
+    ])
+    const depCount =
+      1 +
+      (await copyProductionDependencies(
+        [
+          { pkgJsonPath: boardPkgJsonPath, parentDestDir: null },
+          {
+            pkgJsonPath: desktopPkgJsonPath,
+            parentDestDir: stagedDesktopPkgDir,
+          },
+        ],
+        runtimeNodeModulesDir,
+        prePopulated,
+      ))
     const vbCliPath = join(
-      stageRuntimeDir,
-      'node_modules',
+      runtimeNodeModulesDir,
       '@vercel',
       'board',
       'dist',
@@ -595,6 +640,29 @@ async function main(): Promise<void> {
       throw new Error(
         `Staged runtime is missing @vercel/board CLI at ${vbCliPath}`,
       )
+    }
+    const stagedDesktopEntry = join(stagedDesktopPkgDir, 'dist', 'index.js')
+    const stagedPlaywrightMcp = join(
+      runtimeNodeModulesDir,
+      '@playwright',
+      'mcp',
+      'package.json',
+    )
+    const stagedPlaywrightCore = join(
+      runtimeNodeModulesDir,
+      'playwright-core',
+      'package.json',
+    )
+    for (const requiredPath of [
+      stagedDesktopEntry,
+      stagedPlaywrightMcp,
+      stagedPlaywrightCore,
+    ]) {
+      if (!existsSync(requiredPath)) {
+        throw new Error(
+          `Staged desktop runtime is missing required artifact at ${requiredPath}`,
+        )
+      }
     }
 
     // 5. Pack archive and update SHA256SUMS

@@ -218,6 +218,22 @@ jobs:
           # Verify with an empty PATH so nothing leaks from the runner's Node install.
           PATH="/usr/bin:/bin" "$SMOKE_DIR/bin/glade-board" --version | grep -F "$VERSION"
           PATH="/usr/bin:/bin" "$SMOKE_DIR/bin/glade-board" --help | grep -F "glade-board"
+          # Verify bundled desktop broker runtime resolves cleanly via sibling ../runtime/node_modules.
+          test -f "$SMOKE_DIR/runtime/node_modules/@gladeai/glade-board-desktop/dist/index.js"
+          test -f "$SMOKE_DIR/runtime/node_modules/@playwright/mcp/package.json"
+          test -f "$SMOKE_DIR/runtime/node_modules/playwright-core/package.json"
+          printf '[desktop]\nmode = "browser"\n' > "$SMOKE_DIR/desktop.toml"
+          printf '#!/bin/sh\nexit 0\n' > "$SMOKE_DIR/fake-chrome"
+          chmod +x "$SMOKE_DIR/fake-chrome"
+          DOCTOR_JSON="$(PATH="/usr/bin:/bin" GLADE_CHROME_BIN="$SMOKE_DIR/fake-chrome" "$SMOKE_DIR/bin/glade-board" doctor --config "$SMOKE_DIR/desktop.toml" --json)"
+          printf '%s\n' "$DOCTOR_JSON" | "$SMOKE_DIR/runtime/node" -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (!report.desktop?.ready || report.desktop.status !== "ready") {
+              console.error("Bundled desktop doctor check failed:", report.desktop);
+              process.exit(1);
+            }
+          '
 
       - name: Upload release archives artifact
         uses: actions/upload-artifact@v6
@@ -230,7 +246,7 @@ jobs:
         if: needs.prepare.outputs.dry_run == 'true'
         shell: bash
         run: |
-          for dir in packages/protocol packages/glade-board; do
+          for dir in packages/protocol packages/desktop packages/glade-board; do
             echo "==> dry-run pack: $dir"
             (cd "$dir" && pnpm pack --dry-run)
           done
@@ -262,6 +278,10 @@ jobs:
           PROTOCOL_TGZ="$(pnpm --dir packages/protocol pack --pack-destination "$PACK_DIR" | tail -n 1)"
           npm publish "$PROTOCOL_TGZ" --provenance --access public
 
+          echo "==> Publishing @gladeai/glade-board-desktop"
+          DESKTOP_TGZ="$(pnpm --dir packages/desktop pack --pack-destination "$PACK_DIR" | tail -n 1)"
+          npm publish "$DESKTOP_TGZ" --provenance --access public
+
           echo "==> Publishing @gladeai/glade-board"
           BOARD_TGZ="$(pnpm --dir packages/glade-board pack --pack-destination "$PACK_DIR" | tail -n 1)"
           npm publish "$BOARD_TGZ" --provenance --access public
@@ -273,6 +293,7 @@ jobs:
           VERSION="${{ needs.prepare.outputs.version }}"
           PENDING=(
             "@gladeai/glade-board-protocol"
+            "@gladeai/glade-board-desktop"
             "@gladeai/glade-board"
           )
           DEADLINE=$((SECONDS + 600))

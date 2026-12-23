@@ -1,0 +1,57 @@
+{
+  "name": "@gladeai/glade-board-desktop",
+  "version": "0.5.3",
+  "type": "module",
+  "description": "Dedicated-profile Playwright browser broker core for lease-bound glade-board desktop grants",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gladeai/glade-board.git",
+    "directory": "packages/desktop"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "gladeDesktop": {
+    "verifiedFeatures": [
+      "playwright-mcp-embed",
+      "private-pipe-launch",
+      "cdp-fetch-origin-fence",
+      "tool-and-arg-allowlist",
+      "blind-handoff"
+    ]
+  },
+  "files": [
+    "dist",
+    "src",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "lint": "oxlint --deny-warnings .",
+    "format:check": "oxfmt --check ."
+  },
+  "dependencies": {
+    "@gladeai/glade-board-protocol": "workspace:*",
+    "@playwright/mcp": "0.0.88",
+    "playwright-core": "1.67.0-alpha-2026-12-17"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.4",
+    "oxfmt": "0.73.0",
+    "oxlint": "1.88.0",
+    "typescript": "5.9.3"
+  }
+}
