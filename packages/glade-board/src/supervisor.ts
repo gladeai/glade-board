@@ -39,6 +39,7 @@ import {
 import { syncBoardServiceRegistration } from './service.ts'
 import {
   createSessionRegistry,
+  DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS,
   handlePendingSessionRpcRequests,
   publishMachineSessionPresence,
   watchSessions,
@@ -117,6 +118,11 @@ export interface RunSupervisedWorkersOptions {
    * before reconnecting. Defaults to `SESSION_RPC_FALLBACK_INTERVAL_MS` (60s).
    */
   readonly rpcFallbackIntervalMs?: number | undefined
+  /**
+   * Minimum interval between `sessions/presence` publishes triggered by watch
+   * bursts. Defaults to `DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS` (15s).
+   */
+  readonly sessionPresenceMinPublishIntervalMs?: number | undefined
   /** Optional session registry override for deterministic testing. */
   readonly sessionRegistry?: SessionRegistry | undefined
   /**
@@ -718,10 +724,20 @@ export async function runSupervisedWorkers(
     !opts.drainSignal?.aborted &&
     !pendingFleetUpdate
 
+  let sessionPresenceDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+  const clearSessionPresenceDebounce = () => {
+    if (sessionPresenceDebounceTimer) {
+      clearTimeout(sessionPresenceDebounceTimer)
+      sessionPresenceDebounceTimer = null
+    }
+  }
+
   const flushWatchedSessionPresence = async () => {
     if (!watchedSnapshotReady || !canRunSessionPresence()) {
       return
     }
+    clearSessionPresenceDebounce()
     if (sessionPresenceInFlight) {
       sessionPresenceState.pending = true
       return
@@ -736,10 +752,25 @@ export async function runSupervisedWorkers(
           sessions: [...watchedSessions.values()],
           lastDigest: lastSessionDigest,
           lastPublishedAtMs: lastSessionPublishedAtMs,
+          minPublishIntervalMs:
+            opts.sessionPresenceMinPublishIntervalMs ??
+            DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS,
         })
         lastSessionDigest = published.digest
         lastSessionPublishedAtMs = published.publishedAtMs
         loggedSessionPresenceError = false
+        if (
+          published.deferredMs !== undefined &&
+          published.deferredMs > 0 &&
+          canRunSessionPresence()
+        ) {
+          clearSessionPresenceDebounce()
+          sessionPresenceDebounceTimer = setTimeout(() => {
+            sessionPresenceDebounceTimer = null
+            void flushWatchedSessionPresence()
+          }, published.deferredMs)
+          break
+        }
       } while (sessionPresenceState.pending && canRunSessionPresence())
     } catch (err) {
       if (!loggedSessionPresenceError) {
@@ -771,6 +802,7 @@ export async function runSupervisedWorkers(
     })
 
   const stopSessionPresenceWatcher = () => {
+    clearSessionPresenceDebounce()
     if (sessionWatchCtrl) {
       sessionWatchCtrl.abort()
       sessionWatchCtrl = null

@@ -13,6 +13,7 @@ export const CANONICAL_HOST_IDS = [
   'claude-code',
   'codex',
   'copilot',
+  'vscode-copilot',
 ] as const
 
 export type CanonicalHostId = (typeof CANONICAL_HOST_IDS)[number]
@@ -128,12 +129,27 @@ export function detectHarnessFromEnv(
       matchedEnv: 'CODEX_THREAD_ID',
     }
   }
-  if (nonEmpty(env.GITHUB_COPILOT_CLI) || nonEmpty(env.COPILOT_CLI)) {
+  const copilotSession = nonEmpty(env.COPILOT_AGENT_SESSION_ID)
+  if (env.AI_AGENT?.trim() === 'github_copilot_vscode_agent') {
+    return {
+      host: 'vscode-copilot',
+      ...(copilotSession ? { sessionId: copilotSession } : {}),
+      matchedEnv: 'AI_AGENT',
+    }
+  }
+  if (
+    nonEmpty(env.GITHUB_COPILOT_CLI) ||
+    nonEmpty(env.COPILOT_CLI) ||
+    copilotSession
+  ) {
     return {
       host: 'copilot',
+      ...(copilotSession ? { sessionId: copilotSession } : {}),
       matchedEnv: nonEmpty(env.GITHUB_COPILOT_CLI)
         ? 'GITHUB_COPILOT_CLI'
-        : 'COPILOT_CLI',
+        : nonEmpty(env.COPILOT_CLI)
+          ? 'COPILOT_CLI'
+          : 'COPILOT_AGENT_SESSION_ID',
     }
   }
   return undefined

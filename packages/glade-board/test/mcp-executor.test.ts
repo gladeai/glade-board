@@ -11,8 +11,9 @@ import {
   startLocalBoard,
   stopLocalBoard,
 } from '../src/local.ts'
-import { handleBoardMcpToolCall } from '../src/mcp.ts'
+import { handleBoardMcpToolCall, listBoardMcpTools } from '../src/mcp.ts'
 import { publishWorkerPresence } from '../src/presence.ts'
+import { createSessionRegistry } from '../src/sessions.ts'
 import { createFileClaimStore, runWorkerTask } from '../src/worker.ts'
 
 describe('MCP caller + agent-delegation executor end-to-end on live vb serve', () => {
@@ -20,6 +21,22 @@ describe('MCP caller + agent-delegation executor end-to-end on live vb serve', (
     const tmpHome = await mkdtemp(join(tmpdir(), 'glade-board-mcp-'))
     const port = 4300 + Math.floor(Math.random() * 400)
     const prevBoardUrl = process.env.BOARD_URL
+    const harnessEnvKeys = [
+      'AI_AGENT',
+      'COPILOT_CLI',
+      'GITHUB_COPILOT_CLI',
+      'COPILOT_AGENT_SESSION_ID',
+      'ANTIGRAVITY_AGENT',
+      'ANTIGRAVITY_CONVERSATION_ID',
+      'CLAUDECODE',
+      'CLAUDE_CODE_ENTRYPOINT',
+      'CODEX_THREAD_ID',
+    ] as const
+    const savedHarnessEnv = new Map<string, string | undefined>()
+    for (const k of harnessEnvKeys) {
+      savedHarnessEnv.set(k, process.env[k])
+      delete process.env[k]
+    }
     delete process.env.BOARD_URL
 
     try {
@@ -404,6 +421,10 @@ projects = ["agent-plugins"]
       await stopLocalBoard({ rootDir: tmpHome })
       if (prevBoardUrl === undefined) delete process.env.BOARD_URL
       else process.env.BOARD_URL = prevBoardUrl
+      for (const [k, v] of savedHarnessEnv.entries()) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
       await rm(tmpHome, {
         recursive: true,
         force: true,
@@ -507,5 +528,154 @@ model = "claude-test"
         retryDelay: 100,
       })
     }
+  })
+
+  it('exposes read-only session_list and session_read to interactive leads and fences delegated workers fail-closed', async () => {
+    const nowIso = new Date().toISOString()
+    const registry = createSessionRegistry({
+      machineId: 'mac:Local',
+      localProviders: [
+        {
+          host: 'vscode-copilot',
+          hostLabel: 'VS Code Copilot',
+          capabilities: {
+            transcript: true,
+            stream: false,
+            reply: false,
+            approvals: false,
+          },
+          async listSessions() {
+            return [
+              {
+                host: 'vscode-copilot',
+                nativeId: 'vsc-1',
+                hostLabel: 'VS Code Copilot',
+                title: 'Mode 1 sprint',
+                project: 'gladeai/glade-board',
+                status: 'running',
+                updatedAt: nowIso,
+                capabilities: {
+                  transcript: true,
+                  stream: false,
+                  reply: false,
+                  approvals: false,
+                },
+              },
+            ]
+          },
+          async readTranscript(nativeId) {
+            if (nativeId !== 'vsc-1') return { status: 'not_found' }
+            return {
+              status: 'ok',
+              page: {
+                host: 'vscode-copilot',
+                nativeId: 'vsc-1',
+                turns: [
+                  {
+                    id: 't1',
+                    role: 'user',
+                    author: 'You',
+                    at: nowIso,
+                    text: 'Ship Phase A',
+                  },
+                ],
+                hasMore: false,
+                updatedAt: nowIso,
+              },
+            }
+          },
+        },
+        {
+          host: 'antigravity',
+          hostLabel: 'Antigravity',
+          capabilities: {
+            transcript: true,
+            stream: false,
+            reply: false,
+            approvals: false,
+          },
+          async listSessions() {
+            return [
+              {
+                host: 'antigravity',
+                nativeId: 'agy-1',
+                hostLabel: 'Antigravity',
+                title: 'Other project',
+                project: 'gladeai/workbench',
+                status: 'idle',
+                updatedAt: nowIso,
+                capabilities: {
+                  transcript: true,
+                  stream: false,
+                  reply: false,
+                  approvals: false,
+                },
+              },
+            ]
+          },
+          async readTranscript() {
+            return { status: 'not_found' }
+          },
+        },
+      ],
+    })
+
+    // Interactive lead sees session_list & session_read
+    const interactiveToolNames = listBoardMcpTools({ env: {} }).map(
+      (t) => t.name,
+    )
+    assert.ok(interactiveToolNames.includes('session_list'))
+    assert.ok(interactiveToolNames.includes('session_read'))
+
+    // Delegated worker hides session tools from tools/list and refuses calls fail-closed
+    const workerEnv = { GLADE_DELEGATED_WORKER: '1' }
+    const workerToolNames = listBoardMcpTools({ env: workerEnv }).map(
+      (t) => t.name,
+    )
+    assert.equal(workerToolNames.includes('session_list'), false)
+    assert.equal(workerToolNames.includes('session_read'), false)
+
+    const refusedList = (await handleBoardMcpToolCall(
+      'session_list',
+      {},
+      { sessionRegistry: registry, machineId: 'mac:Local', env: workerEnv },
+    )) as { status?: string; code?: string }
+    assert.equal(refusedList.status, 'refused')
+    assert.equal(refusedList.code, 'delegated_worker_fenced')
+
+    const refusedRead = (await handleBoardMcpToolCall(
+      'session_read',
+      { host: 'vscode-copilot', nativeId: 'vsc-1' },
+      { sessionRegistry: registry, machineId: 'mac:Local', env: workerEnv },
+    )) as { status?: string; code?: string }
+    assert.equal(refusedRead.status, 'refused')
+    assert.equal(refusedRead.code, 'delegated_worker_fenced')
+
+    // Interactive lead filters by host/project and reads bounded transcript
+    const listed = (await handleBoardMcpToolCall(
+      'session_list',
+      { host: 'vscode-copilot', project: 'glade-board', status: 'running' },
+      { sessionRegistry: registry, machineId: 'mac:Local', env: {} },
+    )) as {
+      localMachineId: string
+      count: number
+      sessions: { ref: { host: string; nativeId: string } }[]
+    }
+    assert.equal(listed.localMachineId, 'mac:Local')
+    assert.equal(listed.count, 1)
+    assert.equal(listed.sessions[0]?.ref.host, 'vscode-copilot')
+    assert.equal(listed.sessions[0]?.ref.nativeId, 'vsc-1')
+
+    const page = (await handleBoardMcpToolCall(
+      'session_read',
+      { host: 'vscode-copilot', nativeId: 'vsc-1', limit: 10 },
+      { sessionRegistry: registry, machineId: 'mac:Local', env: {} },
+    )) as {
+      status: string
+      page?: { ref: { host: string }; turns: { text: string }[] }
+    }
+    assert.equal(page.status, 'ok')
+    assert.equal(page.page?.ref.host, 'vscode-copilot')
+    assert.equal(page.page?.turns[0]?.text, 'Ship Phase A')
   })
 })

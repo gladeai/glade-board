@@ -19,7 +19,7 @@ const DEFAULT_DEBOUNCE_MS: u64 = 150;
 const DEFAULT_RESCAN_MS: u64 = 15_000;
 
 fn sessions_usage() -> &'static str {
-    "Usage:\n  glade-worker sessions list [--json] [--machine-id ID] [--max-age-ms N] [--now-ms N] [--limit N] [--provider antigravity|claude-code|codex|copilot] [--exclude-claude ID] [--exclude-codex ID] [--exclude-copilot ID] [--antigravity-db PATH] [--antigravity-brain-dir PATH] [--claude-dir PATH] [--codex-dir PATH] [--copilot-dir PATH] [--glade-board-home PATH] [--glade-board-runs-dir PATH]\n  glade-worker sessions read [--json] <provider> <nativeId> [--machine-id ID] [--cursor CUR] [--before CUR] [--after CUR] [--limit N] [--include-activity] [root overrides...]\n  glade-worker sessions watch [--json] [--since CURSOR] [--debounce-ms N] [--rescan-ms N] [--machine-id ID] [--max-age-ms N] [--limit N] [--provider ...] [root overrides...]"
+    "Usage:\n  glade-worker sessions list [--json] [--machine-id ID] [--max-age-ms N] [--now-ms N] [--limit N] [--provider antigravity|claude-code|codex|copilot|vscode-copilot] [--exclude-claude ID] [--exclude-codex ID] [--exclude-copilot ID] [--antigravity-db PATH] [--antigravity-brain-dir PATH] [--claude-dir PATH] [--codex-dir PATH] [--copilot-dir PATH] [--glade-board-home PATH] [--glade-board-runs-dir PATH]\n  glade-worker sessions read [--json] <provider> <nativeId> [--machine-id ID] [--cursor CUR] [--before CUR] [--after CUR] [--limit N] [--include-activity] [root overrides...]\n  glade-worker sessions watch [--json] [--since CURSOR] [--debounce-ms N] [--rescan-ms N] [--machine-id ID] [--max-age-ms N] [--limit N] [--provider ...] [root overrides...]"
 }
 
 fn take_val(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
@@ -44,12 +44,12 @@ fn parse_common_flag(
             let raw = take_val(args, index, "--provider")?;
             for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 match item {
-                    "antigravity" | "claude-code" | "codex" | "copilot" => {
+                    "antigravity" | "claude-code" | "codex" | "copilot" | "vscode-copilot" => {
                         cfg.enabled_providers.insert(item.to_string());
                     }
                     other => {
                         return Err(format!(
-                            "unknown --provider {other:?} (expected antigravity, claude-code, codex, or copilot)"
+                            "unknown --provider {other:?} (expected antigravity, claude-code, codex, copilot, or vscode-copilot)"
                         ));
                     }
                 }

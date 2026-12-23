@@ -35,6 +35,8 @@ import { runSubprocess } from '../subprocess.ts'
 import { resolveGladeWorkerBinary } from '../worker-bin.ts'
 
 export const DEFAULT_SESSION_PRESENCE_TTL_MS = 5 * 60_000
+export const DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS = 15_000
+export const SESSION_PRESENCE_READ_LIMIT = 200
 export const DEFAULT_SESSION_RPC_TIMEOUT_MS = 10_000
 const MAX_INLINE_PAGE_BYTES = 6 * 1024
 const MAX_BOARD_MESSAGE_CHARS = 9_200
@@ -46,6 +48,7 @@ export type LocalSessionProviderName =
   | 'claude-code'
   | 'codex'
   | 'copilot'
+  | 'vscode-copilot'
 
 export type SessionWatchEvent =
   | { readonly type: 'session_upserted'; readonly session: SessionSummary }
@@ -114,7 +117,7 @@ function buildWorkerCommonSessionArgs(
       args.push('--provider', 'claude-code')
     }
     if (options.includeCopilot !== false) {
-      args.push('--provider', 'copilot')
+      args.push('--provider', 'copilot', '--provider', 'vscode-copilot')
     }
   }
 
@@ -656,12 +659,14 @@ export async function publishMachineSessionPresence(
     readonly ttlMs?: number | undefined
     readonly lastDigest?: string | undefined
     readonly lastPublishedAtMs?: number | undefined
+    readonly minPublishIntervalMs?: number | undefined
     readonly nowMs?: number | undefined
   },
 ): Promise<{
   readonly published: boolean
   readonly digest: string
   readonly publishedAtMs: number
+  readonly deferredMs?: number | undefined
 }> {
   const nowMs = opts.nowMs ?? Date.now()
   const ttlMs = opts.ttlMs ?? DEFAULT_SESSION_PRESENCE_TTL_MS
@@ -704,6 +709,21 @@ export async function publishMachineSessionPresence(
     }
   }
 
+  const minIntervalMs = opts.minPublishIntervalMs ?? 0
+  if (
+    minIntervalMs > 0 &&
+    !ttlNearExpiry &&
+    opts.lastPublishedAtMs !== undefined &&
+    nowMs - opts.lastPublishedAtMs < minIntervalMs
+  ) {
+    return {
+      published: false,
+      digest: opts.lastDigest ?? digest,
+      publishedAtMs: opts.lastPublishedAtMs,
+      deferredMs: minIntervalMs - (nowMs - opts.lastPublishedAtMs),
+    }
+  }
+
   await raw.post(SESSIONS_PRESENCE_CHANNEL, { text: block, noSync: true })
   return { published: true, digest, publishedAtMs: nowMs }
 }
@@ -728,7 +748,7 @@ export function createBoardSessionBridge(
       const messages = await readOwnerChannelRecords(
         raw,
         SESSIONS_PRESENCE_CHANNEL,
-        { limit: 50 },
+        { limit: SESSION_PRESENCE_READ_LIMIT },
       )
       const newestByMachine = new Map<string, GladeSessionsV1>()
       for (const msg of messages) {
