@@ -62,9 +62,10 @@ glade-board fleet update --wait
 - [`crates/glade-worker`](crates/glade-worker) — Outer native `glade-board` CLI and `glade-worker` local engine.
 - [`packages/protocol`](packages/protocol) — `@gladeai/glade-board-protocol` (MIT, browser-safe TypeScript library).
 - [`packages/glade-board`](packages/glade-board) — `@gladeai/glade-board` (MIT, Node >= 24 TypeScript library & runtime).
+- [`packages/desktop`](packages/desktop) — `@gladeai/glade-board-desktop` (MIT, optional dynamically loaded Playwright browser broker for lease-bound desktop grants and blind human handoffs).
 - [`install.sh`](install.sh) & [`install.ps1`](install.ps1) — Zero-Node self-contained installers for macOS, Linux, and Windows.
 - [`site/`](site) — Standalone Geistdocs site deployed to [glade-board.vercel.app](https://glade-board.vercel.app/).
-- [`docs/canon/`](docs/canon/board-mediation.md) & [`docs/rfcs/`](docs/rfcs/INDEX.md) — Architecture canon and design RFCs (0003–0006).
+- [`docs/canon/`](docs/canon/board-mediation.md) & [`docs/rfcs/`](docs/rfcs/INDEX.md) — Architecture canon ([board mediation](docs/canon/board-mediation.md), [desktop grants & human handoff](docs/canon/desktop-grants.md)) and design RFCs (0003–0008).
 
 ## Development
 
