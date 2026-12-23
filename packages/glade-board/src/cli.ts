@@ -30,8 +30,10 @@ import { runHandoffCliCommand } from './handoff-cli.ts'
 import { startDelegationInspector } from './inspect.ts'
 import {
   classifyRuntimeOrigin,
+  compareVersions,
   displayPath,
   ensureManagedInstall,
+  extractBaseSemver,
   fetchLatestReleaseVersion,
   formatStatusUpdateHint,
   managedInstallStatus,
@@ -228,6 +230,22 @@ async function runFleetCommand(
       ...(requestedVersion !== undefined ? { requestedVersion } : {}),
       ...(targetMachines.length > 0 ? { targetMachines } : {}),
     })
+
+    if (!json) {
+      const localInstall = await managedInstallStatus({
+        rootDir: ctx.rootDir,
+      }).catch(() => null)
+      if (localInstall?.origin === 'local-dev') {
+        const base = extractBaseSemver(localInstall.active?.version)
+        const willConverge =
+          !base || compareVersions(posted.targetVersion, base) > 0
+        console.log(
+          willConverge
+            ? `[glade-board] note: this machine is on temporary local-dev (${localInstall.active?.version ?? 'dev'}) and will converge back onto release ${posted.targetVersion}.`
+            : `[glade-board] warning: this machine is on temporary local-dev (${localInstall.active?.version ?? 'dev'}) and will skip ${posted.targetVersion}; run \`glade-board update\` to return to the release channel.`,
+        )
+      }
+    }
 
     if (!wait) {
       if (json) {

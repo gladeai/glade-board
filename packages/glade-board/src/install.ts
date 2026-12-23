@@ -9,7 +9,7 @@ export const MANAGED_BOARD_PACKAGE = '@gladeai/glade-board'
 export const MANAGED_STATE_SCHEMA_VERSION = 2
 export const MANAGED_VERSIONS_TO_KEEP = 3
 
-export type InstallOrigin = 'managed' | 'package-manager'
+export type InstallOrigin = 'managed' | 'package-manager' | 'local-dev'
 
 export interface ManagedInstallPaths {
   readonly rootDir: string
@@ -29,6 +29,8 @@ export interface ManagedInstallState {
   readonly cliPath: string
   readonly nodePath: string
   readonly installedAt: string
+  readonly sourceSha?: string | undefined
+  readonly sourceDirty?: boolean | undefined
 }
 
 export interface ManagedInstallStatus {
@@ -97,6 +99,19 @@ export class PackageManagerManagedError extends Error {
 
 export function isStrictSemver(value: string): boolean {
   return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)
+}
+
+/**
+ * Extract the leading `major.minor.patch` from either strict semver (`0.5.3`)
+ * or a local-dev tag (`0.5.3-dev.1bc87bd`).
+ */
+export function extractBaseSemver(value: string | undefined): string | null {
+  if (!value) return null
+  const match =
+    /^v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:$|-)/.exec(
+      value.trim(),
+    )
+  return match ? match[1]! : null
 }
 
 export function compareVersions(a: string, b: string): number {
@@ -187,6 +202,8 @@ export async function readManagedInstallState(
       cliPath: parsed.cliPath,
       nodePath: parsed.nodePath,
       installedAt: parsed.installedAt ?? '',
+      sourceSha: parsed.sourceSha,
+      sourceDirty: parsed.sourceDirty,
     }
   } catch {
     return null
@@ -211,6 +228,16 @@ export function formatStatusUpdateHint(opts: {
   readonly origin?: InstallOrigin | undefined
   readonly upgradeHint?: string | undefined
 }): string | undefined {
+  if (opts.origin === 'local-dev') {
+    const base = extractBaseSemver(opts.currentVersion)
+    const newerRelease =
+      opts.latestVersion &&
+      isStrictSemver(opts.latestVersion) &&
+      (!base || compareVersions(opts.latestVersion, base) > 0)
+        ? ` (release ${opts.latestVersion} available)`
+        : ''
+    return `local-dev override ${opts.currentVersion ?? ''}${newerRelease} — temporary; run \`glade-board update\` to return to the release channel`.trim()
+  }
   if (
     !opts.currentVersion ||
     !opts.latestVersion ||

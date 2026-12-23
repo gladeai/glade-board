@@ -305,6 +305,63 @@ describe('authorizeFleetUpdate security invariants', () => {
     })
     assert.deepEqual(res, { allow: true })
   })
+
+  it('guards temporary local-dev against stale or same-base directives while converging forward on newer post-install releases', () => {
+    const installedAt = '2026-12-16T19:55:00.000Z'
+
+    // 1. Same base semver (0.14.0) is skipped even if posted after local-dev install
+    const sameBase = authorizeFleetUpdate({
+      directive: makeDirective({
+        createdAt: '2026-12-16T19:58:00.000Z',
+        data: { targetVersion: '0.14.0' },
+      }),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0-dev.abc1234',
+      installOrigin: 'local-dev',
+      installedAt,
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.equal(sameBase.allow, false)
+    if (!sameBase.allow) assert.equal(sameBase.reason, 'local_dev_override')
+
+    // 2. Newer semver (0.15.0) posted BEFORE local-dev install is skipped (no stale-directive clobber)
+    const preInstall = authorizeFleetUpdate({
+      directive: makeDirective({
+        createdAt: '2026-12-16T19:50:00.000Z',
+        data: { targetVersion: '0.15.0' },
+      }),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0-dev.abc1234',
+      installOrigin: 'local-dev',
+      installedAt,
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.equal(preInstall.allow, false)
+    if (!preInstall.allow) assert.equal(preInstall.reason, 'local_dev_override')
+
+    // 3. Newer semver (0.15.0) posted AFTER local-dev install converges cleanly back onto managed release
+    const postInstallNewer = authorizeFleetUpdate({
+      directive: makeDirective({
+        createdAt: '2026-12-16T19:58:00.000Z',
+        data: { targetVersion: '0.15.0' },
+      }),
+      localPrincipal: 'vercel:user:owner123',
+      localKind: 'person',
+      machineId: 'mac:Studio',
+      currentVersion: '0.14.0-dev.abc1234',
+      installOrigin: 'local-dev',
+      installedAt,
+      appliedUpdateIds: new Set(),
+      nowMs: baseNow,
+    })
+    assert.deepEqual(postInstallNewer, { allow: true })
+  })
 })
 
 describe('fleet update end-to-end on authenticated Board', () => {
