@@ -26,15 +26,21 @@ export async function httpBoard(t: TestContext) {
   })
   let corrupt: Buffer | undefined
   const server = createServer(async (req, res) => {
+    const ac = new AbortController()
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort()
+    })
     const response = await backend.fetch(
       new Request(`http://127.0.0.1${req.url}`, {
         method: req.method ?? 'GET',
         headers: req.headers as Record<string, string>,
+        signal: ac.signal,
         ...(req.method !== 'GET' && req.method !== 'HEAD'
           ? { body: await buffer(req) }
           : {}),
       }),
     )
+    if (res.writableEnded || res.destroyed) return
     const bytes = Buffer.from(await response.arrayBuffer())
     if (corrupt && bytes.equals(corrupt)) bytes[0] = 0x41
     res.writeHead(response.status, Object.fromEntries(response.headers))
@@ -57,7 +63,10 @@ export async function httpBoard(t: TestContext) {
       else process.env[key] = previous
     })
   }
-  t.after(() => server[Symbol.asyncDispose]())
+  t.after(async () => {
+    server.closeAllConnections()
+    await server[Symbol.asyncDispose]()
+  })
   const client = board()
   await ensureCollaborationSchemas(client)
   const handle = createVercelBoardHandle(client)

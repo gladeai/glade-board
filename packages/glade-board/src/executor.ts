@@ -589,8 +589,12 @@ export function createAgentDelegationExecutor(
         }
       }
 
+      let retainWorktree = false
       try {
         const turnResult = await executeInWorkspace()
+        if (turnResult.kind === 'uncertain' && turnResult.retainWorktree) {
+          retainWorktree = true
+        }
         if (
           materialized &&
           !signal.aborted &&
@@ -621,14 +625,29 @@ export function createAgentDelegationExecutor(
           }
         }
         return turnResult
+      } catch (err) {
+        if (
+          target.backend === 'ahp' &&
+          target.kind === 'colleague' &&
+          signal.aborted
+        ) {
+          retainWorktree = true
+        }
+        throw err
       } finally {
         if (materialized) {
-          await rm(materialized.worktreeDir, {
-            recursive: true,
-            force: true,
-            maxRetries: 10,
-            retryDelay: 100,
-          }).catch(() => undefined)
+          if (retainWorktree) {
+            console.error(
+              `${new Date().toISOString()} [glade-board] retaining worktree ${materialized.worktreeDir} because detached AHP owner may still be running`,
+            )
+          } else {
+            await rm(materialized.worktreeDir, {
+              recursive: true,
+              force: true,
+              maxRetries: 10,
+              retryDelay: 100,
+            }).catch(() => undefined)
+          }
         }
       }
     },
