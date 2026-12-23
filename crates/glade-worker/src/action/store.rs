@@ -12,7 +12,7 @@ pub(super) struct Store {
     pub failure: Failure,
 }
 pub(super) struct Locked {
-    _lock: File,
+    _lock: crate::lease::FileLease,
     path: PathBuf,
     pub record: Record,
     #[cfg(test)]
@@ -50,6 +50,7 @@ impl Store {
         // existence of an incomplete operation directory then fails closed.
         let lock = open_lock(&self.root.join(".prepare.lock"))?;
         lock.lock().map_err(|_| "cannot lock action store")?;
+        let _lock = crate::lease::FileLease::acquired(lock);
         match fs::create_dir(&path) {
             Ok(()) => {
                 let record = Record {
@@ -169,6 +170,7 @@ impl Store {
         }
         let lock = open_lock(&directory.join(".lock"))?;
         lock.lock().map_err(|_| "cannot lock operation journal")?;
+        let lock = crate::lease::FileLease::acquired(lock);
         let path = directory.join("record.json");
         let record: Record = serde_json::from_reader(
             File::open(&path).map_err(|_| "operation journal unavailable")?,

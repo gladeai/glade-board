@@ -234,6 +234,7 @@ fn old_owner_lifetime_blocks_even_after_its_terminal_is_retained() {
     let (_root, store, prior, predecessor) = settled();
     let owner = store::open_lock(&store.owner_path(&predecessor, "lock")).unwrap();
     owner.try_lock().unwrap();
+    let owner = crate::lease::FileLease::acquired(owner);
     let req = next(&store, &prior, &predecessor, "too-soon");
     let (outcome, claimed) = claim_with_runtime(&store, &req, true).unwrap();
     assert!(claimed.is_none());

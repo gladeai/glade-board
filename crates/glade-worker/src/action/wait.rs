@@ -321,9 +321,9 @@ pub(super) async fn run(store: &Store, request: Wait) -> Result<Value> {
     // A recovered Glade caller may arrive before its old observer gets CPU to
     // notice pipe EOF. Absorb that bounded race here without model retries.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    let _lock = loop {
         match lock.try_lock() {
-            Ok(()) => break,
+            Ok(()) => break crate::lease::FileLease::acquired(lock),
             Err(std::fs::TryLockError::WouldBlock)
                 if parent_bound && tokio::time::Instant::now() < deadline =>
             {
@@ -334,7 +334,7 @@ pub(super) async fn run(store: &Store, request: Wait) -> Result<Value> {
             }
             Err(_) => return Err("cannot acquire wait subscription".into()),
         }
-    }
+    };
     let state_path = directory.join(format!("{stem}.json"));
     let mut outbox = match File::open(&state_path) {
         Ok(file) => {
