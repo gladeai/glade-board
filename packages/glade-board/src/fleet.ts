@@ -5,9 +5,12 @@ import type { Board as VercelBoard } from '@vercel/board'
 import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
 import {
   compareVersions,
+  extractBaseSemver,
   isStrictSemver,
   MANAGED_BOARD_PACKAGE,
   PackageManagerManagedError,
+  readManagedInstallState,
+  resolveManagedInstallPaths,
   resolveTargetVersion,
   upgradeManagedBoard,
   type InstallOrigin,
@@ -95,6 +98,8 @@ export interface FleetUpdateAuthorizationInput {
   readonly machineId: string
   readonly machineName?: string | undefined
   readonly currentVersion?: string | undefined
+  readonly installOrigin?: InstallOrigin | undefined
+  readonly installedAt?: string | undefined
   readonly appliedUpdateIds: ReadonlySet<string>
   readonly nowMs?: number | undefined
   readonly maxAgeMs?: number | undefined
@@ -118,6 +123,7 @@ export type FleetUpdateAuthorizationResult =
         | 'not_targeted'
         | 'downgrade_refused'
         | 'already_up_to_date'
+        | 'local_dev_override'
       readonly detail: string
     }
 
@@ -433,6 +439,32 @@ export function authorizeFleetUpdate(
       }
     }
   }
+  if (input.installOrigin === 'local-dev') {
+    const baseSemver = extractBaseSemver(input.currentVersion)
+    if (
+      baseSemver &&
+      compareVersions(directive.data.targetVersion, baseSemver) <= 0
+    ) {
+      return {
+        allow: false,
+        reason: 'local_dev_override',
+        detail: `machine is running temporary local-dev ${input.currentVersion ?? '(unknown)'} (target ${directive.data.targetVersion} is not newer than base ${baseSemver}; run \`glade-board update\` to return to release channel)`,
+      }
+    }
+    const installedMs = input.installedAt
+      ? Date.parse(input.installedAt)
+      : Number.NaN
+    if (Number.isFinite(installedMs) && createdMs <= installedMs) {
+      return {
+        allow: false,
+        reason: 'local_dev_override',
+        detail: `directive predates temporary local-dev install ${input.currentVersion ?? '(unknown)'} (run \`glade-board update\` to return to release channel)`,
+      }
+    }
+    // Newer release intentionally posted after this temporary local-dev install:
+    // allow convergence back onto the managed release channel.
+    return { allow: true }
+  }
   if (input.currentVersion && isStrictSemver(input.currentVersion)) {
     const cmp = compareVersions(
       directive.data.targetVersion,
@@ -669,6 +701,8 @@ export async function findPendingFleetUpdate(opts: {
   readonly machineId: string
   readonly machineName?: string | undefined
   readonly currentVersion?: string | undefined
+  readonly installOrigin?: InstallOrigin | undefined
+  readonly installedAt?: string | undefined
   readonly nowMs?: number | undefined
   readonly maxAgeMs?: number | undefined
 }): Promise<FleetUpdateDirective | null> {
@@ -681,6 +715,21 @@ export async function findPendingFleetUpdate(opts: {
   const directives = await readRecentFleetUpdates(opts.board)
   if (directives.length === 0) return null
   const applied = await readAppliedFleetUpdates(opts.rootDir)
+  let installOrigin = opts.installOrigin
+  let installedAt = opts.installedAt
+  let effectiveVersion = opts.currentVersion
+  if (installOrigin === undefined || installedAt === undefined) {
+    const state = await readManagedInstallState(
+      resolveManagedInstallPaths(opts.rootDir),
+    ).catch(() => null)
+    if (state) {
+      installOrigin ??= state.origin
+      installedAt ??= state.installedAt
+      if (state.origin === 'local-dev') {
+        effectiveVersion = state.version
+      }
+    }
+  }
 
   // Evaluate newest-first so if multiple updates were posted, the machine jumps
   // straight to the newest authorized version.
@@ -695,7 +744,9 @@ export async function findPendingFleetUpdate(opts: {
       localKind: me.kind,
       machineId: opts.machineId,
       machineName: opts.machineName,
-      currentVersion: opts.currentVersion,
+      currentVersion: effectiveVersion,
+      installOrigin,
+      installedAt,
       appliedUpdateIds: applied,
       nowMs: opts.nowMs,
       maxAgeMs: opts.maxAgeMs,
@@ -710,7 +761,19 @@ export async function findPendingFleetUpdate(opts: {
         machineName: opts.machineName,
         platform: process.platform,
         phase: 'up_to_date',
-        fromVersion: opts.currentVersion,
+        fromVersion: effectiveVersion,
+        targetVersion: directive.data.targetVersion,
+        detail: auth.detail,
+      }).catch(() => undefined)
+    } else if (auth.reason === 'local_dev_override') {
+      await recordAppliedFleetUpdate(directive.data.updateId, opts.rootDir)
+      await postFleetUpdateStatus(opts.board, directive.threadId, {
+        updateId: directive.data.updateId,
+        machineId: opts.machineId,
+        machineName: opts.machineName,
+        platform: process.platform,
+        phase: 'skipped',
+        fromVersion: effectiveVersion,
         targetVersion: directive.data.targetVersion,
         detail: auth.detail,
       }).catch(() => undefined)

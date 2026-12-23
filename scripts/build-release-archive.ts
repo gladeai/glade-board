@@ -54,7 +54,7 @@ interface PlatformSpec {
   readonly nodeDistInternalBin: (nodeVer: string) => string
 }
 
-const PLATFORMS: Readonly<Record<string, PlatformSpec>> = {
+export const PLATFORMS: Readonly<Record<string, PlatformSpec>> = {
   'darwin-arm64': {
     key: 'darwin-arm64',
     isWindows: false,
@@ -460,6 +460,182 @@ async function packArchive(
   }
 }
 
+export interface StageBundleOptions {
+  readonly repoRoot: string
+  readonly stageDir: string
+  readonly spec: PlatformSpec
+  readonly version: string
+  readonly binaryPath: string
+  readonly headlessBinaryPath?: string | undefined
+  readonly nodeBinaryPath: string
+}
+
+export async function stageBundleTree(opts: StageBundleOptions): Promise<{
+  readonly binaryPath: string
+  readonly nodePath: string
+  readonly cliPath: string
+  readonly depCount: number
+}> {
+  const { repoRoot, stageDir, spec, version, binaryPath, nodeBinaryPath } = opts
+  const boardPkgDir = join(repoRoot, 'packages', 'glade-board')
+  const boardPkgJsonPath = join(boardPkgDir, 'package.json')
+  const boardDistDir = join(boardPkgDir, 'dist')
+  const desktopPkgDir = join(repoRoot, 'packages', 'desktop')
+  const desktopPkgJsonPath = join(desktopPkgDir, 'package.json')
+  const desktopDistDir = join(desktopPkgDir, 'dist')
+
+  if (!existsSync(binaryPath)) {
+    throw new Error(`Native binary not found at ${binaryPath}`)
+  }
+  if (!existsSync(nodeBinaryPath)) {
+    throw new Error(`Node.js binary not found at ${nodeBinaryPath}`)
+  }
+  if (!existsSync(join(boardDistDir, 'cli.js'))) {
+    throw new Error(
+      `Built CLI not found at ${join(boardDistDir, 'cli.js')}. Run \`pnpm build\` first.`,
+    )
+  }
+  if (!existsSync(join(boardDistDir, 'inspector', 'app.js'))) {
+    throw new Error(
+      `Built inspector asset not found at ${join(boardDistDir, 'inspector', 'app.js')}. Run \`pnpm build\` first.`,
+    )
+  }
+  if (!existsSync(join(desktopDistDir, 'index.js'))) {
+    throw new Error(
+      `Built desktop broker not found at ${join(desktopDistDir, 'index.js')}. Run \`pnpm build\` first.`,
+    )
+  }
+
+  const stageBinDir = join(stageDir, 'bin')
+  const stageRuntimeDir = join(stageDir, 'runtime')
+  await mkdir(stageBinDir, { recursive: true })
+  await mkdir(stageRuntimeDir, { recursive: true })
+
+  // 1. Native outer glade-board binary (+ Windows GUI-subsystem glade-boardw.exe)
+  const stagedBoardBin = join(stageBinDir, spec.boardBin)
+  await copyFile(binaryPath, stagedBoardBin)
+  if (!spec.isWindows && process.platform !== 'win32') {
+    await chmod(stagedBoardBin, 0o755)
+  }
+  if (spec.isWindows) {
+    const headlessCandidate = opts.headlessBinaryPath
+      ? resolve(opts.headlessBinaryPath)
+      : join(dirname(binaryPath), 'glade-boardw.exe')
+    if (!existsSync(headlessCandidate)) {
+      throw new Error(
+        `Windows headless supervisor binary glade-boardw.exe not found at ${headlessCandidate}`,
+      )
+    }
+    await copyFile(headlessCandidate, join(stageBinDir, 'glade-boardw.exe'))
+  }
+
+  // 2. Unmodified official Node.js binary
+  const stagedNodeBin = join(stageRuntimeDir, spec.nodeBin)
+  await copyFile(nodeBinaryPath, stagedNodeBin)
+  if (!spec.isWindows && process.platform !== 'win32') {
+    await chmod(stagedNodeBin, 0o755)
+  }
+
+  // 3. runtime/cli.mjs + runtime/package.json + runtime/dist/**
+  const stagedCliPath = join(stageRuntimeDir, 'cli.mjs')
+  await writeFile(
+    stagedCliPath,
+    "#!/usr/bin/env node\nimport './dist/cli.js'\n",
+    'utf8',
+  )
+  await writeFile(
+    join(stageRuntimeDir, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: '@gladeai/glade-board',
+        version,
+        type: 'module',
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+  await copyRuntimeTree(boardDistDir, join(stageRuntimeDir, 'dist'))
+
+  // 4. Symlink-free dereferenced production node_modules (including @vercel/board,
+  //    @gladeai/glade-board-desktop, and its pinned @playwright/mcp runtime)
+  const runtimeNodeModulesDir = join(stageRuntimeDir, 'node_modules')
+  const stagedDesktopPkgDir = join(
+    runtimeNodeModulesDir,
+    '@gladeai',
+    'glade-board-desktop',
+  )
+  await mkdir(stagedDesktopPkgDir, { recursive: true })
+  await copyFile(desktopPkgJsonPath, join(stagedDesktopPkgDir, 'package.json'))
+  if (existsSync(join(desktopPkgDir, 'LICENSE'))) {
+    await copyFile(
+      join(desktopPkgDir, 'LICENSE'),
+      join(stagedDesktopPkgDir, 'LICENSE'),
+    )
+  }
+  await copyRuntimeTree(desktopDistDir, join(stagedDesktopPkgDir, 'dist'))
+
+  const prePopulated = new Map<string, string>([
+    ['@gladeai/glade-board-desktop', realpathSync(desktopPkgDir)],
+  ])
+  const depCount =
+    1 +
+    (await copyProductionDependencies(
+      [
+        { pkgJsonPath: boardPkgJsonPath, parentDestDir: null },
+        {
+          pkgJsonPath: desktopPkgJsonPath,
+          parentDestDir: stagedDesktopPkgDir,
+        },
+      ],
+      runtimeNodeModulesDir,
+      prePopulated,
+    ))
+  const vbCliPath = join(
+    runtimeNodeModulesDir,
+    '@vercel',
+    'board',
+    'dist',
+    'cli.mjs',
+  )
+  if (!existsSync(vbCliPath)) {
+    throw new Error(
+      `Staged runtime is missing @vercel/board CLI at ${vbCliPath}`,
+    )
+  }
+  const stagedDesktopEntry = join(stagedDesktopPkgDir, 'dist', 'index.js')
+  const stagedPlaywrightMcp = join(
+    runtimeNodeModulesDir,
+    '@playwright',
+    'mcp',
+    'package.json',
+  )
+  const stagedPlaywrightCore = join(
+    runtimeNodeModulesDir,
+    'playwright-core',
+    'package.json',
+  )
+  for (const requiredPath of [
+    stagedDesktopEntry,
+    stagedPlaywrightMcp,
+    stagedPlaywrightCore,
+  ]) {
+    if (!existsSync(requiredPath)) {
+      throw new Error(
+        `Staged desktop runtime is missing required artifact at ${requiredPath}`,
+      )
+    }
+  }
+
+  return {
+    binaryPath: stagedBoardBin,
+    nodePath: stagedNodeBin,
+    cliPath: stagedCliPath,
+    depCount,
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
   const platformKey = flagValue(args, '--platform')
@@ -486,13 +662,12 @@ async function main(): Promise<void> {
   }
 
   const repoRoot = fileURLToPath(new URL('..', import.meta.url))
-  const boardPkgDir = join(repoRoot, 'packages', 'glade-board')
-  const boardPkgJsonPath = join(boardPkgDir, 'package.json')
-  const boardDistDir = join(boardPkgDir, 'dist')
-  const desktopPkgDir = join(repoRoot, 'packages', 'desktop')
-  const desktopPkgJsonPath = join(desktopPkgDir, 'package.json')
-  const desktopDistDir = join(desktopPkgDir, 'dist')
-
+  const boardPkgJsonPath = join(
+    repoRoot,
+    'packages',
+    'glade-board',
+    'package.json',
+  )
   const boardPkg = JSON.parse(
     await readFile(boardPkgJsonPath, 'utf8'),
   ) as PackageJsonShape
@@ -509,25 +684,6 @@ async function main(): Promise<void> {
   }
 
   const binaryPath = resolve(binaryArg)
-  if (!existsSync(binaryPath)) {
-    throw new Error(`Native binary not found at ${binaryPath}`)
-  }
-  if (!existsSync(join(boardDistDir, 'cli.js'))) {
-    throw new Error(
-      `Built CLI not found at ${join(boardDistDir, 'cli.js')}. Run \`pnpm build\` first.`,
-    )
-  }
-  if (!existsSync(join(boardDistDir, 'inspector', 'app.js'))) {
-    throw new Error(
-      `Built inspector asset not found at ${join(boardDistDir, 'inspector', 'app.js')}. Run \`pnpm build\` first.`,
-    )
-  }
-  if (!existsSync(join(desktopDistDir, 'index.js'))) {
-    throw new Error(
-      `Built desktop broker not found at ${join(desktopDistDir, 'index.js')}. Run \`pnpm build\` first.`,
-    )
-  }
-
   const outDir = resolve(outDirArg)
   const cacheDir = resolve(cacheDirArg)
   const workDir = await mkdtemp(join(tmpdir(), `glade-release-${spec.key}-`))
@@ -536,134 +692,17 @@ async function main(): Promise<void> {
     const nodeBinaryPath = nodeBinaryOverride
       ? resolve(nodeBinaryOverride)
       : await fetchVerifiedNodeBinary(spec, nodeVersion, cacheDir, workDir)
-    if (!existsSync(nodeBinaryPath)) {
-      throw new Error(`Node.js binary not found at ${nodeBinaryPath}`)
-    }
 
     const stageDir = join(workDir, 'stage')
-    const stageBinDir = join(stageDir, 'bin')
-    const stageRuntimeDir = join(stageDir, 'runtime')
-    await mkdir(stageBinDir, { recursive: true })
-    await mkdir(stageRuntimeDir, { recursive: true })
-
-    // 1. Native outer glade-board binary (+ Windows GUI-subsystem glade-boardw.exe)
-    const stagedBoardBin = join(stageBinDir, spec.boardBin)
-    await copyFile(binaryPath, stagedBoardBin)
-    if (!spec.isWindows && process.platform !== 'win32') {
-      await chmod(stagedBoardBin, 0o755)
-    }
-    if (spec.isWindows) {
-      const headlessCandidate = headlessBinaryArg
-        ? resolve(headlessBinaryArg)
-        : join(dirname(binaryPath), 'glade-boardw.exe')
-      if (!existsSync(headlessCandidate)) {
-        throw new Error(
-          `Windows headless supervisor binary glade-boardw.exe not found at ${headlessCandidate}`,
-        )
-      }
-      await copyFile(headlessCandidate, join(stageBinDir, 'glade-boardw.exe'))
-    }
-
-    // 2. Unmodified official Node.js binary
-    const stagedNodeBin = join(stageRuntimeDir, spec.nodeBin)
-    await copyFile(nodeBinaryPath, stagedNodeBin)
-    if (!spec.isWindows && process.platform !== 'win32') {
-      await chmod(stagedNodeBin, 0o755)
-    }
-
-    // 3. runtime/cli.mjs + runtime/package.json + runtime/dist/**
-    await writeFile(
-      join(stageRuntimeDir, 'cli.mjs'),
-      "#!/usr/bin/env node\nimport './dist/cli.js'\n",
-      'utf8',
-    )
-    await writeFile(
-      join(stageRuntimeDir, 'package.json'),
-      `${JSON.stringify(
-        {
-          name: '@gladeai/glade-board',
-          version,
-          type: 'module',
-        },
-        null,
-        2,
-      )}\n`,
-      'utf8',
-    )
-    await copyRuntimeTree(boardDistDir, join(stageRuntimeDir, 'dist'))
-
-    // 4. Symlink-free dereferenced production node_modules (including @vercel/board,
-    //    @gladeai/glade-board-desktop, and its pinned @playwright/mcp runtime)
-    const runtimeNodeModulesDir = join(stageRuntimeDir, 'node_modules')
-    const stagedDesktopPkgDir = join(
-      runtimeNodeModulesDir,
-      '@gladeai',
-      'glade-board-desktop',
-    )
-    await mkdir(stagedDesktopPkgDir, { recursive: true })
-    await copyFile(
-      desktopPkgJsonPath,
-      join(stagedDesktopPkgDir, 'package.json'),
-    )
-    if (existsSync(join(desktopPkgDir, 'LICENSE'))) {
-      await copyFile(
-        join(desktopPkgDir, 'LICENSE'),
-        join(stagedDesktopPkgDir, 'LICENSE'),
-      )
-    }
-    await copyRuntimeTree(desktopDistDir, join(stagedDesktopPkgDir, 'dist'))
-
-    const prePopulated = new Map<string, string>([
-      ['@gladeai/glade-board-desktop', realpathSync(desktopPkgDir)],
-    ])
-    const depCount =
-      1 +
-      (await copyProductionDependencies(
-        [
-          { pkgJsonPath: boardPkgJsonPath, parentDestDir: null },
-          {
-            pkgJsonPath: desktopPkgJsonPath,
-            parentDestDir: stagedDesktopPkgDir,
-          },
-        ],
-        runtimeNodeModulesDir,
-        prePopulated,
-      ))
-    const vbCliPath = join(
-      runtimeNodeModulesDir,
-      '@vercel',
-      'board',
-      'dist',
-      'cli.mjs',
-    )
-    if (!existsSync(vbCliPath)) {
-      throw new Error(
-        `Staged runtime is missing @vercel/board CLI at ${vbCliPath}`,
-      )
-    }
-    const stagedDesktopEntry = join(stagedDesktopPkgDir, 'dist', 'index.js')
-    const stagedPlaywrightMcp = join(
-      runtimeNodeModulesDir,
-      '@playwright',
-      'mcp',
-      'package.json',
-    )
-    const stagedPlaywrightCore = join(
-      runtimeNodeModulesDir,
-      'playwright-core',
-      'package.json',
-    )
-    for (const requiredPath of [
-      stagedDesktopEntry,
-      stagedPlaywrightMcp,
-      stagedPlaywrightCore,
-    ]) {
-      if (!existsSync(requiredPath)) {
-        throw new Error(
-          `Staged desktop runtime is missing required artifact at ${requiredPath}`,
-        )
-      }
-    }
+    const { depCount } = await stageBundleTree({
+      repoRoot,
+      stageDir,
+      spec,
+      version,
+      binaryPath,
+      headlessBinaryPath: headlessBinaryArg,
+      nodeBinaryPath,
+    })
 
     // 5. Pack archive and update SHA256SUMS
     const archiveName = `glade-board-v${version}-${spec.key}${spec.archiveExt}`
@@ -682,4 +721,9 @@ async function main(): Promise<void> {
   }
 }
 
-await main()
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  await main()
+}

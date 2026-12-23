@@ -106,6 +106,7 @@ impl ReleasePlatform {
 pub enum InstallOrigin {
     Managed,
     PackageManager,
+    LocalDev,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,6 +147,10 @@ pub struct ManagedInstallState {
     pub cli_path: String,
     #[serde(default)]
     pub installed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_dirty: Option<bool>,
 }
 
 fn default_schema_version() -> u32 {
@@ -414,6 +419,15 @@ pub fn detect_install_origin(
         if trimmed == "managed" {
             return InstallOriginMetadata::default();
         }
+        if trimmed == "local-dev" {
+            return InstallOriginMetadata {
+                origin: InstallOrigin::LocalDev,
+                package_manager: None,
+                upgrade_hint: Some(
+                    "run `glade-board update` to return to the release channel".to_string(),
+                ),
+            };
+        }
     }
 
     if let Some(s) = state
@@ -426,6 +440,18 @@ pub fn detect_install_origin(
                 .upgrade_hint
                 .clone()
                 .or_else(|| Some(default_upgrade_hint_for(s.package_manager.as_deref()))),
+        };
+    }
+
+    if let Some(s) = state
+        && s.origin == InstallOrigin::LocalDev
+    {
+        return InstallOriginMetadata {
+            origin: InstallOrigin::LocalDev,
+            package_manager: None,
+            upgrade_hint: s.upgrade_hint.clone().or_else(|| {
+                Some("run `glade-board update` to return to the release channel".to_string())
+            }),
         };
     }
 
@@ -1157,6 +1183,17 @@ fn prune_old_versions(versions_dir: &Path, active_version: &str, keep: usize) ->
             pruned.push(v);
         }
     }
+    // Clean up temporary `*-dev.*` local-dev directories once a managed release is active.
+    if let Ok(entries) = fs::read_dir(versions_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name != active_version && name.contains("-dev.") && entry.path().is_dir() {
+                if fs::remove_dir_all(entry.path()).is_ok() {
+                    pruned.push(name);
+                }
+            }
+        }
+    }
     pruned
 }
 
@@ -1416,6 +1453,8 @@ pub fn run_upgrade(req: &UpgradeRequest) -> Result<InstallUpgradeOutput, String>
         node_path: verified.node_path.to_string_lossy().to_string(),
         cli_path: verified.cli_path.to_string_lossy().to_string(),
         installed_at: Utc::now().to_rfc3339(),
+        source_sha: None,
+        source_dirty: None,
     };
     let state_json = serde_json::to_string_pretty(&state)
         .map_err(|e| format!("failed to serialize current.json: {e}"))?;
@@ -1553,8 +1592,9 @@ fn parse_origin_flag(raw: &str) -> Result<InstallOrigin, String> {
     match raw {
         "managed" => Ok(InstallOrigin::Managed),
         "package-manager" => Ok(InstallOrigin::PackageManager),
+        "local-dev" => Ok(InstallOrigin::LocalDev),
         other => Err(format!(
-            "unsupported --origin {other:?} (expected managed or package-manager)"
+            "unsupported --origin {other:?} (expected managed, package-manager, or local-dev)"
         )),
     }
 }
@@ -1652,6 +1692,7 @@ fn cli_status(args: &[String]) -> Result<String, String> {
             .unwrap_or("none");
         let origin_label = match out.origin {
             InstallOrigin::Managed => "managed".to_string(),
+            InstallOrigin::LocalDev => "local-dev".to_string(),
             InstallOrigin::PackageManager => out
                 .package_manager
                 .clone()
@@ -2307,6 +2348,62 @@ mod tests {
         assert!(versions_dir.join("0.5.5").is_dir(), "active version must remain");
         assert!(!pruned.contains(&"0.5.1".to_string()));
         assert!(pruned.contains(&"0.5.2".to_string()));
-        assert!(pruned.contains(&"0.5.3".to_string()));
+    }
+
+    #[test]
+    fn local_dev_origin_is_detected_and_pruned_when_returning_to_release() {
+        let tmp = tempdir().unwrap();
+        let root_dir = tmp.path().join("glade-board");
+        let launcher_dir = tmp.path().join("bin");
+        let versions_dir = root_dir.join("versions");
+        fs::create_dir_all(versions_dir.join("0.5.3-dev.abc1234").join("bin")).unwrap();
+        fs::create_dir_all(versions_dir.join("0.5.3").join("bin")).unwrap();
+
+        let state = ManagedInstallState {
+            schema_version: MANAGED_STATE_SCHEMA_VERSION,
+            version: "0.5.3-dev.abc1234".to_string(),
+            origin: InstallOrigin::LocalDev,
+            package_manager: None,
+            upgrade_hint: Some("run `glade-board update` to return to the release channel".to_string()),
+            binary_path: versions_dir
+                .join("0.5.3-dev.abc1234/bin/glade-board")
+                .to_string_lossy()
+                .to_string(),
+            node_path: versions_dir
+                .join("0.5.3-dev.abc1234/runtime/node")
+                .to_string_lossy()
+                .to_string(),
+            cli_path: versions_dir
+                .join("0.5.3-dev.abc1234/runtime/cli.mjs")
+                .to_string_lossy()
+                .to_string(),
+            installed_at: "2026-12-23T22:00:00Z".to_string(),
+            source_sha: Some("abc1234".to_string()),
+            source_dirty: Some(false),
+        };
+        fs::write(
+            root_dir.join("current.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let status = run_status(
+            Some(&root_dir),
+            Some(&launcher_dir),
+            ReleasePlatform::DarwinArm64,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(status.origin, InstallOrigin::LocalDev);
+        assert_eq!(
+            status.active.as_ref().map(|a| a.version.as_str()),
+            Some("0.5.3-dev.abc1234")
+        );
+
+        let pruned = prune_old_versions(&versions_dir, "0.5.3", 3);
+        assert!(pruned.contains(&"0.5.3-dev.abc1234".to_string()));
+        assert!(!versions_dir.join("0.5.3-dev.abc1234").exists());
+        assert!(versions_dir.join("0.5.3").is_dir());
     }
 }

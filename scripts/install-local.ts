@@ -1,0 +1,324 @@
+// Build and activate a temporary `local-dev` managed install of `glade-board`
+// from this checkout so Workbench, the launchd/Windows supervisor, the shell
+// CLI, and MCP all run the same matched Rust + TypeScript pair without cutting
+// a GitHub Release.
+//
+// Usage:
+//   pnpm install:local [--release | --debug] [--no-build] [--no-service]
+//                      [--dir <home>] [--launcher-dir <dir>]
+//
+// Return to the published release channel anytime with:
+//   glade-board update
+import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  displayPath,
+  MANAGED_STATE_SCHEMA_VERSION,
+  resolveManagedInstallPaths,
+} from '../packages/glade-board/src/install.ts'
+import { restartBoardService } from '../packages/glade-board/src/service.ts'
+import { releasePlatformKey } from '../packages/glade-board/src/worker-bin.ts'
+import { PLATFORMS, stageBundleTree } from './build-release-archive.ts'
+
+function flagValue(args: readonly string[], name: string): string | undefined {
+  const idx = args.indexOf(name)
+  if (idx === -1) return undefined
+  const next = args[idx + 1]
+  if (!next || next.startsWith('--')) {
+    throw new Error(`Flag "${name}" requires a value.`)
+  }
+  return next
+}
+
+function runInherited(
+  cmd: string,
+  args: readonly string[],
+  cwd: string,
+): void {
+  const res = spawnSync(cmd, args, {
+    cwd,
+    stdio: 'inherit',
+    env: process.env,
+  })
+  if (res.error) throw res.error
+  if (res.status !== 0) {
+    throw new Error(
+      `${cmd} ${args.join(' ')} exited with status ${String(res.status ?? 1)}`,
+    )
+  }
+}
+
+function runCapture(
+  cmd: string,
+  args: readonly string[],
+  cwd: string,
+): string {
+  const res = spawnSync(cmd, args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: process.env,
+  })
+  if (res.error || res.status !== 0) return ''
+  return res.stdout.trim()
+}
+
+function resolveCargoTargetDir(repoRoot: string): string {
+  const envTarget = process.env.CARGO_TARGET_DIR?.trim()
+  if (envTarget) return resolve(envTarget)
+
+  const metadataOut = runCapture(
+    'cargo',
+    [
+      'metadata',
+      '--manifest-path',
+      join(repoRoot, 'crates', 'glade-worker', 'Cargo.toml'),
+      '--no-deps',
+      '--format-version',
+      '1',
+    ],
+    repoRoot,
+  )
+  if (metadataOut) {
+    try {
+      const parsed = JSON.parse(metadataOut) as { target_directory?: string }
+      if (parsed.target_directory) return resolve(parsed.target_directory)
+    } catch {
+      // fall back below
+    }
+  }
+  return join(repoRoot, 'target')
+}
+
+async function writeFileAtomic(path: string, content: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  const tmp = `${path}.tmp-${String(process.pid)}-${randomUUID().slice(0, 8)}`
+  await writeFile(tmp, content, { encoding: 'utf8', mode: 0o600 })
+  await rename(tmp, path)
+}
+
+async function installLauncherPointer(
+  launcherPath: string,
+  targetBinary: string,
+  isWindows: boolean,
+): Promise<void> {
+  await mkdir(dirname(launcherPath), { recursive: true })
+  if (isWindows) {
+    const tmp = `${launcherPath}.tmp-${String(process.pid)}-${randomUUID().slice(0, 8)}.exe`
+    await copyFile(targetBinary, tmp)
+    await rename(tmp, launcherPath)
+    const headlessSrc = join(dirname(targetBinary), 'glade-boardw.exe')
+    if (existsSync(headlessSrc)) {
+      const headlessDest = join(dirname(launcherPath), 'glade-boardw.exe')
+      const hTmp = `${headlessDest}.tmp-${String(process.pid)}-${randomUUID().slice(0, 8)}.exe`
+      await copyFile(headlessSrc, hTmp)
+      await rename(hTmp, headlessDest)
+    }
+    return
+  }
+
+  const tmp = join(
+    dirname(launcherPath),
+    `.glade-board.tmp-${String(process.pid)}-${randomUUID().slice(0, 8)}`,
+  )
+  await symlink(targetBinary, tmp)
+  await rename(tmp, launcherPath)
+}
+
+async function prunePriorDevVersions(
+  versionsDir: string,
+  keepVersion: string,
+): Promise<string[]> {
+  const pruned: string[] = []
+  if (!existsSync(versionsDir)) return pruned
+  for (const entry of await readdir(versionsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    if (entry.name === keepVersion) continue
+    if (entry.name.includes('-dev.')) {
+      await rm(join(versionsDir, entry.name), {
+        recursive: true,
+        force: true,
+      }).catch(() => undefined)
+      pruned.push(entry.name)
+    }
+  }
+  return pruned
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2)
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(
+      'Usage: pnpm install:local [--release | --debug] [--no-build] [--no-service] [--dir <home>] [--launcher-dir <dir>]',
+    )
+    return
+  }
+
+  const useDebug = args.includes('--debug')
+  const profile: 'debug' | 'release' = useDebug ? 'debug' : 'release'
+  const skipBuild = args.includes('--no-build')
+  const skipService = args.includes('--no-service')
+  const rootDirArg = flagValue(args, '--dir')
+  const launcherDirArg = flagValue(args, '--launcher-dir')
+
+  const platformKey = releasePlatformKey()
+  if (!platformKey || !PLATFORMS[platformKey]) {
+    throw new Error(
+      `Unsupported platform ${process.platform}-${process.arch} for local install.`,
+    )
+  }
+  const spec = PLATFORMS[platformKey]!
+
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url))
+  const boardPkg = JSON.parse(
+    await readFile(
+      join(repoRoot, 'packages', 'glade-board', 'package.json'),
+      'utf8',
+    ),
+  ) as { version?: string }
+  const baseVersion = (boardPkg.version ?? '0.0.0').replace(/^v/, '')
+  const fullSha = runCapture('git', ['rev-parse', 'HEAD'], repoRoot)
+  const shortSha = fullSha ? fullSha.slice(0, 7) : 'local'
+  const dirty = runCapture('git', ['status', '--porcelain'], repoRoot).length > 0
+  const devVersion = `${baseVersion}-dev.${shortSha}${dirty ? '.dirty' : ''}`
+
+  if (!skipBuild) {
+    console.log(`==> Building TypeScript packages (pnpm build)...`)
+    runInherited('pnpm', ['build'], repoRoot)
+
+    console.log(`==> Building Rust binary (cargo build --${profile})...`)
+    const cargoArgs = [
+      'build',
+      '--manifest-path',
+      join(repoRoot, 'crates', 'glade-worker', 'Cargo.toml'),
+      '--bin',
+      'glade-board',
+      ...(spec.isWindows ? ['--bin', 'glade-boardw'] : []),
+      ...(profile === 'release' ? ['--release'] : []),
+    ]
+    runInherited('cargo', cargoArgs, repoRoot)
+  }
+
+  const targetDir = resolveCargoTargetDir(repoRoot)
+  const builtBinary = join(targetDir, profile, spec.boardBin)
+  if (!existsSync(builtBinary)) {
+    throw new Error(
+      `Built binary not found at ${builtBinary}. Run without --no-build or check CARGO_TARGET_DIR.`,
+    )
+  }
+
+  const paths = resolveManagedInstallPaths(rootDirArg, {
+    launcherDir: launcherDirArg,
+  })
+  await mkdir(paths.versionsDir, { recursive: true })
+  if (!spec.isWindows) {
+    await chmod(paths.rootDir, 0o700).catch(() => undefined)
+  }
+
+  const stagingDir = join(
+    paths.versionsDir,
+    `.staging-${devVersion}-${randomUUID().slice(0, 8)}`,
+  )
+  const targetDirFinal = join(paths.versionsDir, devVersion)
+
+  try {
+    const nodeBinaryPath = realpathSync(process.execPath)
+    const staged = await stageBundleTree({
+      repoRoot,
+      stageDir: stagingDir,
+      spec,
+      version: devVersion,
+      binaryPath: builtBinary,
+      headlessBinaryPath: spec.isWindows
+        ? join(targetDir, profile, 'glade-boardw.exe')
+        : undefined,
+      nodeBinaryPath,
+    })
+
+    // Smoke-check staged binary before flipping current.json
+    const verCheck = spawnSync(staged.binaryPath, ['--version'], {
+      encoding: 'utf8',
+      env: { ...process.env, GLADE_BOARD_DISPATCHED: '1' },
+    })
+    if (verCheck.status !== 0) {
+      throw new Error(
+        `Staged binary --version failed: ${verCheck.stderr || verCheck.stdout}`,
+      )
+    }
+
+    if (existsSync(targetDirFinal)) {
+      await rm(targetDirFinal, { recursive: true, force: true })
+    }
+    await rename(stagingDir, targetDirFinal)
+
+    const finalBin = join(targetDirFinal, 'bin', spec.boardBin)
+    const finalNode = join(targetDirFinal, 'runtime', spec.nodeBin)
+    const finalCli = join(targetDirFinal, 'runtime', 'cli.mjs')
+
+    const state = {
+      schemaVersion: MANAGED_STATE_SCHEMA_VERSION,
+      version: devVersion,
+      origin: 'local-dev' as const,
+      upgradeHint:
+        'run `glade-board update` to return to the release channel',
+      binaryPath: finalBin,
+      nodePath: finalNode,
+      cliPath: finalCli,
+      installedAt: new Date().toISOString(),
+      ...(fullSha ? { sourceSha: fullSha } : {}),
+      sourceDirty: dirty,
+    }
+    await writeFileAtomic(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`)
+    await installLauncherPointer(paths.launcherPath, finalBin, spec.isWindows)
+    const pruned = await prunePriorDevVersions(paths.versionsDir, devVersion)
+
+    console.log(
+      `\n==> Activated temporary local-dev install: ${devVersion} (${profile}, ${String(staged.depCount)} prod deps)`,
+    )
+    console.log(`  State:    ${displayPath(paths.stateFile, homedir())}`)
+    console.log(`  Launcher: ${displayPath(paths.launcherPath, homedir())}`)
+    if (pruned.length > 0) {
+      console.log(`  Pruned:   ${pruned.join(', ')}`)
+    }
+
+    if (!skipService) {
+      const restarted = await restartBoardService({
+        rootDir: rootDirArg,
+        launcherPath: paths.launcherPath,
+      }).catch((err: unknown) => ({
+        restarted: false,
+        migrated: false,
+        detail: err instanceof Error ? err.message : String(err),
+      }))
+      console.log(
+        restarted.restarted
+          ? `  Service:  restarted (${restarted.detail})`
+          : `  Service:  ${restarted.detail}`,
+      )
+    }
+
+    console.log(
+      `\nNote: local-dev is temporary. Run \`glade-board update\` anytime to return to the release channel (or cut a newer release and run \`glade-board fleet update\`).`,
+    )
+  } catch (err) {
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
+await main()
