@@ -590,22 +590,26 @@ describe('AHP detached-owner worktree retention on abort', () => {
       running.result.kind === 'uncertain' && running.result.retainWorktree,
       true,
     )
+    assert.equal(running.result.worktree?.retain, true)
     assert.equal(
       await pathExists(running.worktreeDir),
       true,
       'worktree must NOT be deleted while detached AHP owner is still running',
     )
 
-    // 2. Detached owner confirmed stopped -> worktree SHOULD be cleaned up.
+    // 2. Detached owner confirmed stopped -> executeTurn() leaves the directory
+    //    intact through the RFC 0009 retention barrier, signaling `retain: false`
+    //    so worker.ts releases it only after Board publication completes.
     const stopped = await runScenario('stopped', 'assign-wt-stopped')
     assert.equal(
       stopped.result.kind === 'uncertain' && stopped.result.retainWorktree,
       false,
     )
+    assert.equal(stopped.result.worktree?.retain, false)
     assert.equal(
       await pathExists(stopped.worktreeDir),
-      false,
-      'worktree should be cleaned up once detached AHP owner is confirmed stopped',
+      true,
+      'executeTurn() must not delete worktreeDir in finally before worker.ts publication',
     )
   })
 })

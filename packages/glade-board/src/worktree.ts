@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,6 +24,16 @@ export function isBlockedSecretPath(relPath: string): boolean {
 
 export function slugifyProject(projectName: string): string {
   return projectName.toLowerCase().replace(/[^a-z0-9_-]/g, '-')
+}
+
+export function checkpointPinRefForKey(key: string): string {
+  const hash = createHash('sha256').update(key).digest('hex').slice(0, 12)
+  const safe = key
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 16)
+    .replace(/^[_-]+|[_-]+$/g, '')
+  const label = safe.length > 0 ? `${safe}-${hash}` : `cp-${hash}`
+  return `refs/glade/checkpoints/${label}`
 }
 
 export function resolveWorktreeRoot(gladeRootDir: string): string {
@@ -100,12 +111,21 @@ export interface MaterializedWorktree {
   readonly bareDir: string
   readonly worktreeDir: string
   readonly baseOid: string
+  readonly treeOid: string
+  readonly pinnedRef?: string | undefined
+}
+
+export interface CheckpointChainHop {
+  readonly bundleBytes: Uint8Array
+  readonly sha256?: string | undefined
+  readonly commitOid: string
 }
 
 /**
  * Materialize a fresh detached worktree for a single attempt at `revision`
  * (or the cache clone's HEAD if omitted), optionally applying an inbound thin
- * Git bundle checkpoint (`inputBundleBytes`).
+ * Git bundle checkpoint (`inputBundleBytes`) or a multi-hop ancestor chain
+ * (`inputCheckpointChain`, oldest -> newest).
  */
 export async function materializeAttemptWorktree(opts: {
   readonly gladeRootDir: string
@@ -116,9 +136,12 @@ export async function materializeAttemptWorktree(opts: {
   readonly inputBundleBytes?: Uint8Array | undefined
   readonly inputSha256?: string | undefined
   readonly inputCommitOid?: string | undefined
+  readonly inputCheckpointChain?: readonly CheckpointChainHop[] | undefined
+  readonly pinRef?: string | undefined
+  readonly binaryPath?: string | undefined
   readonly signal?: AbortSignal | undefined
 }): Promise<MaterializedWorktree> {
-  let tmpBundle: string | undefined
+  const tmpFiles: string[] = []
   try {
     const args = [
       'materialize',
@@ -134,9 +157,36 @@ export async function materializeAttemptWorktree(opts: {
     if (opts.revision?.trim()) {
       args.push('--base-commit', opts.revision.trim())
     }
-    if (opts.inputBundleBytes && opts.inputBundleBytes.byteLength > 0) {
-      tmpBundle = nextTmpPath('glade-in', '.bundle')
+    if (opts.pinRef?.trim()) {
+      args.push('--pin-ref', opts.pinRef.trim())
+    }
+    if (opts.inputCheckpointChain && opts.inputCheckpointChain.length > 0) {
+      const entries: {
+        readonly bundlePath: string
+        readonly sha256?: string | undefined
+        readonly commitOid: string
+      }[] = []
+      for (let i = 0; i < opts.inputCheckpointChain.length; i += 1) {
+        const hop = opts.inputCheckpointChain[i]!
+        const hopPath = nextTmpPath(`glade-in-hop-${String(i)}`, '.bundle')
+        await writeFile(hopPath, hop.bundleBytes, { mode: 0o600 })
+        tmpFiles.push(hopPath)
+        entries.push({
+          bundlePath: hopPath,
+          ...(hop.sha256 ? { sha256: hop.sha256 } : {}),
+          commitOid: hop.commitOid,
+        })
+      }
+      const chainManifestPath = nextTmpPath('glade-in-chain', '.json')
+      await writeFile(chainManifestPath, JSON.stringify(entries), {
+        mode: 0o600,
+      })
+      tmpFiles.push(chainManifestPath)
+      args.push('--bundle-chain', chainManifestPath)
+    } else if (opts.inputBundleBytes && opts.inputBundleBytes.byteLength > 0) {
+      const tmpBundle = nextTmpPath('glade-in', '.bundle')
       await writeFile(tmpBundle, opts.inputBundleBytes, { mode: 0o600 })
+      tmpFiles.push(tmpBundle)
       args.push('--bundle-path', tmpBundle)
       if (opts.inputSha256) {
         args.push('--bundle-sha256', opts.inputSha256)
@@ -146,11 +196,12 @@ export async function materializeAttemptWorktree(opts: {
       }
     }
     return await runWorkerWorktree<MaterializedWorktree>(args, {
+      binaryPath: opts.binaryPath,
       signal: opts.signal,
     })
   } finally {
-    if (tmpBundle) {
-      await rm(tmpBundle, { force: true }).catch(() => undefined)
+    for (const file of tmpFiles) {
+      await rm(file, { force: true }).catch(() => undefined)
     }
   }
 }
@@ -163,6 +214,7 @@ export interface ExportedCheckpoint {
   readonly files: readonly string[]
   readonly diffstat: string
   readonly bundleBytes: Uint8Array
+  readonly pinnedRef?: string | undefined
 }
 
 interface WorkerExportResponse {
@@ -171,6 +223,7 @@ interface WorkerExportResponse {
   readonly commitOid?: string | undefined
   readonly treeOid?: string | undefined
   readonly sha256?: string | undefined
+  readonly pinnedRef?: string | undefined
   readonly files: readonly string[]
   readonly diffstat: string
 }
@@ -187,7 +240,9 @@ export async function exportWorktreeCheckpoint(opts: {
   readonly worktreeDir: string
   readonly baseOid: string
   readonly message: string
+  readonly pinRef?: string | undefined
   readonly maxBytes?: number | undefined
+  readonly binaryPath?: string | undefined
   readonly signal?: AbortSignal | undefined
 }): Promise<ExportedCheckpoint | null> {
   const tmpBundle = nextTmpPath('glade-out', '.bundle')
@@ -205,10 +260,14 @@ export async function exportWorktreeCheckpoint(opts: {
       '--message',
       opts.message,
     ]
+    if (opts.pinRef?.trim()) {
+      args.push('--pin-ref', opts.pinRef.trim())
+    }
     if (opts.maxBytes !== undefined) {
       args.push('--max-bytes', String(opts.maxBytes))
     }
     const res = await runWorkerWorktree<WorkerExportResponse>(args, {
+      binaryPath: opts.binaryPath,
       signal: opts.signal,
     })
     if (!res.changed || !res.commitOid || !res.treeOid || !res.sha256) {
@@ -223,10 +282,72 @@ export async function exportWorktreeCheckpoint(opts: {
       files: res.files,
       diffstat: res.diffstat,
       bundleBytes,
+      ...(res.pinnedRef ? { pinnedRef: res.pinnedRef } : {}),
     }
   } finally {
     await rm(tmpBundle, { force: true }).catch(() => undefined)
   }
+}
+
+export interface UnpinnedCheckpointResult {
+  readonly unpinned: boolean
+  readonly refName: string
+}
+
+/**
+ * Remove a pinned checkpoint ref (`refs/glade/checkpoints/...`) from `bareDir`.
+ * Idempotent when the ref is already absent.
+ */
+export async function unpinCheckpointRef(opts: {
+  readonly bareDir: string
+  readonly refName: string
+  readonly binaryPath?: string | undefined
+  readonly signal?: AbortSignal | undefined
+}): Promise<UnpinnedCheckpointResult> {
+  return runWorkerWorktree<UnpinnedCheckpointResult>(
+    ['unpin', '--bare-dir', opts.bareDir, '--ref', opts.refName],
+    {
+      binaryPath: opts.binaryPath,
+      signal: opts.signal,
+    },
+  )
+}
+
+export interface WorktreeTreeVerification {
+  readonly matches: boolean
+  readonly actualTreeOid: string
+  readonly expectedTreeOid: string
+}
+
+/**
+ * Compute the current Git tree OID of `worktreeDir` using an isolated temporary
+ * index and compare it against `expectedTreeOid` (or `baseCommit^{tree}`).
+ */
+export async function verifyWorktreeTree(opts: {
+  readonly bareDir: string
+  readonly worktreeDir: string
+  readonly expectedTreeOid?: string | undefined
+  readonly baseCommit?: string | undefined
+  readonly binaryPath?: string | undefined
+  readonly signal?: AbortSignal | undefined
+}): Promise<WorktreeTreeVerification> {
+  const args = [
+    'verify-tree',
+    '--bare-dir',
+    opts.bareDir,
+    '--attempt-dir',
+    opts.worktreeDir,
+  ]
+  if (opts.expectedTreeOid?.trim()) {
+    args.push('--expected-tree', opts.expectedTreeOid.trim())
+  }
+  if (opts.baseCommit?.trim()) {
+    args.push('--base-commit', opts.baseCommit.trim())
+  }
+  return runWorkerWorktree<WorktreeTreeVerification>(args, {
+    binaryPath: opts.binaryPath,
+    signal: opts.signal,
+  })
 }
 
 export interface LocalWorktreeSnapshot {

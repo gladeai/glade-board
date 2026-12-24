@@ -563,7 +563,7 @@ export async function runAhpColleagueTurn(opts: {
       hasWrittenReply: false,
       summary: 'AHP action launch failed with uncertain dispatch state.',
       error: errText,
-      retainWorktree: signal.aborted ? true : undefined,
+      retainWorktree: true,
     }
   }
 
@@ -616,6 +616,7 @@ export async function runAhpColleagueTurn(opts: {
         hasWrittenReply: false,
         summary: reason,
         error: launched.reason,
+        retainWorktree: true,
       }
     } else {
       assignmentRef = launched.assignment
@@ -627,6 +628,7 @@ export async function runAhpColleagueTurn(opts: {
       hasWrittenReply: false,
       summary: 'Failed to parse AHP action launch response.',
       error: launchRes.stdout.trim(),
+      retainWorktree: true,
     }
   }
 
@@ -798,6 +800,7 @@ export async function runAhpColleagueTurn(opts: {
                 ? `AHP detached owner stopped before retaining a terminal result: ${detail}`
                 : 'AHP detached owner stopped before retaining a terminal result (requires reconciliation).',
               conversationRef: serializedConversationRef,
+              retainWorktree: true,
             }
           }
         } catch {
@@ -894,6 +897,7 @@ export async function runAhpSavedAssignmentTurn(opts: {
       hasWrittenReply: false,
       summary: 'AHP turn interrupted.',
       error: res.stderr.trim() || 'Interrupted',
+      retainWorktree: true,
     }
   }
   if (res.code !== 0) {

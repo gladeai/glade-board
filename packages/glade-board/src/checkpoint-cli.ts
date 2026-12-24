@@ -3,6 +3,7 @@ import {
   readCollaborationThread,
   type GladeCheckpointRef,
 } from '@gladeai/glade-board-protocol/collaboration'
+import { resolveCheckpointChain } from './checkpoint-chain.ts'
 import { runSubprocess } from './subprocess.ts'
 import {
   loadTargetsConfig,
@@ -123,62 +124,13 @@ export async function fetchThreadCheckpoint(
   // multi-round continuations `base -> r1 -> r2`) so importing on any machine
   // that only shares `origin`'s base commit succeeds without missing
   // prerequisite objects.
-  const byCommit = new Map<string, GladeCheckpointRef>()
-  for (const a of view.assignments) {
-    const ic = a.data.project.inputCheckpoint
-    if (ic) byCommit.set(ic.commitOid, ic)
-  }
-  for (const v of verdictsWithCheckpoint) {
-    if (v.round <= chosen.round) {
-      byCommit.set(
-        v.verdict.data.checkpoint.commitOid,
-        v.verdict.data.checkpoint,
-      )
-    }
-  }
-  // Walk linked predecessor threads (RFC 0007) so multi-round worktree
-  // checkpoint chains import cleanly on any machine sharing only `origin`.
-  const visitedThreads = new Set<string>([opts.threadId])
-  const pendingPredecessors: string[] = []
-  for (const a of view.assignments) {
-    const predId = a.data.predecessor?.threadId
-    if (predId && !visitedThreads.has(predId)) {
-      pendingPredecessors.push(predId)
-    }
-  }
-  while (pendingPredecessors.length > 0) {
-    const predId = pendingPredecessors.shift()!
-    if (visitedThreads.has(predId)) continue
-    visitedThreads.add(predId)
-    try {
-      const predView = readCollaborationThread(
-        await opts.handle.readThread(predId),
-      )
-      for (const a of predView.assignments) {
-        const ic = a.data.project.inputCheckpoint
-        if (ic && !byCommit.has(ic.commitOid)) byCommit.set(ic.commitOid, ic)
-        const nextPred = a.data.predecessor?.threadId
-        if (nextPred && !visitedThreads.has(nextPred)) {
-          pendingPredecessors.push(nextPred)
-        }
-      }
-      for (const v of predView.verdicts) {
-        const vc = v.data.checkpoint
-        if (vc && !byCommit.has(vc.commitOid)) byCommit.set(vc.commitOid, vc)
-      }
-    } catch {
-      // Stop walking if an ancestor thread is unreachable; local import will fail-closed if missing.
-    }
-  }
-  const chain: GladeCheckpointRef[] = [checkpoint]
-  const seen = new Set<string>([checkpoint.commitOid])
-  let cursor = checkpoint
-  while (byCommit.has(cursor.baseOid) && !seen.has(cursor.baseOid)) {
-    const parent = byCommit.get(cursor.baseOid)!
-    chain.unshift(parent)
-    seen.add(parent.commitOid)
-    cursor = parent
-  }
+  const chain = await resolveCheckpointChain({
+    target: checkpoint,
+    thread: view,
+    maxVerdictRound: chosen.round,
+    readThread: async (predId) =>
+      readCollaborationThread(await opts.handle.readThread(predId)),
+  })
 
   for (let i = 0; i < chain.length - 1; i += 1) {
     const ancestor = chain[i]!

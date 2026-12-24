@@ -9,7 +9,7 @@
 //! - `worktree import --repo <path> --bundle-path <path> --snapshot-commit <sha> (--ref <name> | --branch <name>) [--bundle-sha256 <hex>] [--force] [--json]`
 //! - `worktree inspect-head --repo <path> [--json]`
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -411,6 +411,38 @@ pub struct MaterializedWorktree {
     pub bare_dir: String,
     pub worktree_dir: String,
     pub base_oid: String,
+    pub tree_oid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleChainEntry {
+    pub bundle_path: PathBuf,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    pub commit_oid: String,
+}
+
+pub fn validate_checkpoint_pin_ref(ref_name: &str) -> Result<(), String> {
+    let Some(suffix) = ref_name.strip_prefix("refs/glade/checkpoints/") else {
+        return Err(format!(
+            "checkpoint pin ref must start with \"refs/glade/checkpoints/\": {ref_name}"
+        ));
+    };
+    if suffix.is_empty()
+        || suffix.starts_with('/')
+        || suffix.ends_with('/')
+        || suffix.contains("..")
+        || suffix.contains("//")
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+    {
+        return Err(format!("invalid checkpoint pin ref: {ref_name}"));
+    }
+    Ok(())
 }
 
 pub struct MaterializeInput<'a> {
@@ -424,18 +456,24 @@ pub struct MaterializeInput<'a> {
     pub bundle_path: Option<&'a Path>,
     pub bundle_sha256: Option<&'a str>,
     pub snapshot_commit: Option<&'a str>,
+    pub bundle_chain: Option<&'a [BundleChainEntry]>,
+    pub pin_ref: Option<&'a str>,
 }
 
 /// Materialize a fresh hookless, `.git`-free worktree at `base_commit` (or HEAD),
-/// optionally verifying and unbundling a prior checkpoint bundle.
+/// optionally verifying and unbundling a prior checkpoint bundle or multi-hop
+/// ancestor checkpoint chain.
 pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<MaterializedWorktree, String> {
+    if let Some(pin_ref) = input.pin_ref {
+        validate_checkpoint_pin_ref(pin_ref)?;
+    }
     let bare_dir = resolve_bare_dir(input.project, input.cache_dir, input.glade_root)?;
     let bare_s = path_str(&bare_dir)?;
     let source_s = path_str(input.repo)?;
 
     // Serialize bare-cache initialization, fetches, and unbundling per project so
     // concurrent dispatches do not race on `git clone --bare` or ref locks.
-    let checkout_oid = {
+    let (checkout_oid, tree_oid, pinned_ref) = {
         let _cache_guard = lock_bare_cache(&bare_dir)?;
         ensure_bare_cache_clone_unlocked(&bare_dir, input.repo)?;
 
@@ -484,7 +522,56 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
         };
 
         let mut checkout_oid = target_oid;
-        if let Some(bundle_path) = input.bundle_path {
+        if let Some(chain) = input.bundle_chain.filter(|c| !c.is_empty()) {
+            for entry in chain {
+                let existing = run_hardened_git(
+                    &["--git-dir", bare_s, "cat-file", "-t", &entry.commit_oid],
+                    None,
+                    &[],
+                )
+                .unwrap_or_default();
+                if existing != "commit" {
+                    let bytes = fs::read(&entry.bundle_path).map_err(|e| {
+                        format!(
+                            "cannot read inbound checkpoint bundle {}: {e}",
+                            entry.bundle_path.display()
+                        )
+                    })?;
+                    if bytes.is_empty() {
+                        return Err(format!(
+                            "Inbound checkpoint bundle {} is empty.",
+                            entry.bundle_path.display()
+                        ));
+                    }
+                    if let Some(expected_sha) = entry.sha256.as_deref() {
+                        let actual = sha256_hex(&bytes);
+                        if actual != expected_sha {
+                            return Err(format!(
+                                "Inbound checkpoint SHA-256 mismatch: expected {expected_sha}, got {actual}."
+                            ));
+                        }
+                    }
+                    let bundle_s = path_str(&entry.bundle_path)?;
+                    run_hardened_git(
+                        &["--git-dir", bare_s, "bundle", "unbundle", bundle_s],
+                        None,
+                        &[],
+                    )?;
+                    let obj_type = run_hardened_git(
+                        &["--git-dir", bare_s, "cat-file", "-t", &entry.commit_oid],
+                        None,
+                        &[],
+                    )?;
+                    if obj_type != "commit" {
+                        return Err(format!(
+                            "Inbound checkpoint commit \"{}\" missing after unbundle.",
+                            entry.commit_oid
+                        ));
+                    }
+                }
+                checkout_oid = entry.commit_oid.clone();
+            }
+        } else if let Some(bundle_path) = input.bundle_path {
             let bytes = fs::read(bundle_path).map_err(|e| {
                 format!(
                     "cannot read inbound checkpoint bundle {}: {e}",
@@ -522,7 +609,20 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
             }
         }
 
-        checkout_oid
+        let tree_ref = format!("{checkout_oid}^{{tree}}");
+        let tree_oid = run_hardened_git(&["--git-dir", bare_s, "rev-parse", &tree_ref], None, &[])?;
+        let pinned_ref = if let Some(pin_ref) = input.pin_ref {
+            run_hardened_git(
+                &["--git-dir", bare_s, "update-ref", pin_ref, &checkout_oid],
+                None,
+                &[],
+            )?;
+            Some(pin_ref.to_owned())
+        } else {
+            None
+        };
+
+        (checkout_oid, tree_oid, pinned_ref)
     };
 
     let worktree_dir = if let Some(explicit_dir) = input.attempt_dir {
@@ -576,6 +676,8 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
         bare_dir: bare_dir.display().to_string(),
         worktree_dir: worktree_dir.display().to_string(),
         base_oid: checkout_oid,
+        tree_oid,
+        pinned_ref,
     })
 }
 
@@ -594,6 +696,8 @@ pub struct ExportedCheckpointMeta {
     pub bundle_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_ref: Option<String>,
     pub files: Vec<String>,
     pub diffstat: String,
 }
@@ -605,6 +709,7 @@ pub struct ExportInput<'a> {
     pub bundle_out: &'a Path,
     pub message: &'a str,
     pub max_bytes: usize,
+    pub pin_ref: Option<&'a str>,
 }
 
 /// Snapshot all changes in `attempt_dir` relative to `base_commit` using a
@@ -616,6 +721,10 @@ pub struct ExportInput<'a> {
 pub fn export_worktree_checkpoint(
     input: &ExportInput<'_>,
 ) -> Result<ExportedCheckpointMeta, String> {
+    if let Some(pin_ref) = input.pin_ref {
+        validate_checkpoint_pin_ref(pin_ref)?;
+    }
+    let _cache_guard = lock_bare_cache(input.bare_dir)?;
     let bare_s = path_str(input.bare_dir)?;
     let wt_s = path_str(input.attempt_dir)?;
 
@@ -653,14 +762,25 @@ pub fn export_worktree_checkpoint(
         )?;
 
         if tree_oid == base_tree_oid {
+            let pinned_ref = if let Some(pin_ref) = input.pin_ref {
+                run_hardened_git(
+                    &["--git-dir", bare_s, "update-ref", pin_ref, input.base_commit],
+                    None,
+                    &git_env,
+                )?;
+                Some(pin_ref.to_owned())
+            } else {
+                None
+            };
             return Ok(ExportedCheckpointMeta {
                 changed: false,
                 base_oid: input.base_commit.to_owned(),
                 commit_oid: None,
-                tree_oid: None,
+                tree_oid: Some(base_tree_oid),
                 sha256: None,
                 bundle_bytes: None,
                 bundle_path: None,
+                pinned_ref,
                 files: Vec::new(),
                 diffstat: String::new(),
             });
@@ -781,6 +901,17 @@ pub fn export_worktree_checkpoint(
                 let _ = fs::set_permissions(input.bundle_out, fs::Permissions::from_mode(0o600));
             }
 
+            let pinned_ref = if let Some(pin_ref) = input.pin_ref {
+                run_hardened_git(
+                    &["--git-dir", bare_s, "update-ref", pin_ref, &commit_oid],
+                    None,
+                    &git_env,
+                )?;
+                Some(pin_ref.to_owned())
+            } else {
+                None
+            };
+
             Ok(ExportedCheckpointMeta {
                 changed: true,
                 base_oid: input.base_commit.to_owned(),
@@ -789,6 +920,7 @@ pub fn export_worktree_checkpoint(
                 sha256: Some(sha256),
                 bundle_bytes: Some(bytes.len()),
                 bundle_path: Some(input.bundle_out.display().to_string()),
+                pinned_ref,
                 files,
                 diffstat,
             })
@@ -1323,11 +1455,108 @@ pub fn inspect_head(repo: &Path) -> Result<HeadInspection, String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnpinnedCheckpoint {
+    pub unpinned: bool,
+    pub ref_name: String,
+}
+
+/// Remove a pinned checkpoint ref (`refs/glade/checkpoints/...`) from `bare_dir`
+/// under the bare-cache lock. Idempotent if the ref is already absent.
+pub fn unpin_checkpoint_ref(bare_dir: &Path, ref_name: &str) -> Result<UnpinnedCheckpoint, String> {
+    validate_checkpoint_pin_ref(ref_name)?;
+    let _cache_guard = lock_bare_cache(bare_dir)?;
+    let bare_s = path_str(bare_dir)?;
+    let existing = run_hardened_git(
+        &["--git-dir", bare_s, "rev-parse", "--verify", "--quiet", ref_name],
+        None,
+        &[],
+    );
+    if existing.is_err() {
+        return Ok(UnpinnedCheckpoint {
+            unpinned: false,
+            ref_name: ref_name.to_owned(),
+        });
+    }
+    run_hardened_git(
+        &["--git-dir", bare_s, "update-ref", "-d", ref_name],
+        None,
+        &[],
+    )?;
+    Ok(UnpinnedCheckpoint {
+        unpinned: true,
+        ref_name: ref_name.to_owned(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeVerification {
+    pub matches: bool,
+    pub actual_tree_oid: String,
+    pub expected_tree_oid: String,
+}
+
+/// Compute the exact Git tree OID of `attempt_dir` using an isolated temporary
+/// `GIT_INDEX_FILE` and compare it against `expected_tree` (or `base_commit^{tree}`).
+/// Leaves `attempt_dir` and `bare_dir` refs untouched.
+pub fn verify_worktree_tree(
+    bare_dir: &Path,
+    attempt_dir: &Path,
+    expected_tree: Option<&str>,
+    base_commit: Option<&str>,
+) -> Result<TreeVerification, String> {
+    if !attempt_dir.is_dir() {
+        return Err(format!(
+            "worktree directory does not exist: {}",
+            attempt_dir.display()
+        ));
+    }
+    let bare_s = path_str(bare_dir)?;
+    let wt_s = path_str(attempt_dir)?;
+
+    let expected_tree_oid = if let Some(tree) = expected_tree.map(str::trim).filter(|s| !s.is_empty()) {
+        tree.to_owned()
+    } else if let Some(commit) = base_commit.map(str::trim).filter(|s| !s.is_empty()) {
+        let tree_ref = format!("{commit}^{{tree}}");
+        run_hardened_git(&["--git-dir", bare_s, "rev-parse", &tree_ref], None, &[])?
+    } else {
+        return Err("supply --expected-tree <oid> or --base-commit <sha>".into());
+    };
+
+    let tmp_id = next_tmp_id();
+    let tmp_index = env::temp_dir().join(format!("glade-verify-idx-{tmp_id}"));
+    let tmp_index_s = path_str(&tmp_index)?.to_owned();
+    let git_env: [(&str, &str); 1] = [("GIT_INDEX_FILE", &tmp_index_s)];
+
+    let actual_res = (|| -> Result<String, String> {
+        run_hardened_git(
+            &["--git-dir", bare_s, "--work-tree", wt_s, "add", "-A"],
+            None,
+            &git_env,
+        )?;
+        run_hardened_git(&["--git-dir", bare_s, "write-tree"], None, &git_env)
+    })();
+
+    let _ = fs::remove_file(&tmp_index);
+    let mut tmp_index_lock = tmp_index.into_os_string();
+    tmp_index_lock.push(".lock");
+    let _ = fs::remove_file(PathBuf::from(tmp_index_lock));
+
+    let actual_tree_oid = actual_res?;
+    Ok(TreeVerification {
+        matches: actual_tree_oid == expected_tree_oid,
+        actual_tree_oid,
+        expected_tree_oid,
+    })
+}
+
 /// CLI entrypoint for `glade-worker worktree <subcommand> ...`.
 pub fn run(args: &[String]) -> Result<String, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "Usage: glade-worker worktree <ensure-cache|materialize|export|snapshot|import|inspect-head> [options]"
+            "Usage: glade-worker worktree <ensure-cache|materialize|export|snapshot|import|inspect-head|unpin|verify-tree> [options]"
                 .into(),
         );
     };
@@ -1339,14 +1568,18 @@ pub fn run(args: &[String]) -> Result<String, String> {
         "snapshot" => cmd_snapshot(rest),
         "import" => cmd_import(rest),
         "inspect-head" => cmd_inspect_head(rest),
+        "unpin" => cmd_unpin(rest),
+        "verify-tree" => cmd_verify_tree(rest),
         "--help" | "-h" | "help" => Ok(
             "Usage:\n\
              glade-worker worktree ensure-cache --project <p> --repo <path> (--cache-dir <dir> | --glade-root <dir>) [--json]\n\
-             glade-worker worktree materialize --project <p> --repo <path> [--base-commit <sha>] (--attempt-dir <dir> | --glade-root <dir> --attempt-key <k>) [--cache-dir <dir>] [--bundle-path <path> [--bundle-sha256 <hex>] [--snapshot-commit <sha>]] [--json]\n\
-             glade-worker worktree export --attempt-dir <dir> --base-commit <sha> --bundle-out <path> (--bare-dir <dir> | --project <p> (--cache-dir <dir> | --glade-root <dir>) [--repo <path>]) [--message <msg>] [--max-bytes <n>] [--json]\n\
+             glade-worker worktree materialize --project <p> --repo <path> [--base-commit <sha>] (--attempt-dir <dir> | --glade-root <dir> --attempt-key <k>) [--cache-dir <dir>] [--bundle-path <path> [--bundle-sha256 <hex>] [--snapshot-commit <sha>] | --bundle-chain <json>] [--pin-ref <ref>] [--json]\n\
+             glade-worker worktree export --attempt-dir <dir> --base-commit <sha> --bundle-out <path> (--bare-dir <dir> | --project <p> (--cache-dir <dir> | --glade-root <dir>) [--repo <path>]) [--pin-ref <ref>] [--message <msg>] [--max-bytes <n>] [--json]\n\
              glade-worker worktree snapshot --repo <path> --bundle-out <path> [--base-commit <sha>] [--tracked-only] [--message <msg>] [--max-bytes <n>] [--json]\n\
              glade-worker worktree import --repo <path> --bundle-path <path> --snapshot-commit <sha> (--ref <name> | --branch <name>) [--bundle-sha256 <hex>] [--force] [--json]\n\
-             glade-worker worktree inspect-head --repo <path> [--json]"
+             glade-worker worktree inspect-head --repo <path> [--json]\n\
+             glade-worker worktree unpin --bare-dir <dir> --ref <refs/glade/checkpoints/...> [--json]\n\
+             glade-worker worktree verify-tree --bare-dir <dir> --attempt-dir <dir> (--expected-tree <oid> | --base-commit <sha>) [--json]"
                 .into(),
         ),
         other => Err(format!("unknown worktree subcommand: {other}")),
@@ -1416,6 +1649,8 @@ fn cmd_materialize(args: &[String]) -> Result<String, String> {
     let mut bundle_path: Option<PathBuf> = None;
     let mut bundle_sha256: Option<String> = None;
     let mut snapshot_commit: Option<String> = None;
+    let mut bundle_chain_path: Option<PathBuf> = None;
+    let mut pin_ref: Option<String> = None;
     let mut json_output = false;
 
     let mut i = 0;
@@ -1477,12 +1712,33 @@ fn cmd_materialize(args: &[String]) -> Result<String, String> {
                 snapshot_commit = Some(val.clone());
                 i += 2;
             }
+            "--bundle-chain" => {
+                let val = args.get(i + 1).ok_or("--bundle-chain requires a value")?;
+                bundle_chain_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--pin-ref" => {
+                let val = args.get(i + 1).ok_or("--pin-ref requires a value")?;
+                pin_ref = Some(val.clone());
+                i += 2;
+            }
             other => return Err(format!("unknown worktree materialize argument: {other}")),
         }
     }
 
     let project = project.ok_or("--project is required")?;
     let repo = repo.ok_or("--repo is required")?;
+    let bundle_chain: Option<Vec<BundleChainEntry>> = if let Some(path) = bundle_chain_path {
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            format!("cannot read bundle chain manifest {}: {e}", path.display())
+        })?;
+        Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid bundle chain manifest {}: {e}", path.display()))?,
+        )
+    } else {
+        None
+    };
     let result = materialize_worktree(&MaterializeInput {
         project: &project,
         repo: &repo,
@@ -1494,6 +1750,8 @@ fn cmd_materialize(args: &[String]) -> Result<String, String> {
         bundle_path: bundle_path.as_deref(),
         bundle_sha256: bundle_sha256.as_deref(),
         snapshot_commit: snapshot_commit.as_deref(),
+        bundle_chain: bundle_chain.as_deref(),
+        pin_ref: pin_ref.as_deref(),
     })?;
 
     if json_output {
@@ -1514,6 +1772,7 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
     let mut attempt_dir: Option<PathBuf> = None;
     let mut bundle_out: Option<PathBuf> = None;
     let mut message: Option<String> = None;
+    let mut pin_ref: Option<String> = None;
     let mut max_bytes: usize = MAX_CHECKPOINT_BUNDLE_BYTES;
     let mut json_output = false;
 
@@ -1569,6 +1828,11 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
                 message = Some(val.clone());
                 i += 2;
             }
+            "--pin-ref" => {
+                let val = args.get(i + 1).ok_or("--pin-ref requires a value")?;
+                pin_ref = Some(val.clone());
+                i += 2;
+            }
             "--max-bytes" => {
                 let val = args.get(i + 1).ok_or("--max-bytes requires a value")?;
                 max_bytes = val.parse::<usize>().map_err(|_| {
@@ -1608,6 +1872,7 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
         bundle_out: &bundle_out,
         message: msg,
         max_bytes,
+        pin_ref: pin_ref.as_deref(),
     })?;
 
     if json_output {
@@ -1809,6 +2074,97 @@ fn cmd_inspect_head(args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("failed to serialize inspect-head result: {e}"))
     } else {
         Ok(result.head_oid)
+    }
+}
+
+fn cmd_unpin(args: &[String]) -> Result<String, String> {
+    let mut bare_dir: Option<PathBuf> = None;
+    let mut ref_name: Option<String> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--bare-dir" => {
+                let val = args.get(i + 1).ok_or("--bare-dir requires a value")?;
+                bare_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--ref" => {
+                let val = args.get(i + 1).ok_or("--ref requires a value")?;
+                ref_name = Some(val.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown worktree unpin argument: {other}")),
+        }
+    }
+
+    let bare_dir = bare_dir.ok_or("--bare-dir is required")?;
+    let ref_name = ref_name.ok_or("--ref is required")?;
+    let result = unpin_checkpoint_ref(&bare_dir, &ref_name)?;
+    if json_output {
+        serde_json::to_string_pretty(&result)
+            .map_err(|e| format!("failed to serialize unpin result: {e}"))
+    } else {
+        Ok(result.ref_name)
+    }
+}
+
+fn cmd_verify_tree(args: &[String]) -> Result<String, String> {
+    let mut bare_dir: Option<PathBuf> = None;
+    let mut attempt_dir: Option<PathBuf> = None;
+    let mut expected_tree: Option<String> = None;
+    let mut base_commit: Option<String> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--bare-dir" => {
+                let val = args.get(i + 1).ok_or("--bare-dir requires a value")?;
+                bare_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--attempt-dir" => {
+                let val = args.get(i + 1).ok_or("--attempt-dir requires a value")?;
+                attempt_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--expected-tree" => {
+                let val = args.get(i + 1).ok_or("--expected-tree requires a value")?;
+                expected_tree = Some(val.clone());
+                i += 2;
+            }
+            "--base-commit" => {
+                let val = args.get(i + 1).ok_or("--base-commit requires a value")?;
+                base_commit = Some(val.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown worktree verify-tree argument: {other}")),
+        }
+    }
+
+    let bare_dir = bare_dir.ok_or("--bare-dir is required")?;
+    let attempt_dir = attempt_dir.ok_or("--attempt-dir is required")?;
+    let result = verify_worktree_tree(
+        &bare_dir,
+        &attempt_dir,
+        expected_tree.as_deref(),
+        base_commit.as_deref(),
+    )?;
+    if json_output {
+        serde_json::to_string_pretty(&result)
+            .map_err(|e| format!("failed to serialize verify-tree result: {e}"))
+    } else {
+        Ok(result.actual_tree_oid)
     }
 }
 

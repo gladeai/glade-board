@@ -29,7 +29,7 @@ import {
   type WorkerDesktopAttemptHandle,
   type WorkerDesktopAttemptManager,
 } from './desktop-runtime.ts'
-import type { ExportedCheckpoint } from './worktree.ts'
+import { unpinCheckpointRef, type ExportedCheckpoint } from './worktree.ts'
 
 export interface PersistedClaim {
   readonly taskId: string
@@ -286,6 +286,40 @@ export async function sweepPersistedClaims(opts: {
   return swept
 }
 
+export interface WorktreeRetentionHandle {
+  readonly bareDir: string
+  readonly worktreeDir: string
+  readonly baseOid: string
+  readonly treeOid: string
+  readonly pinnedRef?: string | undefined
+  /**
+   * When true, keep `worktreeDir` and `pinnedRef` intact after verdict/hold
+   * publication (warm retention for follow-ups and active/uncertain turns).
+   * When false (pre-dispatch `not_sent` or confirmed-stopped aborted turn),
+   * `runWorkerTask` removes the unused directory and unpins the ref only after
+   * Board publication completes.
+   */
+  readonly retain: boolean
+}
+
+async function releaseUnusedWorktree(
+  handle: WorktreeRetentionHandle | undefined,
+): Promise<void> {
+  if (!handle || handle.retain) return
+  await rm(handle.worktreeDir, {
+    recursive: true,
+    force: true,
+    maxRetries: 10,
+    retryDelay: 100,
+  }).catch(() => undefined)
+  if (handle.pinnedRef) {
+    await unpinCheckpointRef({
+      bareDir: handle.bareDir,
+      refName: handle.pinnedRef,
+    }).catch(() => undefined)
+  }
+}
+
 export interface TerminalTurnExecutionResult {
   readonly kind: 'terminal'
   readonly outcome: 'completed_turn' | 'interrupted' | 'failed'
@@ -294,6 +328,7 @@ export interface TerminalTurnExecutionResult {
   readonly conversationRef?: string | undefined
   readonly artifactRefs?: readonly string[] | undefined
   readonly checkpointExport?: ExportedCheckpoint | undefined
+  readonly worktree?: WorktreeRetentionHandle | undefined
   readonly error?: string | undefined
 }
 
@@ -310,6 +345,7 @@ export interface UncertainTurnExecutionResult {
    * attempt worktree instead of deleting it out from under the live process.
    */
   readonly retainWorktree?: boolean | undefined
+  readonly worktree?: WorktreeRetentionHandle | undefined
 }
 
 export interface NotSentTurnExecutionResult {
@@ -318,6 +354,7 @@ export interface NotSentTurnExecutionResult {
   readonly hasWrittenReply: false
   readonly summary: string
   readonly error?: string | undefined
+  readonly worktree?: WorktreeRetentionHandle | undefined
   /**
    * When true (e.g. worker aborted/drained before any prompt was sent),
    * `runWorkerTask` records `transportState: 'not_sent'` and releases the
@@ -1137,6 +1174,7 @@ export async function runWorkerTask(
       await desktopAttempt.revoke(endReason).catch(() => undefined)
     }
     await claimStore?.remove(taskId, executor.profile)
+    await releaseUnusedWorktree(result.worktree)
     return {
       taskId,
       assignmentId,
@@ -1149,6 +1187,7 @@ export async function runWorkerTask(
   if (!(await renewAtBoundary('pre-verdict'))) {
     stopLeaseKeeper()
     await claimStore?.remove(taskId, executor.profile)
+    await releaseUnusedWorktree(result.worktree)
     return {
       taskId,
       assignmentId,
@@ -1174,6 +1213,7 @@ export async function runWorkerTask(
         'Host action outcome remains uncertain; requires explicit reconciliation.'
       await held!.block(reason, { kind: 'needs_reconciliation' })
       await claimStore?.remove(taskId, executor.profile)
+      await releaseUnusedWorktree(result.worktree)
       return {
         taskId,
         assignmentId,
@@ -1194,6 +1234,7 @@ export async function runWorkerTask(
       if (result.retryable) {
         await held!.release()
         await claimStore?.remove(taskId, executor.profile)
+        await releaseUnusedWorktree(result.worktree)
         return {
           taskId,
           assignmentId,
@@ -1217,6 +1258,7 @@ export async function runWorkerTask(
         verdict,
       )
       await claimStore?.remove(taskId, executor.profile)
+      await releaseUnusedWorktree(result.worktree)
       return {
         taskId,
         assignmentId,
@@ -1293,6 +1335,7 @@ export async function runWorkerTask(
       attachments ? { attachments } : undefined,
     )
     await claimStore?.remove(taskId, executor.profile)
+    await releaseUnusedWorktree(result.worktree)
 
     return {
       taskId,

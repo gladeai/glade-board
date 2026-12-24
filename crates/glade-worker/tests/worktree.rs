@@ -1073,3 +1073,230 @@ fn concurrent_materialize_on_shared_cold_and_warm_cache_avoids_index_and_clone_r
     assert!(!bare_dir.join("index").exists());
     assert!(!bare_dir.join("index.lock").exists());
 }
+
+#[test]
+fn multi_hop_bundle_chain_hydrates_empty_cache_pins_survive_gc_and_verify_tree_detects_drift() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("source");
+    let cache1 = dir.path().join("cache-machine-a");
+    let cache2 = dir.path().join("cache-machine-b");
+    let base_oid = create_sample_repo(&repo);
+
+    // 1. Caller creates an inbound dirty snapshot above base_oid.
+    fs::write(repo.join("hello.txt"), "line 1\ndirty inbound\n").unwrap();
+    let dirty_bundle = dir.path().join("dirty.bundle");
+    let dirty_snap = run_json(&[
+        "worktree",
+        "snapshot",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base_oid,
+        "--bundle-out",
+        dirty_bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    // Reset caller checkout back to base_oid so machine B only shares base_oid.
+    git(&repo, &["checkout", "--", "hello.txt"]);
+
+    let dirty_oid = dirty_snap["commitOid"].as_str().unwrap().to_owned();
+    let dirty_sha = dirty_snap["sha256"].as_str().unwrap().to_owned();
+
+    // 2. Round 1 on Machine A: materialize dirty snapshot, edit, export with --pin-ref.
+    let wt1 = dir.path().join("wt-r1");
+    let r1_bundle = dir.path().join("r1.bundle");
+    let pin_ref = "refs/glade/checkpoints/res-r1";
+    let mat1 = run_json(&[
+        "worktree",
+        "materialize",
+        "--project",
+        "example-org/multi-hop",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base_oid,
+        "--attempt-dir",
+        wt1.to_str().unwrap(),
+        "--cache-dir",
+        cache1.to_str().unwrap(),
+        "--bundle-path",
+        dirty_bundle.to_str().unwrap(),
+        "--bundle-sha256",
+        &dirty_sha,
+        "--snapshot-commit",
+        &dirty_oid,
+        "--pin-ref",
+        pin_ref,
+        "--json",
+    ]);
+    assert_eq!(mat1["baseOid"], dirty_oid);
+    assert_eq!(mat1["pinnedRef"], pin_ref);
+    let mat1_tree = mat1["treeOid"].as_str().unwrap().to_owned();
+
+    // verify-tree matches untouched checkout and fails closed after external mutation.
+    let verified_ok = run_json(&[
+        "worktree",
+        "verify-tree",
+        "--bare-dir",
+        mat1["bareDir"].as_str().unwrap(),
+        "--attempt-dir",
+        wt1.to_str().unwrap(),
+        "--expected-tree",
+        &mat1_tree,
+        "--json",
+    ]);
+    assert_eq!(verified_ok["matches"], true);
+
+    fs::write(wt1.join("hello.txt"), "line 1\ndirty inbound\nround 1 edit\n").unwrap();
+    let verified_drift = run_json(&[
+        "worktree",
+        "verify-tree",
+        "--bare-dir",
+        mat1["bareDir"].as_str().unwrap(),
+        "--attempt-dir",
+        wt1.to_str().unwrap(),
+        "--expected-tree",
+        &mat1_tree,
+        "--json",
+    ]);
+    assert_eq!(verified_drift["matches"], false);
+
+    let exp1 = run_json(&[
+        "worktree",
+        "export",
+        "--bare-dir",
+        mat1["bareDir"].as_str().unwrap(),
+        "--base-commit",
+        &dirty_oid,
+        "--attempt-dir",
+        wt1.to_str().unwrap(),
+        "--bundle-out",
+        r1_bundle.to_str().unwrap(),
+        "--pin-ref",
+        pin_ref,
+        "--json",
+    ]);
+    let r1_oid = exp1["commitOid"].as_str().unwrap().to_owned();
+    let r1_sha = exp1["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(exp1["pinnedRef"], pin_ref);
+
+    // Pinned commit must survive aggressive `git gc --prune=now` on the bare cache.
+    let bare1 = Path::new(mat1["bareDir"].as_str().unwrap());
+    let gc_out = Command::new("git")
+        .args(["--git-dir", bare1.to_str().unwrap(), "gc", "--prune=now"])
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success());
+    let cat_out = Command::new("git")
+        .args(["--git-dir", bare1.to_str().unwrap(), "cat-file", "-t", &r1_oid])
+        .output()
+        .unwrap();
+    assert!(cat_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&cat_out.stdout).trim(), "commit");
+
+    // 3. Round 2 on Machine A: edit + export incremental bundle (r1_oid..r2_oid).
+    fs::write(
+        wt1.join("hello.txt"),
+        "line 1\ndirty inbound\nround 1 edit\nround 2 edit\n",
+    )
+    .unwrap();
+    fs::write(wt1.join("r2.txt"), "round 2 file\n").unwrap();
+    let r2_bundle = dir.path().join("r2.bundle");
+    let exp2 = run_json(&[
+        "worktree",
+        "export",
+        "--bare-dir",
+        bare1.to_str().unwrap(),
+        "--base-commit",
+        &r1_oid,
+        "--attempt-dir",
+        wt1.to_str().unwrap(),
+        "--bundle-out",
+        r2_bundle.to_str().unwrap(),
+        "--pin-ref",
+        pin_ref,
+        "--json",
+    ]);
+    let r2_oid = exp2["commitOid"].as_str().unwrap().to_owned();
+    let r2_sha = exp2["sha256"].as_str().unwrap().to_owned();
+
+    // Unpinning removes the ref cleanly and is idempotent on repeat calls.
+    let unpin1 = run_json(&[
+        "worktree",
+        "unpin",
+        "--bare-dir",
+        bare1.to_str().unwrap(),
+        "--ref",
+        pin_ref,
+        "--json",
+    ]);
+    assert_eq!(unpin1["unpinned"], true);
+    let unpin2 = run_json(&[
+        "worktree",
+        "unpin",
+        "--bare-dir",
+        bare1.to_str().unwrap(),
+        "--ref",
+        pin_ref,
+        "--json",
+    ]);
+    assert_eq!(unpin2["unpinned"], false);
+
+    // Reject invalid pin ref outside refs/glade/checkpoints/.
+    let bad_unpin = cli()
+        .args([
+            "worktree",
+            "unpin",
+            "--bare-dir",
+            bare1.to_str().unwrap(),
+            "--ref",
+            "refs/heads/main",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_unpin.status.success());
+
+    // 4. Round 3 on Machine B with a completely empty git-cache:
+    //    hydrates dirty -> r1 -> r2 via --bundle-chain cleanly!
+    let chain_path = dir.path().join("chain.json");
+    fs::write(
+        &chain_path,
+        serde_json::json!([
+            { "bundlePath": dirty_bundle, "sha256": dirty_sha, "commitOid": dirty_oid },
+            { "bundlePath": r1_bundle, "sha256": r1_sha, "commitOid": r1_oid },
+            { "bundlePath": r2_bundle, "sha256": r2_sha, "commitOid": r2_oid }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let wt3 = dir.path().join("wt-r3-machine-b");
+    let mat3 = run_json(&[
+        "worktree",
+        "materialize",
+        "--project",
+        "example-org/multi-hop",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base_oid,
+        "--attempt-dir",
+        wt3.to_str().unwrap(),
+        "--cache-dir",
+        cache2.to_str().unwrap(),
+        "--bundle-chain",
+        chain_path.to_str().unwrap(),
+        "--pin-ref",
+        "refs/glade/checkpoints/res-r3",
+        "--json",
+    ]);
+    assert_eq!(mat3["baseOid"], r2_oid);
+    assert_eq!(
+        fs::read_to_string(wt3.join("hello.txt")).unwrap(),
+        "line 1\ndirty inbound\nround 1 edit\nround 2 edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt3.join("r2.txt")).unwrap(),
+        "round 2 file\n"
+    );
+}
