@@ -29,7 +29,7 @@ import {
 } from './predecessor.ts'
 import { defaultMachineId } from './presence.ts'
 import {
-  findResourceManifestByRunDir,
+  findResourceManifestForPredecessor,
   registerProvisionalResource,
   transferResourceToSuccessor,
   updateResourceManifest,
@@ -736,11 +736,45 @@ export function createAgentDelegationExecutor(
       let activeManifest: LocalResourceManifest | null = null
       try {
         const priorRunDir = codexResume?.directory ?? nativeWarmResumeDir
-        if (assignment.predecessor && !isColdStart && priorRunDir) {
-          const existing = await findResourceManifestByRunDir(
-            gladeRoot,
+        let priorActionStore: string | undefined
+        if (
+          target.backend === 'ahp' &&
+          assignment.predecessor?.conversationRef &&
+          !isColdStart
+        ) {
+          try {
+            const parsed = JSON.parse(
+              assignment.predecessor.conversationRef,
+            ) as { readonly threadKey?: unknown }
+            if (
+              typeof parsed.threadKey === 'string' &&
+              parsed.threadKey.length > 0 &&
+              !parsed.threadKey.includes('/') &&
+              !parsed.threadKey.includes('\\') &&
+              !parsed.threadKey.includes('..')
+            ) {
+              priorActionStore = join(
+                runsDir,
+                'threads',
+                parsed.threadKey,
+                'ahp-action-store',
+              )
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (
+          assignment.predecessor &&
+          !isColdStart &&
+          (priorRunDir || priorActionStore || (reusedWarmWorktree && ownedPath))
+        ) {
+          const existing = await findResourceManifestForPredecessor(gladeRoot, {
             priorRunDir,
-          )
+            actionStore: priorActionStore,
+            ownedPath: reusedWarmWorktree ? ownedPath : undefined,
+            targetName: target.name,
+          })
           if (existing) {
             activeManifest = await transferResourceToSuccessor(
               gladeRoot,
@@ -966,14 +1000,7 @@ export function createAgentDelegationExecutor(
                 !parsed.threadKey.includes('\\') &&
                 !parsed.threadKey.includes('..')
               ) {
-                targetDirs.push(
-                  join(
-                    runsDir,
-                    'threads',
-                    parsed.threadKey,
-                    'ahp-action-store',
-                  ),
-                )
+                targetDirs.push(join(runsDir, 'threads', parsed.threadKey))
               }
             } catch {
               // Non-AHP opaque conversationRef uses runDir directly.

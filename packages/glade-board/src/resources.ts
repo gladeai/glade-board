@@ -282,6 +282,43 @@ export async function findResourceManifestByRunDir(
   )
 }
 
+export async function findResourceManifestForPredecessor(
+  rootDir: string,
+  lookup: {
+    readonly priorRunDir?: string | undefined
+    readonly actionStore?: string | undefined
+    readonly ownedPath?: string | undefined
+    readonly targetName?: string | undefined
+  },
+): Promise<LocalResourceManifest | null> {
+  if (lookup.priorRunDir) {
+    const byRun = await findResourceManifestByRunDir(
+      rootDir,
+      lookup.priorRunDir,
+    )
+    if (byRun) return byRun
+  }
+  const manifests = await listResourceManifests(rootDir)
+  if (lookup.actionStore) {
+    const targetStore = resolve(lookup.actionStore)
+    const byStore = manifests.find(
+      (m) =>
+        m.hostHandle.actionStore &&
+        resolve(m.hostHandle.actionStore) === targetStore &&
+        (!lookup.targetName || m.targetName === lookup.targetName),
+    )
+    if (byStore) return byStore
+  }
+  if (lookup.ownedPath) {
+    const targetOwned = resolve(lookup.ownedPath)
+    const byOwned = manifests.find(
+      (m) => m.ownedPath && resolve(m.ownedPath) === targetOwned,
+    )
+    if (byOwned) return byOwned
+  }
+  return null
+}
+
 export async function registerProvisionalResource(
   rootDir: string,
   input: {
