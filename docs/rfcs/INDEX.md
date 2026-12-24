@@ -4,7 +4,11 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 0 | 0 | 6 | 0 | 0 |
+| 2 | 1 | 0 | 6 | 0 | 0 |
+
+## Proposals (Stage 1)
+
+- [0009: Host-Session and Local Resource Lifecycle](0009-host-session-and-local-resource-lifecycle.md)
 
 ## Available (Stage 3)
 
