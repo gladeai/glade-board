@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
@@ -7,6 +8,14 @@ import {
 import type { DelegationExecutor } from './worker.ts'
 
 export type TurnRequest = Parameters<DelegationExecutor['executeTurn']>[0]
+
+export class CodexPredecessorReapedError extends Error {
+  readonly code = 'predecessor_resource_reaped' as const
+  constructor(message: string) {
+    super(message)
+    this.name = 'CodexPredecessorReapedError'
+  }
+}
 
 export interface CodexResume {
   readonly directory: string
@@ -144,6 +153,11 @@ export async function resolveCodexPredecessor(
     )
   }
   const dir = join(runsRoot, prior.assignmentId, delivery.attemptId, 'runner')
+  if (!existsSync(dir)) {
+    throw new CodexPredecessorReapedError(
+      'Codex warm predecessor directory is no longer present on disk (reaped or expired). Re-run review with --cold to continue in a fresh session.',
+    )
+  }
   if ((await realpath(dir)) !== dir)
     throw new Error('Codex predecessor directory contains a symlink.')
   return { directory: dir, reviewedFailure }

@@ -1356,7 +1356,7 @@ async function main(): Promise<void> {
           decisionRaw !== 'needs_followup')
       ) {
         console.error(
-          'Usage: glade-board review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]',
+          'Usage: glade-board review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--cold] [--machine <id>] [--next-assignment-id <id>] [--json]',
         )
         process.exit(1)
       }
@@ -1367,6 +1367,8 @@ async function main(): Promise<void> {
         decision: decisionRaw,
         notes,
         followUpSummary: flagValue(args, '--followup'),
+        cold: args.includes('--cold') ? true : undefined,
+        machine: flagValue(args, '--machine'),
         nextAssignmentId: flagValue(args, '--next-assignment-id'),
       })
       if (args.includes('--json')) {

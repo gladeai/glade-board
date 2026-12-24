@@ -23,6 +23,7 @@ export async function runNativeProviderTurn(opts: {
     | 'default'
     | 'scratch'
   readonly codexResume?: CodexResume | undefined
+  readonly nativeWarmResumeDir?: string | undefined
   readonly desktopMcpPath?: string | undefined
   readonly env: NodeJS.ProcessEnv
   readonly signal: AbortSignal
@@ -30,7 +31,6 @@ export async function runNativeProviderTurn(opts: {
   const {
     target,
     binaryPath,
-    runsDir,
     runDir,
     safeAssignment,
     safeAttempt,
@@ -39,6 +39,7 @@ export async function runNativeProviderTurn(opts: {
     workspace,
     workspaceSource,
     codexResume,
+    nativeWarmResumeDir,
     desktopMcpPath,
     env,
     signal,
@@ -46,23 +47,23 @@ export async function runNativeProviderTurn(opts: {
 
   const subRunDir = join(runDir, 'runner')
   const opaqueRunRef = `glade-run-v1:${safeAssignment}/${safeAttempt}`
-  const resolveResumeDir = (ref: string | undefined): string | null => {
-    if (!ref) return null
-    if (ref.startsWith('glade-run-v1:')) {
-      const rel = ref.slice('glade-run-v1:'.length)
-      const [prevAssign, prevAttempt] = rel.split('/')
-      if (!prevAssign || !prevAttempt) return null
-      return join(runsDir, prevAssign, prevAttempt, 'runner')
-    }
-    // Backwards compatibility for legacy local-path refs on the same machine.
-    return ref
-  }
 
+  const isColdStart = assignment.predecessor?.mode === 'cold_start'
   const cliArgs: string[] = [target.backend, 'run']
-  const resumeDir =
-    target.backend === 'codex'
+  const resumeDir = isColdStart
+    ? undefined
+    : target.backend === 'codex'
       ? codexResume?.directory
-      : resolveResumeDir(assignment.predecessor?.conversationRef)
+      : nativeWarmResumeDir
+  if (assignment.predecessor && !isColdStart && !resumeDir) {
+    return {
+      kind: 'not_sent',
+      outcome: 'failed',
+      hasWrittenReply: false,
+      summary: `${target.backend} warm continuation requires a verified predecessor run directory (fail-closed).`,
+      error: 'missing_or_malformed_predecessor_ref',
+    }
+  }
   if (resumeDir) {
     cliArgs.push('--resume-from', resumeDir)
     if (codexResume?.reviewedFailure) cliArgs.push('--reviewed-tool-failure')
