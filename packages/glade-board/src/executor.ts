@@ -902,6 +902,7 @@ export function createAgentDelegationExecutor(
           rootDir: gladeRoot,
           resourceId: current.resourceId,
           generation: current.owner.generation,
+          ...(binaryPath ? { binaryPath } : {}),
         }
       }
 

@@ -352,6 +352,7 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
         }
         ActionCommand::ValidateSaved => validate::saved(root, request),
         ActionCommand::Dispose => dispose::run(&store, read(request)?).await,
+        ActionCommand::Stop => runtime::stop_owner(&store, read(request)?).await,
     }
 }
 

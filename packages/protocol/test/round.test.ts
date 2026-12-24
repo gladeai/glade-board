@@ -11,6 +11,7 @@ import {
   selectCurrentRound,
   type GladeAssignmentV1,
 } from '../src/collaboration.ts'
+import { claimedNativeCancelReason } from '../src/round.ts'
 
 const author = { principal: 'person', actor: 'person' }
 const coordinator = { host: 'editor', sessionId: 'session' }
@@ -160,17 +161,46 @@ test('cancellation excludes reviews, receipts, foreign authors, protected outcom
   assert.equal(decideCancellation(round([failed]), request).action, 'reserve')
   assert.equal(decideConsumption(round([failed])), 'ineligible')
   assert.equal(decideRecovery(round([failed]), 'new'), 'awaiting_review')
-  for (const state of [
-    'waiting',
-    'claimed',
-    'completed',
-    'failed',
-    'canceled',
-  ] as const)
+  for (const state of ['waiting', 'completed', 'failed', 'canceled'] as const)
     assert.equal(
       decideCancellation(round([], { id: 'root', state }), request).action,
       'refuse',
     )
+  // RFC 0009 Slice 5: `claimed` tasks cancel Board-first, then record glade.cancel@1 audit.
+  assert.equal(
+    decideCancellation(round([], { id: 'root', state: 'claimed' }), request)
+      .action,
+    'cancel_claimed',
+  )
+  const nativeClaimedReason = claimedNativeCancelReason(
+    request.assignmentId,
+    request.reason,
+  )
+  assert.equal(
+    decideCancellation(
+      round([], {
+        id: 'root',
+        state: 'canceled',
+        reason: nativeClaimedReason,
+      }),
+      request,
+    ).action,
+    'post_claimed_audit',
+  )
+  const claimedCancelFrame = message('cancel-claimed', 'cancel', {
+    assignmentId: request.assignmentId,
+    reason: request.reason,
+    coordinator,
+    previousState: 'claimed',
+    requestedAt: 'now',
+  })
+  const settledClaimed = round([claimedCancelFrame], {
+    id: 'root',
+    state: 'canceled',
+    reason: nativeClaimedReason,
+  })
+  assert.equal(decideCancellation(settledClaimed, request).action, 'done')
+  assert.equal(deriveDisposition(settledClaimed), 'canceled_by_coordinator')
   for (const blockKind of ['unrelated', 'awaiting_review'])
     assert.equal(
       decideCancellation(

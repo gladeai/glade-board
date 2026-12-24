@@ -29,7 +29,8 @@ import {
   type WorkerDesktopAttemptHandle,
   type WorkerDesktopAttemptManager,
 } from './desktop-runtime.ts'
-import { markResourceRetained } from './resources.ts'
+import { PROVIDER_ADAPTERS } from './backend-adapters.ts'
+import { loadResourceManifest, markResourceRetained } from './resources.ts'
 import { unpinCheckpointRef, type ExportedCheckpoint } from './worktree.ts'
 
 export interface PersistedClaim {
@@ -325,6 +326,7 @@ export interface ResourceLeaseRef {
   readonly rootDir: string
   readonly resourceId: string
   readonly generation: number
+  readonly binaryPath?: string | undefined
 }
 
 async function transitionResourceToRetained(
@@ -334,6 +336,34 @@ async function transitionResourceToRetained(
   await markResourceRetained(ref.rootDir, ref.resourceId, ref.generation).catch(
     () => undefined,
   )
+}
+
+async function stopCanceledAttempt(
+  ref: ResourceLeaseRef | undefined,
+): Promise<void> {
+  if (!ref) return
+  const manifest = await loadResourceManifest(
+    ref.rootDir,
+    ref.resourceId,
+  ).catch(() => null)
+  if (!manifest) return
+  const adapter = PROVIDER_ADAPTERS[manifest.backend]
+  if (!adapter.stopAttempt) return
+  await adapter
+    .stopAttempt(
+      {
+        backend: manifest.backend,
+        targetKind: manifest.targetKind,
+        nativeSessionId: manifest.hostHandle.nativeSessionId,
+        actionStore: manifest.hostHandle.actionStore,
+        actionRef: manifest.hostHandle.actionRef,
+        runDir: manifest.hostHandle.runDir,
+        codexHome: manifest.hostHandle.codexHome,
+        claudeDir: manifest.hostHandle.claudeDir,
+      },
+      { binaryPath: ref.binaryPath },
+    )
+    .catch(() => undefined)
 }
 
 export interface TerminalTurnExecutionResult {
@@ -1185,6 +1215,25 @@ export async function runWorkerTask(
   // Verify lease ownership before publishing any terminal delivery or verdict.
   stopBackgroundRenewals()
   stopCancelWatch()
+  const confirmAndStopCanceledAttempt = async (
+    resource: ResourceLeaseRef | undefined,
+  ) => {
+    if (!resource) return
+    let confirmedCanceled = taskCanceled
+    if (!confirmedCanceled) {
+      try {
+        const latest = await workerHandle.readThread(taskId)
+        if (latest.task?.state === 'canceled') {
+          confirmedCanceled = true
+        }
+      } catch {
+        // Leave confirmedCanceled false on transient read failure.
+      }
+    }
+    if (confirmedCanceled) {
+      await stopCanceledAttempt(resource)
+    }
+  }
   if (leaseLost || taskCanceled) {
     stopLeaseKeeper()
     if (desktopAttempt) {
@@ -1192,6 +1241,10 @@ export async function runWorkerTask(
       desktopAttempt.fenceSync(endReason)
       await desktopAttempt.revoke(endReason).catch(() => undefined)
     }
+    // Only explicit `task_canceled` stops detached external owners (such as
+    // AHP's detached `action owner`). Supervisor shutdown/drain leaves healthy
+    // detached owners alive for crash-recovery reconciliation.
+    await confirmAndStopCanceledAttempt(result.resource)
     await claimStore?.remove(taskId, executor.profile)
     await releaseUnusedWorktree(result.worktree)
     await transitionResourceToRetained(result.resource)
@@ -1206,6 +1259,7 @@ export async function runWorkerTask(
   }
   if (!(await renewAtBoundary('pre-verdict'))) {
     stopLeaseKeeper()
+    await confirmAndStopCanceledAttempt(result.resource)
     await claimStore?.remove(taskId, executor.profile)
     await releaseUnusedWorktree(result.worktree)
     await transitionResourceToRetained(result.resource)

@@ -76,15 +76,18 @@ export function runSubprocess(
   return new Promise((resolve, reject) => {
     const isWinCmd =
       process.platform === 'win32' && /\.(cmd|bat)$/i.test(command)
+    const useProcessGroup = process.platform !== 'win32'
     const child = spawn(command, [...args], {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(useProcessGroup ? { detached: true } : {}),
       ...(isWinCmd ? { shell: true } : {}),
     })
     let stdout = ''
     let stderr = ''
+    let killTimer: ReturnType<typeof setTimeout> | undefined
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
@@ -94,11 +97,56 @@ export function runSubprocess(
       stderr += chunk
     })
 
-    const onAbort = () => {
+    const terminateTree = (sig: 'SIGTERM' | 'SIGKILL') => {
+      if (process.platform === 'win32') {
+        if (child.pid && sig === 'SIGKILL') {
+          try {
+            const killer = spawn(
+              'taskkill',
+              ['/T', '/F', '/PID', String(child.pid)],
+              { stdio: 'ignore', windowsHide: true },
+            )
+            killer.unref()
+          } catch {
+            // fallback below
+          }
+        }
+        try {
+          child.kill(sig)
+        } catch {
+          // ignore
+        }
+        return
+      }
+      if (useProcessGroup && child.pid) {
+        try {
+          process.kill(-child.pid, sig)
+          return
+        } catch {
+          // Fall back to direct child kill if group already exited.
+        }
+      }
       try {
-        child.kill('SIGTERM')
+        child.kill(sig)
       } catch {
         // ignore
+      }
+    }
+
+    const onAbort = () => {
+      terminateTree('SIGTERM')
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          terminateTree('SIGKILL')
+        }, 3_000)
+        killTimer.unref()
+      }
+    }
+    const cleanup = () => {
+      opts.signal?.removeEventListener('abort', onAbort)
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = undefined
       }
     }
     if (opts.signal?.aborted) {
@@ -108,11 +156,11 @@ export function runSubprocess(
     }
 
     child.on('error', (err) => {
-      opts.signal?.removeEventListener('abort', onAbort)
+      cleanup()
       reject(err)
     })
     child.on('close', (code, signal) => {
-      opts.signal?.removeEventListener('abort', onAbort)
+      cleanup()
       resolve({ code, signal, stdout, stderr })
     })
   })

@@ -28,8 +28,20 @@ import {
   type GladeVerdictV1,
   type TargetConstraints,
 } from '@gladeai/glade-board-protocol/collaboration'
-import { cancelRound, type CancelInput, type CancelResult } from './cancel.ts'
-export type { CancelInput, CancelResult } from './cancel.ts'
+import {
+  cancelAsOwner,
+  cancelRound,
+  type CancelInput,
+  type CancelResult,
+  type OwnerCancelInput,
+  type OwnerCancelResult,
+} from './cancel.ts'
+export type {
+  CancelInput,
+  CancelResult,
+  OwnerCancelInput,
+  OwnerCancelResult,
+} from './cancel.ts'
 import { runAgentDelegationDoctor, type DoctorReport } from './executor.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import {
@@ -251,6 +263,7 @@ export interface BoardCoordinator {
   ): Promise<InspectedThreadView>
   delegate(input: DelegateInput): Promise<DelegateResult>
   cancel(input: CancelInput): Promise<CancelResult>
+  cancelAsOwner(input: OwnerCancelInput): Promise<OwnerCancelResult>
   review(input: ReviewInput): Promise<ReviewResult>
 }
 
@@ -905,6 +918,15 @@ export function createBoardCoordinator(
         { principal: me.principal, actor: me.actor },
         input,
       )
+    },
+
+    async cancelAsOwner(input: OwnerCancelInput): Promise<OwnerCancelResult> {
+      const { handle, raw } = await connectBoard(options)
+      const me = await raw.me()
+      if (!me.principal || !me.actor || me.profile)
+        throw new Error('Cancellation requires an authenticated Board owner.')
+      await ensureCollaborationSchemas(raw)
+      return cancelAsOwner(handle, input)
     },
 
     async review(input: ReviewInput): Promise<ReviewResult> {

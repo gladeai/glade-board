@@ -49,17 +49,18 @@ export function selectCurrentRound(view: CollaborationThreadView) {
     (c) =>
       assignment &&
       c.noSync &&
-      (c.data.previousState === 'ready'
+      (c.data.previousState === 'ready' || c.data.previousState === 'claimed'
         ? !c.data.previousBlockKind
         : Boolean(c.data.previousBlockKind)) &&
       sameAuthor(c.by, assignment.by) &&
       assignment.data.reviewer === 'coordinator' &&
       assignment.data.origin?.kind === 'agent' &&
       matchesOrigin(assignment.data.origin, c.data.coordinator) &&
-      c.data.verdictMessageId === verdict?.messageId &&
-      (!verdict ||
-        (verdict.data.outcome === 'failed' &&
-          c.data.attemptId === verdict.data.attemptId)),
+      (c.data.previousState === 'claimed' ||
+        (c.data.verdictMessageId === verdict?.messageId &&
+          (!verdict ||
+            (verdict.data.outcome === 'failed' &&
+              c.data.attemptId === verdict.data.attemptId)))),
   )
   return {
     assignment,
@@ -79,7 +80,7 @@ export function selectCurrentRound(view: CollaborationThreadView) {
     cancellationReason:
       view.taskState?.state === 'canceled' &&
       (!cancellation ||
-        nativeCancelReason(cancellation) !== view.taskState.reason)
+        !matchesNativeCancelReason(cancellation, view.taskState.reason))
         ? view.taskState.reason
         : (cancellation?.data.reason ??
           (view.taskState?.blockKind === 'cancel_pending'
@@ -176,10 +177,30 @@ export function nativeCancelReason(frame: RecordedBlock<GladeCancelV1>) {
   return `[glade.cancel@1:${frame.messageId}] ${frame.data.reason}`
 }
 
+export function claimedNativeCancelReason(
+  assignmentId: string,
+  reason: string,
+) {
+  return `[glade.cancel@1:claimed:${assignmentId}] ${reason}`
+}
+
+export function matchesNativeCancelReason(
+  frame: RecordedBlock<GladeCancelV1>,
+  taskReason: string | undefined,
+): boolean {
+  if (!taskReason) return false
+  if (nativeCancelReason(frame) === taskReason) return true
+  return (
+    frame.data.previousState === 'claimed' &&
+    claimedNativeCancelReason(frame.data.assignmentId, frame.data.reason) ===
+      taskReason
+  )
+}
+
 export function deriveDisposition(round: CurrentRound) {
   const { task, cancellation, review, receipt, verdict } = round
   if (task?.state === 'canceled')
-    return cancellation && nativeCancelReason(cancellation) === task.reason
+    return cancellation && matchesNativeCancelReason(cancellation, task.reason)
       ? 'canceled_by_coordinator'
       : 'canceled_externally'
   if (task?.blockKind === 'cancel_pending' || cancellation)
@@ -217,7 +238,12 @@ type CancellationDecision =
   | { action: 'refuse'; reason: string }
   | { action: 'done'; frame: RecordedBlock<GladeCancelV1> }
   | {
-      action: 'reserve' | 'post' | 'finish'
+      action:
+        | 'reserve'
+        | 'post'
+        | 'finish'
+        | 'cancel_claimed'
+        | 'post_claimed_audit'
       previousState: GladeCancelV1['previousState']
       previousBlockKind?: GladeCancelV1['previousBlockKind']
     }
@@ -248,10 +274,17 @@ export function decideCancellation(
     return refuse(
       'Cancellation requires the original coordinator author, host and session.',
     )
+  const expectedClaimedReason = claimedNativeCancelReason(
+    request.assignmentId,
+    request.reason,
+  )
+  const isClaimedCancelAlreadyOnTask =
+    task?.state === 'canceled' && task.reason === expectedClaimedReason
   if (
     round.malformed ||
     round.hasDecisionEvidence ||
-    round.verdicts.some((v) => v.data.outcome !== 'failed')
+    (!isClaimedCancelAlreadyOnTask &&
+      round.verdicts.some((v) => v.data.outcome !== 'failed'))
   )
     return refuse(
       'Malformed evidence, receipt, review or non-failed verdict prevents cancellation.',
@@ -266,9 +299,13 @@ export function decideCancellation(
   if (
     task?.state === 'canceled' &&
     cancellation &&
-    nativeCancelReason(cancellation) === task.reason
+    matchesNativeCancelReason(cancellation, task.reason)
   )
     return { action: 'done', frame: cancellation }
+  if (isClaimedCancelAlreadyOnTask && !cancellation)
+    return { action: 'post_claimed_audit', previousState: 'claimed' }
+  if (task?.state === 'claimed' && !cancellation)
+    return { action: 'cancel_claimed', previousState: 'claimed' }
   if (task?.state === 'ready' && !cancellation)
     return { action: 'reserve', previousState: 'ready' }
   if (task?.state !== 'blocked')

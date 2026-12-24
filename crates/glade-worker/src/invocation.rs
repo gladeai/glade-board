@@ -112,6 +112,8 @@ pub enum ActionCommand {
     ValidateSaved,
     /// Safely dispose a verified, idle, terminal AHP host session.
     Dispose,
+    /// Cooperatively stop a detached AHP action owner on task cancellation.
+    Stop,
 }
 
 #[derive(Debug, PartialEq)]

@@ -187,7 +187,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'board_cancel',
     description:
-      'Cancel an outstanding assignment from its originating coordinator session. Does not stop an active claim or record a review. Retry with the same reason.',
+      'Cancel a ready, blocked, or claimed assignment from its originating coordinator session (fences an active claim via Board cancel first, then records glade.cancel@1). Does not record a review. Retry with the same reason.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
