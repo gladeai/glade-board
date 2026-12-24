@@ -110,6 +110,8 @@ pub enum ActionCommand {
     Wait,
     /// Offline validation of a pinned literal host reply against its journal.
     ValidateSaved,
+    /// Safely dispose a verified, idle, terminal AHP host session.
+    Dispose,
 }
 
 #[derive(Debug, PartialEq)]

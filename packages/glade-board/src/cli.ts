@@ -25,6 +25,7 @@ import {
   readFleetUpdateStatuses,
   waitForFleetUpdateRollout,
 } from './fleet.ts'
+import { formatGcReport, parseGcCliArgs, runAhpGc } from './gc.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import { runHandoffCliCommand } from './handoff-cli.ts'
 import { startDelegationInspector } from './inspect.ts'
@@ -1472,6 +1473,31 @@ async function main(): Promise<void> {
     }
     case 'handoff': {
       await runHandoffCliCommand(args.slice(1), { rootDir })
+      break
+    }
+    case 'gc': {
+      const parsed = parseGcCliArgs(args.slice(1))
+      const report = await runAhpGc({
+        rootDir,
+        apply: parsed.apply,
+        deadCwdOnly: parsed.deadCwdOnly,
+        olderThanMs: parsed.olderThanMs,
+        allowRestartedProfile: parsed.allowRestartedProfile,
+        limit: parsed.limit,
+        binaryPath: flagValue(args, '--binary'),
+        loadBoardThreads: async () => {
+          try {
+            const boardUrl = await requireBoardUrl({ rootDir, configPath })
+            const { raw } = connectBoardAtUrl(boardUrl)
+            return await listBoardThreads(raw, { state: 'all', limit: 2000 })
+          } catch {
+            return null
+          }
+        },
+      })
+      console.log(
+        parsed.json ? JSON.stringify(report, null, 2) : formatGcReport(report),
+      )
       break
     }
     case 'desktop-shim': {

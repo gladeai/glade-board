@@ -228,6 +228,24 @@ impl Config {
         Ok(())
     }
 
+    /// Compare workspace paths for disposal provenance even when the worktree
+    /// or scratch directory has already been deleted from disk. Canonicalizes
+    /// the deepest existing ancestor so platform symlinks (e.g. `/var` vs
+    /// `/private/var`) still match without requiring the leaf dir to exist.
+    pub fn verify_workspace_for_disposal(&self, directories: &Value) -> Result<()> {
+        let dirs = directories.as_array().ok_or("missing workspace")?;
+        if dirs.len() != 1 {
+            return Err("expected exactly the saved workspace");
+        }
+        let path = file_path(dirs[0].as_str().ok_or("invalid workspace URI")?)?;
+        if canonicalize_existing_ancestor(&path)
+            != canonicalize_existing_ancestor(&self.target.workspace)
+        {
+            return Err("session workspace differs from receipt");
+        }
+        Ok(())
+    }
+
     pub fn verify_model(&self, root: &Value, provider: &str) -> Result<()> {
         let model = root["agents"]
             .as_array()
@@ -309,6 +327,29 @@ impl Config {
         }
         Ok(model)
     }
+}
+
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = parent.canonicalize() {
+            let mut out = canon_parent;
+            for component in suffix.into_iter().rev() {
+                out.push(component);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 pub(super) fn read_json(path: &Path) -> Result<Value> {

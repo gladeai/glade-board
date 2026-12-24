@@ -225,6 +225,7 @@ describe('CLI subcommand --help resolution and strict fleet parsing', () => {
         ['unblock', '--help'],
         ['fetch', '--help'],
         ['publish', '--help'],
+        ['gc', '--help'],
         ['mcp', '--help'],
         ['status', '--help'],
         ['logs', '--help'],

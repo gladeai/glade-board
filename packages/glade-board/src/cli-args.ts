@@ -23,6 +23,7 @@ export type CliHelpTopic =
   | 'fetch'
   | 'publish'
   | 'handoff'
+  | 'gc'
   | 'desktop-shim'
   | 'mcp'
 
@@ -287,6 +288,31 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
     ]),
     showInGlobalHelp: true,
   },
+  gc: {
+    usage:
+      'gc [--apply] [--dead-cwd-only] [--older-than <dur>] [--allow-restarted-profile] [--limit <n>] [--json]',
+    summary:
+      'Conservative, AHP-only host-session garbage collector (dry-run by default; requires --apply to dispose; preserves runs/ transcripts)',
+    options: [
+      'Options:',
+      '  --apply                    Dispose eligible AHP host sessions (default: dry-run)',
+      '  --dead-cwd-only            Only consider sessions whose recorded workspace directory no longer exists',
+      '  --older-than <duration>    Only consider stores older than <duration> (e.g. 60m, 24h, 7d)',
+      '  --allow-restarted-profile  Allow unenrolled stores whose VS Code instanceId restarted on the exact same CLI and profile',
+      '  --limit <n>                Cap the number of eligible/disposed sessions processed in one run',
+      '  --json                     Print machine-readable JSON report',
+      '  --dir <home>               Managed glade-board home directory override',
+      '  --config <path>            Path to targets.toml',
+      '  --binary <path>            Explicit path to glade-worker binary',
+      '  -h, --help                 Show this help message',
+    ],
+    valueFlags: new Set([
+      ...COMMON_CONTEXT_VALUE_FLAGS,
+      '--older-than',
+      '--limit',
+    ]),
+    showInGlobalHelp: true,
+  },
   'desktop-shim': {
     usage: 'desktop-shim',
     summary:
@@ -323,6 +349,7 @@ const GLOBAL_HELP_TOPICS: readonly CliHelpTopic[] = [
   'fetch',
   'publish',
   'handoff',
+  'gc',
   'mcp',
 ]
 
