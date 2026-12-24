@@ -37,9 +37,10 @@ function parseAhpConversationRef(
   }
 }
 
-function isProviderSetupGateError(message: string): boolean {
+export function isProviderSetupGateError(message: string): boolean {
   return (
     message.includes('Configure, then return to this chat') ||
+    message.includes('Configure → Account & billing, then return to this chat') ||
     message.includes('Finish setting up')
   )
 }
