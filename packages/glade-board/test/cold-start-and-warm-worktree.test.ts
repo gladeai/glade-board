@@ -10,7 +10,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { promisify } from 'node:util'
 import { parseSchema } from '@gladeai/glade-board-protocol/board'
@@ -58,9 +58,8 @@ async function createSampleRepo(dir: string): Promise<string> {
 }
 
 async function makeFakeClaudeBinary(dir: string): Promise<string> {
-  const binPath = join(dir, 'fake-glade-worker.mjs')
-  const script = [
-    `#!${process.execPath}`,
+  const scriptPath = join(dir, 'fake-glade-worker.mjs')
+  const body = [
     `import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'`,
     `import { join } from 'node:path'`,
     `const args = process.argv.slice(2)`,
@@ -81,9 +80,19 @@ async function makeFakeClaudeBinary(dir: string): Promise<string> {
     `writeFileSync(join(runDir, 'final.txt'), 'Done in ' + cwd + (resumeFrom ? ' (warm)' : ' (cold)'), 'utf8')`,
     `process.stdout.write('ok\\n')`,
   ].join('\n')
-  await writeFile(binPath, script, 'utf8')
-  await chmod(binPath, 0o755)
-  return binPath
+  if (process.platform === 'win32') {
+    await writeFile(scriptPath, body + '\n', 'utf8')
+    const cmdPath = join(dir, 'fake-glade-worker.cmd')
+    await writeFile(
+      cmdPath,
+      `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`,
+      'utf8',
+    )
+    return cmdPath
+  }
+  await writeFile(scriptPath, `#!${process.execPath}\n${body}\n`, 'utf8')
+  await chmod(scriptPath, 0o755)
+  return scriptPath
 }
 
 describe('RFC 0009 Slice 2: explicit cold-start disposition & warm worktree reuse', () => {
@@ -355,8 +364,9 @@ describe('RFC 0009 Slice 2: explicit cold-start disposition & warm worktree reus
       await realpath(r1WorktreeDir),
       'Warm Round 2 must reuse Round 1 exact worktreeDir',
     )
-    assert.ok(
-      r2Invoked.resumeFrom?.endsWith('/runner'),
+    assert.equal(
+      r2Invoked.resumeFrom ? basename(r2Invoked.resumeFrom) : null,
+      'runner',
       'Warm Round 2 must pass --resume-from to runner',
     )
     assert.equal(
