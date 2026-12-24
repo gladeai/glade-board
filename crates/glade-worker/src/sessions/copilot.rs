@@ -30,8 +30,91 @@ use std::{
 };
 
 const AHP_SCAN_TTL_MS: i64 = 60_000;
+const AGENT_HOST_DB_TTL_MS: i64 = 15_000;
 const AHP_HEADER_READ_BYTES: u64 = 4096;
 const RUNNING_FRESHNESS_MS: i64 = 5 * 60_000;
+
+#[derive(Debug, Clone)]
+struct AgentHostChatMeta {
+    title: Option<String>,
+    origin_kind: Option<String>,
+    archived: bool,
+    native_href: Option<String>,
+}
+
+fn default_vscode_agent_host_db_path() -> PathBuf {
+    if let Ok(explicit) = env::var("GLADE_VSCODE_AGENT_HOST_DB")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    let home = user_home_dir();
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("Code")
+            .join("User")
+            .join("globalStorage")
+            .join("agent-host.db")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        base.join("Code")
+            .join("User")
+            .join("globalStorage")
+            .join("agent-host.db")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let base = env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        base.join("Code")
+            .join("User")
+            .join("globalStorage")
+            .join("agent-host.db")
+    }
+}
+
+fn extract_owner_session_href(owner_session_uri: &str) -> Option<String> {
+    let trimmed = owner_session_uri.trim();
+    let id = trimmed
+        .strip_prefix("copilotcli:/")
+        .or_else(|| trimmed.strip_prefix("ahp-session:/"))
+        .or_else(|| trimmed.strip_prefix("agent-host-copilotcli:/"))
+        .map(|s| s.trim_start_matches('/'))?;
+    if !is_safe_id(id, false) {
+        return None;
+    }
+    Some(format!("agent-host-copilotcli:/{id}"))
+}
+
+fn is_raw_side_chat_summary(raw: &str) -> bool {
+    raw.trim_start().starts_with("<side-chat-context>")
+}
+
+fn clean_copilot_fallback_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        // Strip leading slash-command token (e.g. `/bootstrap-antigravity-chat ...`)
+        // when meaningful trailing context exists; otherwise keep the command name.
+        if let Some(space_idx) = rest.find(char::is_whitespace) {
+            let after = rest[space_idx..].trim();
+            if !after.is_empty() {
+                return normalize_whitespace(after);
+            }
+        }
+    }
+    normalize_whitespace(trimmed)
+}
 
 struct PendingCopilotWork {
     byte_offset: u64,
@@ -612,6 +695,7 @@ pub struct CopilotProvider {
     pub runs_dir: PathBuf,
     pub db_path: PathBuf,
     pub state_dir: PathBuf,
+    pub agent_host_db_path: PathBuf,
     pub exclude_ids: HashSet<String>,
     store: IncrementalJsonlStore<CopilotParser>,
     watermark: Option<SqliteWatermark>,
@@ -619,6 +703,8 @@ pub struct CopilotProvider {
     ahp_record_cache: HashMap<PathBuf, (i64, Vec<String>)>,
     ahp_scan_at: Option<i64>,
     ahp_prefixes: HashSet<String>,
+    agent_host_scan_at: Option<i64>,
+    agent_host_meta: HashMap<String, AgentHostChatMeta>,
 }
 
 impl CopilotProvider {
@@ -647,6 +733,7 @@ impl CopilotProvider {
             runs_dir,
             db_path,
             state_dir,
+            agent_host_db_path: default_vscode_agent_host_db_path(),
             exclude_ids,
             store: IncrementalJsonlStore::new(CopilotParser),
             watermark: None,
@@ -654,7 +741,99 @@ impl CopilotProvider {
             ahp_record_cache: HashMap::new(),
             ahp_scan_at: None,
             ahp_prefixes: HashSet::new(),
+            agent_host_scan_at: None,
+            agent_host_meta: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_agent_host_db_path(mut self, path: PathBuf) -> Self {
+        self.agent_host_db_path = path;
+        self
+    }
+
+    fn load_agent_host_metadata(&mut self, now: i64) {
+        if let Some(last) = self.agent_host_scan_at
+            && now - last < AGENT_HOST_DB_TTL_MS
+        {
+            return;
+        }
+        self.agent_host_scan_at = Some(now);
+        if !self.agent_host_db_path.is_file() {
+            self.agent_host_meta.clear();
+            return;
+        }
+        let Ok(conn) = open_readonly(&self.agent_host_db_path) else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT owner_session_uri, origin, archived, provider_data, metadata
+             FROM chats_v2
+             WHERE tombstoned = 0",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        }) else {
+            return;
+        };
+
+        let mut map = HashMap::new();
+        for item in rows.flatten() {
+            let (owner_uri, origin_json, archived_int, provider_data_json, metadata_json) = item;
+            let Some(pd_str) = provider_data_json else {
+                continue;
+            };
+            let Ok(pd) = serde_json::from_str::<Value>(&pd_str) else {
+                continue;
+            };
+            let Some(sdk_id) = pd
+                .get("sdkSessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let origin_kind = origin_json.as_deref().and_then(|raw| {
+                serde_json::from_str::<Value>(raw).ok().and_then(|v| {
+                    v.get("kind")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            });
+            let title = metadata_json.as_deref().and_then(|raw| {
+                serde_json::from_str::<Value>(raw).ok().and_then(|v| {
+                    v.get("data")
+                        .and_then(|d| d.get("summary").or_else(|| d.get("title")))
+                        .or_else(|| v.get("summary").or_else(|| v.get("title")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            });
+            let native_href = owner_uri.as_deref().and_then(extract_owner_session_href);
+            map.insert(
+                sdk_id.to_string(),
+                AgentHostChatMeta {
+                    title,
+                    origin_kind,
+                    archived: archived_int.unwrap_or(0) != 0,
+                    native_href,
+                },
+            );
+        }
+        self.agent_host_meta = map;
     }
 
     pub fn watermark(&self) -> Option<&SqliteWatermark> {
@@ -862,6 +1041,7 @@ impl CopilotProvider {
     ) -> Result<Vec<LocalSessionSummary>, ProviderDiagnostic> {
         let now = opts.now_ms.unwrap_or_else(now_ms);
         self.load_ahp_worker_prompt_prefixes(now);
+        self.load_agent_host_metadata(now);
         self.refresh_sqlite_cache()?;
         if self.row_cache.is_empty() {
             return Ok(Vec::new());
@@ -915,7 +1095,21 @@ impl CopilotProvider {
             return None;
         }
 
-        let is_vscode = self.is_vscode_agent_host(native_id);
+        let ah_meta = self.agent_host_meta.get(native_id);
+        if let Some(meta) = ah_meta {
+            if meta.archived
+                || matches!(meta.origin_kind.as_deref(), Some("sideChat" | "tool"))
+            {
+                return None;
+            }
+        }
+        if let Some(summary) = row.summary.as_deref()
+            && is_raw_side_chat_summary(summary)
+        {
+            return None;
+        }
+
+        let is_vscode = ah_meta.is_some() || self.is_vscode_agent_host(native_id);
         let (host, host_label) = if is_vscode {
             ("vscode-copilot", "VS Code Copilot")
         } else {
@@ -932,11 +1126,32 @@ impl CopilotProvider {
             .or_else(|| row.cwd.as_deref().map(path_basename))
             .unwrap_or_else(|| host_label.to_string());
 
-        let raw_title = row.summary.as_deref().unwrap_or(native_id);
-        let title = truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
+        let cleaned_title = ah_meta
+            .and_then(|m| m.title.as_deref())
+            .map(normalize_whitespace)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                row.summary
+                    .as_deref()
+                    .map(clean_copilot_fallback_title)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| native_id.to_string())
+            });
+        let title = truncate_with_ellipsis(&cleaned_title, 82);
 
         let events_path = self.state_dir.join(native_id).join("events.jsonl");
         let (status, status_detail) = inspect_copilot_tail_status(&events_path, now);
+        let native_href = ah_meta.and_then(|m| m.native_href.clone());
+
+        let local = if row.cwd.is_some() || native_href.is_some() {
+            Some(LocalSessionMetadata {
+                cwd: row.cwd.clone(),
+                workspace_paths: row.cwd.as_ref().map(|c| vec![c.clone()]),
+                native_href,
+            })
+        } else {
+            None
+        };
 
         Some(LocalSessionSummary {
             host: host.to_string(),
@@ -951,11 +1166,7 @@ impl CopilotProvider {
             model: None,
             summary: None,
             capabilities: SessionCapabilities::READ_ONLY_LOCAL,
-            local: row.cwd.as_ref().map(|c| LocalSessionMetadata {
-                cwd: Some(c.clone()),
-                workspace_paths: Some(vec![c.clone()]),
-                native_href: None,
-            }),
+            local,
         })
     }
 
@@ -966,6 +1177,7 @@ impl CopilotProvider {
     ) -> Result<SqliteScanDelta<LocalSessionSummary>, ProviderDiagnostic> {
         let now = opts.now_ms.unwrap_or_else(now_ms);
         self.load_ahp_worker_prompt_prefixes(now);
+        self.load_agent_host_metadata(now);
 
         let Some(probe) = probe_db_files(&self.db_path) else {
             self.row_cache.clear();
@@ -1220,7 +1432,8 @@ mod tests {
             None,
             Some(dir.path().join("board-home")),
             HashSet::new(),
-        );
+        )
+        .with_agent_host_db_path(dir.path().join("missing-agent-host.db"));
         let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].native_id, "sess-1");
@@ -1337,7 +1550,8 @@ mod tests {
             Some(dir.path().join("runs")),
             None,
             HashSet::new(),
-        );
+        )
+        .with_agent_host_db_path(dir.path().join("missing-agent-host.db"));
         let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
         assert_eq!(listed.len(), 2, "child session-state cwd should be filtered");
 
@@ -1357,5 +1571,123 @@ mod tests {
             panic!("expected transcript ok");
         };
         assert_eq!(page.host, "vscode-copilot");
+    }
+
+    #[test]
+    fn enriches_vscode_titles_and_native_href_from_agent_host_db_and_filters_side_chats() {
+        let dir = tempdir().unwrap();
+        let copilot_dir = dir.path().join("copilot");
+        fs::create_dir_all(&copilot_dir).unwrap();
+        let db = Connection::open(copilot_dir.join("session-store.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                repository TEXT,
+                host_type TEXT,
+                branch TEXT,
+                summary TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );",
+        )
+        .unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-main', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', '/bootstrap-antigravity-chat Raw noisy prompt', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-side', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', '<side-chat-context>\nlength=210\nThis is a side conversation.', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-tool', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', 'Colleague review subagent', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-archived', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', 'Old archived session', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-unmapped-side', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', '<side-chat-context>\nlength=99', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-unmapped-slash', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', '/bootstrap-antigravity-chat Clean trailing task', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        drop(db);
+
+        let ah_db_path = dir.path().join("agent-host.db");
+        let ah_db = Connection::open(&ah_db_path).unwrap();
+        ah_db
+            .execute_batch(
+                "CREATE TABLE chats_v2 (
+                    chat_uri TEXT PRIMARY KEY,
+                    owner_session_uri TEXT NOT NULL,
+                    origin TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    provider_data TEXT,
+                    metadata TEXT NOT NULL,
+                    tombstoned INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://default/1', 'copilotcli:/owner-uuid-1', NULL, 0, '{\"sdkSessionId\":\"sdk-main\"}', '{\"data\":{\"summary\":\"VS Code Mode 1 and Workbench trust fixes\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://side/1', 'copilotcli:/owner-uuid-1', '{\"kind\":\"sideChat\"}', 0, '{\"sdkSessionId\":\"sdk-side\"}', '{\"data\":{\"summary\":\"Polish VS Code extension\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://tool/1', 'copilotcli:/owner-uuid-1', '{\"kind\":\"tool\"}', 0, '{\"sdkSessionId\":\"sdk-tool\"}', '{\"data\":{\"summary\":\"Subagent run\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://arch/1', 'copilotcli:/owner-uuid-2', '{\"kind\":\"user\"}', 1, '{\"sdkSessionId\":\"sdk-archived\"}', '{\"data\":{\"summary\":\"Archived chat\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        drop(ah_db);
+
+        let mut provider = CopilotProvider::new(
+            Some(copilot_dir),
+            Some(dir.path().join("runs")),
+            None,
+            HashSet::new(),
+        )
+        .with_agent_host_db_path(ah_db_path);
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+        assert_eq!(listed.len(), 2, "sideChat, tool, archived, and raw side-chat-context rows must be filtered");
+
+        let main_sess = listed.iter().find(|s| s.native_id == "sdk-main").unwrap();
+        assert_eq!(main_sess.host, "vscode-copilot");
+        assert_eq!(main_sess.title, "VS Code Mode 1 and Workbench trust fixes");
+        assert_eq!(
+            main_sess.local.as_ref().and_then(|l| l.native_href.as_deref()),
+            Some("agent-host-copilotcli:/owner-uuid-1")
+        );
+
+        let slash_sess = listed
+            .iter()
+            .find(|s| s.native_id == "sdk-unmapped-slash")
+            .unwrap();
+        assert_eq!(slash_sess.title, "Clean trailing task");
     }
 }
