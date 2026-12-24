@@ -1,6 +1,6 @@
 {
   "name": "@gladeai/glade-board",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "type": "module",
   "description": "Coordinate coding agents across harnesses and machines over Vercel board",
   "license": "MIT",

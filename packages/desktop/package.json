@@ -1,6 +1,6 @@
 {
   "name": "@gladeai/glade-board-desktop",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "type": "module",
   "description": "Dedicated-profile Playwright browser broker core for lease-bound glade-board desktop grants",
   "license": "MIT",

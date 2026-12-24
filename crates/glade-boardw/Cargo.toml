@@ -1,6 +1,6 @@
 [package]
 name = "glade-boardw"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
 description = "Windows GUI-subsystem headless launcher for glade-board background supervision"
 repository = "https://github.com/gladeai/glade-board"
