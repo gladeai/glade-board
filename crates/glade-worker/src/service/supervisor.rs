@@ -152,6 +152,30 @@ fn build_child_command(opts: &RunSupervisorOptions) -> Command {
     cmd
 }
 
+const MAX_SUPERVISOR_LOG_BYTES: u64 = 10 * 1024 * 1024;
+const SUPERVISOR_LOG_ROTATIONS: usize = 3;
+
+fn rotate_supervisor_log_if_oversized(log_path: &Path) {
+    let Ok(meta) = fs::metadata(log_path) else {
+        return;
+    };
+    if meta.len() <= MAX_SUPERVISOR_LOG_BYTES {
+        return;
+    }
+    for i in (1..=SUPERVISOR_LOG_ROTATIONS).rev() {
+        let dst = PathBuf::from(format!("{}.{i}", log_path.display()));
+        let src = if i == 1 {
+            log_path.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}.{}", log_path.display(), i - 1))
+        };
+        if !src.exists() {
+            continue;
+        }
+        let _ = fs::rename(&src, &dst);
+    }
+}
+
 fn append_supervisor_note(log_path: &Path, line: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(file, "[glade-supervisor] {line}");
@@ -185,6 +209,8 @@ pub fn run_supervisor_with_stop(
         if stop.load(Ordering::SeqCst) {
             return Ok(0);
         }
+
+        rotate_supervisor_log_if_oversized(&opts.log_file);
 
         let stdout_file = OpenOptions::new()
             .create(true)

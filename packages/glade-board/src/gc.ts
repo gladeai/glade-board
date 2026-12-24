@@ -10,6 +10,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveLocalBoardPaths } from './local.ts'
+import { withResourceGcLock } from './resources.ts'
 import { runSubprocess } from './subprocess.ts'
 import type { BoardThreadDisposition, BoardThreadSummary } from './threads.ts'
 import { resolveGladeWorkerBinary } from './worker-bin.ts'
@@ -582,7 +583,26 @@ async function defaultInvokeActionDispose(req: {
  */
 export async function runAhpGc(opts: RunAhpGcOptions): Promise<GcReport> {
   const paths = resolveLocalBoardPaths(opts.rootDir)
-  const runsDir = join(paths.rootDir, 'runs')
+  const apply = opts.apply === true
+  if (apply) {
+    const locked = await withResourceGcLock(paths.rootDir, () =>
+      runAhpGcUnlocked(opts, paths.rootDir),
+    )
+    if (!locked.acquired) {
+      throw new Error(
+        'Another glade-board gc or supervisor reaper pass holds resources/.gc.lock; retry shortly.',
+      )
+    }
+    return locked.value
+  }
+  return runAhpGcUnlocked(opts, paths.rootDir)
+}
+
+async function runAhpGcUnlocked(
+  opts: RunAhpGcOptions,
+  resolvedRootDir: string,
+): Promise<GcReport> {
+  const runsDir = join(resolvedRootDir, 'runs')
   const apply = opts.apply === true
   const deadCwdOnly = opts.deadCwdOnly === true
   const allowRestartedProfile = opts.allowRestartedProfile === true
@@ -737,7 +757,7 @@ export async function runAhpGc(opts: RunAhpGcOptions): Promise<GcReport> {
 
   return {
     mode: apply ? 'apply' : 'dry-run',
-    rootDir: paths.rootDir,
+    rootDir: resolvedRootDir,
     runsDir,
     filters: {
       deadCwdOnly,

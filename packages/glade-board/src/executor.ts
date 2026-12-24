@@ -1,5 +1,12 @@
 import { existsSync } from 'node:fs'
-import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/glade-board-protocol/collaboration'
 import type { VerifiedBackendAttestation } from '@gladeai/glade-board-protocol/desktop'
@@ -10,6 +17,7 @@ import {
   resolveCodexPredecessor,
   type CodexResume,
 } from './codex-predecessor.ts'
+import type { ActionRef } from './gc.ts'
 import { mergeProjectPolicies } from './policies.ts'
 import {
   formatAssignmentPrompt,
@@ -20,6 +28,13 @@ import {
   verifyNativeWarmPredecessor,
 } from './predecessor.ts'
 import { defaultMachineId } from './presence.ts'
+import {
+  findResourceManifestByRunDir,
+  registerProvisionalResource,
+  transferResourceToSuccessor,
+  updateResourceManifest,
+  type LocalResourceManifest,
+} from './resources.ts'
 import { runSubprocess, sanitizedEnv } from './subprocess.ts'
 import {
   classifyTargetDomain,
@@ -34,6 +49,7 @@ import {
 } from './targets.ts'
 import type {
   DelegationExecutor,
+  ResourceLeaseRef,
   TurnExecutionResult,
   WorktreeRetentionHandle,
 } from './worker.ts'
@@ -699,6 +715,196 @@ export function createAgentDelegationExecutor(
           onProviderDegraded: options.onProviderDegraded,
         })
 
+      const gladeRoot = options.gladeRootDir ?? dirname(runsDir)
+      const effectiveWorkspaceMode: 'worktree' | 'required' | 'none' =
+        assignment.project.workspaceMode === 'worktree'
+          ? 'worktree'
+          : assignment.project.workspaceMode === 'none'
+            ? 'none'
+            : 'required'
+      const ownedPath =
+        effectiveWorkspaceMode === 'worktree'
+          ? materialized?.worktreeDir
+          : effectiveWorkspaceMode === 'none'
+            ? join(runDir, 'scratch')
+            : undefined
+      const nativeRunnerDir =
+        target.backend === 'ahp' ? runDir : join(runDir, 'runner')
+
+      // Two-phase manifest registration (or atomic warm successor transfer):
+      // record provisional 'active' lease before launching the harness.
+      let activeManifest: LocalResourceManifest | null = null
+      try {
+        const priorRunDir = codexResume?.directory ?? nativeWarmResumeDir
+        if (assignment.predecessor && !isColdStart && priorRunDir) {
+          const existing = await findResourceManifestByRunDir(
+            gladeRoot,
+            priorRunDir,
+          )
+          if (existing) {
+            activeManifest = await transferResourceToSuccessor(
+              gladeRoot,
+              existing.resourceId,
+              existing.owner.generation,
+              {
+                threadId,
+                assignmentId: assignment.assignmentId,
+                attemptId,
+                runDir: nativeRunnerDir,
+                ...(effectiveWorkspaceMode === 'none' && ownedPath
+                  ? { auxiliaryPaths: [ownedPath] }
+                  : {}),
+              },
+            )
+          }
+        }
+        if (!activeManifest) {
+          activeManifest = await registerProvisionalResource(gladeRoot, {
+            backend: target.backend,
+            targetKind: target.kind,
+            targetName: target.name,
+            projectName: assignment.project.name,
+            workspaceMode: effectiveWorkspaceMode,
+            ...(ownedPath ? { ownedPath } : {}),
+            referencedRunDirs: [nativeRunnerDir],
+            ...(materialized?.pinnedRef
+              ? { pinnedCheckpointRef: materialized.pinnedRef }
+              : {}),
+            ...(materialized?.baseOid
+              ? { lastBaseOid: materialized.baseOid }
+              : {}),
+            ...(materialized?.treeOid
+              ? { lastTreeOid: materialized.treeOid }
+              : {}),
+            hostHandle: {
+              runDir: nativeRunnerDir,
+              ...(target.backend === 'codex' &&
+              target.kind === 'colleague' &&
+              target.codexHome
+                ? { codexHome: target.codexHome }
+                : {}),
+            },
+            threadId,
+            assignmentId: assignment.assignmentId,
+            attemptId,
+          })
+        }
+      } catch {
+        // Best-effort manifest registration; never block turn execution.
+      }
+
+      const resolveExecutedHostHandle = async (
+        conversationRef: string | undefined,
+      ): Promise<Partial<LocalResourceManifest['hostHandle']>> => {
+        if (target.backend === 'ahp' && conversationRef) {
+          try {
+            const parsed = JSON.parse(conversationRef) as {
+              readonly threadKey?: unknown
+              readonly assignmentRef?: ActionRef
+            }
+            if (
+              typeof parsed.threadKey === 'string' &&
+              parsed.threadKey.length > 0 &&
+              parsed.assignmentRef
+            ) {
+              const storeDir = join(
+                runsDir,
+                'threads',
+                parsed.threadKey,
+                'ahp-action-store',
+              )
+              let nativeSessionId: string | undefined
+              try {
+                const rec = JSON.parse(
+                  await readFile(
+                    join(
+                      storeDir,
+                      parsed.assignmentRef.operation,
+                      'record.json',
+                    ),
+                    'utf8',
+                  ),
+                ) as {
+                  readonly actions?: Readonly<
+                    Record<string, { readonly session?: unknown }>
+                  >
+                }
+                const session = rec.actions?.[parsed.assignmentRef.key]?.session
+                if (typeof session === 'string' && session.length > 0) {
+                  nativeSessionId = session
+                }
+              } catch {
+                // ignore
+              }
+              return {
+                actionStore: storeDir,
+                actionRef: parsed.assignmentRef,
+                ...(nativeSessionId ? { nativeSessionId } : {}),
+              }
+            }
+          } catch {
+            // ignore
+          }
+          return {}
+        }
+        try {
+          const comp = JSON.parse(
+            await readFile(join(nativeRunnerDir, 'completion.json'), 'utf8'),
+          ) as {
+            readonly sessionId?: unknown
+            readonly threadId?: unknown
+            readonly conversationId?: unknown
+            readonly codexHome?: unknown
+          }
+          const nativeSessionId =
+            (typeof comp.sessionId === 'string' ? comp.sessionId : undefined) ??
+            (typeof comp.threadId === 'string' ? comp.threadId : undefined) ??
+            (typeof comp.conversationId === 'string'
+              ? comp.conversationId
+              : undefined)
+          const codexHome =
+            typeof comp.codexHome === 'string' ? comp.codexHome : undefined
+          return {
+            ...(nativeSessionId ? { nativeSessionId } : {}),
+            ...(codexHome ? { codexHome } : {}),
+          }
+        } catch {
+          return {}
+        }
+      }
+
+      const finalizeManifestForTurn = async (
+        handle: WorktreeRetentionHandle | undefined,
+        conversationRef: string | undefined,
+      ): Promise<ResourceLeaseRef | undefined> => {
+        if (!activeManifest) return undefined
+        const resolvedHandle = await resolveExecutedHostHandle(conversationRef)
+        const updated = await updateResourceManifest(
+          gladeRoot,
+          activeManifest.resourceId,
+          activeManifest.owner.generation,
+          (m) => ({
+            ...m,
+            ...(handle?.worktreeDir ? { ownedPath: handle.worktreeDir } : {}),
+            ...(handle?.pinnedRef
+              ? { pinnedCheckpointRef: handle.pinnedRef }
+              : {}),
+            ...(handle?.baseOid ? { lastBaseOid: handle.baseOid } : {}),
+            ...(handle?.treeOid ? { lastTreeOid: handle.treeOid } : {}),
+            hostHandle: {
+              ...m.hostHandle,
+              ...resolvedHandle,
+            },
+          }),
+        ).catch(() => null)
+        const current = updated ?? activeManifest
+        return {
+          rootDir: gladeRoot,
+          resourceId: current.resourceId,
+          generation: current.owner.generation,
+        }
+      }
+
       let desktopMcpPath: string | undefined
       let retainWorktreeOnThrow = false
       const makeWorktreeHandle = (
@@ -808,15 +1014,24 @@ export function createAgentDelegationExecutor(
                 worktree,
                 turnResult.conversationRef,
               )
+              const resource = await finalizeManifestForTurn(
+                worktree,
+                turnResult.conversationRef,
+              )
               return {
                 ...turnResult,
                 checkpointExport,
                 worktree,
+                ...(resource ? { resource } : {}),
               }
             }
           } catch (err) {
             const worktree = makeWorktreeHandle(true)
             await persistWorktreeForWarmFollowUp(
+              worktree,
+              turnResult.conversationRef,
+            )
+            const resource = await finalizeManifestForTurn(
               worktree,
               turnResult.conversationRef,
             )
@@ -828,6 +1043,7 @@ export function createAgentDelegationExecutor(
               conversationRef: turnResult.conversationRef,
               artifactRefs: turnResult.artifactRefs,
               worktree,
+              ...(resource ? { resource } : {}),
               error: 'checkpoint_export_failed',
             }
           }
@@ -846,7 +1062,17 @@ export function createAgentDelegationExecutor(
             turnResult.conversationRef,
           )
         }
-        return worktree ? { ...turnResult, worktree } : turnResult
+        const resource = await finalizeManifestForTurn(
+          worktree,
+          turnResult.kind === 'not_sent'
+            ? undefined
+            : turnResult.conversationRef,
+        )
+        return {
+          ...turnResult,
+          ...(worktree ? { worktree } : {}),
+          ...(resource ? { resource } : {}),
+        }
       } catch (err) {
         if (
           reusedWarmWorktree ||
