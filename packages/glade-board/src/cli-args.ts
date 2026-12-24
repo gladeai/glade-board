@@ -222,9 +222,10 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
     showInGlobalHelp: true,
   },
   cancel: {
-    usage: 'cancel <threadId> --assignment-id <id> --reason <text> [--json]',
+    usage:
+      'cancel <threadId> (--assignment-id <id> | --owner) --reason <text> [--json]',
     summary:
-      'Cancel an outstanding delegation from its originating coordinator session',
+      'Cancel an outstanding or claimed delegation from its originating coordinator session or as the authenticated Board owner (--owner)',
     valueFlags: new Set([
       ...COMMON_CONTEXT_VALUE_FLAGS,
       '--assignment-id',

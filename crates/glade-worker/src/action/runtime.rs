@@ -735,6 +735,15 @@ pub(super) async fn serve(
             }
         }
         health.sample(backend);
+        let stop_sentinel = store.owner_path(reference, "stop");
+        if stop_sentinel.exists() {
+            let _ = fs::remove_file(&stop_sentinel);
+            health.disconnected(
+                "Owner stopped by explicit cancellation request; no prompt was resent.",
+            );
+            let _ = health.save(store, reference);
+            return super::outcome(store, reference);
+        }
         if action.terminal.is_some() {
             health.disconnected("Exact terminal result retained.");
             let _ = health.save(store, reference);
@@ -938,6 +947,104 @@ pub(super) async fn serve(
             .serve_until(Instant::now() + observe_delay)
             .await;
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct StopRequest {
+    pub action: ActionRef,
+    #[serde(default)]
+    pub grace_ms: Option<u64>,
+}
+
+fn lock_is_free(lock_path: &Path) -> bool {
+    let Ok(file) = store::open_lock(lock_path) else {
+        return true;
+    };
+    file.try_lock().is_ok()
+}
+
+fn terminate_verified_pid(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Cooperatively stop a detached `action owner` holding `owner-*.lock`.
+/// Probes the `FileLease` lock first so an already-exited PID is never killed
+/// (preventing OS PID-reuse hazards), writes a cooperative stop sentinel
+/// watched by `serve()`, and falls back to verified-PID termination only if
+/// the lock remains held past `grace_ms`.
+pub(super) async fn stop_owner(store: &Store, req: StopRequest) -> Result<Value> {
+    req.action.validate()?;
+    let lock_path = store.owner_path(&req.action, "lock");
+    if lock_is_free(&lock_path) {
+        let _ = fs::remove_file(store.owner_path(&req.action, "stop"));
+        return Ok(json!({
+            "status": "not-running",
+            "action": req.action,
+        }));
+    }
+
+    let sentinel_path = store.owner_path(&req.action, "stop");
+    let _ = store::save(
+        &sentinel_path,
+        &json!({
+            "requestedAt": chrono::Utc::now().to_rfc3339(),
+            "reason": "task_canceled",
+        }),
+    );
+
+    let grace = Duration::from_millis(req.grace_ms.unwrap_or(3_000).clamp(100, 15_000));
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if lock_is_free(&lock_path) {
+            let _ = fs::remove_file(&sentinel_path);
+            return Ok(json!({
+                "status": "stopped",
+                "cooperative": true,
+                "action": req.action,
+            }));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    if let Ok(Some(health)) = Health::load(store, &req.action)
+        && health.pid > 0
+        && !lock_is_free(&lock_path)
+    {
+        terminate_verified_pid(health.pid);
+        let fallback_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < fallback_deadline {
+            if lock_is_free(&lock_path) {
+                let _ = fs::remove_file(&sentinel_path);
+                return Ok(json!({
+                    "status": "stopped",
+                    "cooperative": false,
+                    "action": req.action,
+                }));
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    Ok(json!({
+        "status": "unverified",
+        "action": req.action,
+    }))
 }
 
 pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
@@ -1698,5 +1805,56 @@ mod tests {
             "unexpected health detail: {:?}",
             health.detail
         );
+    }
+
+    #[tokio::test]
+    async fn stop_owner_reports_not_running_when_lock_free_and_stops_cooperatively_when_sentinel_observed() {
+        let (_root, store, req) = setup();
+        let (owner, _) = claim_with_runtime(&store, &req, true).unwrap().1.unwrap();
+
+        // 1. Lock free -> returns not-running immediately (never kills a reused PID).
+        let not_running = stop_owner(
+            &store,
+            StopRequest {
+                action: owner.reference.clone(),
+                grace_ms: Some(500),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(not_running["status"], "not-running");
+
+        // 2. Lock held -> stop_owner writes `.stop` sentinel and waits until
+        //    the simulated owner observes `.stop` and drops its lifetime lock.
+        let lock_path = store.owner_path(&owner.reference, "lock");
+        let sentinel_path = store.owner_path(&owner.reference, "stop");
+        let held = store::open_lock(&lock_path).unwrap();
+        held.lock().unwrap();
+        let lease = crate::lease::FileLease::acquired(held);
+        let watcher = tokio::spawn(async move {
+            let _lease = lease;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if sentinel_path.exists() {
+                    let _ = fs::remove_file(&sentinel_path);
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            // Dropping `_lease` releases `owner-*.lock`.
+        });
+
+        let stopped = stop_owner(
+            &store,
+            StopRequest {
+                action: owner.reference.clone(),
+                grace_ms: Some(2_000),
+            },
+        )
+        .await
+        .unwrap();
+        watcher.await.unwrap();
+        assert_eq!(stopped["status"], "stopped");
+        assert_eq!(stopped["cooperative"], true);
     }
 }

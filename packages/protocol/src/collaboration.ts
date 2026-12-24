@@ -188,7 +188,7 @@ export interface GladeCancelV1 {
   readonly reason: string
   readonly requestedAt: string
   readonly coordinator: { readonly host: string; readonly sessionId: string }
-  readonly previousState: 'ready' | 'blocked'
+  readonly previousState: 'ready' | 'claimed' | 'blocked'
   readonly previousBlockKind?:
     | 'missing_workspace'
     | 'needs_reconciliation'
@@ -681,7 +681,7 @@ const cancelBuilt = createBlockSchema<GladeCancelV1>({
       required: ['host', 'sessionId'],
       properties: { host: nonEmptyString, sessionId: nonEmptyString },
     },
-    previousState: { type: 'enum', values: ['ready', 'blocked'] },
+    previousState: { type: 'enum', values: ['ready', 'claimed', 'blocked'] },
     previousBlockKind: {
       type: 'enum',
       values: ['missing_workspace', 'needs_reconciliation', 'awaiting_review'],

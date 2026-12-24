@@ -1324,11 +1324,28 @@ async function main(): Promise<void> {
     }
     case 'cancel': {
       const threadId = args[1]
+      const ownerCancel = args.includes('--owner')
       const assignmentId = flagValue(args, '--assignment-id')
       const reason = flagValue(args, '--reason')
-      if (!threadId || threadId.startsWith('--') || !assignmentId || !reason)
+      if (!threadId || threadId.startsWith('--') || !reason)
         throw new Error(
-          'Usage: glade-board cancel <threadId> --assignment-id <id> --reason <text> [--json]',
+          'Usage: glade-board cancel <threadId> (--assignment-id <id> | --owner) --reason <text> [--json]',
+        )
+      if (ownerCancel) {
+        const result = await createBoardCoordinator({
+          rootDir,
+          configPath,
+        }).cancelAsOwner({ threadId, reason })
+        console.log(
+          args.includes('--json')
+            ? JSON.stringify(result, null, 2)
+            : `Canceled ${threadId} (owner): ${result.reason}`,
+        )
+        break
+      }
+      if (!assignmentId)
+        throw new Error(
+          'Usage: glade-board cancel <threadId> (--assignment-id <id> | --owner) --reason <text> [--json]',
         )
       const result = await createBoardCoordinator({
         rootDir,

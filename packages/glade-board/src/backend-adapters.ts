@@ -88,9 +88,15 @@ export interface AdapterDisposeOptions {
   readonly env?: NodeJS.ProcessEnv | undefined
 }
 
+export type StopAttemptOutcome = 'stopped' | 'not_running' | 'unverified'
+
 export interface ProviderBackendAdapter {
   readonly backend: DelegationTarget['backend']
   executeTurn(ctx: AdapterTurnContext): Promise<TurnExecutionResult>
+  stopAttempt?(
+    handle: LocalResourceHandle,
+    opts?: AdapterLivenessOptions,
+  ): Promise<StopAttemptOutcome>
   checkLiveness(
     handle: LocalResourceHandle,
     opts?: AdapterLivenessOptions,
@@ -252,6 +258,42 @@ const ahpAdapter: ProviderBackendAdapter = {
       ) {
         return 'stopped'
       }
+      return 'unverified'
+    } catch {
+      return 'unverified'
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  },
+
+  async stopAttempt(handle, opts): Promise<StopAttemptOutcome> {
+    if (
+      handle.targetKind === 'saved_assignment' ||
+      !handle.actionStore ||
+      !handle.actionRef
+    ) {
+      return 'unverified'
+    }
+    const binaryPath = await resolveGladeWorkerBinary({
+      explicitPath: opts?.binaryPath,
+    })
+    const dir = await mkdtemp(join(tmpdir(), 'glade-ahp-stop-'))
+    try {
+      const reqPath = join(dir, 'stop-req.json')
+      await writeFile(
+        reqPath,
+        JSON.stringify({ action: handle.actionRef, graceMs: 3_000 }),
+        { mode: 0o600 },
+      )
+      const res = await runSubprocess(
+        binaryPath,
+        ['action', 'stop', handle.actionStore, reqPath],
+        { env: opts?.env ?? process.env },
+      )
+      if (res.code !== 0 || !res.stdout.trim()) return 'unverified'
+      const parsed = JSON.parse(res.stdout) as { readonly status?: unknown }
+      if (parsed.status === 'stopped') return 'stopped'
+      if (parsed.status === 'not-running') return 'not_running'
       return 'unverified'
     } catch {
       return 'unverified'
