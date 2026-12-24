@@ -4,7 +4,8 @@ use super::{
         file_identity, read_byte_range,
     },
     paths::{
-        default_copilot_runs_dir, is_inside_root, is_noise_cwd, path_basename,
+        default_copilot_runs_dir, is_inside_root, is_noise_cwd,
+        load_delegated_ids_from_manifests_and_tombstones, path_basename,
         resolve_git_repo_slug_from_dir,
     },
     types::{
@@ -1317,6 +1318,11 @@ impl ClaudeCodeProvider {
             return &self.delegated_ids;
         }
         let mut out = HashSet::new();
+        if let Some(glade_root) = self.runs_dir.parent() {
+            out.extend(load_delegated_ids_from_manifests_and_tombstones(
+                glade_root, "claude",
+            ));
+        }
         if self.runs_dir.is_dir()
             && let Ok(assign_entries) = fs::read_dir(&self.runs_dir)
         {

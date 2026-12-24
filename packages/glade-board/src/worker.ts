@@ -29,6 +29,7 @@ import {
   type WorkerDesktopAttemptHandle,
   type WorkerDesktopAttemptManager,
 } from './desktop-runtime.ts'
+import { markResourceRetained } from './resources.ts'
 import { unpinCheckpointRef, type ExportedCheckpoint } from './worktree.ts'
 
 export interface PersistedClaim {
@@ -320,6 +321,21 @@ async function releaseUnusedWorktree(
   }
 }
 
+export interface ResourceLeaseRef {
+  readonly rootDir: string
+  readonly resourceId: string
+  readonly generation: number
+}
+
+async function transitionResourceToRetained(
+  ref: ResourceLeaseRef | undefined,
+): Promise<void> {
+  if (!ref) return
+  await markResourceRetained(ref.rootDir, ref.resourceId, ref.generation).catch(
+    () => undefined,
+  )
+}
+
 export interface TerminalTurnExecutionResult {
   readonly kind: 'terminal'
   readonly outcome: 'completed_turn' | 'interrupted' | 'failed'
@@ -329,6 +345,7 @@ export interface TerminalTurnExecutionResult {
   readonly artifactRefs?: readonly string[] | undefined
   readonly checkpointExport?: ExportedCheckpoint | undefined
   readonly worktree?: WorktreeRetentionHandle | undefined
+  readonly resource?: ResourceLeaseRef | undefined
   readonly error?: string | undefined
 }
 
@@ -346,6 +363,7 @@ export interface UncertainTurnExecutionResult {
    */
   readonly retainWorktree?: boolean | undefined
   readonly worktree?: WorktreeRetentionHandle | undefined
+  readonly resource?: ResourceLeaseRef | undefined
 }
 
 export interface NotSentTurnExecutionResult {
@@ -355,6 +373,7 @@ export interface NotSentTurnExecutionResult {
   readonly summary: string
   readonly error?: string | undefined
   readonly worktree?: WorktreeRetentionHandle | undefined
+  readonly resource?: ResourceLeaseRef | undefined
   /**
    * When true (e.g. worker aborted/drained before any prompt was sent),
    * `runWorkerTask` records `transportState: 'not_sent'` and releases the
@@ -1175,6 +1194,7 @@ export async function runWorkerTask(
     }
     await claimStore?.remove(taskId, executor.profile)
     await releaseUnusedWorktree(result.worktree)
+    await transitionResourceToRetained(result.resource)
     return {
       taskId,
       assignmentId,
@@ -1188,6 +1208,7 @@ export async function runWorkerTask(
     stopLeaseKeeper()
     await claimStore?.remove(taskId, executor.profile)
     await releaseUnusedWorktree(result.worktree)
+    await transitionResourceToRetained(result.resource)
     return {
       taskId,
       assignmentId,
@@ -1214,6 +1235,7 @@ export async function runWorkerTask(
       await held!.block(reason, { kind: 'needs_reconciliation' })
       await claimStore?.remove(taskId, executor.profile)
       await releaseUnusedWorktree(result.worktree)
+      await transitionResourceToRetained(result.resource)
       return {
         taskId,
         assignmentId,
@@ -1235,6 +1257,7 @@ export async function runWorkerTask(
         await held!.release()
         await claimStore?.remove(taskId, executor.profile)
         await releaseUnusedWorktree(result.worktree)
+        await transitionResourceToRetained(result.resource)
         return {
           taskId,
           assignmentId,
@@ -1259,6 +1282,7 @@ export async function runWorkerTask(
       )
       await claimStore?.remove(taskId, executor.profile)
       await releaseUnusedWorktree(result.worktree)
+      await transitionResourceToRetained(result.resource)
       return {
         taskId,
         assignmentId,
@@ -1336,6 +1360,7 @@ export async function runWorkerTask(
     )
     await claimStore?.remove(taskId, executor.profile)
     await releaseUnusedWorktree(result.worktree)
+    await transitionResourceToRetained(result.resource)
 
     return {
       taskId,

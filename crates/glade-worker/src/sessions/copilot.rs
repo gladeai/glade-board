@@ -4,7 +4,8 @@ use super::{
         read_byte_range,
     },
     paths::{
-        default_copilot_runs_dir, is_inside_root, is_noise_cwd, path_basename,
+        default_copilot_runs_dir, is_inside_root, is_noise_cwd,
+        load_delegated_ids_from_manifests_and_tombstones, path_basename,
         resolve_git_repo_slug_from_dir,
     },
     sqlite_watermark::{
@@ -831,6 +832,7 @@ pub struct CopilotProvider {
     ahp_record_cache: HashMap<PathBuf, (i64, Vec<String>)>,
     ahp_scan_at: Option<i64>,
     ahp_prefixes: HashSet<String>,
+    delegated_session_ids: HashSet<String>,
     agent_host_scan_at: Option<i64>,
     agent_host_meta: HashMap<String, AgentHostChatMeta>,
 }
@@ -869,6 +871,7 @@ impl CopilotProvider {
             ahp_record_cache: HashMap::new(),
             ahp_scan_at: None,
             ahp_prefixes: HashSet::new(),
+            delegated_session_ids: HashSet::new(),
             agent_host_scan_at: None,
             agent_host_meta: HashMap::new(),
         }
@@ -1031,11 +1034,18 @@ impl CopilotProvider {
         }
         self.ahp_scan_at = Some(now);
         self.ahp_prefixes = out;
+        if let Some(glade_root) = self.runs_dir.parent() {
+            self.delegated_session_ids =
+                load_delegated_ids_from_manifests_and_tombstones(glade_root, "ahp");
+        }
         &self.ahp_prefixes
     }
 
     fn is_noise_row(&self, row: &CachedCopilotRow) -> bool {
-        if self.exclude_ids.contains(&row.id) || is_noise_cwd(row.cwd.as_deref()) {
+        if self.exclude_ids.contains(&row.id)
+            || self.delegated_session_ids.contains(&row.id)
+            || is_noise_cwd(row.cwd.as_deref())
+        {
             return true;
         }
         if let Some(summary) = &row.summary

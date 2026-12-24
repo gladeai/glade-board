@@ -1,6 +1,7 @@
 use crate::service::{ServicePlatform, os_default_glade_board_home, user_home_dir};
+use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Component, Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -219,6 +220,65 @@ pub fn is_noise_cwd(cwd: Option<&str>) -> bool {
         || lower.contains("/var/folders/")
 }
 
+/// Load delegated native session IDs for `backend` from the independent
+/// `<glade_board_home>/resources/*.json` manifests and
+/// `<glade_board_home>/tombstones/index.jsonl` so pruning `runs/` archives
+/// never resurfaces historical delegated worker sessions.
+pub(crate) fn load_delegated_ids_from_manifests_and_tombstones(
+    glade_root: &Path,
+    backend: &str,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let normalize = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix("ahp-session:/")
+            .or_else(|| trimmed.strip_prefix("copilotcli:/"))
+            .unwrap_or(trimmed)
+            .trim_start_matches('/');
+        (!stripped.is_empty()).then(|| stripped.to_string())
+    };
+
+    let resources_dir = glade_root.join("resources");
+    if let Ok(entries) = fs::read_dir(&resources_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                && val.get("backend").and_then(Value::as_str) == Some(backend)
+                && let Some(raw_id) = val
+                    .pointer("/hostHandle/nativeSessionId")
+                    .and_then(Value::as_str)
+                && let Some(id) = normalize(raw_id)
+            {
+                ids.insert(id);
+            }
+        }
+    }
+
+    let tombstones_file = glade_root.join("tombstones").join("index.jsonl");
+    if let Ok(raw) = fs::read_to_string(&tombstones_file) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && val.get("backend").and_then(Value::as_str) == Some(backend)
+                && let Some(raw_id) = val.get("nativeSessionId").and_then(Value::as_str)
+                && let Some(id) = normalize(raw_id)
+            {
+                ids.insert(id);
+            }
+        }
+    }
+
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +360,40 @@ mod tests {
         assert!(is_noise_cwd(Some("/mnt/c/AppData/Local/gbw/assign-1234")));
         assert!(!is_noise_cwd(Some("/srv/demo/Code/glade-board")));
         assert!(!is_noise_cwd(None));
+    }
+
+    #[test]
+    fn loads_delegated_ids_from_resources_and_tombstones_independently_of_runs() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("resources")).unwrap();
+        fs::create_dir_all(root.join("tombstones")).unwrap();
+
+        fs::write(
+            root.join("resources").join("res-1.json"),
+            r#"{"version":1,"backend":"ahp","hostHandle":{"nativeSessionId":"ahp-session:/11111111-2222-3333-4444-555555555555"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("resources").join("res-2.json"),
+            r#"{"version":1,"backend":"claude","hostHandle":{"nativeSessionId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tombstones").join("index.jsonl"),
+            "{\"version\":1,\"backend\":\"ahp\",\"nativeSessionId\":\"ahp-session:/99999999-8888-7777-6666-555555555555\",\"resourceId\":\"res-old\",\"threadId\":\"t0\",\"disposedAt\":\"2026-12-24T00:00:00Z\",\"hostDisposed\":true}\n\
+             {\"version\":1,\"backend\":\"claude\",\"nativeSessionId\":\"ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb\",\"resourceId\":\"res-old-c\",\"threadId\":\"t1\",\"disposedAt\":\"2026-12-24T00:00:00Z\",\"hostDisposed\":true}\n",
+        )
+        .unwrap();
+
+        let ahp_ids = load_delegated_ids_from_manifests_and_tombstones(root, "ahp");
+        assert!(ahp_ids.contains("11111111-2222-3333-4444-555555555555"));
+        assert!(ahp_ids.contains("99999999-8888-7777-6666-555555555555"));
+        assert!(!ahp_ids.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+
+        let claude_ids = load_delegated_ids_from_manifests_and_tombstones(root, "claude");
+        assert!(claude_ids.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert!(claude_ids.contains("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb"));
+        assert!(!claude_ids.contains("11111111-2222-3333-4444-555555555555"));
     }
 }

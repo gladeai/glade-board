@@ -36,7 +36,13 @@ import {
   publishWorkerPresence,
   toWorkerDesktopPresence,
 } from './presence.ts'
+import {
+  DEFAULT_REAP_INTERVAL_MS,
+  pruneLocalStorage,
+  reapResources,
+} from './resources.ts'
 import { syncBoardServiceRegistration } from './service.ts'
+import { listBoardThreads } from './threads.ts'
 import {
   createSessionRegistry,
   DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS,
@@ -1038,12 +1044,59 @@ export async function runSupervisedWorkers(
     triggerFleetDrain?.(directive)
   }
 
+  let reaperInFlight = false
+  const runReaperPass = async (startupRecovery: boolean) => {
+    if (
+      reaperInFlight ||
+      opts.once ||
+      opts.signal.aborted ||
+      opts.drainSignal?.aborted ||
+      pendingFleetUpdate
+    ) {
+      return
+    }
+    reaperInFlight = true
+    try {
+      const resolvedRootDir = resolveLocalBoardPaths(opts.rootDir).rootDir
+      const report = await reapResources({
+        rootDir: resolvedRootDir,
+        startupRecovery,
+        loadBoardThreads: async () => {
+          try {
+            const threads = await listBoardThreads(raw, {
+              state: 'all',
+              limit: 2000,
+            })
+            return threads.map((summary) => ({ summary }))
+          } catch {
+            return null
+          }
+        },
+      })
+      if (report.reaped > 0 || report.retriedPartialFailure > 0) {
+        logInfo(
+          `[glade-board] resource reaper: reaped=${String(report.reaped)} partial_failure=${String(report.retriedPartialFailure)} scanned=${String(report.scanned)}`,
+        )
+      }
+      await pruneLocalStorage({ rootDir: resolvedRootDir }).catch(
+        () => undefined,
+      )
+    } catch (err) {
+      logError(
+        `[glade-board] resource reaper pass failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      reaperInFlight = false
+    }
+  }
+
   const swept = await sweepPersistedClaims({ board: handle, claimStore })
   if (swept > 0) {
     logInfo(
       `[glade-board] reconciled ${String(swept)} persisted claim(s) from previous run`,
     )
   }
+  void runReaperPass(true)
 
   void ensureSessionSchemasOnce()
   if (process.platform === 'win32' && !opts.once) {
@@ -1087,14 +1140,17 @@ export async function runSupervisedWorkers(
     let timer: ReturnType<typeof setInterval> | undefined
     let fleetTimer: ReturnType<typeof setInterval> | undefined
     let sessionRpcTimer: ReturnType<typeof setInterval> | undefined
+    let reaperTimer: ReturnType<typeof setInterval> | undefined
 
     const clearIntervalsOnly = () => {
       if (timer) clearInterval(timer)
       if (fleetTimer) clearInterval(fleetTimer)
       if (sessionRpcTimer) clearInterval(sessionRpcTimer)
+      if (reaperTimer) clearInterval(reaperTimer)
       timer = undefined
       fleetTimer = undefined
       sessionRpcTimer = undefined
+      reaperTimer = undefined
     }
 
     const stopTimers = () => {
@@ -1132,6 +1188,9 @@ export async function runSupervisedWorkers(
       sessionRpcTimer = setInterval(() => {
         void pollSessionRpc()
       }, rpcFallbackMs)
+      reaperTimer = setInterval(() => {
+        void runReaperPass(false)
+      }, DEFAULT_REAP_INTERVAL_MS)
     }
 
     const finish = () => {
