@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 318" width="700" height="318" role="img" aria-labelledby="title desc">
+  <title id="title">Portable session providers and Board-mediated remoting</title>
+  <desc id="desc">Three-column architecture: an Operator Client uses SessionRegistry for local glade-worker reads and remote BoardSessionBridge queries; an isolated sessions/* namespace on Board (sessions/presence, sessions/rpc, sessions/triage) carries noSync owner-only frames strictly separated from delegation/*; a Remote Peer supervisor verifies owner identity and [sessions].share policy, reads harnesses via glade-worker sessions in Rust, scrubs secrets, and returns inline or gzip-attached transcript pages.</desc>
+  <defs>
+    <style>
+      .t { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: currentColor; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: currentColor; }
+      .h { font-size: 12.5px; font-weight: 600; }
+      .b { font-size: 10.5px; opacity: 0.78; }
+      .k { font-size: 9.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.62; }
+      .tag { font-size: 10.5px; font-weight: 500; }
+      .lbl { font-size: 9.5px; opacity: 0.76; }
+      .mb { font-size: 9.5px; opacity: 0.78; }
+      .box { fill: rgba(128,128,128,0.06); stroke: currentColor; stroke-opacity: 0.24; stroke-width: 1; }
+      .accent-indigo { fill: rgba(99,102,241,0.09); stroke: rgba(99,102,241,0.56); stroke-width: 1.2; }
+      .accent-teal { fill: rgba(13,148,136,0.09); stroke: rgba(13,148,136,0.58); stroke-width: 1.2; }
+      .accent-amber { fill: rgba(217,119,6,0.09); stroke: rgba(217,119,6,0.58); stroke-width: 1.2; }
+      .line { stroke: currentColor; stroke-opacity: 0.48; stroke-width: 1.3; fill: none; }
+      .dashed { stroke: currentColor; stroke-opacity: 0.34; stroke-width: 1.1; stroke-dasharray: 4 3; fill: none; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="currentColor" fill-opacity="0.56"/>
+    </marker>
+  </defs>
+
+  <!-- Column 1: Operator Client -->
+  <rect x="12" y="14" width="194" height="236" rx="8" class="accent-indigo"/>
+  <text x="24" y="33" class="t k">1. Operator Client</text>
+  <text x="24" y="51" class="t h">SessionRegistry</text>
+  <text x="24" y="67" class="mono b">@gladeai/glade-board</text>
+
+  <rect x="24" y="80" width="170" height="68" rx="6" class="box"/>
+  <text x="34" y="98" class="t tag">Local machine reads</text>
+  <text x="34" y="114" class="mono b">glade-worker sessions</text>
+  <text x="34" y="129" class="t b">Keeps local.cwd &amp; nativeHref</text>
+  <text x="34" y="142" class="t b">Milliseconds, no Board hop</text>
+
+  <rect x="24" y="158" width="170" height="80" rx="6" class="box"/>
+  <text x="34" y="176" class="t tag">Remote Board bridge</text>
+  <text x="34" y="192" class="t b">Merges fresh presence</text>
+  <text x="34" y="207" class="t b">Routes readTranscript()</text>
+  <text x="34" y="222" class="t b">Syncs cross-machine triage</text>
+
+  <!-- Column 2: Isolated sessions/* on Board -->
+  <rect x="244" y="14" width="212" height="236" rx="8" class="accent-amber"/>
+  <text x="256" y="33" class="t k">2. Board (noSync: true)</text>
+  <text x="256" y="51" class="t h">Isolated sessions/*</text>
+  <text x="256" y="67" class="t b">Outbound-only, no inbound ports</text>
+
+  <rect x="256" y="80" width="188" height="46" rx="6" class="box"/>
+  <text x="266" y="97" class="mono tag">sessions/presence</text>
+  <text x="266" y="113" class="t b">glade.sessions@1 · TTL, no local</text>
+
+  <rect x="256" y="134" width="188" height="54" rx="6" class="box"/>
+  <text x="266" y="151" class="mono tag">sessions/rpc</text>
+  <text x="266" y="167" class="t b">request@1 → page@1 (owner)</text>
+  <text x="266" y="180" class="t b">Inline ≤ 6 KiB · gzip ≤ 2 MiB</text>
+
+  <rect x="256" y="196" width="188" height="42" rx="6" class="box"/>
+  <text x="266" y="213" class="mono tag">sessions/triage</text>
+  <text x="266" y="228" class="t b">session-triage@1 · archive LWW</text>
+
+  <!-- Column 3: Remote Peer -->
+  <rect x="494" y="14" width="194" height="236" rx="8" class="accent-teal"/>
+  <text x="506" y="33" class="t k">3. Remote Peer</text>
+  <text x="506" y="51" class="t h">Supervisor + Rust Engine</text>
+  <text x="506" y="67" class="t b">SSE wakeup + [sessions].share</text>
+
+  <rect x="506" y="80" width="170" height="72" rx="6" class="box"/>
+  <text x="516" y="97" class="t tag">Policy &amp; scrubbing gate</text>
+  <text x="516" y="113" class="t b">Owner person, profile == null</text>
+  <text x="516" y="128" class="t b">Fresh (&lt; 2m), share opt-in</text>
+  <text x="516" y="143" class="t b">Strip local · scrub secrets</text>
+
+  <rect x="506" y="162" width="170" height="76" rx="6" class="box"/>
+  <text x="516" y="179" class="mono tag">glade-worker sessions</text>
+  <text x="516" y="195" class="t b">Read-only SQLite + JSONL:</text>
+  <text x="516" y="210" class="mono mb">antigravity, claude-code,</text>
+  <text x="516" y="225" class="mono mb">codex, copilot, vscode</text>
+
+  <!-- Arrows between Column 2 and Column 3 -->
+  <!-- Presence: Peer -> Board -->
+  <line x1="494" y1="103" x2="458" y2="103" class="line" marker-end="url(#arr)"/>
+  <text x="475" y="97" text-anchor="middle" class="t lbl">pub</text>
+
+  <!-- RPC request: Board -> Peer -->
+  <line x1="456" y1="152" x2="492" y2="152" class="line" marker-end="url(#arr)"/>
+  <text x="475" y="146" text-anchor="middle" class="t lbl">req</text>
+
+  <!-- RPC reply: Peer -> Board -->
+  <line x1="494" y1="173" x2="458" y2="173" class="line" marker-end="url(#arr)"/>
+  <text x="475" y="185" text-anchor="middle" class="t lbl">page</text>
+
+  <!-- Arrows between Column 1 and Column 2 -->
+  <!-- Presence: Board -> Client -->
+  <line x1="244" y1="103" x2="208" y2="103" class="line" marker-end="url(#arr)"/>
+  <text x="225" y="97" text-anchor="middle" class="t lbl">list</text>
+
+  <!-- RPC request: Client -> Board -->
+  <line x1="206" y1="152" x2="242" y2="152" class="line" marker-end="url(#arr)"/>
+  <text x="225" y="146" text-anchor="middle" class="t lbl">req</text>
+
+  <!-- RPC reply: Board -> Client -->
+  <line x1="244" y1="173" x2="208" y2="173" class="line" marker-end="url(#arr)"/>
+  <text x="225" y="185" text-anchor="middle" class="t lbl">page</text>
+
+  <!-- Triage: Client <-> Board -->
+  <line x1="208" y1="217" x2="242" y2="217" class="line" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- Divider -->
+  <line x1="12" y1="264" x2="688" y2="264" class="dashed"/>
+
+  <!-- Bottom security boundary strip -->
+  <rect x="12" y="274" width="676" height="32" rx="6" class="box"/>
+  <text x="24" y="294" class="t k">Isolation:</text>
+  <text x="90" y="294" class="t b">Delegated workers hold grants only on <tspan class="mono">delegation/*</tspan>, never <tspan class="mono">sessions/*</tspan> · Machine-local paths stay on host</text>
+</svg>
