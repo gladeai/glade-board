@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/glade-board-protocol/collaboration'
 import type { VerifiedBackendAttestation } from '@gladeai/glade-board-protocol/desktop'
 import { runAhpColleagueTurn, runAhpSavedAssignmentTurn } from './ahp-runner.ts'
+import { resolveCheckpointChain } from './checkpoint-chain.ts'
 import {
   resolveCodexPredecessor,
   type CodexResume,
@@ -22,11 +23,18 @@ import {
   type ProjectPolicy,
   type TargetsConfig,
 } from './targets.ts'
-import type { DelegationExecutor, TurnExecutionResult } from './worker.ts'
+import type {
+  DelegationExecutor,
+  TurnExecutionResult,
+  WorktreeRetentionHandle,
+} from './worker.ts'
 import { resolveGladeWorkerBinary } from './worker-bin.ts'
 import {
+  checkpointPinRefForKey,
   exportWorktreeCheckpoint,
   materializeAttemptWorktree,
+  unpinCheckpointRef,
+  type CheckpointChainHop,
   type MaterializedWorktree,
 } from './worktree.ts'
 
@@ -505,28 +513,42 @@ export function createAgentDelegationExecutor(
 
       let workspace = resolvedWs.workspace
       let materialized: MaterializedWorktree | undefined
+      const attemptKey = `${safeAssignment}-${safeAttempt}`
+      const checkpointPinRef = checkpointPinRefForKey(attemptKey)
       if (assignment.project.workspaceMode === 'worktree') {
         try {
-          let inputBundleBytes: Uint8Array | undefined
+          let inputCheckpointChain: CheckpointChainHop[] | undefined
           if (assignment.project.inputCheckpoint) {
             if (!request.downloadAttachment) {
               throw new Error(
                 'BoardHandle does not support download(); cannot materialize inbound checkpoint.',
               )
             }
-            inputBundleBytes = await request.downloadAttachment(
-              assignment.project.inputCheckpoint.attachmentId,
-            )
+            const chain = await resolveCheckpointChain({
+              target: assignment.project.inputCheckpoint,
+              thread: request.thread,
+              readThread: request.readThread,
+            })
+            inputCheckpointChain = []
+            for (const hop of chain) {
+              const bundleBytes = await request.downloadAttachment(
+                hop.attachmentId,
+              )
+              inputCheckpointChain.push({
+                bundleBytes,
+                sha256: hop.sha256,
+                commitOid: hop.commitOid,
+              })
+            }
           }
           materialized = await materializeAttemptWorktree({
             gladeRootDir: options.gladeRootDir ?? dirname(runsDir),
             projectName: assignment.project.name,
             sourceRepoPath: resolvedWs.workspace,
-            attemptKey: `${safeAssignment}-${safeAttempt}`,
+            attemptKey,
             revision: assignment.project.revision,
-            inputBundleBytes,
-            inputSha256: assignment.project.inputCheckpoint?.sha256,
-            inputCommitOid: assignment.project.inputCheckpoint?.commitOid,
+            inputCheckpointChain,
+            pinRef: checkpointPinRef,
             signal,
           })
           workspace = materialized.worktreeDir
@@ -612,7 +634,26 @@ export function createAgentDelegationExecutor(
       }
 
       let desktopMcpPath: string | undefined
-      let retainWorktree = false
+      let retainWorktreeOnThrow = false
+      const makeWorktreeHandle = (
+        retain: boolean,
+        overrides?: {
+          readonly baseOid?: string
+          readonly treeOid?: string
+          readonly pinnedRef?: string
+        },
+      ): WorktreeRetentionHandle | undefined => {
+        if (!materialized) return undefined
+        const pinnedRef = overrides?.pinnedRef ?? materialized.pinnedRef
+        return {
+          bareDir: materialized.bareDir,
+          worktreeDir: materialized.worktreeDir,
+          baseOid: overrides?.baseOid ?? materialized.baseOid,
+          treeOid: overrides?.treeOid ?? materialized.treeOid,
+          ...(pinnedRef ? { pinnedRef } : {}),
+          retain,
+        }
+      }
       try {
         if (request.desktopMcp) {
           desktopMcpPath = join(runDir, 'desktop-mcp.json')
@@ -635,9 +676,6 @@ export function createAgentDelegationExecutor(
           )
         }
         const turnResult = await executeInWorkspace(desktopMcpPath)
-        if (turnResult.kind === 'uncertain' && turnResult.retainWorktree) {
-          retainWorktree = true
-        }
         if (
           materialized &&
           !signal.aborted &&
@@ -650,10 +688,19 @@ export function createAgentDelegationExecutor(
               worktreeDir: materialized.worktreeDir,
               baseOid: materialized.baseOid,
               message: `glade-board checkpoint ${assignment.assignmentId} (${attemptId})`,
+              pinRef: checkpointPinRef,
               signal,
             })
             if (checkpointExport) {
-              return { ...turnResult, checkpointExport }
+              return {
+                ...turnResult,
+                checkpointExport,
+                worktree: makeWorktreeHandle(true, {
+                  baseOid: checkpointExport.commitOid,
+                  treeOid: checkpointExport.treeOid,
+                  pinnedRef: checkpointExport.pinnedRef ?? checkpointPinRef,
+                }),
+              }
             }
           } catch (err) {
             return {
@@ -663,37 +710,49 @@ export function createAgentDelegationExecutor(
               summary: `Worker completed turn but checkpoint export was refused: ${err instanceof Error ? err.message : String(err)}`,
               conversationRef: turnResult.conversationRef,
               artifactRefs: turnResult.artifactRefs,
+              worktree: makeWorktreeHandle(true),
               error: 'checkpoint_export_failed',
             }
           }
         }
-        return turnResult
+        const shouldRetain =
+          turnResult.kind === 'terminal'
+            ? true
+            : turnResult.kind === 'uncertain'
+              ? turnResult.retainWorktree !== false
+              : false
+        const worktree = makeWorktreeHandle(shouldRetain)
+        return worktree ? { ...turnResult, worktree } : turnResult
       } catch (err) {
         if (
           target.backend === 'ahp' &&
           target.kind === 'colleague' &&
           signal.aborted
         ) {
-          retainWorktree = true
+          retainWorktreeOnThrow = true
+        }
+        if (materialized && !retainWorktreeOnThrow) {
+          await rm(materialized.worktreeDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          }).catch(() => undefined)
+          if (materialized.pinnedRef) {
+            await unpinCheckpointRef({
+              bareDir: materialized.bareDir,
+              refName: materialized.pinnedRef,
+            }).catch(() => undefined)
+          }
         }
         throw err
       } finally {
+        // RFC 0009 retention barrier: only ephemeral per-attempt desktop MCP
+        // control files are deleted in executeTurn()'s finally block. The
+        // materialized worktree stays intact through upload and verdict/hold
+        // publication in worker.ts (and warm retention thereafter).
         if (desktopMcpPath) {
           await rm(desktopMcpPath, { force: true }).catch(() => undefined)
-        }
-        if (materialized) {
-          if (retainWorktree) {
-            console.error(
-              `${new Date().toISOString()} [glade-board] retaining worktree ${materialized.worktreeDir} because detached AHP owner may still be running`,
-            )
-          } else {
-            await rm(materialized.worktreeDir, {
-              recursive: true,
-              force: true,
-              maxRetries: 10,
-              retryDelay: 100,
-            }).catch(() => undefined)
-          }
         }
       }
     },

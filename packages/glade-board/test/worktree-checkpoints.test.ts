@@ -17,17 +17,21 @@ import {
   fetchThreadCheckpoint,
   publishThreadCheckpoint,
 } from '../src/checkpoint-cli.ts'
+import { resolveCheckpointChain } from '../src/checkpoint-chain.ts'
 import { createBoardCoordinator } from '../src/coordinator.ts'
 import {
   createVercelBoardHandle,
   ensureCollaborationSchemas,
 } from '../src/index.ts'
 import {
+  checkpointPinRefForKey,
   exportWorktreeCheckpoint,
   importCheckpointBundle,
   isBlockedSecretPath,
   materializeAttemptWorktree,
   snapshotLocalWorktreeCheckpoint,
+  unpinCheckpointRef,
+  verifyWorktreeTree,
 } from '../src/worktree.ts'
 import { runWorkerTask, type DelegationExecutor } from '../src/worker.ts'
 
@@ -853,6 +857,327 @@ test('--dirty delegation ships unpushed commits + dirty edits, executes on remot
       repoPath: reviewerRepo,
     })
     assert.equal(refetched.checkpoint.commitOid, fetched.checkpoint.commitOid)
+  } finally {
+    await srv.close()
+    await rm(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    })
+  }
+})
+
+test('resolveCheckpointChain + multi-hop materialize hydrate 3-round dirty worktree on empty git-cache and enforce retention barrier', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'glade-wt-chain-'))
+  const srv = await makeUserHttpBoard()
+  try {
+    const repo = join(root, 'source')
+    const gladeA = join(root, 'glade-machine-a')
+    const gladeB = join(root, 'glade-machine-b')
+    const originOid = await createSampleRepo(repo)
+
+    // 1. Dirty inbound snapshot above originOid.
+    await writeFile(join(repo, 'hello.txt'), 'line 1\ndirty input\n', 'utf8')
+    const dirty = await snapshotLocalWorktreeCheckpoint({
+      repoPath: repo,
+      baseCommit: originOid,
+    })
+    assert.equal(dirty.changed, true)
+    assert.ok(dirty.checkpoint)
+    await git(repo, 'checkout', '--', 'hello.txt')
+
+    // 2. Round 1 on Machine A with ref pinning + verifyWorktreeTree.
+    const pinR1 = checkpointPinRefForKey('assign-r1-att-1')
+    const mat1 = await materializeAttemptWorktree({
+      gladeRootDir: gladeA,
+      projectName: 'example-org/chain-3r',
+      sourceRepoPath: repo,
+      attemptKey: 'assign-r1-att-1',
+      revision: originOid,
+      inputBundleBytes: dirty.checkpoint.bundleBytes,
+      inputSha256: dirty.checkpoint.sha256,
+      inputCommitOid: dirty.checkpoint.commitOid,
+      pinRef: pinR1,
+    })
+    assert.equal(mat1.pinnedRef, pinR1)
+    const verifyClean = await verifyWorktreeTree({
+      bareDir: mat1.bareDir,
+      worktreeDir: mat1.worktreeDir,
+      expectedTreeOid: mat1.treeOid,
+    })
+    assert.equal(verifyClean.matches, true)
+
+    await writeFile(
+      join(mat1.worktreeDir, 'hello.txt'),
+      'line 1\ndirty input\nround 1\n',
+      'utf8',
+    )
+    const verifyDrifted = await verifyWorktreeTree({
+      bareDir: mat1.bareDir,
+      worktreeDir: mat1.worktreeDir,
+      expectedTreeOid: mat1.treeOid,
+    })
+    assert.equal(verifyDrifted.matches, false)
+
+    const exp1 = await exportWorktreeCheckpoint({
+      bareDir: mat1.bareDir,
+      worktreeDir: mat1.worktreeDir,
+      baseOid: mat1.baseOid,
+      message: 'round 1',
+      pinRef: pinR1,
+    })
+    assert.ok(exp1)
+    assert.equal(exp1.pinnedRef, pinR1)
+
+    // 3. Round 2 on Machine A (incremental on top of r1).
+    await writeFile(
+      join(mat1.worktreeDir, 'hello.txt'),
+      'line 1\ndirty input\nround 1\nround 2\n',
+      'utf8',
+    )
+    const exp2 = await exportWorktreeCheckpoint({
+      bareDir: mat1.bareDir,
+      worktreeDir: mat1.worktreeDir,
+      baseOid: exp1.commitOid,
+      message: 'round 2',
+      pinRef: pinR1,
+    })
+    assert.ok(exp2)
+
+    const unpinRes = await unpinCheckpointRef({
+      bareDir: mat1.bareDir,
+      refName: pinR1,
+    })
+    assert.equal(unpinRes.unpinned, true)
+
+    // 4. Verify resolveCheckpointChain reconstructs dirty -> r1 -> r2 across linked threads.
+    const dirtyRef = {
+      attachmentId: 'att-dirty',
+      baseOid: dirty.checkpoint.baseOid,
+      commitOid: dirty.checkpoint.commitOid,
+      treeOid: dirty.checkpoint.treeOid,
+      sha256: dirty.checkpoint.sha256,
+      files: dirty.checkpoint.files,
+      diffstat: dirty.checkpoint.diffstat,
+    }
+    const r1Ref = {
+      attachmentId: 'att-r1',
+      baseOid: exp1.baseOid,
+      commitOid: exp1.commitOid,
+      treeOid: exp1.treeOid,
+      sha256: exp1.sha256,
+      files: exp1.files,
+      diffstat: exp1.diffstat,
+    }
+    const r2Ref = {
+      attachmentId: 'att-r2',
+      baseOid: exp2.baseOid,
+      commitOid: exp2.commitOid,
+      treeOid: exp2.treeOid,
+      sha256: exp2.sha256,
+      files: exp2.files,
+      diffstat: exp2.diffstat,
+    }
+    const makeFakeThread = (
+      threadId: string,
+      inputCheckpoint: typeof dirtyRef,
+      verdictCheckpoint: typeof dirtyRef,
+      predecessorThreadId?: string,
+    ) =>
+      ({
+        threadId,
+        assignments: [
+          {
+            data: {
+              project: { inputCheckpoint },
+              ...(predecessorThreadId
+                ? { predecessor: { threadId: predecessorThreadId } }
+                : {}),
+            },
+          },
+        ],
+        verdicts: [{ data: { checkpoint: verdictCheckpoint } }],
+      }) as unknown as ReturnType<typeof readCollaborationThread>
+
+    const t1 = makeFakeThread('thread-1', dirtyRef, r1Ref)
+    const t2 = makeFakeThread('thread-2', r1Ref, r2Ref, 'thread-1')
+    const chain = await resolveCheckpointChain({
+      target: r2Ref,
+      thread: t2,
+      readThread: async (id) => {
+        if (id === 'thread-1') return t1
+        throw new Error(`unexpected thread ${id}`)
+      },
+    })
+    assert.deepEqual(
+      chain.map((c) => c.commitOid),
+      [dirtyRef.commitOid, r1Ref.commitOid, r2Ref.commitOid],
+    )
+
+    // 5. Hydrate dirty -> r1 -> r2 into Machine B's completely empty git-cache.
+    const bytesById = new Map([
+      ['att-dirty', dirty.checkpoint.bundleBytes],
+      ['att-r1', exp1.bundleBytes],
+      ['att-r2', exp2.bundleBytes],
+    ])
+    const mat3 = await materializeAttemptWorktree({
+      gladeRootDir: gladeB,
+      projectName: 'example-org/chain-3r',
+      sourceRepoPath: repo,
+      attemptKey: 'assign-r3-att-1',
+      revision: originOid,
+      inputCheckpointChain: chain.map((hop) => ({
+        bundleBytes: bytesById.get(hop.attachmentId)!,
+        sha256: hop.sha256,
+        commitOid: hop.commitOid,
+      })),
+      pinRef: checkpointPinRefForKey('assign-r3-att-1'),
+    })
+    assert.equal(mat3.baseOid, exp2.commitOid)
+    assert.equal(
+      await readFile(join(mat3.worktreeDir, 'hello.txt'), 'utf8'),
+      'line 1\ndirty input\nround 1\nround 2\n',
+    )
+
+    // 6. Verify runWorkerTask retention barrier: retain=true keeps worktree alive
+    //    through and after upload+verdict, while retain=false (not_sent) deletes
+    //    only after publication.
+    const retainedMsg = await createAssignment(
+      srv.handle,
+      'delegation/chain-test',
+      {
+        assignmentId: 'assign-retain-1',
+        project: {
+          name: 'example-org/chain-3r',
+          workspaceMode: 'worktree',
+          revision: originOid,
+        },
+        target: { profile: 'worker-retain', constraints: {} },
+        brief: { summary: 'Retain worktree after verdict', promptHash: 'h1' },
+        guidance: { artifactDigest: 'none', revision: 'none' },
+        reviewPolicy: 'independent_review',
+      },
+    )
+    const retainedThread = retainedMsg.id
+    let sawWorktreeDuringUpload = false
+    const origUpload = srv.handle.upload!.bind(srv.handle)
+    const wrapHandle = (h: typeof srv.handle): typeof srv.handle => ({
+      ...h,
+      as(profile: string) {
+        return wrapHandle(h.as(profile))
+      },
+      async upload(input: Parameters<typeof origUpload>[0]) {
+        const check = await readFile(
+          join(mat3.worktreeDir, 'hello.txt'),
+          'utf8',
+        )
+        sawWorktreeDuringUpload = check.includes('round 2')
+        return h.upload!(input)
+      },
+    })
+    const wrappedHandle = wrapHandle(srv.handle)
+    const retainOutcome = await runWorkerTask({
+      board: wrappedHandle,
+      taskId: retainedThread,
+      executor: {
+        profile: 'worker-retain',
+        attested: {
+          host: 'claude',
+          machine: 'machine-b',
+          accountPrincipal: 'test-user',
+          model: 'claude-test',
+          modelAttestation: 'per_turn',
+          capabilities: {
+            streaming: false,
+            steering: false,
+            liveSkillServing: false,
+          },
+        },
+        async executeTurn() {
+          return {
+            kind: 'terminal',
+            outcome: 'completed_turn',
+            hasWrittenReply: true,
+            summary: 'Retained cleanly',
+            checkpointExport: exp2,
+            worktree: {
+              bareDir: mat3.bareDir,
+              worktreeDir: mat3.worktreeDir,
+              baseOid: mat3.baseOid,
+              treeOid: mat3.treeOid,
+              pinnedRef: mat3.pinnedRef,
+              retain: true,
+            },
+          }
+        },
+      },
+    })
+    assert.equal(retainOutcome.status, 'verdict_posted')
+    assert.equal(sawWorktreeDuringUpload, true)
+    assert.equal(
+      await readFile(join(mat3.worktreeDir, 'hello.txt'), 'utf8'),
+      'line 1\ndirty input\nround 1\nround 2\n',
+      'retained worktree must remain on disk after verdict publication',
+    )
+
+    // Verify retain=false (not_sent) cleans up unused worktree after verdict publication.
+    const unusedDir = join(root, 'unused-wt')
+    await mkdir(unusedDir, { recursive: true })
+    await writeFile(join(unusedDir, 'temp.txt'), 'unused\n', 'utf8')
+    const notSentMsg = await createAssignment(
+      srv.handle,
+      'delegation/chain-test',
+      {
+        assignmentId: 'assign-notsent-1',
+        project: {
+          name: 'example-org/chain-3r',
+          workspaceMode: 'worktree',
+          revision: originOid,
+        },
+        target: { profile: 'worker-retain', constraints: {} },
+        brief: { summary: 'Not sent worktree cleanup', promptHash: 'h2' },
+        guidance: { artifactDigest: 'none', revision: 'none' },
+        reviewPolicy: 'independent_review',
+      },
+    )
+    const notSentThread = notSentMsg.id
+    const notSentOutcome = await runWorkerTask({
+      board: srv.handle,
+      taskId: notSentThread,
+      executor: {
+        profile: 'worker-retain',
+        attested: {
+          host: 'claude',
+          machine: 'machine-b',
+          accountPrincipal: 'test-user',
+          model: 'claude-test',
+          modelAttestation: 'per_turn',
+          capabilities: {
+            streaming: false,
+            steering: false,
+            liveSkillServing: false,
+          },
+        },
+        async executeTurn() {
+          return {
+            kind: 'not_sent',
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: 'Pre-dispatch refusal',
+            worktree: {
+              bareDir: mat3.bareDir,
+              worktreeDir: unusedDir,
+              baseOid: mat3.baseOid,
+              treeOid: mat3.treeOid,
+              retain: false,
+            },
+          }
+        },
+      },
+    })
+    assert.equal(notSentOutcome.status, 'verdict_posted')
+    await assert.rejects(() => readFile(join(unusedDir, 'temp.txt'), 'utf8'))
   } finally {
     await srv.close()
     await rm(root, {
