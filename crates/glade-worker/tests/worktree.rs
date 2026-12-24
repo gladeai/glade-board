@@ -962,3 +962,114 @@ fn materialize_uses_collision_free_attempt_dirs_and_refuses_to_clobber_occupied_
         "keep me\n"
     );
 }
+
+#[test]
+fn concurrent_materialize_on_shared_cold_and_warm_cache_avoids_index_and_clone_races() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("source");
+    let cache = dir.path().join("cache");
+    let commit1 = create_sample_repo(&repo);
+
+    fs::write(repo.join("hello.txt"), "line 1\ncommit 2\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "second commit"]);
+    let commit2 = git(&repo, &["rev-parse", "HEAD"]);
+
+    // Phase 1: 8 simultaneous subprocesses racing on a completely cold cache.
+    let worker_count = 8usize;
+    let cold_barrier = Arc::new(Barrier::new(worker_count));
+    let mut cold_handles = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        let barrier = Arc::clone(&cold_barrier);
+        let repo = repo.clone();
+        let cache = cache.clone();
+        let attempt_dir = dir.path().join(format!("cold-attempt-{idx}"));
+        let rev = commit1.clone();
+        cold_handles.push(thread::spawn(move || {
+            barrier.wait();
+            let mat = run_json(&[
+                "worktree",
+                "materialize",
+                "--project",
+                "example-org/parallel",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--base-commit",
+                &rev,
+                "--attempt-dir",
+                attempt_dir.to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--json",
+            ]);
+            assert_eq!(mat["baseOid"], rev);
+            assert!(!attempt_dir.join(".git").exists());
+            assert_eq!(
+                fs::read_to_string(attempt_dir.join("hello.txt")).unwrap(),
+                "line 1\n"
+            );
+        }));
+    }
+    for handle in cold_handles {
+        handle.join().expect("cold concurrent materialize panicked");
+    }
+
+    let bare_dir = cache.join("example-org-parallel.git");
+    assert!(
+        !bare_dir.join("index").exists(),
+        "bare cache must not retain a shared index file"
+    );
+    assert!(
+        !bare_dir.join("index.lock").exists(),
+        "bare cache must not retain index.lock"
+    );
+
+    // Phase 2: 8 simultaneous subprocesses on the warm cache checking out
+    // different revisions in parallel.
+    let warm_barrier = Arc::new(Barrier::new(worker_count));
+    let mut warm_handles = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        let barrier = Arc::clone(&warm_barrier);
+        let repo = repo.clone();
+        let cache = cache.clone();
+        let attempt_dir = dir.path().join(format!("warm-attempt-{idx}"));
+        let (rev, expected) = if idx % 2 == 0 {
+            (commit1.clone(), "line 1\n")
+        } else {
+            (commit2.clone(), "line 1\ncommit 2\n")
+        };
+        warm_handles.push(thread::spawn(move || {
+            barrier.wait();
+            let mat = run_json(&[
+                "worktree",
+                "materialize",
+                "--project",
+                "example-org/parallel",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--base-commit",
+                &rev,
+                "--attempt-dir",
+                attempt_dir.to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--json",
+            ]);
+            assert_eq!(mat["baseOid"], rev);
+            assert!(!attempt_dir.join(".git").exists());
+            assert_eq!(
+                fs::read_to_string(attempt_dir.join("hello.txt")).unwrap(),
+                expected
+            );
+        }));
+    }
+    for handle in warm_handles {
+        handle.join().expect("warm concurrent materialize panicked");
+    }
+
+    assert!(!bare_dir.join("index").exists());
+    assert!(!bare_dir.join("index.lock").exists());
+}
