@@ -444,6 +444,26 @@ export async function transferResourceToSuccessor(
   )
 }
 
+/**
+ * Remove a newly registered provisional manifest when an attempt settles as
+ * `not_sent` before launching any host session, preventing handle-less
+ * manifests from lingering in `resources/`.
+ */
+export async function discardProvisionalResource(
+  rootDir: string,
+  resourceId: string,
+  expectedGeneration: number,
+): Promise<boolean> {
+  const current = await loadResourceManifest(rootDir, resourceId)
+  if (!current || current.owner.generation !== expectedGeneration) {
+    return false
+  }
+  await rm(manifestPath(rootDir, resourceId), { force: true }).catch(
+    () => undefined,
+  )
+  return true
+}
+
 export async function markResourceTransferPending(
   rootDir: string,
   resourceId: string,

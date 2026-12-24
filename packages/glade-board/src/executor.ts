@@ -29,6 +29,7 @@ import {
 } from './predecessor.ts'
 import { defaultMachineId } from './presence.ts'
 import {
+  discardProvisionalResource,
   findResourceManifestForPredecessor,
   registerProvisionalResource,
   transferResourceToSuccessor,
@@ -734,6 +735,7 @@ export function createAgentDelegationExecutor(
       // Two-phase manifest registration (or atomic warm successor transfer):
       // record provisional 'active' lease before launching the harness.
       let activeManifest: LocalResourceManifest | null = null
+      let transferredExistingManifest = false
       try {
         const priorRunDir = codexResume?.directory ?? nativeWarmResumeDir
         let priorActionStore: string | undefined
@@ -790,6 +792,9 @@ export function createAgentDelegationExecutor(
                   : {}),
               },
             )
+            if (activeManifest) {
+              transferredExistingManifest = true
+            }
           }
         }
         if (!activeManifest) {
@@ -1084,6 +1089,19 @@ export function createAgentDelegationExecutor(
               ? turnResult.retainWorktree !== false
               : false
         const worktree = makeWorktreeHandle(shouldRetain)
+        if (turnResult.kind === 'not_sent' && !transferredExistingManifest) {
+          if (activeManifest) {
+            await discardProvisionalResource(
+              gladeRoot,
+              activeManifest.resourceId,
+              activeManifest.owner.generation,
+            ).catch(() => undefined)
+          }
+          return {
+            ...turnResult,
+            ...(worktree ? { worktree } : {}),
+          }
+        }
         if (turnResult.kind !== 'not_sent') {
           await persistWorktreeForWarmFollowUp(
             worktree,

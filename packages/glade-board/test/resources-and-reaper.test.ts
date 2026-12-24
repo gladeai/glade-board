@@ -16,6 +16,7 @@ import {
   saveWarmWorktreeState,
 } from '../src/predecessor.ts'
 import {
+  discardProvisionalResource,
   findResourceManifestForPredecessor,
   loadResourceManifest,
   markResourceRetained,
@@ -473,5 +474,16 @@ describe('RFC 0009 Slice 4: resource manifests, atomic transfer, supervisor reap
     )
     assert.equal(transferred?.owner.generation, 2)
     assert.equal(transferred?.owner.assignmentId, 'assign-2')
+
+    // Discarding an unused provisional manifest checks generation and removes it.
+    assert.equal(
+      await discardProvisionalResource(rootDir, m1.resourceId, 1),
+      false,
+    )
+    assert.equal(
+      await discardProvisionalResource(rootDir, m1.resourceId, 2),
+      true,
+    )
+    assert.equal(await loadResourceManifest(rootDir, m1.resourceId), null)
   })
 })
