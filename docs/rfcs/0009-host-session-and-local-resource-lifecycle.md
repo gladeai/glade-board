@@ -1,5 +1,5 @@
 ---
-stage: accepted
+stage: available
 ---
 
 # RFC 0009: Host-Session and Local Resource Lifecycle
@@ -441,10 +441,10 @@ All four Stage 1 design questions were resolved during Design Steering (`1→2`)
 - **Checkpoint portability mechanism:** Resolved in favor of shared **multi-hop chain hydration** (extracting `checkpoint-cli.ts`'s existing chain resolver for both `fetch` and `executor.ts` cold materialization) paired with `refs/glade/checkpoints/*` pinning.
 - **AHP `disposeSession` concurrent interactive client race:** Resolved as non-blocking for v1 (relying on positive local provenance, held cross-store locks, passive `listSessions`/`events.jsonl` verification, and quiescent boundaries, with an upstream AHP idle-precondition request tracked separately).
 
-Remaining Stage 2 implementation checks (none of which alter the committed architecture):
+Stage 2 implementation status (PRs #45–#49):
 
-- Confirm exact `codex delete --force <UUID>` and `agy conversations clean --yes <id>` CLI version gates and mirrored-DB cleanup behavior in isolated temp-home integration tests during Stage 2.
-- Confirm final default byte caps for `runs/` and `git-cache/` retention during real-world dogfooding before Stage 3 promotion.
+- **All 5 Stage 2 slices shipped on `main`:** multi-hop checkpoint hydration & retention barrier (#45), explicit cold-start disposition & 4-backend fail-closed warm parity (#46), exhaustive `ProviderBackendAdapter` + `claude`/`codex`/`google` native dispose seams with temp-home integration tests (#47), `resources/` manifests, atomic generation-checked successor transfer, supervisor reaper, independent `tombstones/`, and bounded `runs/` (`30d` / `1 GiB`), `git-cache/` (`2 GiB`), and log rotation (`10 MiB × 3`) (#48), and race-safe `claimed`-task cancellation, `--owner` cancel, process-group termination, and cooperative `glade-worker action stop` (#49).
+- **Stage 3 (`available → recommended`) observation items:** confirm the default `1 GiB` `runs/` and `2 GiB` `git-cache/` byte caps and live supervisor reaper cadence hold up across multi-day real-world dogfooding before freezing to Stage 4 and adding `amended_by: [0009]` to [RFC 0005](0005-worktree-checkpoints.md).
 
 ## Future Possibilities
 
