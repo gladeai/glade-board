@@ -95,20 +95,26 @@ All four recovery paths in `worker.ts` — startup `sweepPersistedClaims`, stale
   - Matching consumers record `glade.receipt@1` and converge the Board task to `completed` (`result: 'Consumed via board_inspect'`).
   - If the task is still `claimed` while the receipt is written (`decideConsumption === 'wait'`), the worker's `convergeAfterHold` completes convergence once its hold lands.
 - **Multi-round continuations:**
-  - Active threads (`awaiting_review`) continue in place via `continueOnThread` (`needs_followup` review, Round N `glade.assignment@1` pinned to Round 1's `machine`, unset `glade.decision`, `unblock`).
+  - Active threads (`awaiting_review`) continue in place via `continueOnThread` (`needs_followup` review, Round N `glade.assignment@1`, unset `glade.decision`, `unblock`).
   - Already-settled threads continue via `continueInLinkedTask`, stamping `glade.decision = 'needs_followup'` on Round 1 and creating a linked Round 2 task referencing `predecessor.threadId`.
+  - Both paths carry an explicit `predecessor.mode`: `'warm_resume'` (default, pinned to the predecessor machine, reusing the retained live host session and workspace across all four backends, failing closed with `predecessor_resource_reaped` if reaped) or `'cold_start'` (`--cold` / `--machine`, forbidden from carrying `conversationRef`, supplying a bounded `coldContextDigest` `<= 2,000` chars and hydrating the multi-hop checkpoint chain). See [Host-Session & Local Resource Lifecycle](resource-lifecycle.md).
 
 ---
 
-## 7. `glade.cancel@1` 3-Phase Race-Safe Cancellation
+## 7. `glade.cancel@1` Race-Safe Cancellation & Owner Cancel
 
-`BoardCoordinator.cancel` and `cancelRound` abandon an outstanding coordinator-owned agent assignment without racing an active worker claim:
+`BoardCoordinator.cancel` and `cancelRound` abandon an outstanding coordinator-owned agent assignment across `ready`, `blocked`, and `claimed` states:
 
-1. **Eligibility (`decideCancellation`):** Requires the exact original author (`sameAuthor`), `reviewer === 'coordinator'`, `origin.kind === 'agent'`, matching `origin.host` and `origin.sessionId`, latest `assignmentId`, a trimmed reason of 1–900 characters, no malformed blocks, no receipt/review, and no non-`failed` verdicts. Only `ready` tasks or `blocked` tasks in `cancel_pending`, `missing_workspace`, `needs_reconciliation`, or `awaiting_review` (with a `failed` verdict) are eligible. An active `claimed` task is refused.
-2. **Phase 1 — Reserve (`ready` only):** `board.tasks.block(threadId, '[cancel:<sha256(assignmentId)>] <reason>', { kind: 'cancel_pending' })`. Because native `tasks.cancel` can terminate a racing claim, reserving via an owner-level block atomically excludes claimants before posting the cancellation frame. Existing eligible holds remain in place.
-3. **Phase 2 — Post frame:** Posts `noSync: true` `glade.cancel@1` with deterministic idempotency key `<threadId>:<assignmentId>:cancel`, capturing `previousState`, `previousBlockKind`, `verdictMessageId`, and `attemptId`.
-4. **Phase 3 — Confirm native cancellation:** Verifies the persisted frame and hold, then calls `board.tasks.cancel(threadId, '[glade.cancel@1:<cancelMessageId>] <reason>')`.
-5. **Retry & safety:** Every phase re-reads the thread to verify persisted progress; a partial failure leaves `cancellation_pending` and can be retried idempotently with the same `assignmentId` and `reason`. Abandoning an `uncertain` delivery does not terminate a remote harness process or assert that it never executed.
+1. **Eligibility (`decideCancellation`):** Requires the exact original author (`sameAuthor`), `reviewer === 'coordinator'`, `origin.kind === 'agent'`, matching `origin.host` and `origin.sessionId`, latest `assignmentId`, a trimmed reason of 1–900 characters, no malformed blocks, no receipt/review, and no non-`failed` verdicts. `ready`, `claimed`, and eligible `blocked` holds (`cancel_pending`, `missing_workspace`, `needs_reconciliation`, or `awaiting_review` with a `failed` verdict) are eligible.
+2. **Queued / held path (`ready` and `blocked`):**
+   - **Phase 1 — Reserve (`ready` only):** `board.tasks.block(threadId, '[cancel:<sha256(assignmentId)>] <reason>', { kind: 'cancel_pending' })` atomically excludes racing worker claims before posting `glade.cancel@1`. A `ready -> claimed` reserve race or `claim-after-post` race fails closed.
+   - **Phase 2 — Post frame:** Posts `noSync: true` `glade.cancel@1` with deterministic idempotency key `<threadId>:<assignmentId>:cancel`, capturing `previousState`, `previousBlockKind`, `verdictMessageId`, and `attemptId`.
+   - **Phase 3 — Confirm native cancellation:** Verifies the persisted frame and hold, then calls `board.tasks.cancel(threadId, '[glade.cancel@1:<cancelMessageId>] <reason>')`.
+3. **Active `claimed` path (`cancel_claimed` -> `post_claimed_audit`):**
+   - **Step 1 — Fence lease first:** Calls `board.tasks.cancel(threadId, claimedNativeCancelReason(assignmentId, reason))` **before** posting any audit reply, immediately fencing the active worker's lease server-side and triggering `watchTaskCancellation` + process-group / cooperative AHP owner stop (see [resource-lifecycle.md](resource-lifecycle.md)).
+   - **Step 2 — Post audit frame:** Appends `noSync: true` `glade.cancel@1` (`previousState: 'claimed'`, omitting `previousBlockKind`). Retrying after a crash between steps converges idempotently to `canceled_by_coordinator`.
+4. **Direct owner cancel (`--owner`):** Authenticated Board owners can invoke `coordinator.cancelAsOwner` (`glade-board cancel <threadId> --owner --reason <text>`) to cancel a task directly without relaxing coordinator provenance on `glade.cancel@1`, classifying as `canceled_externally` while still triggering worker abort and settlement reaping.
+5. **Retry & safety:** Every phase re-reads the thread to verify persisted progress; a partial failure on queued/held tasks leaves `cancellation_pending` and retries idempotently with the same `assignmentId` and `reason`.
 
 ---
 
@@ -134,7 +140,7 @@ The supervisor drives `sessions/rpc` handling via `@vercel/board` SSE (`raw.even
 
 ## 9. Worktree Checkpoints & Large Verdict Attachments
 
-- **Worktree checkpoints (`workspaceMode: 'worktree'`):** Inbound (`--dirty`) and outbound worker diffs are packaged by `glade-worker` as thin Git bundles (`4 MiB` v1 limit), refusing blocked secret paths, uploaded as Board attachments, and referenced by `{ attachmentId, baseOid, commitOid, treeOid, sha256, files, diffstat }` in `glade.assignment@1` (`inputCheckpoint`) or `glade.verdict@1` (`checkpoint`).
+- **Worktree checkpoints (`workspaceMode: 'worktree'`):** Inbound (`--dirty`) and outbound worker diffs are packaged by `glade-worker` as thin Git bundles (`4 MiB` v1 limit), refusing blocked secret paths, uploaded as Board attachments, and referenced by `{ attachmentId, baseOid, commitOid, treeOid, sha256, files, diffstat }` in `glade.assignment@1` (`inputCheckpoint`) or `glade.verdict@1` (`checkpoint`). Cold materialization and `glade-board checkpoint fetch` hydrate full multi-hop ancestor chains (`resolveCheckpointChain` + `--bundle-chain`) and pin active synthetic commits under `refs/glade/checkpoints/*` in `git-cache/` until resource teardown (see [resource-lifecycle.md](resource-lifecycle.md)).
 - **Large verdicts:** Replies exceeding 10,000 characters store an inline preview in `glade.verdict@1` and upload the full UTF-8 Markdown as `verdict.md` (up to `2 MiB`) referenced by `verdictAttachment: { id, name, size, sha256, totalChars }`. Inspection verifies attachment binding to the verdict message, content type (`text/markdown`), byte length, SHA-256 digest, UTF-8 validity, and character count before expanding; any verification error preserves the inline preview and emits `verdict_attachment_error`.
 
 ---
@@ -145,7 +151,7 @@ Full thread inspection (`deriveDisposition(selectCurrentRound(view))`) and O(1) 
 
 | `disposition` | `cancelOrigin` | Full-Thread / List-Summary Condition |
 | --- | --- | --- |
-| `canceled_by_coordinator` | `'coordinator'` | `state === 'canceled'` AND verified `noSync` `glade.cancel@1` by the original coordinator author/origin whose `[glade.cancel@1:<msgId>] <reason>` exactly equals `task.reason`. |
+| `canceled_by_coordinator` | `'coordinator'` | `state === 'canceled'` AND verified `noSync` `glade.cancel@1` by the original coordinator author/origin matching `task.reason` (either `[glade.cancel@1:<msgId>] <reason>` for queued/held cancels or `claimedNativeCancelReason(assignmentId, reason)` for `claimed` cancels). |
 | `canceled_externally` | `'external'` | `state === 'canceled'` without a matching verified `glade.cancel@1` reason (e.g., manual Board cancellation or spoofed reason). |
 | `cancellation_pending` | `'coordinator'` | `blockKind === 'cancel_pending'`, OR `state === 'blocked'` with a verified `glade.cancel@1` posted while awaiting Phase 3 `tasks.cancel`. |
 | `rejected` | — | Latest review decision is `'rejected'` (takes precedence over both `state === 'failed'` and post-read `state === 'completed'`). |
