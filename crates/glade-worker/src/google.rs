@@ -221,6 +221,10 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
         return Ok(0);
     }
 
+    if cmd == "dispose" {
+        return cmd_dispose(rest, bound_model);
+    }
+
     if matches!(cmd.as_str(), "review" | "reconcile") {
         let mut run_dir: Option<PathBuf> = None;
         let mut note: Option<String> = None;
@@ -619,6 +623,213 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     }
 }
 
+fn cmd_dispose(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
+    let mut run_dir: Option<PathBuf> = None;
+    let mut conversation_id: Option<String> = None;
+    let mut agy_bin = "agy".to_string();
+    let mut apply = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: glade-worker google dispose --run-dir ABS --conversation-id UUID [--agy-bin PATH] [--dry-run|--apply]"
+                );
+                return Ok(0);
+            }
+            "--dry-run" => {
+                apply = false;
+                i += 1;
+            }
+            "--apply" => {
+                apply = true;
+                i += 1;
+            }
+            "--run-dir" | "--conversation-id" | "--agy-bin" => {
+                let flag = args[i].as_str();
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                match flag {
+                    "--run-dir" => run_dir = Some(PathBuf::from(val)),
+                    "--conversation-id" => conversation_id = Some(val.clone()),
+                    "--agy-bin" => agy_bin = val.clone(),
+                    _ => unreachable!(),
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown google dispose argument: {other}")),
+        }
+    }
+
+    let run_dir = run_dir.ok_or("--run-dir is required")?;
+    let conversation_id = conversation_id.ok_or("--conversation-id is required")?;
+    let res = dispose_google_session(&run_dir, &conversation_id, bound_model, &agy_bin, !apply)?;
+    println!("{res}");
+    Ok(0)
+}
+
+/// Dispose a verified, terminal Antigravity conversation via
+/// `agy conversations clean --yes <UUID>`. Requires exactly one validated
+/// 36-char UUID matching local `completion.json` and verifies no active
+/// lineage `owner.json` process exists.
+fn dispose_google_session(
+    run_dir: &Path,
+    conversation_id: &str,
+    bound_model: Option<&str>,
+    agy_bin: &str,
+    dry_run: bool,
+) -> Result<Value, String> {
+    if !is_uuid(conversation_id) {
+        return Err(format!(
+            "invalid Google conversation UUID (refusing to invoke agy conversations clean without an exact UUID): {conversation_id}"
+        ));
+    }
+
+    let receipt_path = run_dir.join(".disposed.json");
+    if let Ok(raw) = fs::read_to_string(&receipt_path)
+        && let Ok(existing) = serde_json::from_str::<Value>(&raw)
+        && existing["conversationId"].as_str() == Some(conversation_id)
+    {
+        return Ok(json!({
+            "outcome": "disposed",
+            "code": "already_disposed",
+            "sessionId": conversation_id,
+            "detail": "Google conversation was already disposed locally.",
+        }));
+    }
+
+    let Ok(intent) = read_json(run_dir, "intent.json") else {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "missing_intent",
+            "sessionId": conversation_id,
+            "detail": "Missing local intent.json; cannot verify Google provenance.",
+        }));
+    };
+    if let Some(target_model) = bound_model
+        && (intent["provider"].as_str() != Some("antigravity")
+            || intent["model"].as_str() != Some(target_model))
+    {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "model_mismatch",
+            "sessionId": conversation_id,
+            "detail": "Run does not belong to the selected Google target model.",
+        }));
+    }
+    let Ok(completion) = read_json(run_dir, "completion.json") else {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "non_terminal_run",
+            "sessionId": conversation_id,
+            "detail": "Google run has no completion.json; refusing to dispose.",
+        }));
+    };
+    if completion["conversationId"].as_str() != Some(conversation_id) {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "provenance_mismatch",
+            "sessionId": conversation_id,
+            "detail": "Requested conversationId does not match completion.json.",
+        }));
+    }
+
+    if let Some(lineage_str) = intent["lineage"].as_str() {
+        let lineage = PathBuf::from(lineage_str);
+        if let Ok(owner) = read_json(&lineage, "owner.json")
+            && let Some(pid) = owner["pid"].as_u64()
+            && process_alive(pid as u32)
+        {
+            return Ok(json!({
+                "outcome": "still_active",
+                "code": "owner_running",
+                "sessionId": conversation_id,
+                "detail": "Lineage owner process is still running.",
+            }));
+        }
+    }
+
+    if dry_run {
+        return Ok(json!({
+            "outcome": "eligible",
+            "sessionId": conversation_id,
+        }));
+    }
+
+    let mut cmd = Command::new(agy_bin);
+    let _ = crate::env::scrub_command(&mut cmd);
+    cmd.args(["conversations", "clean", "--yes", conversation_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => {
+            return Ok(json!({
+                "outcome": "partial_failure",
+                "code": "agy_spawn_failed",
+                "sessionId": conversation_id,
+                "detail": format!("Failed to spawn {agy_bin} conversations clean: {e}"),
+            }));
+        }
+    };
+
+    if output.status.success() {
+        let disposed = json!({
+            "version": 1,
+            "provider": "google",
+            "conversationId": conversation_id,
+            "disposedAt": chrono::Utc::now().to_rfc3339(),
+            "outcome": "disposed",
+        });
+        crate::provider_io::write_json_atomic(&receipt_path, &disposed)?;
+        return Ok(json!({
+            "outcome": "disposed",
+            "sessionId": conversation_id,
+        }));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let combined = format!("{stderr} {stdout}").to_ascii_lowercase();
+    if combined.contains("not found")
+        || combined.contains("no conversation")
+        || combined.contains("does not exist")
+    {
+        let disposed = json!({
+            "version": 1,
+            "provider": "google",
+            "conversationId": conversation_id,
+            "disposedAt": chrono::Utc::now().to_rfc3339(),
+            "outcome": "not_found",
+        });
+        crate::provider_io::write_json_atomic(&receipt_path, &disposed)?;
+        return Ok(json!({
+            "outcome": "not_found",
+            "code": "conversation_not_found",
+            "sessionId": conversation_id,
+            "detail": if !stderr.is_empty() { stderr } else { stdout },
+        }));
+    }
+    if combined.contains("unknown command") || combined.contains("unrecognized") {
+        return Ok(json!({
+            "outcome": "unsupported",
+            "code": "agy_cli_unsupported",
+            "sessionId": conversation_id,
+            "detail": if !stderr.is_empty() { stderr } else { stdout },
+        }));
+    }
+
+    Ok(json!({
+        "outcome": "partial_failure",
+        "code": "agy_clean_failed",
+        "sessionId": conversation_id,
+        "detail": if !stderr.is_empty() { stderr } else { stdout },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,5 +879,79 @@ mod tests {
         for key in ["PATH", "HOME", "AGY_ACCOUNT", "AGY_LLM_GATEWAY"] {
             assert!(!crate::env::is_scrubbed_env_key(key), "unexpected override match for {key}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn google_dispose_enforces_uuid_lineage_lock_and_idempotent_receipt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let run_dir = tmp.path().join("runner");
+        let lineage = tmp.path().join("lineage");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&lineage).unwrap();
+
+        let conv = "12345678-1234-1234-1234-123456789abc";
+        let log_file = tmp.path().join("agy-calls.log");
+        let fake_agy = tmp.path().join("fake-agy");
+        fs::write(
+            &fake_agy,
+            format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n", log_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Empty or non-UUID id MUST be rejected before touching agy.
+        assert!(dispose_google_session(&run_dir, "", None, fake_agy.to_str().unwrap(), false).is_err());
+        assert!(dispose_google_session(&run_dir, "not-a-uuid", None, fake_agy.to_str().unwrap(), false).is_err());
+
+        crate::provider_io::write_json_atomic(
+            &run_dir.join("intent.json"),
+            &json!({"provider": "antigravity", "model": "gemini-4-neon", "lineage": lineage}),
+        )
+        .unwrap();
+        crate::provider_io::write_json_atomic(
+            &run_dir.join("completion.json"),
+            &json!({"provider": "antigravity", "conversationId": conv, "ok": true}),
+        )
+        .unwrap();
+
+        // Live lineage owner.json PID must return still_active.
+        crate::provider_io::write_json_atomic(
+            &lineage.join("owner.json"),
+            &json!({"pid": std::process::id(), "dir": run_dir}),
+        )
+        .unwrap();
+        let active =
+            dispose_google_session(&run_dir, conv, None, fake_agy.to_str().unwrap(), false)
+                .unwrap();
+        assert_eq!(active["outcome"], "still_active");
+        assert_eq!(active["code"], "owner_running");
+        fs::remove_file(lineage.join("owner.json")).unwrap();
+
+        // Dry-run returns eligible without calling agy.
+        let dry =
+            dispose_google_session(&run_dir, conv, None, fake_agy.to_str().unwrap(), true).unwrap();
+        assert_eq!(dry["outcome"], "eligible");
+        assert!(!log_file.exists());
+
+        // Apply passes exact single UUID to `agy conversations clean --yes <id>`.
+        let applied =
+            dispose_google_session(&run_dir, conv, None, fake_agy.to_str().unwrap(), false)
+                .unwrap();
+        assert_eq!(applied["outcome"], "disposed");
+        assert_eq!(
+            fs::read_to_string(&log_file).unwrap().trim(),
+            format!("conversations clean --yes {conv}")
+        );
+
+        // Repeat call is idempotent via .disposed.json.
+        let repeat =
+            dispose_google_session(&run_dir, conv, None, fake_agy.to_str().unwrap(), false)
+                .unwrap();
+        assert_eq!(repeat["outcome"], "disposed");
+        assert_eq!(repeat["code"], "already_disposed");
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
     }
 }
