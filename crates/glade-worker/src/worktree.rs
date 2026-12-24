@@ -85,6 +85,21 @@ pub fn sanitize_key(raw: &str) -> String {
         .collect()
 }
 
+/// Collision-resistant, Windows `MAX_PATH`-safe directory name for an attempt
+/// key. Keeps a short readable prefix while hashing the full key so UUID
+/// assignments with multiple attempts never truncate to the same directory.
+pub fn attempt_dir_name(attempt_key: &str) -> String {
+    let digest = sha256_hex(attempt_key.as_bytes());
+    let safe = sanitize_key(attempt_key);
+    let prefix: String = safe.chars().take(12).collect();
+    let trimmed = prefix.trim_end_matches(['-', '_']);
+    if trimmed.is_empty() {
+        format!("wt-{}", &digest[..16])
+    } else {
+        format!("{trimmed}-{}", &digest[..12])
+    }
+}
+
 pub fn resolve_worktree_root(glade_root: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA")
@@ -239,28 +254,47 @@ fn path_str(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()))
 }
 
-fn remove_dir_with_retries(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let mut last_err = None;
-    for attempt in 0..10 {
-        match fs::remove_dir_all(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < 9 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+fn prepare_empty_worktree_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "worktree directory already exists (refusing to clobber): {}",
+                        path.display()
+                    )
+                } else {
+                    format!("cannot create {}: {err}", path.display())
                 }
+            })?;
+        }
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(format!(
+                    "worktree path is occupied by a non-directory (refusing to clobber): {}",
+                    path.display()
+                ));
+            }
+            let mut entries = fs::read_dir(path)
+                .map_err(|e| format!("cannot read worktree directory {}: {e}", path.display()))?;
+            if entries.next().transpose().map_err(|e| {
+                format!("cannot inspect worktree directory {}: {e}", path.display())
+            })?.is_some()
+            {
+                return Err(format!(
+                    "worktree directory is already occupied (refusing to clobber): {}",
+                    path.display()
+                ));
             }
         }
     }
-    Err(format!(
-        "cannot remove {}: {}",
-        path.display(),
-        last_err.unwrap()
-    ))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 /// Ensure a supervisor-owned bare cache clone exists at `bare_dir`, seeded from
@@ -438,17 +472,14 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
     } else if let (Some(glade_root), Some(attempt_key)) = (input.glade_root, input.attempt_key) {
         let wt_root = resolve_worktree_root(glade_root);
         create_dir_private(&wt_root)?;
-        let safe = sanitize_key(attempt_key);
-        let safe_prefix: String = safe.chars().take(32).collect();
-        wt_root.join(safe_prefix)
+        wt_root.join(attempt_dir_name(attempt_key))
     } else {
         return Err(
             "supply --attempt-dir <dir> (or --glade-root <dir> and --attempt-key <key>)".into(),
         );
     };
 
-    remove_dir_with_retries(&worktree_dir)?;
-    create_dir_private(&worktree_dir)?;
+    prepare_empty_worktree_dir(&worktree_dir)?;
 
     // Materialize files via hardened --git-dir / --work-tree checkout so no
     // writable `.git` directory or `.git` file exists inside the worker sandbox.

@@ -582,8 +582,8 @@ impl ServeBudget {
 
     pub(super) fn from_env() -> Self {
         Self {
-            // 15m continuously disconnected from the original editor instance.
-            max_disconnected: Self::env_secs("GLADE_OWNER_MAX_DISCONNECTED_SECS", 15 * 60),
+            // 60s continuously disconnected from the original local editor instance.
+            max_disconnected: Self::env_secs("GLADE_OWNER_MAX_DISCONNECTED_SECS", 60),
             // 15m continuously failing or missing exact-turn observation.
             max_unobserved: Self::env_secs("GLADE_OWNER_MAX_UNOBSERVED_SECS", 15 * 60),
             // 45m with zero change to observed turn digest, resource reads, or attention state.
@@ -711,6 +711,8 @@ pub(super) async fn serve(
     let mut retry_delay = Duration::from_secs(1);
     let mut observe_delay = Duration::from_millis(250);
     let mut persistence_failed = false;
+    let serve_started_at = std::time::SystemTime::now();
+    let mut consecutive_instance_replaced: u32 = 0;
     let mut tracker = ServeTracker::new(ServeBudget::from_env(), Instant::now());
     loop {
         // After dispatch, local bookkeeping and evidence errors must not
@@ -755,6 +757,22 @@ pub(super) async fn serve(
             }
         }
         if !backend.is_connected() {
+            if let Some(event) =
+                crate::sessions::copilot::copilot_session_events_path(&action.session).and_then(
+                    |path| {
+                        crate::sessions::copilot::detect_copilot_session_terminal_after(
+                            &path,
+                            serve_started_at,
+                        )
+                    },
+                )
+            {
+                health.disconnected(&format!(
+                    "Local Copilot session ended ({event}) while disconnected; stopping owner service without resending."
+                ));
+                let _ = health.save(store, reference);
+                return super::outcome(store, reference);
+            }
             if let Some(reason) = tracker.note_disconnected(Instant::now()) {
                 health.disconnected(reason);
                 let _ = health.save(store, reference);
@@ -769,6 +787,7 @@ pub(super) async fn serve(
             // attempt, so a superseded instance is never retried in its place.
             let resolved = binding::resolve(store.root(), &action.route);
             let unbound = resolved.is_err();
+            let unenrolled = matches!(&resolved, Ok(r) if r.generation.is_none());
             let reconnected = match resolved {
                 Ok(resolved) => {
                     health.binding_generation = resolved.generation;
@@ -780,9 +799,35 @@ pub(super) async fn serve(
                 Ok(()) => {
                     retry_delay = Duration::from_secs(1);
                     observe_delay = Duration::from_millis(250);
+                    consecutive_instance_replaced = 0;
                     tracker.note_connected();
                 }
                 Err(error) => {
+                    if let Some(event) =
+                        crate::sessions::copilot::copilot_session_events_path(&action.session)
+                            .and_then(|path| {
+                                crate::sessions::copilot::detect_copilot_session_terminal_after(
+                                    &path,
+                                    serve_started_at,
+                                )
+                            })
+                    {
+                        health.disconnected(&format!(
+                            "Local Copilot session ended ({event}) while disconnected; stopping owner service without resending."
+                        ));
+                        let _ = health.save(store, reference);
+                        return super::outcome(store, reference);
+                    }
+                    if unenrolled && backend.last_instance_replaced() {
+                        consecutive_instance_replaced += 1;
+                        if consecutive_instance_replaced >= 2 {
+                            health.disconnected("Captured editor instance was permanently replaced by a newer instance; stopping owner service without resending.");
+                            let _ = health.save(store, reference);
+                            return super::outcome(store, reference);
+                        }
+                    } else {
+                        consecutive_instance_replaced = 0;
+                    }
                     retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
                     health.sample(backend);
                     health.connected = backend.is_connected();
@@ -1576,6 +1621,82 @@ mod tests {
             tracker
                 .note_observed(t0 + Duration::from_secs(300), fp("d3", 6))
                 .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_fast_fails_when_captured_editor_instance_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, store, req) = setup();
+        let fake_cli = root.path().join("fake-code");
+        fs::write(
+            &fake_cli,
+            "#!/bin/sh\nprintf '{\"endpoints\":[{\"type\":\"editor\",\"instanceId\":\"new-live-instance\",\"transport\":\"socket\",\"address\":\"/tmp/unused.sock\"}]}\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = req.config.as_ref().unwrap();
+        let mut route: Value = serde_json::from_reader(File::open(config).unwrap()).unwrap();
+        route["cli"] = json!(fake_cli);
+        route["instanceId"] = json!("old-dead-instance");
+        fs::write(config, route.to_string()).unwrap();
+
+        let (owner, _) = claim_with_runtime(&store, &req, true).unwrap().1.unwrap();
+        owner.begin(&store, Stage::Creating).unwrap();
+        owner
+            .advance(
+                &store,
+                Stage::Located {
+                    chat: "ahp-chat:/replaced".into(),
+                },
+            )
+            .unwrap();
+        let (action, _) = owner
+            .begin(
+                &store,
+                Stage::Sending {
+                    chat: "ahp-chat:/replaced".into(),
+                },
+            )
+            .unwrap();
+
+        let (mut backend, _peer, _) =
+            backend::tests::observer_pair(action.route.clone(), &[action.session.as_str()]).await;
+        // Simulate an already-dropped connection so `serve` enters the reconnect path immediately.
+        backend.force_disconnected_for_test();
+        let mut health = Health {
+            pid: std::process::id(),
+            ..Default::default()
+        };
+
+        let started = Instant::now();
+        let _ = serve(
+            &store,
+            &owner.reference,
+            &mut backend,
+            &mut health,
+            &owner,
+            action,
+            &"ahp-chat:/replaced".to_owned(),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "expected fast-fail well under 15s, took {elapsed:?}"
+        );
+        assert!(
+            health
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("permanently replaced"),
+            "unexpected health detail: {:?}",
+            health.detail
         );
     }
 }

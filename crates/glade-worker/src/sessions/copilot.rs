@@ -615,6 +615,134 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
     (SessionStatus::Idle, None)
 }
 
+/// Resolve the local Copilot `events.jsonl` path for an AHP session URI
+/// (`ahp-session:/<uuid>`), `copilotcli:/<uuid>`, or bare session UUID.
+pub(crate) fn copilot_session_events_path(session_uri_or_id: &str) -> Option<PathBuf> {
+    let trimmed = session_uri_or_id.trim();
+    let raw_id = trimmed
+        .strip_prefix("ahp-session:/")
+        .or_else(|| trimmed.strip_prefix("copilotcli:/"))
+        .unwrap_or(trimmed)
+        .trim_start_matches('/');
+    if !is_safe_id(raw_id, false) {
+        return None;
+    }
+    let copilot_dir = env::var("COPILOT_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home_dir().join(".copilot"));
+    Some(copilot_dir.join("session-state").join(raw_id).join("events.jsonl"))
+}
+
+/// Inspect a local Copilot `events.jsonl` file for a `session.shutdown` or
+/// terminal `session.error` recorded at or after `since` (with a small skew
+/// margin for coarse filesystem/clock resolution). Returns the terminal event
+/// kind when the session ended outside an active turn.
+pub(crate) fn detect_copilot_session_terminal_after(
+    events_path: &Path,
+    since: std::time::SystemTime,
+) -> Option<&'static str> {
+    let meta = fs::metadata(events_path).ok()?;
+    let mtime = meta.modified().ok();
+    let cutoff = since
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    if let Some(modified) = mtime
+        && modified < cutoff
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(events_path).ok()?;
+    let cutoff_ms = system_time_to_ms(cutoff);
+    let mut in_turn = false;
+    let mut shut_down = false;
+    let mut last_error = false;
+    let mut terminal_ts_ms: Option<i64> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let event_ts_ms = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis());
+        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+            "user.message" | "assistant.turn_start" => {
+                in_turn = true;
+                shut_down = false;
+                last_error = false;
+                terminal_ts_ms = None;
+            }
+            "assistant.turn_end" => {
+                in_turn = false;
+            }
+            "session.shutdown" => {
+                shut_down = true;
+                in_turn = false;
+                terminal_ts_ms = event_ts_ms;
+            }
+            "session.error" => {
+                last_error = true;
+                terminal_ts_ms = event_ts_ms;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(ts) = terminal_ts_ms
+        && ts < cutoff_ms
+    {
+        return None;
+    }
+    if shut_down {
+        return Some("session.shutdown");
+    }
+    if last_error && !in_turn {
+        return Some("session.error");
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CopilotLocalSessionCheck {
+    pub user_messages: usize,
+    pub active_or_waiting: bool,
+}
+
+/// Passively inspect a local Copilot `events.jsonl` file before disposal to
+/// detect active/waiting turns or extra externally-resumed `user.message`
+/// turns beyond what `glade-board` locally dispatched.
+pub(crate) fn inspect_copilot_session_for_disposal(
+    events_path: &Path,
+) -> Option<CopilotLocalSessionCheck> {
+    let raw = fs::read_to_string(events_path).ok()?;
+    let mut user_messages = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && v.get("type").and_then(Value::as_str) == Some("user.message")
+        {
+            user_messages += 1;
+        }
+    }
+    let (status, _) = inspect_copilot_tail_status(events_path, now_ms());
+    let active_or_waiting = matches!(status, SessionStatus::Running | SessionStatus::AwaitingInput);
+    Some(CopilotLocalSessionCheck {
+        user_messages,
+        active_or_waiting,
+    })
+}
+
 fn extract_recorded_input_prefixes_from_header(header: &str) -> Vec<String> {
     let marker = "\"recordedInput\":";
     let Some(idx) = header.find(marker) else {
@@ -1689,5 +1817,62 @@ mod tests {
             .find(|s| s.native_id == "sdk-unmapped-slash")
             .unwrap();
         assert_eq!(slash_sess.title, "Clean trailing task");
+    }
+
+    #[test]
+    fn detects_copilot_session_shutdown_and_ignores_stale_or_restarted_turns() {
+        let dir = tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let now = std::time::SystemTime::now();
+        let past_iso = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        let now_iso = chrono::Utc::now().to_rfc3339();
+
+        // 1. Stale session.shutdown from 10m ago before `since` is ignored.
+        fs::write(
+            &events,
+            format!("{{\"type\":\"session.shutdown\",\"timestamp\":\"{past_iso}\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(detect_copilot_session_terminal_after(&events, now), None);
+
+        // 2. Fresh session.shutdown after `since` is detected immediately.
+        fs::write(
+            &events,
+            format!(
+                "{{\"type\":\"assistant.turn_start\",\"timestamp\":\"{now_iso}\"}}\n\
+                 {{\"type\":\"session.shutdown\",\"timestamp\":\"{now_iso}\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_copilot_session_terminal_after(&events, now),
+            Some("session.shutdown")
+        );
+
+        // 3. New assistant.turn_start after an earlier shutdown clears shut_down.
+        fs::write(
+            &events,
+            format!(
+                "{{\"type\":\"session.shutdown\",\"timestamp\":\"{past_iso}\"}}\n\
+                 {{\"type\":\"assistant.turn_start\",\"timestamp\":\"{now_iso}\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(detect_copilot_session_terminal_after(&events, now), None);
+
+        // 4. Terminal session.error outside an active turn is detected.
+        fs::write(
+            &events,
+            format!(
+                "{{\"type\":\"assistant.turn_start\",\"timestamp\":\"{now_iso}\"}}\n\
+                 {{\"type\":\"assistant.turn_end\",\"timestamp\":\"{now_iso}\"}}\n\
+                 {{\"type\":\"session.error\",\"timestamp\":\"{now_iso}\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_copilot_session_terminal_after(&events, now),
+            Some("session.error")
+        );
     }
 }

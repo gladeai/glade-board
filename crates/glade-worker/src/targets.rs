@@ -478,6 +478,7 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
                 "reconcile" => ActionCommand::Reconcile,
                 "result" => ActionCommand::Result,
                 "validate-saved" => ActionCommand::ValidateSaved,
+                "dispose" => ActionCommand::Dispose,
                 _ => return Err("unknown action command".into()),
             };
             Ok(Invocation::Action {

@@ -96,6 +96,36 @@ pub(super) fn nominated(
         .map_err(str::to_owned)
 }
 
+/// Variant of `nominated` for disposal provenance verification that allows the
+/// original workspace directory (e.g., an already-deleted worktree) to be
+/// absent on disk while still requiring exact session/chat/provider/workspace
+/// path identity.
+pub(super) fn nominated_for_disposal(
+    saved: &Value,
+    session: &str,
+    chat: &str,
+    provider: Option<&str>,
+    config: &Config,
+) -> Result<()> {
+    if saved["session"] != session
+        || saved["chat"] != chat
+        || provider.is_some_and(|provider| saved["provider"] != provider)
+    {
+        return Err("saved chat belongs to a different session, chat or provider".into());
+    }
+    text(&saved["provider"])?;
+    text(&saved["identity"])?;
+    if !matches!(
+        saved["workspace"]["kind"].as_str(),
+        Some("folder" | "managed")
+    ) {
+        return Err("saved chat has no workspace to compare".into());
+    }
+    config
+        .verify_workspace_for_disposal(&saved["workspace"]["workingDirectories"])
+        .map_err(str::to_owned)
+}
+
 /// The host's complete comparison of one chat's durable history, or an error
 /// when the host could not produce one. It is opaque: equal digests from two
 /// hosts are the comparison, and nothing in it is recomputed or normalized.

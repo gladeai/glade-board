@@ -208,6 +208,10 @@ pub fn is_noise_cwd(cwd: Option<&str>) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("/glade-board/runs/")
         || lower.contains("\\glade-board\\runs\\")
+        || lower.contains("/glade-board/worktrees/")
+        || lower.contains("\\glade-board\\worktrees\\")
+        || lower.contains("\\gbw\\")
+        || lower.contains("/gbw/")
         || lower.contains("/.copilot/session-state/")
         || lower.contains("\\.copilot\\session-state\\")
         || lower.contains("/.local/demo-rehearsal/")
@@ -282,5 +286,19 @@ mod tests {
             lookup_git_repo_slug_uncached(&wt_dir).as_deref(),
             Some("gladeai/glade-board")
         );
+    }
+
+    #[test]
+    fn filters_worktree_and_gbw_noise_cwds() {
+        assert!(is_noise_cwd(Some(
+            "/srv/demo/.local/share/glade-board/worktrees/assign-1234-abcd"
+        )));
+        assert!(is_noise_cwd(Some(
+            "C:\\AppData\\Local\\glade-board\\worktrees\\assign-1234"
+        )));
+        assert!(is_noise_cwd(Some("C:\\AppData\\Local\\gbw\\assign-1234")));
+        assert!(is_noise_cwd(Some("/mnt/c/AppData/Local/gbw/assign-1234")));
+        assert!(!is_noise_cwd(Some("/srv/demo/Code/glade-board")));
+        assert!(!is_noise_cwd(None));
     }
 }

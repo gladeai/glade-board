@@ -13,6 +13,7 @@ mod binding;
 mod checkpoint;
 mod completion;
 mod continuation;
+mod dispose;
 mod evidence;
 mod migration;
 mod runtime;
@@ -350,6 +351,7 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
             result(&store, &req.assignment)
         }
         ActionCommand::ValidateSaved => validate::saved(root, request),
+        ActionCommand::Dispose => dispose::run(&store, read(request)?).await,
     }
 }
 

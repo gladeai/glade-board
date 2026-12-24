@@ -297,7 +297,7 @@ impl SessionSnapshots {
     }
 }
 
-fn session_channels(sessions: &[&str]) -> Result<Vec<String>> {
+pub(super) fn session_channels(sessions: &[&str]) -> Result<Vec<String>> {
     let mut channels = vec!["ahp-root://".to_owned()];
     for session in sessions {
         let uri = url::Url::parse(session).map_err(|_| "invalid session channel")?;
@@ -324,8 +324,10 @@ pub(super) struct Ahp {
     role: Role,
     // Where the editor is. Chosen by the store's binding, never by `config`.
     transport: Transport,
+    saved_chat: bool,
     saved_accepted_turn: bool,
     recovery_identity: bool,
+    last_instance_replaced: bool,
     // This process dispatched the exact turn, or watched it run, on the
     // editor instance it is connected to now.
     causal: bool,
@@ -496,6 +498,101 @@ async fn send_frame<S: Sink<Message> + Unpin>(
         }
     }
 }
+pub(super) enum DisposeRpcOutcome {
+    Disposed,
+    NotFound,
+}
+
+pub(super) enum SavedChatProbe {
+    Found(Value),
+    NotFound,
+    Unsupported,
+}
+
+fn is_not_found_rpc_error(error: &Value) -> bool {
+    let code = error["code"].as_i64();
+    let msg = error["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(code, Some(-32602 | -32009 | -32002))
+        || msg.contains("not found")
+        || msg.contains("unknown")
+        || msg.contains("does not exist")
+}
+
+fn is_unsupported_saved_chat_error(error: &Value) -> bool {
+    let code = error["code"].as_i64();
+    let msg = error["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    code == Some(-32601)
+        || msg.contains("reader is unavailable")
+        || msg.contains("unsupported")
+        || msg.contains("not implemented")
+}
+
+pub(super) enum EndpointLookup {
+    Matched(Value),
+    /// `code agent endpoints` succeeded and reported one or more live editor
+    /// endpoints for this profile, none of which match `transport.instance_id`.
+    Replaced { live_instances: Vec<String> },
+    Unavailable(String),
+}
+
+pub(super) async fn lookup_editor_endpoint(t: &Transport) -> EndpointLookup {
+    let cli = match t.cli.to_str() {
+        Some(s) => s,
+        None => return EndpointLookup::Unavailable("invalid editor CLI path".into()),
+    };
+    let profile = match t.profile.to_str() {
+        Some(s) => s,
+        None => return EndpointLookup::Unavailable("invalid editor profile path".into()),
+    };
+    let mut command = match code_agent(cli, &["endpoints"], Some(profile)) {
+        Ok(cmd) => cmd,
+        Err(err) => return EndpointLookup::Unavailable(err.into()),
+    };
+    command.env_remove("VSCODE_IPC_HOOK_CLI").kill_on_drop(true);
+    let output = match timeout(Duration::from_secs(30), command.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(_)) => return EndpointLookup::Unavailable("editor discovery failed".into()),
+        Err(_) => return EndpointLookup::Unavailable("editor discovery timed out".into()),
+    };
+    if !output.status.success() {
+        return EndpointLookup::Unavailable("editor discovery failed".into());
+    }
+    let endpoints =
+        match crate::parse_editor_inventory(&output.stdout, crate::InventoryKind::Endpoints) {
+            Ok(parsed) => parsed,
+            Err(err) => return EndpointLookup::Unavailable(err.to_string()),
+        };
+    let Some(list) = endpoints["endpoints"].as_array() else {
+        return EndpointLookup::Unavailable("missing endpoints".into());
+    };
+    let mut matched = list
+        .iter()
+        .filter(|e| e["type"] == "editor" && e["instanceId"] == t.instance_id);
+    if let Some(endpoint) = matched.next() {
+        if matched.next().is_some() {
+            return EndpointLookup::Unavailable("recorded editor instance ambiguous".into());
+        }
+        return EndpointLookup::Matched(endpoint.clone());
+    }
+    let live_instances: Vec<String> = list
+        .iter()
+        .filter(|e| e["type"] == "editor")
+        .filter_map(|e| e["instanceId"].as_str())
+        .filter(|id| !id.is_empty() && *id != t.instance_id)
+        .map(str::to_owned)
+        .collect();
+    if !live_instances.is_empty() {
+        return EndpointLookup::Replaced { live_instances };
+    }
+    EndpointLookup::Unavailable("recorded editor instance unavailable".into())
+}
+
 impl Ahp {
     pub fn validate_route(route: &Value) -> std::result::Result<(), RouteRejection> {
         let config = Config::from_route(route.clone()).map_err(RouteRejection::invalid)?;
@@ -539,34 +636,14 @@ impl Ahp {
     /// Connect to exactly the named instance. A missing or ambiguous instance
     /// is an error; no other editor is discovered in its place.
     pub(super) async fn socket(t: &Transport) -> Result<WebSocketStream<LocalStream>> {
-        let mut command = code_agent(
-            t.cli.to_str().ok_or("invalid editor CLI path")?,
-            &["endpoints"],
-            Some(t.profile.to_str().ok_or("invalid editor profile path")?),
-        )
-        .map_err(str::to_owned)?;
-        command.env_remove("VSCODE_IPC_HOOK_CLI").kill_on_drop(true);
-        let output = timeout(Duration::from_secs(30), command.output())
-            .await
-            .map_err(|_| "editor discovery timed out")?
-            .map_err(|_| "editor discovery failed")?;
-        if !output.status.success() {
-            return Err("editor discovery failed".into());
-        }
-        let endpoints =
-            crate::parse_editor_inventory(&output.stdout, crate::InventoryKind::Endpoints)?;
-        let mut matched = endpoints["endpoints"]
-            .as_array()
-            .ok_or("missing endpoints")?
-            .iter()
-            .filter(|e| e["type"] == "editor" && e["instanceId"] == t.instance_id);
-        let endpoint = matched
-            .next()
-            .ok_or("recorded editor instance unavailable")?;
-        if matched.next().is_some() {
-            return Err("recorded editor instance ambiguous".into());
-        }
-        timeout(Duration::from_secs(30), connect_endpoint(endpoint))
+        let endpoint = match lookup_editor_endpoint(t).await {
+            EndpointLookup::Matched(endpoint) => endpoint,
+            EndpointLookup::Replaced { .. } => {
+                return Err("recorded editor instance unavailable".into());
+            }
+            EndpointLookup::Unavailable(reason) => return Err(reason),
+        };
+        timeout(Duration::from_secs(30), connect_endpoint(&endpoint))
             .await
             .map_err(|_| "editor connection timed out")?
             .map_err(str::to_owned)
@@ -648,8 +725,10 @@ impl Ahp {
             connected: false,
             role,
             transport,
+            saved_chat: false,
             saved_accepted_turn: false,
             recovery_identity: false,
+            last_instance_replaced: false,
             causal: false,
             config,
             route,
@@ -677,9 +756,113 @@ impl Ahp {
         }
     }
     async fn open(&mut self) -> Result<()> {
-        self.socket = Some(Self::socket(&self.transport).await?);
+        self.last_instance_replaced = false;
+        let endpoint = match lookup_editor_endpoint(&self.transport).await {
+            EndpointLookup::Matched(endpoint) => endpoint,
+            EndpointLookup::Replaced { .. } => {
+                self.last_instance_replaced = true;
+                return Err("recorded editor instance unavailable".into());
+            }
+            EndpointLookup::Unavailable(reason) => return Err(reason),
+        };
+        self.socket = Some(
+            timeout(Duration::from_secs(30), connect_endpoint(&endpoint))
+                .await
+                .map_err(|_| "editor connection timed out")?
+                .map_err(str::to_owned)?,
+        );
         self.connected = true;
         Ok(())
+    }
+    pub fn last_instance_replaced(&self) -> bool {
+        self.last_instance_replaced
+    }
+    pub fn supports_saved_chat(&self) -> bool {
+        self.saved_chat
+    }
+    /// Dispose an AHP host session via JSON-RPC `disposeSession({ channel })`.
+    pub async fn dispose_session(&mut self, session: &str) -> Result<DisposeRpcOutcome> {
+        let value = self
+            .rpc_envelope("disposeSession", json!({"channel": session}))
+            .await?;
+        if value["error"].is_null() {
+            return Ok(DisposeRpcOutcome::Disposed);
+        }
+        if is_not_found_rpc_error(&value["error"]) {
+            return Ok(DisposeRpcOutcome::NotFound);
+        }
+        let code = value["error"]["code"].as_i64();
+        Err(match code {
+            Some(c) => format!("host rejected disposeSession (code {c})"),
+            None => "host rejected disposeSession".into(),
+        })
+    }
+    /// Passive saved-chat lookup distinguishing not-found and per-provider
+    /// unsupported readers (e.g. `copilotcli`) from transport or unexpected
+    /// host errors.
+    pub async fn saved_chat_optional(
+        &mut self,
+        session: &str,
+        chat: &str,
+    ) -> Result<SavedChatProbe> {
+        let value = self
+            .rpc_envelope(
+                "vscode/readSavedChat",
+                json!({"session": session, "chat": chat}),
+            )
+            .await?;
+        if value["error"].is_null() {
+            return value
+                .get("result")
+                .cloned()
+                .map(SavedChatProbe::Found)
+                .ok_or_else(|| "missing host result".into());
+        }
+        if is_unsupported_saved_chat_error(&value["error"]) {
+            return Ok(SavedChatProbe::Unsupported);
+        }
+        if is_not_found_rpc_error(&value["error"]) {
+            return Ok(SavedChatProbe::NotFound);
+        }
+        let code = value["error"]["code"].as_i64();
+        Err(match code {
+            Some(c) => format!("host rejected saved-chat read (code {c})"),
+            None => "host rejected saved-chat read".into(),
+        })
+    }
+    /// Passive session catalog read (`listSessions`), used when a persisted
+    /// session is not currently loaded in memory and `vscode/readSavedChat` is
+    /// unavailable for its provider (e.g. `copilotcli`).
+    pub async fn list_sessions(&mut self, provider: Option<&str>) -> Result<Vec<Value>> {
+        let params = match provider {
+            Some(p) if !p.is_empty() => json!({"provider": p}),
+            _ => json!({}),
+        };
+        let result = self.rpc("listSessions", params).await?;
+        let items = result
+            .get("items")
+            .or_else(|| result.get("sessions"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(items)
+    }
+    /// Best-effort cleanup for a newly created session whose post-create
+    /// verification failed before any prompt was dispatched. Preserves the
+    /// original setup/RPC failure diagnostics.
+    async fn dispose_session_best_effort(&mut self, session: &str) {
+        if !self.connected {
+            return;
+        }
+        let prev_setup = self.setup_failure.clone();
+        let prev_rpc = self.rpc_failure.clone();
+        let _ = timeout(
+            Duration::from_secs(5),
+            self.rpc("disposeSession", json!({"channel": session})),
+        )
+        .await;
+        self.setup_failure = prev_setup;
+        self.rpc_failure = prev_rpc;
     }
     async fn initialize(&mut self) -> Result<()> {
         self.initialize_with(&[]).await.map(|_| ())
@@ -694,6 +877,7 @@ impl Ahp {
         // number 1. None is inferred from another or from saved-chat reads.
         let meta = &init["_meta"];
         let saved_chat = meta["vscode.readSavedChat"] == true;
+        self.saved_chat = saved_chat;
         self.saved_accepted_turn =
             saved_chat && meta["vscode.readSavedChat.acceptedTurn"].as_u64() == Some(1);
         self.recovery_identity =
@@ -766,6 +950,11 @@ impl Ahp {
     }
     pub fn is_connected(&self) -> bool {
         self.connected
+    }
+    #[cfg(test)]
+    pub(super) fn force_disconnected_for_test(&mut self) {
+        self.connected = false;
+        drop(self.socket.take());
     }
     pub fn delivery_evidence(&self) -> Option<&Delivery> {
         (!self.queue_conflict)
@@ -1414,7 +1603,7 @@ impl Ahp {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use tokio_tungstenite::tungstenite::protocol::Role;
@@ -1428,7 +1617,7 @@ mod tests {
         let (left, right) = LocalStream::pair().unwrap();
         let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
         let right = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
-        let ahp = Ahp {
+        let mut ahp = Ahp {
             socket: Some(left),
             connected: true,
             role: if with_plugin {
@@ -1437,8 +1626,10 @@ mod tests {
                 super::Role::Observer
             },
             transport: Transport::captured(&route).unwrap(),
+            saved_chat: false,
             saved_accepted_turn: false,
             recovery_identity: false,
+            last_instance_replaced: false,
             causal: false,
             config: Config::from_route(route.clone()).unwrap(),
             route,
@@ -1463,7 +1654,180 @@ mod tests {
             queue_conflict: false,
             queue_dispatched: false,
         };
+        let _ = &mut ahp;
         (root, ahp, right)
+    }
+
+    pub(in crate::action) async fn observer_pair(
+        route: Value,
+        sessions: &[&str],
+    ) -> (Ahp, WebSocketStream<LocalStream>, Vec<String>) {
+        let channels = session_channels(sessions).unwrap();
+        let (left, right) = LocalStream::pair().unwrap();
+        let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
+        let right = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
+        let transport = Transport::captured(&route).unwrap();
+        let config = Config::from_route(route.clone()).unwrap();
+        let mut ahp = Ahp::unconnected(config, route, super::Role::Observer, transport, None);
+        ahp.socket = Some(left);
+        ahp.connected = true;
+        (ahp, right, channels)
+    }
+
+    pub(in crate::action) async fn init_observer_for_test(
+        ahp: &mut Ahp,
+        channels: &[String],
+    ) -> Result<SessionSnapshots> {
+        let reply = ahp.initialize_with(channels).await?;
+        SessionSnapshots::from_initialize(&reply, channels)
+    }
+
+    #[tokio::test]
+    async fn create_disposes_newly_created_session_on_post_create_setup_failure() {
+        let (root, mut ahp, mut peer) = pair(false).await;
+        let session = "ahp-session:/pre-prompt-leak-test";
+        let action = ActionRecord {
+            request: Request {
+                kind: "start".into(),
+                target: "fixture".into(),
+                prompt: "hello".into(),
+                predecessor: None,
+            },
+            request_digest: "d".into(),
+            route: ahp.route.clone(),
+            route_digest: "r".into(),
+            owner: "owner-tok".into(),
+            session: session.into(),
+            turn_id: "turn".into(),
+            client_id: "owner".into(),
+            client_seq: 1,
+            progress: Stage::Creating,
+            terminal: None,
+            delivery: None,
+        };
+        let permit = SendPermit {
+            owner: "owner-tok".into(),
+            session: session.into(),
+            turn_id: "turn".into(),
+            step: "create",
+            admission: None,
+        };
+
+        let server = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            while let Some(Ok(Message::Text(text))) = peer.next().await {
+                let msg: Value = serde_json::from_str(&text).unwrap();
+                let id = msg["id"].clone();
+                let method = msg["method"].as_str().unwrap_or("").to_owned();
+                methods.push((method.clone(), msg["params"].clone()));
+                let reply = match method.as_str() {
+                    "createSession" => json!({"jsonrpc":"2.0","id":id,"result":{"serverSeq":1}}),
+                    // Return mismatched provider so post-create verification fails.
+                    "subscribe" => json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{
+                            "serverSeq":2,
+                            "snapshot":{
+                                "state":{
+                                    "provider":"wrong-provider",
+                                    "workingDirectories":[url::Url::from_directory_path(root.path()).unwrap().to_string()],
+                                    "defaultChat":"ahp-chat:/c1"
+                                }
+                            }
+                        }
+                    }),
+                    "disposeSession" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                    other => panic!("unexpected method: {other}"),
+                };
+                peer.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                if method == "disposeSession" {
+                    break;
+                }
+            }
+            methods
+        });
+
+        let err = ahp.create(&action, permit).await.unwrap_err();
+        assert!(err.contains("No prompt was sent"), "unexpected error: {err}");
+        assert!(
+            ahp.setup_failure.is_some(),
+            "original setup_failure diagnostic must be preserved after cleanup"
+        );
+        let calls = server.await.unwrap();
+        let dispose_call = calls
+            .iter()
+            .find(|(m, _)| m == "disposeSession")
+            .expect("create must dispose newly created session on post-create failure");
+        assert_eq!(dispose_call.1["channel"], session);
+    }
+
+    #[tokio::test]
+    async fn prepare_continuation_failure_never_disposes_inherited_session() {
+        let (root, mut ahp, mut peer) = pair(false).await;
+        let session = "ahp-session:/inherited-continuation-test";
+        let prior = ActionRecord {
+            request: Request {
+                kind: "start".into(),
+                target: "fixture".into(),
+                prompt: "round 1".into(),
+                predecessor: None,
+            },
+            request_digest: "d1".into(),
+            route: ahp.route.clone(),
+            route_digest: "r".into(),
+            owner: "prior-owner".into(),
+            session: session.into(),
+            turn_id: "turn-1".into(),
+            client_id: "prior-client".into(),
+            client_seq: 1,
+            progress: Stage::Accepted {
+                chat: "ahp-chat:/c1".into(),
+            },
+            terminal: Some(json!({"id":"turn-1","state":"complete"})),
+            delivery: None,
+        };
+        let mut cont = prior.clone();
+        cont.owner = "owner-tok".into();
+        cont.client_id = "next-client".into();
+        cont.turn_id = "turn-2".into();
+        let permit = SendPermit {
+            owner: "owner-tok".into(),
+            session: session.into(),
+            turn_id: "turn-2".into(),
+            step: "continuation-setup",
+            admission: None,
+        };
+
+        let server = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            while let Some(Ok(Message::Text(text))) = peer.next().await {
+                let msg: Value = serde_json::from_str(&text).unwrap();
+                let id = msg["id"].clone();
+                let method = msg["method"].as_str().unwrap_or("").to_owned();
+                methods.push(method.clone());
+                // Fail subscribe/snapshot immediately so continuation setup errors out.
+                let reply = json!({
+                    "jsonrpc":"2.0","id":id,
+                    "error":{"code":-32603,"message":"simulated continuation failure"}
+                });
+                let _ = peer.send(Message::Text(reply.to_string().into())).await;
+            }
+            methods
+        });
+
+        let err = ahp
+            .prepare_continuation(root.path(), &cont, &prior, permit)
+            .await
+            .unwrap_err();
+        assert!(err.contains("No prompt was sent"), "unexpected error: {err}");
+        drop(ahp);
+        let methods = server.await.unwrap();
+        assert!(
+            !methods.iter().any(|m| m == "disposeSession"),
+            "inherited continuation setup failure must NEVER call disposeSession: {methods:?}"
+        );
     }
 
     fn queued(ahp: &mut Ahp) -> Value {
@@ -2250,35 +2614,49 @@ impl AssignmentBackend for Ahp {
         let admission = permit.check(a, "create")?;
         let create_params = self.build_create_session_params(&a.session, &a.client_id)?;
         self.rpc_admitted("createSession", create_params, admission)
-        .await
-        .map_err(|_| self.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse))?;
-        let state = self
-            .snapshot(&a.session)
             .await
-            .map_err(|_| self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidResponse))?;
-        self.config
-            .verify_workspace(&state["workingDirectories"])
-            .map_err(|_| self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding))?;
-        if state["provider"] != self.config.target.provider.as_deref().unwrap() {
-            return Err(self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding));
-        }
-        self.verify_requested_approval(&state)?;
-        self.wait_skills(&a.session).await.map_err(|_| {
-            self.setup_error(SetupPhase::LoadSkills, SetupCode::RequiredSkillsUnavailable)
-        })?;
-        let chat = state["defaultChat"]
-            .as_str()
-            .filter(|s| s.starts_with("ahp-chat:/"))
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding)
+            .map_err(|_| self.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse))?;
+        let verified = async {
+            let state = self
+                .snapshot(&a.session)
+                .await
+                .map_err(|_| {
+                    self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidResponse)
+                })?;
+            self.config
+                .verify_workspace(&state["workingDirectories"])
+                .map_err(|_| {
+                    self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding)
+                })?;
+            if state["provider"] != self.config.target.provider.as_deref().unwrap() {
+                return Err(self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding));
+            }
+            self.verify_requested_approval(&state)?;
+            self.wait_skills(&a.session).await.map_err(|_| {
+                self.setup_error(SetupPhase::LoadSkills, SetupCode::RequiredSkillsUnavailable)
             })?;
-        // Subscribe before turn start so completion/rejection notifications
-        // cannot fall between dispatch and the first chat observation.
-        self.snapshot(&chat)
-            .await
-            .map_err(|_| self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidResponse))?;
-        Ok(chat)
+            let chat = state["defaultChat"]
+                .as_str()
+                .filter(|s| s.starts_with("ahp-chat:/"))
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding)
+                })?;
+            // Subscribe before turn start so completion/rejection notifications
+            // cannot fall between dispatch and the first chat observation.
+            self.snapshot(&chat).await.map_err(|_| {
+                self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidResponse)
+            })?;
+            Ok(chat)
+        }
+        .await;
+        if verified.is_err() {
+            // `create` is only called for brand-new sessions (never inherited
+            // continuations). Dispose the newly created session so pre-prompt
+            // setup failures do not leak zombies in VS Code's Agent Host.
+            self.dispose_session_best_effort(&a.session).await;
+        }
+        verified
     }
     async fn start(&mut self, a: &ActionRecord, chat: &String, permit: SendPermit) -> Result<()> {
         let admission = permit.check(a, "turn")?;

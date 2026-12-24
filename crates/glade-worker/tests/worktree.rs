@@ -877,3 +877,88 @@ fn snapshot_blocks_secret_files_and_oversized_bundles() {
     );
     assert!(!small_bundle.exists());
 }
+
+#[test]
+fn materialize_uses_collision_free_attempt_dirs_and_refuses_to_clobber_occupied_dirs() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("source");
+    let glade_root = dir.path().join("glade-root");
+    let base_oid = create_sample_repo(&repo);
+
+    // Same 36-char UUID assignment with two distinct attempt IDs previously
+    // truncated to the exact same 32-char prefix and clobbered each other.
+    let key_1 = "assign-12345678-90ab-cdef-1234-567890abcdef-att-11111111-aaaa";
+    let key_2 = "assign-12345678-90ab-cdef-1234-567890abcdef-att-22222222-bbbb";
+
+    let mat1 = run_json(&[
+        "worktree",
+        "materialize",
+        "--project",
+        "example-org/collision",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base_oid,
+        "--glade-root",
+        glade_root.to_str().unwrap(),
+        "--attempt-key",
+        key_1,
+        "--json",
+    ]);
+    let mat2 = run_json(&[
+        "worktree",
+        "materialize",
+        "--project",
+        "example-org/collision",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base_oid,
+        "--glade-root",
+        glade_root.to_str().unwrap(),
+        "--attempt-key",
+        key_2,
+        "--json",
+    ]);
+
+    let dir1 = mat1["worktreeDir"].as_str().unwrap();
+    let dir2 = mat2["worktreeDir"].as_str().unwrap();
+    assert_ne!(dir1, dir2, "distinct attempts must get distinct worktree dirs");
+    assert!(Path::new(dir1).join("hello.txt").is_file());
+    assert!(Path::new(dir2).join("hello.txt").is_file());
+
+    // Re-materializing into an already-occupied directory must fail instead of
+    // recursively deleting live files.
+    fs::write(Path::new(dir1).join("in-progress.txt"), "keep me\n").unwrap();
+    let clobber = cli()
+        .args([
+            "worktree",
+            "materialize",
+            "--project",
+            "example-org/collision",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base-commit",
+            &base_oid,
+            "--glade-root",
+            glade_root.to_str().unwrap(),
+            "--attempt-key",
+            key_1,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !clobber.status.success(),
+        "materializing onto an occupied worktree dir must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&clobber.stderr).contains("already occupied"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&clobber.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(Path::new(dir1).join("in-progress.txt")).unwrap(),
+        "keep me\n"
+    );
+}
