@@ -297,9 +297,56 @@ fn prepare_empty_worktree_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensure a supervisor-owned bare cache clone exists at `bare_dir`, seeded from
-/// `source_repo` and refreshed from `source_repo` + its `origin` remote.
-pub fn ensure_bare_cache_clone(bare_dir: &Path, source_repo: &Path) -> Result<PathBuf, String> {
+/// Exclusive advisory file lock guarding mutations to a shared bare cache clone
+/// (`git clone --bare`, `git fetch`, `git bundle unbundle`).
+struct CacheLockGuard {
+    file: fs::File,
+}
+
+impl Drop for CacheLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn cache_lock_path(bare_dir: &Path) -> PathBuf {
+    let mut os = bare_dir.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn lock_bare_cache(bare_dir: &Path) -> Result<CacheLockGuard, String> {
+    if let Some(parent) = bare_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_dir_private(parent)?;
+    }
+
+    let lock_path = cache_lock_path(bare_dir);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("cannot open cache lock {}: {e}", lock_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    }
+
+    file.lock()
+        .map_err(|e| format!("cannot lock bare cache {}: {e}", lock_path.display()))?;
+
+    Ok(CacheLockGuard { file })
+}
+
+fn ensure_bare_cache_clone_unlocked(
+    bare_dir: &Path,
+    source_repo: &Path,
+) -> Result<PathBuf, String> {
     if let Some(parent) = bare_dir.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -351,6 +398,13 @@ pub fn ensure_bare_cache_clone(bare_dir: &Path, source_repo: &Path) -> Result<Pa
     Ok(bare_dir.to_path_buf())
 }
 
+/// Ensure a supervisor-owned bare cache clone exists at `bare_dir`, seeded from
+/// `source_repo` and refreshed from `source_repo` + its `origin` remote.
+pub fn ensure_bare_cache_clone(bare_dir: &Path, source_repo: &Path) -> Result<PathBuf, String> {
+    let _guard = lock_bare_cache(bare_dir)?;
+    ensure_bare_cache_clone_unlocked(bare_dir, source_repo)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaterializedWorktree {
@@ -376,91 +430,100 @@ pub struct MaterializeInput<'a> {
 /// optionally verifying and unbundling a prior checkpoint bundle.
 pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<MaterializedWorktree, String> {
     let bare_dir = resolve_bare_dir(input.project, input.cache_dir, input.glade_root)?;
-    ensure_bare_cache_clone(&bare_dir, input.repo)?;
-
     let bare_s = path_str(&bare_dir)?;
     let source_s = path_str(input.repo)?;
 
-    let target_oid = if let Some(rev) = input.base_commit.map(str::trim).filter(|s| !s.is_empty()) {
-        let verified = run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", rev], None, &[])
-            .unwrap_or_default();
-        if verified != "commit" {
-            if let Ok(origin_url) =
-                run_hardened_git(&["-C", source_s, "remote", "get-url", "origin"], None, &[])
-                && !origin_url.is_empty()
-            {
-                let _ = run_hardened_git(
-                    &["--git-dir", bare_s, "fetch", "--quiet", &origin_url, rev],
-                    None,
-                    &[],
-                );
-            }
-            let recheck =
+    // Serialize bare-cache initialization, fetches, and unbundling per project so
+    // concurrent dispatches do not race on `git clone --bare` or ref locks.
+    let checkout_oid = {
+        let _cache_guard = lock_bare_cache(&bare_dir)?;
+        ensure_bare_cache_clone_unlocked(&bare_dir, input.repo)?;
+
+        let target_oid = if let Some(rev) =
+            input.base_commit.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let verified =
                 run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", rev], None, &[])
                     .unwrap_or_default();
-            if recheck != "commit" {
-                return Err(format!(
-                    "Requested project revision \"{rev}\" not found in local repository or origin remote."
-                ));
-            }
-        }
-        rev.to_owned()
-    } else {
-        let oid =
-            run_hardened_git(&["-C", source_s, "rev-parse", "HEAD"], None, &[]).or_else(|_| {
-                run_hardened_git(&["--git-dir", bare_s, "rev-parse", "HEAD"], None, &[])
-            })?;
-        let has_target =
-            run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", &oid], None, &[])
-                .unwrap_or_default();
-        if has_target != "commit" {
-            run_hardened_git(
-                &["--git-dir", bare_s, "fetch", "--quiet", source_s, "HEAD"],
-                None,
-                &[],
-            )?;
-        }
-        oid
-    };
-
-    let mut checkout_oid = target_oid;
-    if let Some(bundle_path) = input.bundle_path {
-        let bytes = fs::read(bundle_path).map_err(|e| {
-            format!(
-                "cannot read inbound checkpoint bundle {}: {e}",
-                bundle_path.display()
-            )
-        })?;
-        if !bytes.is_empty() {
-            if let Some(expected_sha) = input.bundle_sha256 {
-                let actual = sha256_hex(&bytes);
-                if actual != expected_sha {
+            if verified != "commit" {
+                if let Ok(origin_url) =
+                    run_hardened_git(&["-C", source_s, "remote", "get-url", "origin"], None, &[])
+                    && !origin_url.is_empty()
+                {
+                    let _ = run_hardened_git(
+                        &["--git-dir", bare_s, "fetch", "--quiet", &origin_url, rev],
+                        None,
+                        &[],
+                    );
+                }
+                let recheck =
+                    run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", rev], None, &[])
+                        .unwrap_or_default();
+                if recheck != "commit" {
                     return Err(format!(
-                        "Inbound checkpoint SHA-256 mismatch: expected {expected_sha}, got {actual}."
+                        "Requested project revision \"{rev}\" not found in local repository or origin remote."
                     ));
                 }
             }
-            let bundle_s = path_str(bundle_path)?;
-            run_hardened_git(
-                &["--git-dir", bare_s, "bundle", "unbundle", bundle_s],
-                None,
-                &[],
+            rev.to_owned()
+        } else {
+            let oid = run_hardened_git(&["-C", source_s, "rev-parse", "HEAD"], None, &[]).or_else(
+                |_| run_hardened_git(&["--git-dir", bare_s, "rev-parse", "HEAD"], None, &[]),
             )?;
-            if let Some(snap_oid) = input.snapshot_commit {
-                let obj_type = run_hardened_git(
-                    &["--git-dir", bare_s, "cat-file", "-t", snap_oid],
+            let has_target =
+                run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", &oid], None, &[])
+                    .unwrap_or_default();
+            if has_target != "commit" {
+                run_hardened_git(
+                    &["--git-dir", bare_s, "fetch", "--quiet", source_s, "HEAD"],
                     None,
                     &[],
                 )?;
-                if obj_type != "commit" {
-                    return Err(format!(
-                        "Inbound checkpoint commit \"{snap_oid}\" missing after unbundle."
-                    ));
+            }
+            oid
+        };
+
+        let mut checkout_oid = target_oid;
+        if let Some(bundle_path) = input.bundle_path {
+            let bytes = fs::read(bundle_path).map_err(|e| {
+                format!(
+                    "cannot read inbound checkpoint bundle {}: {e}",
+                    bundle_path.display()
+                )
+            })?;
+            if !bytes.is_empty() {
+                if let Some(expected_sha) = input.bundle_sha256 {
+                    let actual = sha256_hex(&bytes);
+                    if actual != expected_sha {
+                        return Err(format!(
+                            "Inbound checkpoint SHA-256 mismatch: expected {expected_sha}, got {actual}."
+                        ));
+                    }
                 }
-                checkout_oid = snap_oid.to_owned();
+                let bundle_s = path_str(bundle_path)?;
+                run_hardened_git(
+                    &["--git-dir", bare_s, "bundle", "unbundle", bundle_s],
+                    None,
+                    &[],
+                )?;
+                if let Some(snap_oid) = input.snapshot_commit {
+                    let obj_type = run_hardened_git(
+                        &["--git-dir", bare_s, "cat-file", "-t", snap_oid],
+                        None,
+                        &[],
+                    )?;
+                    if obj_type != "commit" {
+                        return Err(format!(
+                            "Inbound checkpoint commit \"{snap_oid}\" missing after unbundle."
+                        ));
+                    }
+                    checkout_oid = snap_oid.to_owned();
+                }
             }
         }
-    }
+
+        checkout_oid
+    };
 
     let worktree_dir = if let Some(explicit_dir) = input.attempt_dir {
         if let Some(parent) = explicit_dir.parent()
@@ -481,10 +544,14 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
 
     prepare_empty_worktree_dir(&worktree_dir)?;
 
-    // Materialize files via hardened --git-dir / --work-tree checkout so no
-    // writable `.git` directory or `.git` file exists inside the worker sandbox.
+    // Materialize files via hardened --git-dir / --work-tree checkout using an
+    // isolated per-attempt GIT_INDEX_FILE so concurrent workers on the same
+    // bare cache never contend on `<bare_dir>/index.lock` and no `.git` entry
+    // is created inside the worker sandbox.
     let wt_s = path_str(&worktree_dir)?;
-    run_hardened_git(
+    let tmp_index = env::temp_dir().join(format!("glade-mat-idx-{}", next_tmp_id()));
+    let tmp_index_s = path_str(&tmp_index)?.to_owned();
+    let checkout_res = run_hardened_git(
         &[
             "--git-dir",
             bare_s,
@@ -497,8 +564,13 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
             ".",
         ],
         None,
-        &[],
-    )?;
+        &[("GIT_INDEX_FILE", &tmp_index_s)],
+    );
+    let _ = fs::remove_file(&tmp_index);
+    let mut tmp_index_lock = tmp_index.into_os_string();
+    tmp_index_lock.push(".lock");
+    let _ = fs::remove_file(PathBuf::from(tmp_index_lock));
+    checkout_res?;
 
     Ok(MaterializedWorktree {
         bare_dir: bare_dir.display().to_string(),
