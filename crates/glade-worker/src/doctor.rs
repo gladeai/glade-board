@@ -445,95 +445,33 @@ fn check_ahp_target(
         .clone()
         .or_else(|| saved_chat.as_ref().map(|c| c.model.clone()));
 
-    // Check first-party vscode-vercel status.json if this target uses a vscode-vercel model.
-    let uses_vscode_vercel = effective_model
-        .as_deref()
-        .is_some_and(|m| m.starts_with("vscode-vercel/"));
-    if uses_vscode_vercel {
-        let Some(status_path) = vscode_vercel_status_path(effective_user_data_dir) else {
-            return TargetHealth {
-                name: name.to_string(),
-                backend: "ahp".into(),
-                domain: target.domain.clone(),
-                model: effective_model,
-                ready: false,
-                status: "unknown".into(),
-                reason: Some("provider_status_path_unknown".into()),
-                remediation: Some(
-                    "Set user_data_dir on the target or ensure VS Code globalStorage is accessible.".into(),
-                ),
-                usage: None,
-                details: json!({ "instanceId": instance_id }),
-            };
-        };
-        match fs::read_to_string(&status_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        {
-            None => {
-                return TargetHealth {
-                    name: name.to_string(),
-                    backend: "ahp".into(),
-                    domain: target.domain.clone(),
-                    model: effective_model,
-                    ready: false,
-                    status: "unknown".into(),
-                    reason: Some("provider_status_missing".into()),
-                    remediation: Some(
-                        "Reload VS Code with the updated vscode-vercel extension so it writes status.json.".into(),
-                    ),
-                    usage: None,
-                    details: json!({
-                        "instanceId": instance_id,
-                        "statusPath": status_path.display().to_string(),
-                    }),
-                };
+    // Check Vercel VS Code extension status.json if this target uses a Vercel provider model.
+    let uses_vercel_provider = is_vercel_provider_model(effective_model.as_deref());
+    let mut vercel_status: Option<ReadyVercelProviderStatus> = None;
+    if uses_vercel_provider {
+        match check_vercel_provider_status(
+            name,
+            target.domain.as_deref(),
+            effective_model.as_deref(),
+            &instance_id,
+            effective_user_data_dir,
+        ) {
+            Ok(ready_status) => {
+                vercel_status = Some(ready_status);
             }
-            Some(parsed) => {
-                if parsed["schemaVersion"].as_u64() != Some(1) {
-                    return TargetHealth {
-                        name: name.to_string(),
-                        backend: "ahp".into(),
-                        domain: target.domain.clone(),
-                        model: effective_model,
-                        ready: false,
-                        status: "unknown".into(),
-                        reason: Some("provider_status_schema_unsupported".into()),
-                        remediation: Some("Update glade-worker or vscode-vercel to matching status.json v1.".into()),
-                        usage: None,
-                        details: json!({
-                            "instanceId": instance_id,
-                            "statusPath": status_path.display().to_string(),
-                        }),
-                    };
-                }
-                let ready = parsed["ready"].as_bool().unwrap_or(false);
-                if !ready {
-                    let action = parsed["requiredAction"]
-                        .as_str()
-                        .or_else(|| parsed["accountState"].as_str())
-                        .unwrap_or("configure");
-                    return TargetHealth {
-                        name: name.to_string(),
-                        backend: "ahp".into(),
-                        domain: target.domain.clone(),
-                        model: effective_model,
-                        ready: false,
-                        status: "degraded".into(),
-                        reason: Some(format!("provider_unconfigured:{action}")),
-                        remediation: Some(
-                            "Run 'Vercel: Configure' in VS Code (and set vscode-vercel.defaultBillingTeamId for unlinked workspaces).".into(),
-                        ),
-                        usage: None,
-                        details: json!({
-                            "instanceId": instance_id,
-                            "statusPath": status_path.display().to_string(),
-                            "providerStatus": parsed,
-                        }),
-                    };
-                }
-            }
+            Err(unhealthy) => return *unhealthy,
         }
+    }
+
+    let mut details = json!({
+        "code": code_bin,
+        "instanceId": instance_id,
+        "vscodeVercelStatusChecked": uses_vercel_provider,
+    });
+    if let Some(status) = vercel_status {
+        details["statusPath"] = json!(status.status_path.display().to_string());
+        details["aiGatewayTeamId"] = json!(status.ai_gateway_team_id);
+        details["selection"] = json!(status.selection);
     }
 
     TargetHealth {
@@ -546,15 +484,24 @@ fn check_ahp_target(
         reason: None,
         remediation: None,
         usage: None,
-        details: json!({
-            "code": code_bin,
-            "instanceId": instance_id,
-            "vscodeVercelStatusChecked": uses_vscode_vercel,
-        }),
+        details,
     }
 }
 
-fn vscode_vercel_status_path(user_data_dir: Option<&str>) -> Option<PathBuf> {
+const VERCEL_EXTENSION_STORAGE_IDS: &[&str] = &["vercel.vercel", "wycats.vscode-vercel"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadyVercelProviderStatus {
+    status_path: PathBuf,
+    ai_gateway_team_id: String,
+    selection: String,
+}
+
+fn is_vercel_provider_model(model: Option<&str>) -> bool {
+    model.is_some_and(|m| m.starts_with("vercel/") || m.starts_with("vscode-vercel/"))
+}
+
+fn vercel_status_candidate_paths(user_data_dir: Option<&str>) -> Option<Vec<PathBuf>> {
     let base = if let Some(dir) = user_data_dir {
         PathBuf::from(dir)
     } else {
@@ -574,12 +521,380 @@ fn vscode_vercel_status_path(user_data_dir: Option<&str>) -> Option<PathBuf> {
                 .join("Code")
         }
     };
+    let global_storage = base.join("User").join("globalStorage");
     Some(
-        base.join("User")
-            .join("globalStorage")
-            .join("wycats.vscode-vercel")
-            .join("status.json"),
+        VERCEL_EXTENSION_STORAGE_IDS
+            .iter()
+            .map(|id| global_storage.join(id).join("status.json"))
+            .collect(),
     )
+}
+
+fn parse_rfc3339_utc(value: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value?)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn select_vercel_status_candidate(candidates: &[PathBuf]) -> Option<(PathBuf, Option<Value>)> {
+    let mut existing: Vec<(usize, PathBuf, Option<Value>)> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.exists())
+        .map(|(idx, p)| {
+            let parsed = fs::read_to_string(p)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            (idx, p.clone(), parsed)
+        })
+        .collect();
+
+    if existing.is_empty() {
+        return None;
+    }
+
+    // Prefer readable schemaVersion == 2 over older/unreadable files, then readable JSON over
+    // corrupt JSON, then newest valid RFC 3339 updatedAt, breaking ties deterministically in
+    // candidate order (`vercel.vercel` before `wycats.vscode-vercel`).
+    existing.sort_by(|a, b| {
+        let a_is_v2 = a
+            .2
+            .as_ref()
+            .is_some_and(|v| v.as_object().is_some_and(|o| o.get("schemaVersion").and_then(Value::as_u64) == Some(2)));
+        let b_is_v2 = b
+            .2
+            .as_ref()
+            .is_some_and(|v| v.as_object().is_some_and(|o| o.get("schemaVersion").and_then(Value::as_u64) == Some(2)));
+        let a_parsed = a.2.is_some();
+        let b_parsed = b.2.is_some();
+        let a_updated = parse_rfc3339_utc(a.2.as_ref().and_then(|v| v.get("updatedAt")).and_then(Value::as_str));
+        let b_updated = parse_rfc3339_utc(b.2.as_ref().and_then(|v| v.get("updatedAt")).and_then(Value::as_str));
+        b_is_v2
+            .cmp(&a_is_v2)
+            .then_with(|| b_parsed.cmp(&a_parsed))
+            .then_with(|| b_updated.cmp(&a_updated))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let (_, path, parsed) = existing.remove(0);
+    Some((path, parsed))
+}
+
+fn is_valid_vercel_account_state(state: &str) -> bool {
+    matches!(
+        state,
+        "signed-out"
+            | "active"
+            | "action-required"
+            | "temporarily-unavailable"
+            | "rotation-indeterminate"
+            | "state-unavailable"
+            | "state-newer-version"
+    )
+}
+
+fn is_valid_vercel_required_action(action: &str) -> bool {
+    matches!(
+        action,
+        "sign-in" | "authorize-team" | "select-team" | "repair-team-preference"
+    )
+}
+
+fn is_valid_vercel_selection(selection: &str) -> bool {
+    matches!(selection, "explicit" | "automatic")
+}
+
+fn remediation_for_vercel_required_action(
+    required_action: Option<&str>,
+    ai_gateway_team_id: Option<&str>,
+) -> String {
+    match required_action {
+        Some("sign-in") => {
+            "Run 'Vercel: Configure' in VS Code and sign in to your Vercel account.".into()
+        }
+        Some("authorize-team") => match ai_gateway_team_id {
+            Some(team_id) => format!(
+                "Run 'Vercel: Configure' in VS Code and click 'Authorize with SSO' for AI Gateway team {team_id}."
+            ),
+            None => {
+                "Run 'Vercel: Configure' in VS Code and click 'Authorize with SSO' for your AI Gateway team.".into()
+            }
+        },
+        Some("select-team") => {
+            "Run 'Vercel: Configure' in VS Code and select an AI Gateway team in Account & billing (or set vercel.aiGatewayTeam).".into()
+        }
+        Some("repair-team-preference") => {
+            "Run 'Vercel: Configure' in VS Code to repair or clear an invalid vercel.aiGatewayTeam setting.".into()
+        }
+        Some(_) => {
+            "Run 'Vercel: Configure' in VS Code to review your Vercel account and AI Gateway team.".into()
+        }
+        None => {
+            "Run 'Vercel: Configure' in VS Code and click Refresh to verify your Vercel account and AI Gateway team.".into()
+        }
+    }
+}
+
+fn invalid_vercel_status(
+    name: &str,
+    domain: Option<&str>,
+    effective_model: Option<&str>,
+    instance_id: &str,
+    status_path: &Path,
+    remediation: &str,
+    provider_status: Option<&Value>,
+) -> Box<TargetHealth> {
+    let mut details = json!({
+        "instanceId": instance_id,
+        "statusPath": status_path.display().to_string(),
+    });
+    if let Some(parsed) = provider_status {
+        details["providerStatus"] = parsed.clone();
+    }
+    Box::new(TargetHealth {
+        name: name.to_string(),
+        backend: "ahp".into(),
+        domain: domain.map(str::to_owned),
+        model: effective_model.map(str::to_owned),
+        ready: false,
+        status: "unknown".into(),
+        reason: Some("provider_status_invalid".into()),
+        remediation: Some(remediation.into()),
+        usage: None,
+        details,
+    })
+}
+
+fn check_vercel_provider_status(
+    name: &str,
+    domain: Option<&str>,
+    effective_model: Option<&str>,
+    instance_id: &str,
+    user_data_dir: Option<&str>,
+) -> Result<ReadyVercelProviderStatus, Box<TargetHealth>> {
+    let Some(candidates) = vercel_status_candidate_paths(user_data_dir) else {
+        return Err(Box::new(TargetHealth {
+            name: name.to_string(),
+            backend: "ahp".into(),
+            domain: domain.map(str::to_owned),
+            model: effective_model.map(str::to_owned),
+            ready: false,
+            status: "unknown".into(),
+            reason: Some("provider_status_path_unknown".into()),
+            remediation: Some(
+                "Set user_data_dir on the target or ensure VS Code globalStorage is accessible.".into(),
+            ),
+            usage: None,
+            details: json!({ "instanceId": instance_id }),
+        }));
+    };
+
+    let Some((status_path, parsed_opt)) = select_vercel_status_candidate(&candidates) else {
+        let candidate_strings: Vec<String> = candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        return Err(Box::new(TargetHealth {
+            name: name.to_string(),
+            backend: "ahp".into(),
+            domain: domain.map(str::to_owned),
+            model: effective_model.map(str::to_owned),
+            ready: false,
+            status: "unknown".into(),
+            reason: Some("provider_status_missing".into()),
+            remediation: Some(
+                "Reload VS Code with the updated Vercel extension so it writes status.json.".into(),
+            ),
+            usage: None,
+            details: json!({
+                "instanceId": instance_id,
+                "statusPath": candidate_strings.first().cloned().unwrap_or_default(),
+                "statusPaths": candidate_strings,
+            }),
+        }));
+    };
+
+    let Some(parsed) = parsed_opt else {
+        return Err(invalid_vercel_status(
+            name,
+            domain,
+            effective_model,
+            instance_id,
+            &status_path,
+            "Reload VS Code with the updated Vercel extension so it writes valid status.json.",
+            None,
+        ));
+    };
+
+    let Some(obj) = parsed.as_object() else {
+        return Err(invalid_vercel_status(
+            name,
+            domain,
+            effective_model,
+            instance_id,
+            &status_path,
+            "Reload VS Code with the updated Vercel extension so status.json contains a valid JSON object.",
+            Some(&parsed),
+        ));
+    };
+
+    let schema_version = obj.get("schemaVersion").and_then(Value::as_u64);
+    if schema_version != Some(2) {
+        let remediation = if schema_version == Some(1) {
+            "VS Code wrote legacy status.json v1. Update the Vercel VS Code extension and reload VS Code so it writes status.json v2."
+        } else {
+            "Update glade-worker or the Vercel VS Code extension to matching status.json v2."
+        };
+        return Err(Box::new(TargetHealth {
+            name: name.to_string(),
+            backend: "ahp".into(),
+            domain: domain.map(str::to_owned),
+            model: effective_model.map(str::to_owned),
+            ready: false,
+            status: "unknown".into(),
+            reason: Some("provider_status_schema_unsupported".into()),
+            remediation: Some(remediation.into()),
+            usage: None,
+            details: json!({
+                "instanceId": instance_id,
+                "statusPath": status_path.display().to_string(),
+                "schemaVersion": parsed["schemaVersion"],
+            }),
+        }));
+    }
+
+    let Some(ready) = obj.get("ready").and_then(Value::as_bool) else {
+        return Err(invalid_vercel_status(
+            name,
+            domain,
+            effective_model,
+            instance_id,
+            &status_path,
+            "status.json v2 is missing a boolean `ready` field; reload VS Code to regenerate it.",
+            Some(&parsed),
+        ));
+    };
+
+    let Some(account_state) = obj
+        .get("accountState")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_vercel_account_state(s))
+    else {
+        return Err(invalid_vercel_status(
+            name,
+            domain,
+            effective_model,
+            instance_id,
+            &status_path,
+            "status.json v2 has an unrecognized `accountState`; reload VS Code to regenerate it.",
+            Some(&parsed),
+        ));
+    };
+
+    let ai_gateway_team_id = match obj.get("aiGatewayTeamId") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => {
+            return Err(invalid_vercel_status(
+                name,
+                domain,
+                effective_model,
+                instance_id,
+                &status_path,
+                "status.json v2 has an invalid `aiGatewayTeamId`; reload VS Code to regenerate it.",
+                Some(&parsed),
+            ));
+        }
+    };
+
+    let selection = match obj.get("selection") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if is_valid_vercel_selection(s) => Some(s.clone()),
+        _ => {
+            return Err(invalid_vercel_status(
+                name,
+                domain,
+                effective_model,
+                instance_id,
+                &status_path,
+                "status.json v2 has an invalid `selection`; reload VS Code to regenerate it.",
+                Some(&parsed),
+            ));
+        }
+    };
+
+    let required_action = match obj.get("requiredAction") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if is_valid_vercel_required_action(s) => Some(s.as_str()),
+        _ => {
+            return Err(invalid_vercel_status(
+                name,
+                domain,
+                effective_model,
+                instance_id,
+                &status_path,
+                "status.json v2 has an invalid `requiredAction`; reload VS Code to regenerate it.",
+                Some(&parsed),
+            ));
+        }
+    };
+
+    if ready {
+        if account_state != "active" || required_action.is_some() {
+            return Err(invalid_vercel_status(
+                name,
+                domain,
+                effective_model,
+                instance_id,
+                &status_path,
+                "status.json v2 claims ready=true with an inactive account or pending requiredAction; reload VS Code to regenerate it.",
+                Some(&parsed),
+            ));
+        }
+        let (Some(team_id), Some(selection)) = (ai_gateway_team_id, selection) else {
+            return Err(invalid_vercel_status(
+                name,
+                domain,
+                effective_model,
+                instance_id,
+                &status_path,
+                "status.json v2 claims ready=true without aiGatewayTeamId and selection; reload VS Code to regenerate it.",
+                Some(&parsed),
+            ));
+        };
+        return Ok(ReadyVercelProviderStatus {
+            status_path,
+            ai_gateway_team_id: team_id,
+            selection,
+        });
+    }
+
+    let action = required_action.unwrap_or_else(|| {
+        if account_state == "active" {
+            "unavailable"
+        } else {
+            account_state
+        }
+    });
+    Err(Box::new(TargetHealth {
+        name: name.to_string(),
+        backend: "ahp".into(),
+        domain: domain.map(str::to_owned),
+        model: effective_model.map(str::to_owned),
+        ready: false,
+        status: "degraded".into(),
+        reason: Some(format!("provider_unconfigured:{action}")),
+        remediation: Some(remediation_for_vercel_required_action(
+            required_action,
+            ai_gateway_team_id.as_deref(),
+        )),
+        usage: None,
+        details: json!({
+            "instanceId": instance_id,
+            "statusPath": status_path.display().to_string(),
+            "providerStatus": parsed,
+        }),
+    }))
 }
 
 fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
@@ -2242,5 +2557,414 @@ allowed_origins = ["https://1password.com"]
             parsed["desktop"]["reason"],
             json!("desktop_config_invalid")
         );
+    }
+
+    fn write_vercel_status(user_data_dir: &Path, extension_id: &str, body: &Value) -> PathBuf {
+        let dir = user_data_dir
+            .join("User")
+            .join("globalStorage")
+            .join(extension_id);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("status.json");
+        fs::write(&path, serde_json::to_string_pretty(body).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn vercel_provider_model_matches_marketplace_and_legacy_vendor_prefixes() {
+        assert!(is_vercel_provider_model(Some("vercel/anthropic/claude-opus-4.6")));
+        assert!(is_vercel_provider_model(Some("vscode-vercel/google/gemini-4-neon")));
+        assert!(!is_vercel_provider_model(Some("openai/gpt-5")));
+        assert!(!is_vercel_provider_model(None));
+    }
+
+    #[test]
+    fn vercel_status_discovers_both_extension_ids_and_prefers_v2_then_newest() {
+        let dir = tempdir().unwrap();
+        let user_data = dir.path().to_str().unwrap();
+
+        // Missing in both globalStorage locations
+        let missing = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap_err();
+        assert_eq!(missing.status, "unknown");
+        assert_eq!(missing.reason.as_deref(), Some("provider_status_missing"));
+        assert_eq!(missing.details["statusPaths"].as_array().map(Vec::len), Some(2));
+
+        // Legacy wycats.vscode-vercel only, v2 ready
+        let legacy_path = write_vercel_status(
+            dir.path(),
+            "wycats.vscode-vercel",
+            &json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_legacy_preview",
+                "selection": "explicit",
+                "requiredAction": null,
+                "updatedAt": "2026-12-23T10:00:00Z"
+            }),
+        );
+        let ready_legacy = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap();
+        assert_eq!(ready_legacy.status_path, legacy_path);
+        assert_eq!(ready_legacy.ai_gateway_team_id, "team_legacy_preview");
+        assert_eq!(ready_legacy.selection, "explicit");
+
+        // Corrupt JSON in vercel.vercel while wycats.vscode-vercel has valid v2 -> valid v2 wins
+        let marketplace_dir = dir
+            .path()
+            .join("User")
+            .join("globalStorage")
+            .join("vercel.vercel");
+        fs::create_dir_all(&marketplace_dir).unwrap();
+        fs::write(marketplace_dir.join("status.json"), "{ not valid json").unwrap();
+        let after_corrupt = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap();
+        assert_eq!(after_corrupt.status_path, legacy_path);
+        assert_eq!(after_corrupt.ai_gateway_team_id, "team_legacy_preview");
+
+        // Marketplace vercel.vercel has older v1 while wycats.vscode-vercel has v2 -> prefers v2
+        write_vercel_status(
+            dir.path(),
+            "vercel.vercel",
+            &json!({
+                "schemaVersion": 1,
+                "ready": true,
+                "updatedAt": "2026-12-24T10:00:00Z"
+            }),
+        );
+        let after_v1 = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap();
+        assert_eq!(after_v1.status_path, legacy_path);
+        assert_eq!(after_v1.ai_gateway_team_id, "team_legacy_preview");
+
+        // Fractional-second RFC 3339 timestamp (`12:00:00.500Z`) beats whole-second (`12:00:00Z`)
+        // and earlier timezone-shifted instant (`13:00:00+02:00` == `11:00:00Z`)
+        write_vercel_status(
+            dir.path(),
+            "wycats.vscode-vercel",
+            &json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_whole_second",
+                "selection": "explicit",
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+        );
+        let marketplace_path = write_vercel_status(
+            dir.path(),
+            "vercel.vercel",
+            &json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_fractional_newer",
+                "selection": "automatic",
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T12:00:00.500Z"
+            }),
+        );
+        let after_fractional = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap();
+        assert_eq!(after_fractional.status_path, marketplace_path);
+        assert_eq!(after_fractional.ai_gateway_team_id, "team_fractional_newer");
+        assert_eq!(after_fractional.selection, "automatic");
+
+        // Offset timestamp representing an earlier UTC instant loses to a later UTC instant
+        write_vercel_status(
+            dir.path(),
+            "vercel.vercel",
+            &json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_offset_earlier",
+                "selection": "automatic",
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T13:00:00+02:00"
+            }),
+        );
+        let after_offset = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap();
+        assert_eq!(after_offset.status_path, legacy_path);
+        assert_eq!(after_offset.ai_gateway_team_id, "team_whole_second");
+
+        // Equal updatedAt breaks ties in favor of vercel.vercel over wycats.vscode-vercel
+        write_vercel_status(
+            dir.path(),
+            "vercel.vercel",
+            &json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_tie_marketplace",
+                "selection": "explicit",
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+        );
+        let after_tie = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap();
+        assert_eq!(after_tie.status_path, marketplace_path);
+        assert_eq!(after_tie.ai_gateway_team_id, "team_tie_marketplace");
+    }
+
+    #[test]
+    fn vercel_status_fails_closed_on_corrupt_or_contradictory_v2_payloads() {
+        let dir = tempdir().unwrap();
+        let user_data = dir.path().to_str().unwrap();
+
+        let corrupt_dir = dir
+            .path()
+            .join("User")
+            .join("globalStorage")
+            .join("vercel.vercel");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("status.json"), "not-json").unwrap();
+        let corrupt_err = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/openai/gpt-5"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap_err();
+        assert_eq!(corrupt_err.status, "unknown");
+        assert_eq!(
+            corrupt_err.reason.as_deref(),
+            Some("provider_status_invalid")
+        );
+
+        let contradictory_payloads = [
+            json!([]),
+            json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": null,
+                "selection": "explicit",
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+            json!({
+                "schemaVersion": 2,
+                "accountState": "signed-out",
+                "ready": true,
+                "aiGatewayTeamId": "team_123",
+                "selection": "explicit",
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+            json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_123",
+                "selection": "explicit",
+                "requiredAction": "authorize-team",
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+            json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_123",
+                "selection": null,
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+            json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": false,
+                "aiGatewayTeamId": null,
+                "selection": null,
+                "requiredAction": "",
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+        ];
+
+        for payload in contradictory_payloads {
+            write_vercel_status(dir.path(), "vercel.vercel", &payload);
+            let err = check_vercel_provider_status(
+                "t",
+                None,
+                Some("vercel/openai/gpt-5"),
+                "inst-1",
+                Some(user_data),
+            )
+            .unwrap_err();
+            assert!(!err.ready, "payload must fail closed: {payload}");
+            assert_eq!(err.status, "unknown", "payload: {payload}");
+            assert_eq!(
+                err.reason.as_deref(),
+                Some("provider_status_invalid"),
+                "payload: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn vercel_status_rejects_v1_schema_and_maps_all_v2_required_actions() {
+        let dir = tempdir().unwrap();
+        let user_data = dir.path().to_str().unwrap();
+
+        // Legacy v1 reports unsupported schema with upgrade remediation
+        write_vercel_status(
+            dir.path(),
+            "vercel.vercel",
+            &json!({
+                "schemaVersion": 1,
+                "ready": true,
+                "updatedAt": "2026-12-23T10:00:00Z"
+            }),
+        );
+        let v1_err = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/openai/gpt-5"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap_err();
+        assert_eq!(v1_err.status, "unknown");
+        assert_eq!(
+            v1_err.reason.as_deref(),
+            Some("provider_status_schema_unsupported")
+        );
+        assert!(
+            v1_err
+                .remediation
+                .as_deref()
+                .is_some_and(|r| r.contains("legacy status.json v1") && r.contains("v2"))
+        );
+
+        let cases = [
+            (
+                Some("sign-in"),
+                "signed-out",
+                None,
+                "provider_unconfigured:sign-in",
+                "sign in",
+            ),
+            (
+                Some("authorize-team"),
+                "active",
+                Some("team_sso_123"),
+                "provider_unconfigured:authorize-team",
+                "Authorize with SSO",
+            ),
+            (
+                Some("select-team"),
+                "active",
+                None,
+                "provider_unconfigured:select-team",
+                "vercel.aiGatewayTeam",
+            ),
+            (
+                Some("repair-team-preference"),
+                "active",
+                None,
+                "provider_unconfigured:repair-team-preference",
+                "repair or clear",
+            ),
+            (
+                None,
+                "active",
+                None,
+                "provider_unconfigured:unavailable",
+                "Refresh",
+            ),
+            (
+                None,
+                "temporarily-unavailable",
+                None,
+                "provider_unconfigured:temporarily-unavailable",
+                "Refresh",
+            ),
+        ];
+
+        for (required_action, account_state, team_id, expected_reason, expected_hint) in cases {
+            write_vercel_status(
+                dir.path(),
+                "vercel.vercel",
+                &json!({
+                    "schemaVersion": 2,
+                    "accountState": account_state,
+                    "ready": false,
+                    "aiGatewayTeamId": team_id,
+                    "selection": null,
+                    "requiredAction": required_action,
+                    "updatedAt": "2026-12-24T12:00:00Z"
+                }),
+            );
+            let err = check_vercel_provider_status(
+                "t",
+                None,
+                Some("vercel/openai/gpt-5"),
+                "inst-1",
+                Some(user_data),
+            )
+            .unwrap_err();
+            assert!(!err.ready);
+            assert_eq!(err.status, "degraded");
+            assert_eq!(err.reason.as_deref(), Some(expected_reason));
+            let remediation = err.remediation.as_deref().unwrap_or("");
+            assert!(
+                remediation.contains(expected_hint),
+                "expected remediation {remediation:?} to contain {expected_hint:?}"
+            );
+            assert!(
+                !remediation.contains("defaultBillingTeamId"),
+                "remediation must not mention retired setting: {remediation:?}"
+            );
+            if let Some(tid) = team_id {
+                assert!(remediation.contains(tid));
+            }
+        }
     }
 }

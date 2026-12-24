@@ -627,7 +627,10 @@ export async function runSupervisedWorkers(
         } else if (activeWorkers.has(target.name)) {
           const reason = h?.reason ?? 'missing_doctor_record'
           const remediation = h?.remediation ? ` (${h.remediation})` : ''
-          if (reason === 'provider_unconfigured') {
+          if (
+            reason === 'provider_unconfigured' ||
+            reason.startsWith('provider_unconfigured:')
+          ) {
             consecutiveUnreadyCounts.delete(target.name)
             lastReadyHealth.delete(target.name)
             // Will be drained immediately below.

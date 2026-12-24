@@ -18,6 +18,7 @@ import {
   type GladeAssignmentV1,
 } from '@gladeai/glade-board-protocol/collaboration'
 import type { BoardClaim } from '@gladeai/glade-board-protocol/board'
+import { isProviderSetupGateError } from '../src/ahp-runner.ts'
 import { createAgentDelegationExecutor } from '../src/executor.ts'
 import { readWorkerPresence } from '../src/presence.ts'
 import {
@@ -631,7 +632,9 @@ describe('supervisor doctor drain hysteresis', () => {
     // 7: unready (ahp_unreachable) -> 3/3, DRAINS worker
     // 8: ready -> restarts worker (executor #2)
     // 9: unready (provider_unconfigured) -> DRAINS IMMEDIATELY on probe 1
-    // 10: ready -> restarts worker (executor #3) -> test aborts supervisor
+    // 10: ready -> restarts worker (executor #3)
+    // 11: unready (provider_unconfigured:select-team) -> DRAINS IMMEDIATELY on probe 1
+    // 12: ready -> restarts worker (executor #4) -> test aborts supervisor
     type ProbeStep =
       | { ready: true }
       | { ready: false; reason: string; remediation: string }
@@ -648,6 +651,12 @@ describe('supervisor doctor drain hysteresis', () => {
         ready: false,
         reason: 'provider_unconfigured',
         remediation: 'run configure',
+      },
+      { ready: true },
+      {
+        ready: false,
+        reason: 'provider_unconfigured:select-team',
+        remediation: 'select AI Gateway team',
       },
       { ready: true },
     ]
@@ -738,13 +747,37 @@ describe('supervisor doctor drain hysteresis', () => {
 
     // Executor #1 created on probe 1, survives probes 2 & 3 (below threshold)
     // and probe 4 (reset) and probes 5 & 6, drained on probe 7, recreated (#2)
-    // on probe 8, drained immediately on probe 9 (provider_unconfigured), and
-    // recreated (#3) on probe 10.
+    // on probe 8, drained immediately on probe 9 (provider_unconfigured),
+    // recreated (#3) on probe 10, drained immediately on probe 11
+    // (provider_unconfigured:select-team), and recreated (#4) on probe 12.
     assert.equal(presenceAtProbe3Ready, true)
-    assert.equal(createdExecutors, 3)
+    assert.equal(createdExecutors, 4)
     // Before probe 8 starts, only 1 executor should ever have been created.
     assert.equal(executorCountsAtProbe[7], 1)
     // Before probe 10 starts, 2 executors should have been created.
     assert.equal(executorCountsAtProbe[9], 2)
+    // Before probe 12 starts, 3 executors should have been created.
+    assert.equal(executorCountsAtProbe[11], 3)
+  })
+})
+
+describe('AHP provider setup gate detection', () => {
+  it('recognizes both legacy and v2 Configure setup gate errors', () => {
+    for (const message of [
+      'Sign in through Vercel: Configure, then return to this chat and retry your message.',
+      'Authorize your AI Gateway team with SSO through Vercel: Configure → Account & billing, then return to this chat and retry your message.',
+      'Select an AI Gateway team in Vercel: Configure → Account & billing, then return to this chat and retry your message.',
+      'Repair the invalid vercel.aiGatewayTeam setting in Vercel: Configure → Account & billing, then return to this chat and retry your message.',
+      'Finish setting up Vercel to use this model. Then return to your chat and retry your message.',
+    ]) {
+      assert.equal(isProviderSetupGateError(message), true, message)
+    }
+
+    for (const nonGate of [
+      'Gateway is limiting requests. Wait before retrying; check your AI Gateway team in Vercel: Configure if it persists.',
+      'Model service stopped: disconnected',
+    ]) {
+      assert.equal(isProviderSetupGateError(nonGate), false, nonGate)
+    }
   })
 })
