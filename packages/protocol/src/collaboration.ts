@@ -84,13 +84,7 @@ export interface GladeAssignmentV1 {
     readonly summary: string
     readonly artifactRefs?: readonly string[] | undefined
   }
-  readonly predecessor?:
-    | {
-        readonly threadId: string
-        readonly contributionId: string
-        readonly conversationRef?: string | undefined
-      }
-    | undefined
+  readonly predecessor?: GladePredecessorV1 | undefined
   readonly reviewPolicy: 'independent_review' | 'auto_complete'
 }
 
@@ -165,6 +159,19 @@ export interface GladeReceiptV1 {
   readonly consumer?: GladeReceiptConsumer | undefined
 }
 
+export type ContinuationMode = 'warm_resume' | 'cold_start'
+
+/** Maximum length for coordinator-supplied cold continuation context digests. */
+export const MAX_COLD_CONTEXT_DIGEST = 2_000
+
+export interface GladePredecessorV1 {
+  readonly threadId: string
+  readonly contributionId: string
+  readonly conversationRef?: string | undefined
+  readonly mode?: ContinuationMode | undefined
+  readonly coldContextDigest?: string | undefined
+}
+
 export type ReviewDecision = 'accepted' | 'rejected' | 'needs_followup'
 
 export interface GladeReviewV1 {
@@ -200,7 +207,11 @@ export interface GladeSteerV1 {
 // --- Single-source schema descriptor -> StandardSchemaV1 + StandardJSONSchemaV1 ---
 
 type FieldSpec =
-  | { readonly type: 'string'; readonly minLength?: number | undefined }
+  | {
+      readonly type: 'string'
+      readonly minLength?: number | undefined
+      readonly maxLength?: number | undefined
+    }
   | { readonly type: 'boolean' }
   | { readonly type: 'positiveInteger' }
   | { readonly type: 'enum'; readonly values: readonly string[] }
@@ -210,6 +221,13 @@ type FieldSpec =
       readonly type: 'object'
       readonly required?: readonly string[] | undefined
       readonly properties: Readonly<Record<string, FieldSpec>>
+      readonly refine?:
+        | ((
+            value: Record<string, unknown>,
+            path: readonly string[],
+            issues: SchemaIssue[],
+          ) => void)
+        | undefined
     }
 
 interface SchemaIssue {
@@ -224,9 +242,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function toJsonSchema(spec: FieldSpec): Record<string, unknown> {
   switch (spec.type) {
     case 'string':
-      return spec.minLength !== undefined
-        ? { type: 'string', minLength: spec.minLength }
-        : { type: 'string' }
+      return {
+        type: 'string',
+        ...(spec.minLength !== undefined ? { minLength: spec.minLength } : {}),
+        ...(spec.maxLength !== undefined ? { maxLength: spec.maxLength } : {}),
+      }
     case 'boolean':
       return { type: 'boolean' }
     case 'positiveInteger':
@@ -263,14 +283,19 @@ function validateSpec(
     case 'string':
       if (typeof value !== 'string') {
         issues.push({ message: 'Expected a string.', path })
-      } else if (
-        spec.minLength !== undefined &&
-        value.length < spec.minLength
-      ) {
-        issues.push({
-          message: `Expected string of length >= ${spec.minLength}.`,
-          path,
-        })
+      } else {
+        if (spec.minLength !== undefined && value.length < spec.minLength) {
+          issues.push({
+            message: `Expected string of length >= ${spec.minLength}.`,
+            path,
+          })
+        }
+        if (spec.maxLength !== undefined && value.length > spec.maxLength) {
+          issues.push({
+            message: `Expected string of length <= ${spec.maxLength}.`,
+            path,
+          })
+        }
       }
       return
     case 'boolean':
@@ -335,6 +360,7 @@ function validateSpec(
         }
         validateSpec(prop, fieldValue, [...path, key], issues)
       }
+      spec.refine?.(value, path, issues)
     }
   }
 }
@@ -474,6 +500,27 @@ const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
         threadId: nonEmptyString,
         contributionId: nonEmptyString,
         conversationRef: anyString,
+        mode: {
+          type: 'enum',
+          values: ['warm_resume', 'cold_start'],
+        },
+        coldContextDigest: {
+          type: 'string',
+          maxLength: MAX_COLD_CONTEXT_DIGEST,
+        },
+      },
+      refine(value, path, issues) {
+        if (
+          value.mode === 'cold_start' &&
+          typeof value.conversationRef === 'string' &&
+          value.conversationRef.trim().length > 0
+        ) {
+          issues.push({
+            message:
+              'Contradictory predecessor: mode "cold_start" must not carry a non-empty conversationRef.',
+            path: [...path, 'conversationRef'],
+          })
+        }
       },
     },
     reviewPolicy: {

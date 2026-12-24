@@ -12,6 +12,7 @@ import {
   continueInLinkedTask,
   continueOnThread,
   createAssignment,
+  MAX_COLD_CONTEXT_DIGEST,
   readCollaborationThread,
   recordReviewAndSettle,
   settleConsumedThread,
@@ -22,7 +23,10 @@ import {
   type CollaborationThreadView,
   type GladeAssignmentV1,
   type GladeCheckpointRef,
+  type GladePredecessorV1,
   type GladeReceiptConsumer,
+  type GladeVerdictV1,
+  type TargetConstraints,
 } from '@gladeai/glade-board-protocol/collaboration'
 import { cancelRound, type CancelInput, type CancelResult } from './cancel.ts'
 export type { CancelInput, CancelResult } from './cancel.ts'
@@ -169,6 +173,22 @@ export interface ReviewInput {
    * initiated by a human operator in Workbench).
    */
   readonly reviewer?: AssignmentReviewer | undefined
+  /**
+   * When true, create a fresh cold-start continuation (`predecessor.mode: 'cold_start'`)
+   * without resuming the prior host session or pinning the prior machine.
+   */
+  readonly cold?: boolean | undefined
+  /**
+   * Optional machine override for `needs_followup` continuations. Targeting a
+   * different machine automatically selects `predecessor.mode: 'cold_start'`.
+   */
+  readonly machine?: string | undefined
+  /**
+   * Optional explicit prior-round summary digest for `cold_start` continuations
+   * (<= 2,000 chars). Synthesized automatically from the reviewed verdict and
+   * notes when omitted.
+   */
+  readonly coldContextDigest?: string | undefined
 }
 
 export type ReviewResult =
@@ -968,6 +988,64 @@ export function createBoardCoordinator(
         const pinnedMachine =
           reviewedDelivery?.attested.machine ??
           reviewedAssignment.target.constraints.machine
+        const requestedMachine = input.machine?.trim() || undefined
+        const useColdStart =
+          input.cold === true ||
+          Boolean(requestedMachine && requestedMachine !== pinnedMachine)
+        const effectiveMachine = useColdStart ? requestedMachine : pinnedMachine
+
+        const buildColdContextDigest = (
+          priorVerdict: GladeVerdictV1,
+          reviewNotes: string,
+        ): string => {
+          const explicit = input.coldContextDigest?.trim()
+          if (explicit) {
+            return explicit.length <= MAX_COLD_CONTEXT_DIGEST
+              ? explicit
+              : `${explicit.slice(0, MAX_COLD_CONTEXT_DIGEST - 3)}...`
+          }
+          const clip = (text: string, limit: number) =>
+            text.length <= limit ? text : `${text.slice(0, limit - 3)}...`
+          const parts: string[] = [
+            `Prior verdict (${priorVerdict.outcome}): ${clip(priorVerdict.summary.trim(), 900)}`,
+          ]
+          if (priorVerdict.checkpoint) {
+            const cp = priorVerdict.checkpoint
+            parts.push(
+              `Checkpoint ${cp.commitOid.slice(0, 12)} (${String(cp.files.length)} file(s): ${cp.files.slice(0, 12).join(', ')})`,
+            )
+          }
+          if (reviewNotes.trim()) {
+            parts.push(`Reviewer notes: ${clip(reviewNotes.trim(), 450)}`)
+          }
+          const joined = parts.join('\n')
+          return joined.length <= MAX_COLD_CONTEXT_DIGEST
+            ? joined
+            : `${joined.slice(0, MAX_COLD_CONTEXT_DIGEST - 3)}...`
+        }
+
+        const buildNextConstraints = (): TargetConstraints => {
+          const base = { ...reviewedAssignment.target.constraints }
+          if (effectiveMachine) {
+            return { ...base, machine: effectiveMachine }
+          }
+          const { machine: _droppedMachine, ...withoutMachine } = base
+          return withoutMachine
+        }
+
+        const buildNextPredecessor = (): GladePredecessorV1 =>
+          useColdStart
+            ? {
+                threadId,
+                contributionId: verdict.data.contributionId,
+                mode: 'cold_start',
+                coldContextDigest: buildColdContextDigest(verdict.data, notes),
+              }
+            : {
+                threadId,
+                contributionId: verdict.data.contributionId,
+                conversationRef: reviewedDelivery?.conversationRef,
+              }
 
         if (currentState === 'completed') {
           const priorOrigin = reviewedAssignment.origin
@@ -1028,24 +1106,17 @@ export function createBoardCoordinator(
               },
               target: {
                 ...reviewedAssignment.target,
-                constraints: {
-                  ...reviewedAssignment.target.constraints,
-                  ...(pinnedMachine ? { machine: pinnedMachine } : {}),
-                },
+                constraints: buildNextConstraints(),
               },
               brief: { promptHash: nextPromptHash, summary: followUpSummary },
-              predecessor: {
-                threadId,
-                contributionId: verdict.data.contributionId,
-                conversationRef: reviewedDelivery?.conversationRef,
-              },
+              predecessor: buildNextPredecessor(),
             },
             {
               channel:
                 thread.root.channel ||
                 projectChannelName(reviewedAssignment.project.name),
-              ...(pinnedMachine
-                ? { labels: { 'glade.machine': pinnedMachine } }
+              ...(effectiveMachine
+                ? { labels: { 'glade.machine': effectiveMachine } }
                 : {}),
             },
           )
@@ -1116,17 +1187,10 @@ export function createBoardCoordinator(
             },
             target: {
               ...reviewedAssignment.target,
-              constraints: {
-                ...reviewedAssignment.target.constraints,
-                ...(pinnedMachine ? { machine: pinnedMachine } : {}),
-              },
+              constraints: buildNextConstraints(),
             },
             brief: { promptHash: nextPromptHash, summary: followUpSummary },
-            predecessor: {
-              threadId,
-              contributionId: verdict.data.contributionId,
-              conversationRef: reviewedDelivery?.conversationRef,
-            },
+            predecessor: buildNextPredecessor(),
           },
         )
         return {

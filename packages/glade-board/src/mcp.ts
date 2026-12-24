@@ -260,6 +260,16 @@ const TOOL_DEFINITIONS = [
           type: 'string',
           description: 'Required when decision is needs_followup',
         },
+        cold: {
+          type: 'boolean',
+          description:
+            'When true on needs_followup, start a fresh cold continuation (predecessor.mode: "cold_start") from inputCheckpoint + digest instead of resuming the prior host session or pinning the prior machine.',
+        },
+        machine: {
+          type: 'string',
+          description:
+            'Optional machine override for needs_followup continuations (routing to a different machine automatically uses cold_start).',
+        },
         originLabel: {
           type: 'string',
           description:
@@ -717,6 +727,11 @@ export async function handleBoardMcpToolCall(
         followUpSummary:
           typeof args.followUpSummary === 'string'
             ? args.followUpSummary
+            : undefined,
+        cold: args.cold === true ? true : undefined,
+        machine:
+          typeof args.machine === 'string' && args.machine.trim()
+            ? args.machine.trim()
             : undefined,
         nextAssignmentId:
           typeof args.nextAssignmentId === 'string'

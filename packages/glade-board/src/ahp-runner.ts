@@ -1,10 +1,16 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
   CollaborationThreadView,
   GladeAssignmentV1,
 } from '@gladeai/glade-board-protocol/collaboration'
+import {
+  formatAssignmentPrompt,
+  isColdStartPredecessor,
+} from './predecessor.ts'
 import { resolveAbsoluteCliPath, runSubprocess } from './subprocess.ts'
 import type { ColleagueTarget, SavedAssignmentTarget } from './targets.ts'
 import type { TurnExecutionResult } from './worker.ts'
@@ -157,11 +163,12 @@ export async function runAhpColleagueTurn(opts: {
     onProviderDegraded,
   } = opts
 
+  const isColdStart = isColdStartPredecessor(assignment)
   const hasPredecessor = assignment.predecessor !== undefined
-  const prevRef = parseAhpConversationRef(
-    assignment.predecessor?.conversationRef,
-  )
-  if (hasPredecessor && prevRef === null) {
+  const prevRef = isColdStart
+    ? null
+    : parseAhpConversationRef(assignment.predecessor?.conversationRef)
+  if (hasPredecessor && !isColdStart && prevRef === null) {
     return {
       kind: 'not_sent',
       outcome: 'failed',
@@ -171,7 +178,7 @@ export async function runAhpColleagueTurn(opts: {
       error: 'missing_or_malformed_predecessor_ref',
     }
   }
-  const isContinuation = prevRef !== null
+  const isContinuation = !isColdStart && prevRef !== null
   if (
     isContinuation &&
     assignment.predecessor &&
@@ -284,6 +291,50 @@ export async function runAhpColleagueTurn(opts: {
   // Per-thread action store keyed by opaque threadKey (never leaks host absolute paths).
   const threadKey = prevRef?.threadKey ?? safeThread
   const actionStore = join(runsDir, 'threads', threadKey, 'ahp-action-store')
+
+  // If a warm continuation targets an AHP session that has already been
+  // disposed locally (.disposed/<sha256(session)>.json), fail closed with a
+  // typed error so the caller can explicitly retry with --cold.
+  if (isContinuation && prevRef) {
+    const opId =
+      typeof prevRef.assignmentRef.operation === 'string'
+        ? prevRef.assignmentRef.operation
+        : undefined
+    const opKey =
+      typeof prevRef.assignmentRef.key === 'string'
+        ? prevRef.assignmentRef.key
+        : undefined
+    if (opId && opKey) {
+      try {
+        const recRaw = await readFile(
+          join(actionStore, opId, 'record.json'),
+          'utf8',
+        )
+        const rec = JSON.parse(recRaw) as {
+          readonly actions?: Readonly<
+            Record<string, { readonly session?: unknown }>
+          >
+        }
+        const sessionUri = rec.actions?.[opKey]?.session
+        if (typeof sessionUri === 'string' && sessionUri.length > 0) {
+          const digest = createHash('sha256').update(sessionUri).digest('hex')
+          if (existsSync(join(actionStore, '.disposed', `${digest}.json`))) {
+            return {
+              kind: 'not_sent',
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary:
+                'Predecessor AHP host session was already disposed/reaped. Re-run review with --cold to continue in a fresh session.',
+              error: 'predecessor_resource_reaped',
+            }
+          }
+        }
+      } catch {
+        // Ignore missing/unreadable record here; native action launch will enforce fail-closed.
+      }
+    }
+  }
+
   await mkdir(actionStore, { recursive: true, mode: 0o700 })
 
   // Address the native action journal by assignmentId alone (not attemptId)
@@ -298,7 +349,7 @@ export async function runAhpColleagueTurn(opts: {
   const launchPath = join(runDir, 'launch.json')
   const resultReqPath = join(runDir, 'result-req.json')
   const statusReqPath = join(runDir, 'status-req.json')
-  const promptText = `${assignment.brief.summary}${artifactLines}\n`
+  const promptText = formatAssignmentPrompt(assignment, artifactLines)
 
   let launchPayload: Record<string, unknown>
 

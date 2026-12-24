@@ -234,7 +234,7 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
   },
   review: {
     usage:
-      'review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--next-assignment-id <id>] [--json]',
+      'review <threadId> --verdict <msgId> --decision accepted|rejected|needs_followup --notes <text> [--followup <text>] [--cold] [--machine <id>] [--next-assignment-id <id>] [--json]',
     summary: 'Record an independent coordinator review on a Board verdict',
     valueFlags: new Set([
       ...COMMON_CONTEXT_VALUE_FLAGS,
@@ -242,6 +242,7 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
       '--decision',
       '--notes',
       '--followup',
+      '--machine',
       '--next-assignment-id',
     ]),
     showInGlobalHelp: true,

@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/glade-board-protocol/collaboration'
@@ -5,11 +6,20 @@ import type { VerifiedBackendAttestation } from '@gladeai/glade-board-protocol/d
 import { runAhpColleagueTurn, runAhpSavedAssignmentTurn } from './ahp-runner.ts'
 import { resolveCheckpointChain } from './checkpoint-chain.ts'
 import {
+  CodexPredecessorReapedError,
   resolveCodexPredecessor,
   type CodexResume,
 } from './codex-predecessor.ts'
 import { runNativeProviderTurn } from './native-runner.ts'
 import { mergeProjectPolicies } from './policies.ts'
+import {
+  formatAssignmentPrompt,
+  isColdStartPredecessor,
+  loadWarmWorktreeState,
+  saveWarmWorktreeState,
+  verifyColdStartPredecessor,
+  verifyNativeWarmPredecessor,
+} from './predecessor.ts'
 import { defaultMachineId } from './presence.ts'
 import { runSubprocess, sanitizedEnv } from './subprocess.ts'
 import {
@@ -34,6 +44,7 @@ import {
   exportWorktreeCheckpoint,
   materializeAttemptWorktree,
   unpinCheckpointRef,
+  verifyWorktreeTree,
   type CheckpointChainHop,
   type MaterializedWorktree,
 } from './worktree.ts'
@@ -444,6 +455,22 @@ export function createAgentDelegationExecutor(
       const safeAttempt = attemptId.replace(/[^a-zA-Z0-9_-]/g, '_')
       let runDir = join(runsDir, safeAssignment, safeAttempt)
       let codexResume: CodexResume | undefined
+      let nativeWarmResumeDir: string | undefined
+      const isColdStart = isColdStartPredecessor(assignment)
+
+      if (isColdStart) {
+        const verified = await verifyColdStartPredecessor(request)
+        if (!verified.ok) {
+          return {
+            kind: 'not_sent',
+            outcome: 'failed',
+            hasWrittenReply: false,
+            summary: verified.summary,
+            error: verified.code,
+          }
+        }
+      }
+
       if (target.backend === 'codex') {
         try {
           if (
@@ -456,7 +483,7 @@ export function createAgentDelegationExecutor(
           }
           await mkdir(runsDir, { recursive: true, mode: 0o700 })
           const root = await realpath(runsDir)
-          if (assignment.predecessor) {
+          if (assignment.predecessor && !isColdStart) {
             codexResume = await resolveCodexPredecessor(request, root, attested)
           }
           const parent = join(root, safeAssignment)
@@ -466,15 +493,40 @@ export function createAgentDelegationExecutor(
           runDir = join(parent, safeAttempt)
           await mkdir(runDir, { mode: 0o700 })
         } catch (err) {
+          const isReaped = err instanceof CodexPredecessorReapedError
           return {
             kind: 'not_sent',
             outcome: 'failed',
             hasWrittenReply: false,
             summary: err instanceof Error ? err.message : String(err),
-            error: 'unsafe_codex_run',
+            error: isReaped
+              ? 'predecessor_resource_reaped'
+              : 'unsafe_codex_run',
           }
         }
       } else {
+        if (
+          (target.backend === 'claude' || target.backend === 'google') &&
+          assignment.predecessor &&
+          !isColdStart
+        ) {
+          const verified = await verifyNativeWarmPredecessor(
+            request,
+            runsDir,
+            attested,
+            target.backend,
+          )
+          if (!verified.ok) {
+            return {
+              kind: 'not_sent',
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary: verified.summary,
+              error: verified.code,
+            }
+          }
+          nativeWarmResumeDir = verified.resumeDir
+        }
         await mkdir(runDir, { recursive: true, mode: 0o700 })
       }
 
@@ -484,7 +536,7 @@ export function createAgentDelegationExecutor(
         : ''
       await writeFile(
         taskFile,
-        `${assignment.brief.summary}${artifactLines}\n`,
+        formatAssignmentPrompt(assignment, artifactLines),
         { mode: 0o600 },
       )
 
@@ -513,52 +565,109 @@ export function createAgentDelegationExecutor(
 
       let workspace = resolvedWs.workspace
       let materialized: MaterializedWorktree | undefined
+      let reusedWarmWorktree = false
       const attemptKey = `${safeAssignment}-${safeAttempt}`
       const checkpointPinRef = checkpointPinRefForKey(attemptKey)
       if (assignment.project.workspaceMode === 'worktree') {
-        try {
-          let inputCheckpointChain: CheckpointChainHop[] | undefined
-          if (assignment.project.inputCheckpoint) {
-            if (!request.downloadAttachment) {
-              throw new Error(
-                'BoardHandle does not support download(); cannot materialize inbound checkpoint.',
-              )
-            }
-            const chain = await resolveCheckpointChain({
-              target: assignment.project.inputCheckpoint,
-              thread: request.thread,
-              readThread: request.readThread,
-            })
-            inputCheckpointChain = []
-            for (const hop of chain) {
-              const bundleBytes = await request.downloadAttachment(
-                hop.attachmentId,
-              )
-              inputCheckpointChain.push({
-                bundleBytes,
-                sha256: hop.sha256,
-                commitOid: hop.commitOid,
-              })
+        if (assignment.predecessor && !isColdStart) {
+          const priorWt = await loadWarmWorktreeState(
+            runsDir,
+            assignment.predecessor.conversationRef,
+          )
+          if (!priorWt || !existsSync(priorWt.worktreeDir)) {
+            return {
+              kind: 'not_sent',
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary:
+                'Warm predecessor worktree directory is no longer present on disk (reaped or expired). Re-run review with --cold to continue in a fresh worktree.',
+              error: 'predecessor_resource_reaped',
             }
           }
-          materialized = await materializeAttemptWorktree({
-            gladeRootDir: options.gladeRootDir ?? dirname(runsDir),
-            projectName: assignment.project.name,
-            sourceRepoPath: resolvedWs.workspace,
-            attemptKey,
-            revision: assignment.project.revision,
-            inputCheckpointChain,
-            pinRef: checkpointPinRef,
-            signal,
-          })
-          workspace = materialized.worktreeDir
-        } catch (err) {
-          return {
-            kind: 'not_sent',
-            outcome: 'failed',
-            hasWrittenReply: false,
-            summary: `Failed to materialize isolated worktree: ${err instanceof Error ? err.message : String(err)}`,
-            error: 'worktree_materialize_failed',
+          const expectedCommit =
+            assignment.project.inputCheckpoint?.commitOid ?? priorWt.baseOid
+          const expectedTree =
+            assignment.project.inputCheckpoint?.treeOid ?? priorWt.treeOid
+          try {
+            const verified = await verifyWorktreeTree({
+              bareDir: priorWt.bareDir,
+              worktreeDir: priorWt.worktreeDir,
+              expectedTreeOid: expectedTree,
+              baseCommit: expectedCommit,
+              signal,
+            })
+            if (!verified.matches) {
+              return {
+                kind: 'not_sent',
+                outcome: 'failed',
+                hasWrittenReply: false,
+                summary: `Retained warm worktree drifted from expected checkpoint tree (expected ${verified.expectedTreeOid}, got ${verified.actualTreeOid}; fail-closed).`,
+                error: 'worktree_drift_detected',
+              }
+            }
+            materialized = {
+              bareDir: priorWt.bareDir,
+              worktreeDir: priorWt.worktreeDir,
+              baseOid: expectedCommit,
+              treeOid: verified.actualTreeOid,
+              ...(priorWt.pinnedRef ? { pinnedRef: priorWt.pinnedRef } : {}),
+            }
+            reusedWarmWorktree = true
+            workspace = materialized.worktreeDir
+          } catch (err) {
+            return {
+              kind: 'not_sent',
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary: `Failed to verify retained warm worktree: ${err instanceof Error ? err.message : String(err)}`,
+              error: 'worktree_verify_failed',
+            }
+          }
+        } else {
+          try {
+            let inputCheckpointChain: CheckpointChainHop[] | undefined
+            if (assignment.project.inputCheckpoint) {
+              if (!request.downloadAttachment) {
+                throw new Error(
+                  'BoardHandle does not support download(); cannot materialize inbound checkpoint.',
+                )
+              }
+              const chain = await resolveCheckpointChain({
+                target: assignment.project.inputCheckpoint,
+                thread: request.thread,
+                readThread: request.readThread,
+              })
+              inputCheckpointChain = []
+              for (const hop of chain) {
+                const bundleBytes = await request.downloadAttachment(
+                  hop.attachmentId,
+                )
+                inputCheckpointChain.push({
+                  bundleBytes,
+                  sha256: hop.sha256,
+                  commitOid: hop.commitOid,
+                })
+              }
+            }
+            materialized = await materializeAttemptWorktree({
+              gladeRootDir: options.gladeRootDir ?? dirname(runsDir),
+              projectName: assignment.project.name,
+              sourceRepoPath: resolvedWs.workspace,
+              attemptKey,
+              revision: assignment.project.revision,
+              inputCheckpointChain,
+              pinRef: checkpointPinRef,
+              signal,
+            })
+            workspace = materialized.worktreeDir
+          } catch (err) {
+            return {
+              kind: 'not_sent',
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary: `Failed to materialize isolated worktree: ${err instanceof Error ? err.message : String(err)}`,
+              error: 'worktree_materialize_failed',
+            }
           }
         }
       }
@@ -618,6 +727,7 @@ export function createAgentDelegationExecutor(
             workspace,
             workspaceSource: resolvedWs.source,
             codexResume,
+            nativeWarmResumeDir,
             desktopMcpPath,
             env,
             signal,
@@ -675,7 +785,48 @@ export function createAgentDelegationExecutor(
             { mode: 0o600 },
           )
         }
+        const persistWorktreeForWarmFollowUp = async (
+          handle: WorktreeRetentionHandle | undefined,
+          conversationRef: string | undefined,
+        ) => {
+          if (!handle || !handle.retain) return
+          const targetDirs: string[] = [runDir]
+          if (conversationRef) {
+            try {
+              const parsed = JSON.parse(conversationRef) as {
+                readonly threadKey?: unknown
+              }
+              if (
+                typeof parsed.threadKey === 'string' &&
+                parsed.threadKey.length > 0 &&
+                !parsed.threadKey.includes('/') &&
+                !parsed.threadKey.includes('\\') &&
+                !parsed.threadKey.includes('..')
+              ) {
+                targetDirs.push(
+                  join(
+                    runsDir,
+                    'threads',
+                    parsed.threadKey,
+                    'ahp-action-store',
+                  ),
+                )
+              }
+            } catch {
+              // Non-AHP opaque conversationRef uses runDir directly.
+            }
+          }
+          await saveWarmWorktreeState(targetDirs, {
+            version: 1,
+            bareDir: handle.bareDir,
+            worktreeDir: handle.worktreeDir,
+            baseOid: handle.baseOid,
+            treeOid: handle.treeOid,
+            ...(handle.pinnedRef ? { pinnedRef: handle.pinnedRef } : {}),
+          })
+        }
         const turnResult = await executeInWorkspace(desktopMcpPath)
+        const activePinRef = materialized?.pinnedRef ?? checkpointPinRef
         if (
           materialized &&
           !signal.aborted &&
@@ -688,21 +839,31 @@ export function createAgentDelegationExecutor(
               worktreeDir: materialized.worktreeDir,
               baseOid: materialized.baseOid,
               message: `glade-board checkpoint ${assignment.assignmentId} (${attemptId})`,
-              pinRef: checkpointPinRef,
+              pinRef: activePinRef,
               signal,
             })
             if (checkpointExport) {
+              const worktree = makeWorktreeHandle(true, {
+                baseOid: checkpointExport.commitOid,
+                treeOid: checkpointExport.treeOid,
+                pinnedRef: checkpointExport.pinnedRef ?? activePinRef,
+              })
+              await persistWorktreeForWarmFollowUp(
+                worktree,
+                turnResult.conversationRef,
+              )
               return {
                 ...turnResult,
                 checkpointExport,
-                worktree: makeWorktreeHandle(true, {
-                  baseOid: checkpointExport.commitOid,
-                  treeOid: checkpointExport.treeOid,
-                  pinnedRef: checkpointExport.pinnedRef ?? checkpointPinRef,
-                }),
+                worktree,
               }
             }
           } catch (err) {
+            const worktree = makeWorktreeHandle(true)
+            await persistWorktreeForWarmFollowUp(
+              worktree,
+              turnResult.conversationRef,
+            )
             return {
               kind: 'terminal',
               outcome: 'failed',
@@ -710,24 +871,32 @@ export function createAgentDelegationExecutor(
               summary: `Worker completed turn but checkpoint export was refused: ${err instanceof Error ? err.message : String(err)}`,
               conversationRef: turnResult.conversationRef,
               artifactRefs: turnResult.artifactRefs,
-              worktree: makeWorktreeHandle(true),
+              worktree,
               error: 'checkpoint_export_failed',
             }
           }
         }
-        const shouldRetain =
-          turnResult.kind === 'terminal'
+        const shouldRetain = reusedWarmWorktree
+          ? true
+          : turnResult.kind === 'terminal'
             ? true
             : turnResult.kind === 'uncertain'
               ? turnResult.retainWorktree !== false
               : false
         const worktree = makeWorktreeHandle(shouldRetain)
+        if (turnResult.kind !== 'not_sent') {
+          await persistWorktreeForWarmFollowUp(
+            worktree,
+            turnResult.conversationRef,
+          )
+        }
         return worktree ? { ...turnResult, worktree } : turnResult
       } catch (err) {
         if (
-          target.backend === 'ahp' &&
-          target.kind === 'colleague' &&
-          signal.aborted
+          reusedWarmWorktree ||
+          (target.backend === 'ahp' &&
+            target.kind === 'colleague' &&
+            signal.aborted)
         ) {
           retainWorktreeOnThrow = true
         }
