@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 236" width="680" height="236" role="img" aria-labelledby="title desc">
+  <title id="title">Consumption versus explicit judgment in RFC 0007</title>
+  <desc id="desc">After a worker posts glade.verdict@1 and holds the task in blocked awaiting_review, clean coordinator-reviewed turns settle automatically when the owning coordinator calls board_inspect with role owner, posting glade.receipt@1 and completing the task; any later needs_followup review starts a linked Round 2 task with a predecessor link. Human-reviewed threads and abnormal outcomes remain held for explicit board_review, where needs_followup reopens Round 2 in place on the same thread.</desc>
+  <style>
+    :root {
+      --paper: #f8f6f1;
+      --surface: #f2efe8;
+      --ink: #1e1c1a;
+      --ink2: #57524c;
+      --ink3: #6e675f;
+      --hair: #e2ddd3;
+      --teal: #1b6460;
+      --warn: #9a3412;
+      --serif: "Iowan Old Style", "Palatino Linotype", Georgia, "Liberation Serif", serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, "Liberation Sans", sans-serif;
+      --mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #161513;
+        --surface: #1d1b18;
+        --ink: #ece7de;
+        --ink2: #ada69b;
+        --ink3: #958e83;
+        --hair: #2d2a25;
+        --teal: #62b8b2;
+        --warn: #e07a3f;
+      }
+    }
+    text { font: 12px var(--sans); fill: var(--ink2); }
+    .heading { font: 600 15.5px var(--serif); fill: var(--ink); }
+    .code { font: 10.5px var(--mono); }
+    .label { font: 600 9.5px var(--mono); letter-spacing: 1.2px; fill: var(--ink3); }
+    .edge { font: 10px var(--mono); fill: var(--ink3); }
+    .ink { fill: var(--ink); }
+    .teal { fill: var(--teal); }
+    .rust { fill: var(--warn); }
+    .rule { fill: none; stroke: var(--hair); }
+  </style>
+  <rect width="680" height="236" fill="var(--paper)"/>
+
+  <!-- Header rule -->
+  <path class="rule" d="M0 15.5H238 M442 15.5H680"/>
+  <text class="label" x="340" y="19" text-anchor="middle">CONSUMPTION VS. JUDGMENT</text>
+
+  <!-- Left entry: worker posts verdict and holds -->
+  <g>
+    <text class="label" x="0" y="106">WORKER DELIVERY</text>
+    <text class="heading" x="0" y="128">Posts <tspan class="code ink">glade.verdict@1</tspan></text>
+    <text x="0" y="147">Held in <tspan class="code">awaiting_review</tspan></text>
+  </g>
+
+  <!-- Clean two-way fork from awaiting_review -->
+  <g fill="none" stroke-width="2.5" stroke-linecap="round">
+    <path stroke="var(--teal)" d="M154 124 C184 124 184 72 210 72"/>
+    <path stroke="var(--warn)" d="M154 124 C184 124 184 184 210 184"/>
+  </g>
+  <path class="teal" d="M207 67 L217 72 207 77 Z"/>
+  <path class="rust" d="M207 179 L217 184 207 189 Z"/>
+
+  <!-- Subtle horizontal divider between the two tracks -->
+  <path class="rule" d="M224 128.5H680"/>
+
+  <!-- Upper track: coordinator read-to-settle -->
+  <g>
+    <text class="label teal" x="224" y="54">COORDINATOR · CLEAN TURN</text>
+    <text class="code ink" x="224" y="75">board_inspect(role: 'owner')</text>
+    <text x="224" y="95">Posts <tspan class="code teal">glade.receipt@1</tspan> → <tspan class="code">completed</tspan></text>
+
+    <path fill="none" stroke="var(--teal)" stroke-width="1.8" d="M432 72H508"/>
+    <path class="teal" d="M504 67.5 L513 72 504 76.5 Z"/>
+    <text class="edge" x="472" y="63" text-anchor="middle">needs_followup</text>
+
+    <text class="heading" x="522" y="75">Linked Round 2</text>
+    <text x="522" y="95">New thread + predecessor</text>
+  </g>
+
+  <!-- Lower track: explicit judgment gate -->
+  <g>
+    <text class="label rust" x="224" y="166">HUMAN OR ABNORMAL OUTCOME</text>
+    <text class="heading" x="224" y="187">Remains held for review</text>
+    <text x="224" y="207">Human inbox · failed · interrupted</text>
+
+    <path fill="none" stroke="var(--warn)" stroke-width="1.8" d="M432 184H508"/>
+    <path class="rust" d="M504 179.5 L513 184 504 188.5 Z"/>
+    <text class="edge" x="472" y="175" text-anchor="middle">needs_followup</text>
+
+    <text class="heading" x="522" y="187">In-place Round 2</text>
+    <text x="522" y="207">Same thread reopened</text>
+  </g>
+</svg>

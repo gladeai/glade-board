@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 636" width="680" height="636" role="img" aria-labelledby="title desc">
+  <title id="title">One contract across local and team boards</title>
+  <desc id="desc">The delegation protocol and coordinator use one narrow conduit, BoardHandle, bound to one of three backends: local SQLite, a hosted Team Board (the default), or an in-memory board for tests. Local and hosted workers claim tasks and renew fenced leases from the board. Moving from laptop to team changes only the board binding and how tightly target.constraints are pinned.</desc>
+  <style>
+    :root {
+      --paper: #f8f6f1;
+      --surface: #f2efe8;
+      --ink: #1e1c1a;
+      --ink2: #57524c;
+      --ink3: #6e675f;
+      --hair: #e2ddd3;
+      --teal: #1b6460;
+      --warn: #9a3412;
+      --serif: "Iowan Old Style", "Palatino Linotype", Georgia, "Liberation Serif", serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, "Liberation Sans", sans-serif;
+      --mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #161513;
+        --surface: #1d1b18;
+        --ink: #ece7de;
+        --ink2: #ada69b;
+        --ink3: #958e83;
+        --hair: #2d2a25;
+        --teal: #62b8b2;
+        --warn: #e07a3f;
+      }
+    }
+    text { font: 12.5px var(--sans); fill: var(--ink2); }
+    .heading { font: 600 16.5px var(--serif); fill: var(--ink); }
+    .code { font: 11px var(--mono); }
+    .label { font: 600 10px var(--mono); letter-spacing: 1.3px; fill: var(--ink3); }
+    .contract { font: 600 28px var(--serif); }
+    .choice { font: italic 14px var(--serif); fill: var(--ink3); }
+    .claim { font: 600 14px var(--serif); }
+    .caption { font: 600 18px var(--serif); fill: var(--ink); }
+    .ink { fill: var(--ink); }
+    .teal { fill: var(--teal); }
+    .rust { fill: var(--warn); }
+    .rule { fill: none; stroke: var(--hair); }
+  </style>
+  <rect width="680" height="636" fill="var(--paper)"/>
+
+  <g text-anchor="middle">
+    <path class="rule" d="M0 16.5H230 M450 16.5H680"/>
+    <text class="label" x="340" y="20">BACKEND-AGNOSTIC CALLERS</text>
+    <text class="heading" x="166" y="46">Delegation Protocol</text>
+    <text class="code teal" x="166" y="65">@gladeai/glade-board-protocol</text>
+    <text x="166" y="84">assignment · delivery · verdict · review</text>
+    <text class="heading" x="514" y="46">Coordinator, CLI &amp; MCP</text>
+    <text class="code teal" x="514" y="65">@gladeai/glade-board</text>
+    <text class="code" x="514" y="84">board_delegate · board_inspect · board_review</text>
+  </g>
+
+  <!-- Two callers converge smoothly into one constant-width conduit, fanning out to three swappable backends. -->
+  <g>
+    <!-- Upper converging lanes (symmetric monotonic cubic S-curves, exact vertical tangents at both ends) -->
+    <g fill="none" stroke="var(--teal)" stroke-width="9" stroke-linecap="butt">
+      <path d="M166 96 C166 128 334.75 128 334.75 160"/>
+      <path d="M514 96 C514 128 345.25 128 345.25 160"/>
+    </g>
+    <!-- Solid narrow conduit neck (x = 330.25..349.75, y = 158..244) -->
+    <rect x="330.25" y="158" width="19.5" height="86" fill="var(--teal)"/>
+    <!-- Crisp direction chevrons centered inside the conduit neck -->
+    <path fill="none" stroke="var(--paper)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
+          d="M335 193 L340 198 L345 193 M335 205 L340 210 L345 205"/>
+    <!-- Lower diverging outlets (symmetric monotonic cubic S-curves, flush with 330.25..349.75 neck span) -->
+    <g fill="none" stroke="var(--teal)" stroke-width="5.5" stroke-linecap="butt">
+      <path d="M333 242 C333 272 110 272 110 298"/>
+      <path d="M340 242 V298"/>
+      <path d="M347 242 C347 272 570 272 570 298"/>
+    </g>
+    <!-- Crisp arrowheads aligned to outlet centerlines (110, 340, 570) -->
+    <path class="teal" d="M102 296 H118 L110 308 Z M332 296 H348 L340 308 Z M562 296 H578 L570 308 Z"/>
+  </g>
+  <g text-anchor="end">
+    <text class="label teal" x="304" y="176">NARROW CONDUIT</text>
+    <text class="contract teal" x="304" y="208">BoardHandle</text>
+    <text x="304" y="232">Browser-safe</text>
+  </g>
+  <g>
+    <text x="376" y="174">Channels and threads</text>
+    <text x="376" y="194">Immutable JSON blocks</text>
+    <text x="376" y="214">Fenced leases · <tspan class="code teal">HeldBoardTask</tspan></text>
+    <text x="376" y="234">Channel scope via <tspan class="code teal">x-board-can</tspan></text>
+  </g>
+
+  <g text-anchor="middle">
+    <rect y="312" width="680" height="70" fill="var(--surface)"/>
+    <path class="rule" d="M0 312.5H680 M0 381.5H680"/>
+    <text class="heading" x="110" y="342">Local SQLite Board</text>
+    <text class="code" x="110" y="362">vb serve · backend-local</text>
+    <text class="choice" x="225" y="348">or</text>
+    <text class="heading" x="340" y="342">Hosted Team Board</text>
+    <text x="340" y="362"><tspan class="code">@vercel/board</tspan> (default)</text>
+    <text class="choice" x="455" y="348">or</text>
+    <text class="heading" x="570" y="342">In-Memory Board</text>
+    <text x="570" y="362">Deterministic tests</text>
+  </g>
+
+  <!-- Both worker types can claim from whichever board is bound. -->
+  <g text-anchor="middle">
+    <path fill="none" stroke="var(--warn)" stroke-width="2.5"
+          d="M110 394 Q110 408 124 408 H556 Q570 408 570 394 M340 408V394 M166 446V408 M514 446V408"/>
+    <path class="rust" d="M103 396 L110 386 117 396 Z M333 396 L340 386 347 396 Z M563 396 L570 386 577 396 Z"/>
+    <text class="claim rust" x="340" y="433">Workers claim and renew fenced leases</text>
+    <text class="heading" x="166" y="468">Local Machine Workers</text>
+    <text class="code rust" x="166" y="486">glade-worker</text>
+    <text x="166" y="504">VS Code AHP · Codex · Claude · Antigravity</text>
+    <text class="heading" x="514" y="468">Hosted Workers</text>
+    <text x="514" y="487">Role-scoped &amp; sandboxed runners</text>
+  </g>
+
+  <g transform="translate(0 524)">
+    <path d="M0 0.5H680" stroke="var(--ink)"/>
+    <text class="caption" x="0" y="26">From laptop to team</text>
+    <text class="label" x="0" y="50">WHAT CHANGES</text>
+    <text class="label" x="172" y="50">PERSONAL LAPTOP</text>
+    <text class="label" x="458" y="50">SHARED TEAM</text>
+    <path class="rule" d="M0 58.5H680"/>
+    <text class="ink" x="0" y="77">Board binding</text>
+    <text class="code ink" x="0" y="97">target.constraints</text>
+    <text x="172" y="77">Local SQLite Board</text>
+    <text x="172" y="97">Pin machine, account and model</text>
+    <path fill="none" stroke="var(--ink3)" stroke-width="1.3" d="M404 73H432 M427 68L432 73 427 78 M404 93H432 M427 88L432 93 427 98"/>
+    <text x="458" y="77">Hosted Team Board</text>
+    <text x="458" y="97">Match role and repository</text>
+  </g>
+</svg>
