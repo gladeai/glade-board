@@ -714,7 +714,7 @@ pub(super) async fn run(store: &Store, req: DisposeRequest) -> Result<Value> {
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::action::{Start, read, tests::{setup, terminal}};
