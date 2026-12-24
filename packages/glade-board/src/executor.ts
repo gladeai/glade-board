@@ -3,14 +3,13 @@ import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { AttestedWorker } from '@gladeai/glade-board-protocol/collaboration'
 import type { VerifiedBackendAttestation } from '@gladeai/glade-board-protocol/desktop'
-import { runAhpColleagueTurn, runAhpSavedAssignmentTurn } from './ahp-runner.ts'
+import { PROVIDER_ADAPTERS } from './backend-adapters.ts'
 import { resolveCheckpointChain } from './checkpoint-chain.ts'
 import {
   CodexPredecessorReapedError,
   resolveCodexPredecessor,
   type CodexResume,
 } from './codex-predecessor.ts'
-import { runNativeProviderTurn } from './native-runner.ts'
 import { mergeProjectPolicies } from './policies.ts'
 import {
   formatAssignmentPrompt,
@@ -674,74 +673,31 @@ export function createAgentDelegationExecutor(
 
       const executeInWorkspace = async (
         desktopMcpPath: string | undefined,
-      ): Promise<TurnExecutionResult> => {
-        if (target.backend === 'ahp' && target.kind === 'colleague') {
-          return runAhpColleagueTurn({
-            target,
-            binaryPath,
-            runsDir,
-            runDir,
-            threadId,
-            readThread: request.readThread,
-            machine: attested.machine,
-            safeThread,
-            safeAssignment,
-            assignment,
-            artifactLines,
-            workspace,
-            desktopMcpPath,
-            env,
-            signal,
-            onProviderDegraded: options.onProviderDegraded,
-          })
-        }
-
-        if (target.backend === 'ahp' && target.kind === 'saved_assignment') {
-          return runAhpSavedAssignmentTurn({
-            target,
-            binaryPath,
-            configPath,
-            taskFile,
-            workspace,
-            env,
-            signal,
-          })
-        }
-
-        if (
-          target.backend === 'claude' ||
-          target.backend === 'google' ||
-          target.backend === 'codex'
-        ) {
-          return runNativeProviderTurn({
-            target: target as DelegationTarget & {
-              readonly backend: 'claude' | 'google' | 'codex'
-            },
-            binaryPath,
-            runsDir,
-            runDir,
-            safeAssignment,
-            safeAttempt,
-            taskFile,
-            assignment,
-            workspace,
-            workspaceSource: resolvedWs.source,
-            codexResume,
-            nativeWarmResumeDir,
-            desktopMcpPath,
-            env,
-            signal,
-          })
-        }
-
-        return {
-          kind: 'not_sent',
-          outcome: 'failed',
-          hasWrittenReply: false,
-          summary: `Unsupported target configuration for "${target.name}".`,
-          error: `Backend "${target.backend}" with kind "${target.kind}" is not executable by this adapter.`,
-        }
-      }
+      ): Promise<TurnExecutionResult> =>
+        PROVIDER_ADAPTERS[target.backend].executeTurn({
+          target,
+          binaryPath,
+          configPath,
+          runsDir,
+          runDir,
+          threadId,
+          readThread: request.readThread,
+          machine: attested.machine,
+          safeThread,
+          safeAssignment,
+          safeAttempt,
+          taskFile,
+          assignment,
+          artifactLines,
+          workspace,
+          workspaceSource: resolvedWs.source,
+          codexResume,
+          nativeWarmResumeDir,
+          desktopMcpPath,
+          env,
+          signal,
+          onProviderDegraded: options.onProviderDegraded,
+        })
 
       let desktopMcpPath: string | undefined
       let retainWorktreeOnThrow = false

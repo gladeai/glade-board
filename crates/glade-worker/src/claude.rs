@@ -39,7 +39,8 @@ const HELP: &str = "Usage: glade-worker claude <command> [options]\n\n\
   status    --run-dir ABS\n\
   wait      --run-dir ABS [--timeout-seconds N]\n\
   review    --run-dir ABS --note TEXT\n\
-  reconcile --run-dir ABS --note TEXT [--assume-owner-dead]\n\n\
+  reconcile --run-dir ABS --note TEXT [--assume-owner-dead]\n\
+  dispose   --run-dir ABS --session-id UUID [--claude-dir ABS] [--expected-turns N] [--dry-run|--apply]\n\n\
 Exit codes: 0 ok, 1 delegate failed/rejected, 2 usage/refused, 3 wait timeout, 4 owner dead/unknown (reconcile).\n\
 See docs/claude.md in the glade-board repository.\n";
 
@@ -211,7 +212,9 @@ fn parse_args(cmd: &str, argv: &[String]) -> Result<ParsedArgs, String> {
         let Some(key) = raw.strip_prefix("--") else {
             return Err(format!("unknown argument {raw} for {cmd}"));
         };
-        if key == "assume-owner-dead" && cmd == "reconcile" {
+        if (key == "assume-owner-dead" && cmd == "reconcile")
+            || (matches!(key, "dry-run" | "apply") && cmd == "dispose")
+        {
             out.flags.insert(key.to_string());
             i += 1;
             continue;
@@ -237,7 +240,8 @@ fn parse_args(cmd: &str, argv: &[String]) -> Result<ParsedArgs, String> {
             | ("status", "run-dir")
             | ("wait", "run-dir" | "timeout-seconds")
             | ("review", "run-dir" | "note")
-            | ("reconcile", "run-dir" | "note") => {
+            | ("reconcile", "run-dir" | "note")
+            | ("dispose", "run-dir" | "session-id" | "claude-dir" | "expected-turns") => {
                 if out.singles.contains_key(key) {
                     return Err(format!("{raw} given twice"));
                 }
@@ -1114,13 +1118,308 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
                 "live mid-turn steer is not supported by the bounded native claude runner; use --resume-from for a follow-up turn ({DELIVERY_NOTE})"
             ))
         }
+        "dispose" => cmd_dispose(&o),
         _ => Err(format!("unknown claude command {cmd:?}; see --help")),
     }
+}
+
+fn default_claude_dir() -> PathBuf {
+    env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::service::user_home_dir().join(".claude"))
+}
+
+fn is_glade_owned_claude_project_dir_name(dir_name: &str) -> bool {
+    let lower = dir_name.to_ascii_lowercase();
+    lower.contains("-glade-board-worktrees-")
+        || lower.contains("-gbw-")
+        || (lower.contains("-glade-board-runs-") && lower.ends_with("-scratch"))
+}
+
+fn count_claude_user_prompts(jsonl_path: &Path) -> Result<usize, String> {
+    let raw = fs::read_to_string(jsonl_path)
+        .map_err(|e| format!("cannot read Claude session transcript: {e}"))?;
+    let mut prompts = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        // Skip tool_result wrapper messages; count actual human/prompt user turns.
+        let is_tool_result = v
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr
+                        .iter()
+                        .all(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+            });
+        if !is_tool_result {
+            prompts += 1;
+        }
+    }
+    Ok(prompts)
+}
+
+fn derive_claude_lineage_turns(run_dir: &Path, intent: &Value) -> usize {
+    let mut count = 1usize;
+    let mut cur = intent
+        .get("resumeFrom")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let mut visited = HashSet::new();
+    visited.insert(run_dir.to_path_buf());
+    while let Some(prev) = cur {
+        if !visited.insert(prev.clone()) || count >= 64 {
+            break;
+        }
+        count += 1;
+        cur = read_json_opt(&prev.join("intent.json"))
+            .and_then(|v| v.get("resumeFrom").and_then(Value::as_str).map(PathBuf::from));
+    }
+    count
+}
+
+fn locate_claude_session_artifacts(
+    projects_dir: &Path,
+    session_id: &str,
+) -> Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> {
+    if !projects_dir.is_dir() {
+        return None;
+    }
+    let canon_root = fs::canonicalize(projects_dir).ok()?;
+    let entries = fs::read_dir(&canon_root).ok()?;
+    for entry in entries.flatten() {
+        let proj_dir = entry.path();
+        if !proj_dir.is_dir() {
+            continue;
+        }
+        let jsonl = proj_dir.join(format!("{session_id}.jsonl"));
+        let subdir = proj_dir.join(session_id);
+        let jsonl_exists = fs::symlink_metadata(&jsonl)
+            .ok()
+            .is_some_and(|m| m.is_file());
+        let subdir_exists = fs::symlink_metadata(&subdir)
+            .ok()
+            .is_some_and(|m| m.is_dir());
+        if !jsonl_exists && !subdir_exists {
+            continue;
+        }
+        let canon_proj = fs::canonicalize(&proj_dir).ok()?;
+        if !canon_proj.starts_with(&canon_root) || canon_proj == canon_root {
+            continue;
+        }
+        return Some((
+            canon_proj,
+            jsonl_exists.then_some(jsonl),
+            subdir_exists.then_some(subdir),
+        ));
+    }
+    None
+}
+
+/// Scoped, provenance-verified per-session disposal for delegated Claude Code
+/// turns. Deletes ONLY the verified `<uuid>.jsonl` and optional `<uuid>/`
+/// subagent directory under `<claude_dir>/projects/`, and `rmdir`s the
+/// enclosing project directory only when empty and positively proven to be a
+/// `glade-board` worktree or scratch path. Never touches `~/.claude.json` or
+/// sibling interactive session files, and never invokes `claude purge`.
+fn dispose_claude_session(
+    run_dir: &Path,
+    session_id: &str,
+    claude_dir: &Path,
+    expected_turns_override: Option<usize>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let parsed_uuid = Uuid::parse_str(session_id)
+        .map_err(|_| format!("invalid Claude session UUID: {session_id}"))?;
+    let canonical_id = parsed_uuid.to_string();
+
+    let receipt_path = run_dir.join(".disposed.json");
+    if let Some(existing) = read_json_opt(&receipt_path)
+        && existing["sessionId"].as_str() == Some(canonical_id.as_str())
+    {
+        return Ok(json!({
+            "outcome": "disposed",
+            "code": "already_disposed",
+            "sessionId": canonical_id,
+            "detail": "Session was already disposed locally.",
+        }));
+    }
+
+    let Some(intent) = read_json_opt(&run_dir.join("intent.json")) else {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "missing_intent",
+            "sessionId": canonical_id,
+            "detail": "Missing local intent.json; cannot prove session provenance.",
+        }));
+    };
+    let state = read_json_opt(&run_dir.join("state.json"));
+    let completion = read_json_opt(&run_dir.join("completion.json"));
+    let live = liveness(&intent, state.as_ref(), completion.as_ref());
+    if completion.is_none() || live == "active" {
+        return Ok(json!({
+            "outcome": if live == "active" { "still_active" } else { "unverified" },
+            "code": if live == "active" { "owner_running" } else { "non_terminal_run" },
+            "sessionId": canonical_id,
+            "detail": format!("Claude run is not terminal (liveness={live})."),
+        }));
+    }
+    let Some(completion) = completion else {
+        unreachable!();
+    };
+    if intent["sessionId"].as_str() != Some(canonical_id.as_str())
+        || completion["sessionId"].as_str() != Some(canonical_id.as_str())
+    {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "provenance_mismatch",
+            "sessionId": canonical_id,
+            "detail": "Requested sessionId does not match local intent.json / completion.json.",
+        }));
+    }
+
+    let projects_dir = claude_dir.join("projects");
+    let Some((proj_dir, jsonl_opt, subdir_opt)) =
+        locate_claude_session_artifacts(&projects_dir, &canonical_id)
+    else {
+        return Ok(json!({
+            "outcome": "not_found",
+            "code": "session_not_found",
+            "sessionId": canonical_id,
+            "detail": "Claude session transcript is not present under projects/.",
+        }));
+    };
+
+    let expected_turns =
+        expected_turns_override.unwrap_or_else(|| derive_claude_lineage_turns(run_dir, &intent));
+    if let Some(jsonl_path) = jsonl_opt.as_deref() {
+        // Guard against active or recently resumed interactive `claude --resume` turns.
+        if let (Ok(jsonl_meta), Ok(comp_meta)) = (
+            fs::metadata(jsonl_path),
+            fs::metadata(run_dir.join("completion.json")),
+        ) && let (Ok(jsonl_mtime), Ok(comp_mtime)) = (jsonl_meta.modified(), comp_meta.modified())
+        {
+            if let Ok(age) = std::time::SystemTime::now().duration_since(jsonl_mtime)
+                && age < Duration::from_secs(10)
+                && jsonl_mtime
+                    .duration_since(comp_mtime)
+                    .is_ok_and(|d| d > Duration::from_secs(5))
+            {
+                return Ok(json!({
+                    "outcome": "still_active",
+                    "code": "recently_modified",
+                    "sessionId": canonical_id,
+                    "detail": "Claude transcript was modified after completion; refusing to dispose.",
+                }));
+            }
+        }
+        let user_prompts = count_claude_user_prompts(jsonl_path)?;
+        if user_prompts > expected_turns {
+            return Ok(json!({
+                "outcome": "unverified",
+                "code": "externally_resumed",
+                "sessionId": canonical_id,
+                "detail": format!(
+                    "Claude transcript has {user_prompts} user turn(s), exceeding {expected_turns} locally recorded turn(s); refusing to dispose."
+                ),
+            }));
+        }
+    }
+
+    if dry_run {
+        return Ok(json!({
+            "outcome": "eligible",
+            "sessionId": canonical_id,
+            "projectDir": proj_dir,
+        }));
+    }
+
+    if let Some(jsonl_path) = jsonl_opt {
+        if let Err(e) = fs::remove_file(&jsonl_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Ok(json!({
+                "outcome": "partial_failure",
+                "code": "delete_transcript_failed",
+                "sessionId": canonical_id,
+                "detail": format!("Failed to delete {}: {e}", jsonl_path.display()),
+            }));
+        }
+    }
+    if let Some(subdir) = subdir_opt {
+        if let Err(e) = fs::remove_dir_all(&subdir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Ok(json!({
+                "outcome": "partial_failure",
+                "code": "delete_subagent_dir_failed",
+                "sessionId": canonical_id,
+                "detail": format!("Failed to delete {}: {e}", subdir.display()),
+            }));
+        }
+    }
+
+    // Remove enclosing project directory ONLY when completely empty AND
+    // positively proven to be a glade-board worktree or scratch directory.
+    let mut removed_empty_project_dir = false;
+    if let Some(dir_name) = proj_dir.file_name().and_then(|n| n.to_str())
+        && is_glade_owned_claude_project_dir_name(dir_name)
+        && fs::remove_dir(&proj_dir).is_ok()
+    {
+        removed_empty_project_dir = true;
+    }
+
+    let receipt = json!({
+        "version": 1,
+        "provider": "claude",
+        "sessionId": canonical_id,
+        "disposedAt": now_iso(),
+        "removedEmptyProjectDir": removed_empty_project_dir,
+    });
+    write_json_atomic(&receipt_path, &receipt)?;
+
+    Ok(json!({
+        "outcome": "disposed",
+        "sessionId": canonical_id,
+        "removedEmptyProjectDir": removed_empty_project_dir,
+    }))
+}
+
+fn cmd_dispose(o: &ParsedArgs) -> Result<i32, String> {
+    let run_dir = abs_path(need(o, "run-dir")?, "--run-dir")?;
+    let session_id = need(o, "session-id")?;
+    let claude_dir = match o.singles.get("claude-dir") {
+        Some(raw) => abs_path(raw, "--claude-dir")?,
+        None => default_claude_dir(),
+    };
+    let expected_turns = match o.singles.get("expected-turns") {
+        Some(raw) => Some(
+            raw.parse::<usize>()
+                .map_err(|_| format!("invalid --expected-turns: {raw}"))?,
+        ),
+        None => None,
+    };
+    let dry_run = !o.flags.contains("apply") || o.flags.contains("dry-run");
+    let res = dispose_claude_session(&run_dir, session_id, &claude_dir, expected_turns, dry_run)?;
+    println!("{res}");
+    Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn validates_claude_models_and_tool_lists() {
@@ -1152,5 +1451,103 @@ mod tests {
             parsed.singles.get("desktop-mcp").map(String::as_str),
             Some("/tmp/desktop-mcp.json")
         );
+    }
+
+    #[test]
+    fn claude_dispose_removes_verified_session_preserves_interactive_sibling_and_skips_externally_resumed() {
+        let tmp = tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude-home");
+        let run_dir = tmp.path().join("runs").join("assign-1").join("att-1").join("runner");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let delegated_id = "11111111-2222-3333-4444-555555555555";
+        let interactive_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        // 1. Shared interactive repo project dir: sibling interactive session MUST survive.
+        let shared_proj = claude_dir.join("projects").join("-srv-demo-Code-glade-board");
+        fs::create_dir_all(&shared_proj).unwrap();
+        fs::write(
+            shared_proj.join(format!("{delegated_id}.jsonl")),
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"delegated prompt\"}}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(shared_proj.join(delegated_id)).unwrap();
+        fs::write(shared_proj.join(delegated_id).join("sub.jsonl"), "{}\n").unwrap();
+        fs::write(
+            shared_proj.join(format!("{interactive_id}.jsonl")),
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"interactive human chat\"}}\n",
+        )
+        .unwrap();
+
+        write_json_atomic(
+            &run_dir.join("intent.json"),
+            &json!({"sessionId": delegated_id, "ownerPid": 999_999_999}),
+        )
+        .unwrap();
+        write_json_atomic(
+            &run_dir.join("completion.json"),
+            &json!({"sessionId": delegated_id, "ok": true}),
+        )
+        .unwrap();
+        fs::write(run_dir.join("final.txt"), "readable transcript survives\n").unwrap();
+
+        let dry = dispose_claude_session(&run_dir, delegated_id, &claude_dir, None, true).unwrap();
+        assert_eq!(dry["outcome"], "eligible");
+        assert!(shared_proj.join(format!("{delegated_id}.jsonl")).is_file());
+
+        let applied = dispose_claude_session(&run_dir, delegated_id, &claude_dir, None, false).unwrap();
+        assert_eq!(applied["outcome"], "disposed");
+        assert_eq!(applied["removedEmptyProjectDir"], false);
+        assert!(!shared_proj.join(format!("{delegated_id}.jsonl")).exists());
+        assert!(!shared_proj.join(delegated_id).exists());
+        // Interactive negative control + shared project dir + runs/ transcript MUST survive.
+        assert!(shared_proj.join(format!("{interactive_id}.jsonl")).is_file());
+        assert!(shared_proj.is_dir());
+        assert_eq!(
+            fs::read_to_string(run_dir.join("final.txt")).unwrap(),
+            "readable transcript survives\n"
+        );
+
+        // Repeat call is idempotent via .disposed.json receipt.
+        let repeat = dispose_claude_session(&run_dir, delegated_id, &claude_dir, None, false).unwrap();
+        assert_eq!(repeat["outcome"], "disposed");
+        assert_eq!(repeat["code"], "already_disposed");
+
+        // 2. Empty glade-board worktree project dir IS removed cleanly.
+        let wt_id = "22222222-3333-4444-5555-666666666666";
+        let wt_run = tmp.path().join("runs").join("assign-2").join("att-1").join("runner");
+        fs::create_dir_all(&wt_run).unwrap();
+        let wt_proj = claude_dir
+            .join("projects")
+            .join("-srv-demo--local-share-glade-board-worktrees-assign-wt-123");
+        fs::create_dir_all(&wt_proj).unwrap();
+        fs::write(
+            wt_proj.join(format!("{wt_id}.jsonl")),
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"worktree prompt\"}}\n",
+        )
+        .unwrap();
+        write_json_atomic(&wt_run.join("intent.json"), &json!({"sessionId": wt_id})).unwrap();
+        write_json_atomic(&wt_run.join("completion.json"), &json!({"sessionId": wt_id})).unwrap();
+        let wt_res = dispose_claude_session(&wt_run, wt_id, &claude_dir, None, false).unwrap();
+        assert_eq!(wt_res["outcome"], "disposed");
+        assert_eq!(wt_res["removedEmptyProjectDir"], true);
+        assert!(!wt_proj.exists());
+
+        // 3. Externally resumed session (extra user turn) MUST be skipped untouched.
+        let ext_id = "33333333-4444-5555-6666-777777777777";
+        let ext_run = tmp.path().join("runs").join("assign-3").join("att-1").join("runner");
+        fs::create_dir_all(&ext_run).unwrap();
+        fs::write(
+            shared_proj.join(format!("{ext_id}.jsonl")),
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"round 1\"}}\n\
+             {\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"human resumed interactively\"}}\n",
+        )
+        .unwrap();
+        write_json_atomic(&ext_run.join("intent.json"), &json!({"sessionId": ext_id})).unwrap();
+        write_json_atomic(&ext_run.join("completion.json"), &json!({"sessionId": ext_id})).unwrap();
+        let ext_res = dispose_claude_session(&ext_run, ext_id, &claude_dir, None, false).unwrap();
+        assert_eq!(ext_res["outcome"], "unverified");
+        assert_eq!(ext_res["code"], "externally_resumed");
+        assert!(shared_proj.join(format!("{ext_id}.jsonl")).is_file());
     }
 }

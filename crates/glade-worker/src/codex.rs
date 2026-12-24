@@ -16,6 +16,10 @@ pub fn run(
     bound_model: Option<&str>,
     bound_codex_home: Option<&str>,
 ) -> Result<i32, String> {
+    if args.first().map(String::as_str) == Some("dispose") {
+        return cmd_dispose(&args[1..], bound_codex_home);
+    }
+
     let mut subcmd = None;
     let mut task_path: Option<PathBuf> = None;
     let mut run_dir: Option<PathBuf> = None;
@@ -841,5 +845,346 @@ pub(crate) fn default_codex_home() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
+    }
+}
+
+fn cmd_dispose(args: &[String], bound_codex_home: Option<&str>) -> Result<i32, String> {
+    let mut run_dir: Option<PathBuf> = None;
+    let mut thread_id: Option<String> = None;
+    let mut codex_home: Option<PathBuf> = bound_codex_home.map(PathBuf::from);
+    let mut codex_bin = "codex".to_string();
+    let mut apply = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: glade-worker codex dispose --run-dir ABS --thread-id UUID [--codex-home ABS] [--codex-bin PATH] [--dry-run|--apply]"
+                );
+                return Ok(0);
+            }
+            "--dry-run" => {
+                apply = false;
+                i += 1;
+            }
+            "--apply" => {
+                apply = true;
+                i += 1;
+            }
+            "--run-dir" | "--thread-id" | "--codex-home" | "--codex-bin" => {
+                let flag = args[i].as_str();
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                match flag {
+                    "--run-dir" => run_dir = Some(PathBuf::from(val)),
+                    "--thread-id" => thread_id = Some(val.clone()),
+                    "--codex-home" => {
+                        if bound_codex_home.is_some_and(|bound| Path::new(bound) != Path::new(val))
+                        {
+                            return Err("refusing to override bound Codex home".into());
+                        }
+                        codex_home = Some(PathBuf::from(val));
+                    }
+                    "--codex-bin" => codex_bin = val.clone(),
+                    _ => unreachable!(),
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown codex dispose argument: {other}")),
+        }
+    }
+
+    let run_dir = run_dir.ok_or("--run-dir is required")?;
+    let thread_id = thread_id.ok_or("--thread-id is required")?;
+    let res = dispose_codex_session(
+        &run_dir,
+        &thread_id,
+        codex_home.as_deref(),
+        &codex_bin,
+        !apply,
+    )?;
+    println!("{res}");
+    Ok(0)
+}
+
+/// Dispose a verified, terminal Codex thread via `codex delete --force <UUID>`,
+/// strictly bound to the original `CODEX_HOME` recorded in local evidence.
+fn dispose_codex_session(
+    run_dir: &Path,
+    thread_id: &str,
+    codex_home_override: Option<&Path>,
+    codex_bin: &str,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let parsed_uuid =
+        Uuid::parse_str(thread_id).map_err(|_| format!("invalid Codex thread UUID: {thread_id}"))?;
+    let canonical_id = parsed_uuid.to_string();
+
+    let receipt_path = run_dir.join(".disposed.json");
+    if let Ok(raw) = fs::read_to_string(&receipt_path)
+        && let Ok(existing) = serde_json::from_str::<Value>(&raw)
+        && existing["threadId"].as_str() == Some(canonical_id.as_str())
+    {
+        return Ok(json!({
+            "outcome": "disposed",
+            "code": "already_disposed",
+            "sessionId": canonical_id,
+            "detail": "Codex thread was already disposed locally.",
+        }));
+    }
+
+    let Ok(intent) = receipt(run_dir, "intent.json") else {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "missing_intent",
+            "sessionId": canonical_id,
+            "detail": "Missing local intent.json; cannot verify Codex provenance.",
+        }));
+    };
+    let Ok(completion) = receipt(run_dir, "completion.json") else {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "non_terminal_run",
+            "sessionId": canonical_id,
+            "detail": "Codex run has no completion.json; refusing to dispose active or uncertain run.",
+        }));
+    };
+    if completion["threadId"].as_str() != Some(canonical_id.as_str()) {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "provenance_mismatch",
+            "sessionId": canonical_id,
+            "detail": "Requested threadId does not match completion.json.",
+        }));
+    }
+    let events_path = run_dir.join("events.jsonl");
+    match parse_codex_events(&events_path) {
+        Ok(events) if events.thread_id.as_deref() == Some(canonical_id.as_str()) => {}
+        _ => {
+            return Ok(json!({
+                "outcome": "unverified",
+                "code": "events_mismatch",
+                "sessionId": canonical_id,
+                "detail": "Local events.jsonl does not corroborate threadId.",
+            }));
+        }
+    }
+
+    let recorded_home = completion["codexHome"]
+        .as_str()
+        .or_else(|| intent["codexHome"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let effective_home = match (codex_home_override, recorded_home) {
+        (Some(explicit), Some(recorded)) if explicit != recorded => {
+            return Ok(json!({
+                "outcome": "unverified",
+                "code": "codex_home_mismatch",
+                "sessionId": canonical_id,
+                "detail": "Supplied CODEX_HOME differs from the recorded run CODEX_HOME.",
+            }));
+        }
+        (Some(explicit), _) => explicit.to_path_buf(),
+        (None, Some(recorded)) => recorded,
+        (None, None) => {
+            return Ok(json!({
+                "outcome": "unverified",
+                "code": "missing_codex_home",
+                "sessionId": canonical_id,
+                "detail": "No recorded CODEX_HOME found for Codex disposal.",
+            }));
+        }
+    };
+    if !effective_home.is_absolute() {
+        return Ok(json!({
+            "outcome": "unverified",
+            "code": "invalid_codex_home",
+            "sessionId": canonical_id,
+            "detail": "CODEX_HOME must be an absolute path.",
+        }));
+    }
+
+    if dry_run {
+        return Ok(json!({
+            "outcome": "eligible",
+            "sessionId": canonical_id,
+            "codexHome": effective_home,
+        }));
+    }
+
+    let mut cmd = Command::new(codex_bin);
+    let _ = crate::env::scrub_command(&mut cmd);
+    cmd.env("CODEX_HOME", &effective_home)
+        .args(["delete", "--force", &canonical_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => {
+            return Ok(json!({
+                "outcome": "partial_failure",
+                "code": "codex_spawn_failed",
+                "sessionId": canonical_id,
+                "detail": format!("Failed to spawn {codex_bin} delete: {e}"),
+            }));
+        }
+    };
+
+    if output.status.success() {
+        let disposed = json!({
+            "version": 1,
+            "provider": "codex",
+            "threadId": canonical_id,
+            "codexHome": effective_home,
+            "disposedAt": now_iso(),
+            "outcome": "disposed",
+        });
+        write_json_atomic(&receipt_path, &disposed)?;
+        return Ok(json!({
+            "outcome": "disposed",
+            "sessionId": canonical_id,
+            "codexHome": effective_home,
+        }));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let combined = format!("{stderr} {stdout}").to_ascii_lowercase();
+    if combined.contains("not found")
+        || combined.contains("no thread")
+        || combined.contains("does not exist")
+    {
+        let disposed = json!({
+            "version": 1,
+            "provider": "codex",
+            "threadId": canonical_id,
+            "codexHome": effective_home,
+            "disposedAt": now_iso(),
+            "outcome": "not_found",
+        });
+        write_json_atomic(&receipt_path, &disposed)?;
+        return Ok(json!({
+            "outcome": "not_found",
+            "code": "thread_not_found",
+            "sessionId": canonical_id,
+            "detail": if !stderr.is_empty() { stderr } else { stdout },
+        }));
+    }
+    if combined.contains("unrecognized subcommand")
+        || combined.contains("unknown command")
+        || combined.contains("unexpected argument")
+    {
+        return Ok(json!({
+            "outcome": "unsupported",
+            "code": "codex_cli_unsupported",
+            "sessionId": canonical_id,
+            "detail": if !stderr.is_empty() { stderr } else { stdout },
+        }));
+    }
+
+    Ok(json!({
+        "outcome": "partial_failure",
+        "code": "codex_delete_failed",
+        "sessionId": canonical_id,
+        "detail": if !stderr.is_empty() { stderr } else { stdout },
+    }))
+}
+
+#[cfg(test)]
+mod dispose_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_dispose_verifies_provenance_binds_codex_home_and_is_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let run_dir = tmp.path().join("runner");
+        let codex_home = tmp.path().join("codex-home");
+        let other_home = tmp.path().join("other-home");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::create_dir_all(&other_home).unwrap();
+
+        let tid = "11111111-2222-3333-4444-555555555555";
+        let log_file = tmp.path().join("codex-calls.log");
+        let fake_codex = tmp.path().join("fake-codex");
+        fs::write(
+            &fake_codex,
+            format!(
+                "#!/bin/sh\necho \"$CODEX_HOME|$*\" >> \"{}\"\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_json_atomic(
+            &run_dir.join("intent.json"),
+            &json!({"provider": "codex", "codexHome": codex_home}),
+        )
+        .unwrap();
+        // Non-terminal run (missing completion.json) must refuse.
+        let non_term =
+            dispose_codex_session(&run_dir, tid, None, fake_codex.to_str().unwrap(), false)
+                .unwrap();
+        assert_eq!(non_term["outcome"], "unverified");
+        assert_eq!(non_term["code"], "non_terminal_run");
+
+        write_json_atomic(
+            &run_dir.join("completion.json"),
+            &json!({"provider": "codex", "codexHome": codex_home, "threadId": tid, "ok": true}),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("events.jsonl"),
+            format!(
+                "{{\"type\":\"thread.started\",\"thread_id\":\"{tid}\"}}\n\
+                 {{\"type\":\"turn.completed\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        // Mismatched CODEX_HOME must refuse.
+        let bad_home = dispose_codex_session(
+            &run_dir,
+            tid,
+            Some(&other_home),
+            fake_codex.to_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bad_home["outcome"], "unverified");
+        assert_eq!(bad_home["code"], "codex_home_mismatch");
+
+        // Dry-run returns eligible without calling codex.
+        let dry =
+            dispose_codex_session(&run_dir, tid, None, fake_codex.to_str().unwrap(), true).unwrap();
+        assert_eq!(dry["outcome"], "eligible");
+        assert!(!log_file.exists());
+
+        // Apply calls `codex delete --force <UUID>` with original CODEX_HOME.
+        let applied =
+            dispose_codex_session(&run_dir, tid, None, fake_codex.to_str().unwrap(), false)
+                .unwrap();
+        assert_eq!(applied["outcome"], "disposed");
+        let calls = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            calls.trim(),
+            format!("{}|delete --force {tid}", codex_home.display())
+        );
+
+        // Repeat call is idempotent via .disposed.json without re-invoking codex.
+        let repeat =
+            dispose_codex_session(&run_dir, tid, None, fake_codex.to_str().unwrap(), false)
+                .unwrap();
+        assert_eq!(repeat["outcome"], "disposed");
+        assert_eq!(repeat["code"], "already_disposed");
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
     }
 }
