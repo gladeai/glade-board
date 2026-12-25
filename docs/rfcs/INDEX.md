@@ -4,11 +4,10 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 0 | 0 | 3 | 4 | 0 |
+| 2 | 0 | 0 | 2 | 5 | 0 |
 
 ## Available (Stage 3)
 
-- [0006: Portable Session Providers and Board-Mediated Remoting](0006-session-providers-and-remoting.md)
 - [0008: Lease-Bound Desktop Grants and Human Handoff](0008-lease-bound-desktop-grants-and-human-handoff.md)
 - [0009: Host-Session and Local Resource Lifecycle](0009-host-session-and-local-resource-lifecycle.md)
 
@@ -22,4 +21,5 @@
 - [0003: Board Mediation and Cross-Agent Delegation](0003-board-mediation-and-delegation.md)
 - [0004: Typed Board Protocols (`defineProtocol`)](0004-board-protocols.md)
 - [0005: Runtime-Managed Worktrees and Board Checkpoints](0005-worktree-checkpoints.md)
+- [0006: Portable Session Providers and Board-Mediated Remoting](0006-session-providers-and-remoting.md)
 - [0007: Read-to-Settle Consumption and Delegation Provenance](0007-read-to-settle-and-delegation-provenance.md)

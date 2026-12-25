@@ -34,6 +34,7 @@ export function isDelegatedWorkerEnv(
 ): boolean {
   return (
     env.GLADE_DELEGATED_WORKER === '1' ||
+    Boolean(env.GLADE_DESKTOP_SHIM_SOCKET?.trim()) ||
     Boolean(env.GLADE_DESKTOP_BROKER_SOCKET?.trim())
   )
 }
@@ -327,7 +328,7 @@ const SESSION_TOOL_DEFINITIONS = [
         maxAgeHours: {
           type: 'number',
           minimum: 1,
-          description: 'Maximum session age in hours (default 168 = 7 days).',
+          description: 'Maximum session age in hours (default 72 = 3 days).',
         },
       },
     },
