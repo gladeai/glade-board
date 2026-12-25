@@ -24,14 +24,20 @@ import {
   handlePendingSessionRpcRequests,
   paginateLocalTranscriptTurns,
   publishMachineSessionPresence,
+  publishSessionPresenceTombstone,
   redactSessionSummaryForWire,
   scrubSecretsFromText,
+  scrubTranscriptPage,
   SESSIONS_PRESENCE_CHANNEL,
   SESSIONS_RPC_CHANNEL,
+  SESSIONS_TRIAGE_CHANNEL,
   watchSessions,
   type SessionSummary,
   type SessionWatchEvent,
 } from '../src/sessions.ts'
+import { isDelegatedWorkerEnv } from '../src/mcp.ts'
+import { gzipSync } from 'node:zlib'
+import { createHash } from 'node:crypto'
 import { runSupervisedWorkers } from '../src/supervisor.ts'
 import { loadTargetsConfig } from '../src/targets.ts'
 
@@ -636,6 +642,7 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
                   blocks: [
                     {
                       schema: 'glade.session-transcript-request',
+                      version: 1,
                       data: {
                         requestId: 'req-agent',
                         targetMachineId: 'mac:Local',
@@ -661,6 +668,7 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
                   blocks: [
                     {
                       schema: 'glade.session-transcript-request',
+                      version: 1,
                       data: {
                         requestId: 'req-owner',
                         targetMachineId: 'mac:Local',
@@ -1095,6 +1103,7 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
         blocks: [
           {
             schema: 'glade.sessions',
+            version: 1,
             data: {
               machineId: 'mac:Local',
               publishedAt: new Date(nowMs - idx * 1_000).toISOString(),
@@ -1113,6 +1122,7 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
         blocks: [
           {
             schema: 'glade.sessions',
+            version: 1,
             data: {
               machineId: 'win:WINBOX',
               publishedAt: new Date(nowMs - 120_000).toISOString(),
@@ -1400,5 +1410,633 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('hardens TS backstop scrubbing, tiered presence + tombstone, schema validation, bounded gunzip, and RPC error/idempotency', async () => {
+    // 1. Expanded TS scrubber (A1-A3): PKCS#8 + unterminated PEM, cloud/provider tokens, nested turn fields
+    const pkcs8 =
+      '-----BEGIN PRIVATE KEY-----\nMIIEvgIBADAN\n-----END PRIVATE KEY-----'
+    const unterminated = '-----BEGIN PRIVATE KEY-----\nMIIEvgTRUNCATED'
+    assert.equal(scrubSecretsFromText(pkcs8), '[REDACTED_PRIVATE_KEY]')
+    assert.equal(scrubSecretsFromText(unterminated), '[REDACTED_PRIVATE_KEY]')
+    const multi = scrubSecretsFromText(
+      [
+        'AKIAIOSFODNN7EXAMPLE',
+        'postgres://u:supersecret@db.example.com/app',
+        'github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz0123456789',
+        'sk_live_51H7xYz1234567890abcdef',
+        '{"authorization": "Bearer secret-bearer-val-12345"}',
+      ].join('\n'),
+    )
+    assert.doesNotMatch(
+      multi,
+      /AKIAIOSFODNN7EXAMPLE|supersecret|github_pat_11|sk_live_51H7|secret-bearer-val/,
+    )
+    assert.match(multi, /postgres:\/\/u:\[REDACTED\]@db\.example\.com\/app/)
+
+    const scrubbedPage = scrubTranscriptPage({
+      ref: { machineId: 'mac:A', host: 'claude-code', nativeId: 's1' },
+      turns: [
+        {
+          id: 't1',
+          role: 'work',
+          author: 'Claude',
+          at: '2026-12-24T00:00:00.000Z',
+          text: 'ok',
+          work: {
+            headline: 'Key AKIAIOSFODNN7EXAMPLE',
+            startedAt: '2026-12-24T00:00:00.000Z',
+            stepCount: 1,
+            steps: [
+              {
+                id: 's1',
+                kind: 'command',
+                label: 'curl sk-proj-1234567890abcdef1234567890',
+                detail: 'postgres://u:pwsecret@host/db',
+                at: '2026-12-24T00:00:00.000Z',
+              },
+            ],
+          },
+          question: {
+            pending: false,
+            items: [
+              {
+                question: 'Use AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe?',
+                options: ['Yes'],
+                answer: 'glpat-abcdefghijklmnopqrstuvwx',
+              },
+            ],
+          },
+          meta: { command: 'export api_key=mysecretvalue123456' },
+        },
+      ],
+      hasMore: false,
+      updatedAt: '2026-12-24T00:00:00.000Z',
+    })
+    const serializedPage = JSON.stringify(scrubbedPage)
+    assert.doesNotMatch(
+      serializedPage,
+      /AKIAIOSFODNN7EXAMPLE|sk-proj-1234|pwsecret|AIzaSyDaGm|glpat-abc|mysecretvalue123456/,
+    )
+
+    // 2. Tiered presence (A4), updatedAt desc sort before 40-cap, and tombstone (A9)
+    const posted: { channel: string; text: string }[] = []
+    const nowMs = Date.parse('2026-12-24T20:00:00.000Z')
+    const nowIso = new Date(nowMs).toISOString()
+    const baseCap = {
+      transcript: true,
+      stream: false,
+      reply: false,
+      approvals: false,
+    }
+    const unsortedSessions: SessionSummary[] = Array.from(
+      { length: 45 },
+      (_, i) => ({
+        ref: {
+          machineId: 'mac:Local',
+          host: 'claude-code',
+          nativeId: `s-${String(i).padStart(2, '0')}`,
+        },
+        hostLabel: 'Claude Code',
+        title: `Title ${i} AKIAIOSFODNN7EXAMPLE`,
+        summary: 'Sensitive prompt summary',
+        statusDetail: 'Sensitive AskUserQuestion',
+        project: i === 44 ? 'gladeai/glade-board' : 'acme-merger-dd',
+        status: 'idle',
+        updatedAt: new Date(nowMs - (45 - i) * 1_000).toISOString(),
+        capabilities: baseCap,
+      }),
+    )
+    const presenceBoard = {
+      async post(channel: string, input: { text: string }) {
+        posted.push({ channel, text: input.text })
+        return { id: `m_${posted.length}` }
+      },
+    } as unknown as VercelBoard
+
+    await publishMachineSessionPresence(presenceBoard, {
+      machineId: 'mac:Local',
+      sessions: unsortedSessions,
+      share: 'summaries',
+      nowMs,
+    })
+    assert.equal(posted.length, 1)
+    assert.doesNotMatch(posted[0]!.text, /AKIAIOSFODNN7EXAMPLE/)
+    assert.doesNotMatch(posted[0]!.text, /Sensitive prompt summary/)
+    assert.doesNotMatch(posted[0]!.text, /Sensitive AskUserQuestion/)
+    assert.doesNotMatch(posted[0]!.text, /acme-merger-dd/)
+    // Newest session (s-44, canonical org/repo slug) must survive the 40-cap
+    assert.match(posted[0]!.text, /s-44/)
+    assert.match(posted[0]!.text, /gladeai\/glade-board/)
+
+    await publishSessionPresenceTombstone(presenceBoard, {
+      machineId: 'mac:Local',
+      nowMs,
+    })
+    assert.equal(posted.length, 2)
+    assert.match(posted[1]!.text, /"ttlMs":\s*1000/)
+    assert.match(posted[1]!.text, /"sessions":\s*\[\]/)
+
+    // 3. Remote presence validation: rejects future-dated pinning, version !== 1, and ref.machineId mismatch (A5, C3)
+    const evilBoard = {
+      async me() {
+        return {
+          actor: 'user:owner',
+          principal: 'user:owner',
+          kind: 'person',
+          profile: null,
+        }
+      },
+      channel(ch: string) {
+        return {
+          async messages() {
+            if (ch === SESSIONS_PRESENCE_CHANNEL) {
+              return {
+                messages: [
+                  // Future server createdAt (>60s) -> rejected
+                  {
+                    id: 'm_future',
+                    createdAt: '9999-01-01T00:00:00.000Z',
+                    editedAt: null,
+                    from: null,
+                    by: {
+                      actor: 'user:owner',
+                      principal: 'user:owner',
+                      profile: null,
+                    },
+                    blocks: [
+                      {
+                        schema: 'glade.sessions',
+                        version: 1,
+                        data: {
+                          machineId: 'win:Peer',
+                          publishedAt: '9999-01-01T00:00:00.000Z',
+                          ttlMs: 300_000,
+                          sessions: [],
+                        },
+                      },
+                    ],
+                  },
+                  // Wrong schema version (v2) -> rejected
+                  {
+                    id: 'm_v2',
+                    createdAt: nowIso,
+                    editedAt: null,
+                    from: null,
+                    by: {
+                      actor: 'user:owner',
+                      principal: 'user:owner',
+                      profile: null,
+                    },
+                    blocks: [
+                      {
+                        schema: 'glade.sessions',
+                        version: 2,
+                        data: {
+                          machineId: 'win:Peer',
+                          publishedAt: nowIso,
+                          ttlMs: 300_000,
+                          sessions: [],
+                        },
+                      },
+                    ],
+                  },
+                  // Valid frame whose client publishedAt is fake 9999 but server createdAt is valid
+                  {
+                    id: 'm_valid',
+                    createdAt: nowIso,
+                    editedAt: null,
+                    from: null,
+                    by: {
+                      actor: 'user:owner',
+                      principal: 'user:owner',
+                      profile: null,
+                    },
+                    blocks: [
+                      {
+                        schema: 'glade.sessions',
+                        version: 1,
+                        data: {
+                          machineId: 'win:Peer',
+                          publishedAt: nowIso,
+                          ttlMs: 300_000,
+                          sessions: [
+                            {
+                              ref: {
+                                machineId: 'win:Peer',
+                                host: 'codex',
+                                nativeId: 'ok-1',
+                              },
+                              hostLabel: 'Codex',
+                              title: 'Peer title with AKIAIOSFODNN7EXAMPLE',
+                              status: 'idle',
+                              updatedAt: nowIso,
+                              capabilities: baseCap,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                  // Mismatched ref.machineId -> rejected by schema
+                  {
+                    id: 'm_mismatch',
+                    createdAt: nowIso,
+                    editedAt: null,
+                    from: null,
+                    by: {
+                      actor: 'user:owner',
+                      principal: 'user:owner',
+                      profile: null,
+                    },
+                    blocks: [
+                      {
+                        schema: 'glade.sessions',
+                        version: 1,
+                        data: {
+                          machineId: 'win:Other',
+                          publishedAt: nowIso,
+                          ttlMs: 300_000,
+                          sessions: [
+                            {
+                              ref: {
+                                machineId: 'win:Spoofed',
+                                host: 'codex',
+                                nativeId: 'bad-1',
+                              },
+                              hostLabel: 'Codex',
+                              title: 'Bad',
+                              status: 'idle',
+                              updatedAt: nowIso,
+                              capabilities: baseCap,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              }
+            }
+            if (ch === SESSIONS_TRIAGE_CHANNEL) {
+              return {
+                messages: [
+                  {
+                    id: 't_1',
+                    createdAt: new Date(nowMs - 5_000).toISOString(),
+                    editedAt: null,
+                    from: null,
+                    by: {
+                      actor: 'user:owner',
+                      principal: 'user:owner',
+                      profile: null,
+                    },
+                    blocks: [
+                      {
+                        schema: 'glade.session-triage',
+                        version: 1,
+                        data: {
+                          ref: {
+                            machineId: 'mac:A',
+                            host: 'codex',
+                            nativeId: 'same-id',
+                          },
+                          archived: true,
+                          archivedAtUpdatedAt: nowIso,
+                          recordedAt: '9999-01-01T00:00:00.000Z',
+                        },
+                      },
+                    ],
+                  },
+                  {
+                    id: 't_2',
+                    createdAt: nowIso,
+                    editedAt: null,
+                    from: null,
+                    by: {
+                      actor: 'user:owner',
+                      principal: 'user:owner',
+                      profile: null,
+                    },
+                    blocks: [
+                      {
+                        schema: 'glade.session-triage',
+                        version: 1,
+                        data: {
+                          ref: {
+                            machineId: 'mac:A',
+                            host: 'codex',
+                            nativeId: 'same-id',
+                          },
+                          archived: false,
+                          archivedAtUpdatedAt: nowIso,
+                          recordedAt: nowIso,
+                        },
+                      },
+                    ],
+                  },
+                  {
+                    id: 't_3',
+                    createdAt: nowIso,
+                    editedAt: null,
+                    from: null,
+                    by: {
+                      actor: 'user:owner',
+                      principal: 'user:owner',
+                      profile: null,
+                    },
+                    blocks: [
+                      {
+                        schema: 'glade.session-triage',
+                        version: 1,
+                        data: {
+                          ref: {
+                            machineId: 'win:B',
+                            host: 'codex',
+                            nativeId: 'same-id',
+                          },
+                          archived: true,
+                          archivedAtUpdatedAt: nowIso,
+                          recordedAt: nowIso,
+                        },
+                      },
+                    ],
+                  },
+                ],
+              }
+            }
+            return { messages: [] }
+          },
+        }
+      },
+    } as unknown as VercelBoard
+
+    const bridge = createBoardSessionBridge(evilBoard)
+    const remote = await bridge.listRemoteSessions({
+      localMachineId: 'mac:Local',
+      nowMs,
+    })
+    assert.equal(remote.sessions.length, 1)
+    assert.equal(remote.sessions[0]!.ref.nativeId, 'ok-1')
+    // Receive-side backstop scrubbing
+    assert.doesNotMatch(remote.sessions[0]!.title, /AKIAIOSFODNN7EXAMPLE/)
+
+    // Triage keyed by machineId:host:nativeId and ordered by server createdAt (not fake 9999 recordedAt)
+    const triage = await bridge.readTriageMap!()
+    assert.equal(triage.size, 2)
+    assert.equal(triage.get('mac:A:codex:same-id')?.archived, false)
+    assert.equal(triage.get('win:B:codex:same-id')?.archived, true)
+
+    // 4. Bounded gunzip rejects decompression bomb where actual uncompressed exceeds declared/cap (A6)
+    const bombPlain = Buffer.alloc(64 * 1024, 'A')
+    const bombGz = gzipSync(bombPlain)
+    const bombSha = createHash('sha256').update(bombGz).digest('hex')
+    let lastReqId = ''
+    const bombBoard = {
+      async me() {
+        return {
+          actor: 'user:owner',
+          principal: 'user:owner',
+          kind: 'person',
+          profile: null,
+        }
+      },
+      async post(_ch: string, input: { text: string }) {
+        const m = input.text.match(/"requestId":"([^"]+)"/)
+        lastReqId = m?.[1] ?? ''
+        return { id: 'thr_bomb' }
+      },
+      async thread() {
+        return {
+          replies: [
+            {
+              id: 'rep_bomb',
+              re: 'thr_bomb',
+              createdAt: nowIso,
+              editedAt: null,
+              from: null,
+              by: {
+                actor: 'user:owner',
+                principal: 'user:owner',
+                profile: null,
+              },
+              blocks: [
+                {
+                  schema: 'glade.session-transcript-page',
+                  version: 1,
+                  data: {
+                    requestId: lastReqId,
+                    machineId: 'win:Peer',
+                    status: 'ok',
+                    attachment: {
+                      id: 'att_bomb',
+                      encoding: 'gzip+json',
+                      sha256: bombSha,
+                      compressedBytes: bombGz.byteLength,
+                      // Lies about uncompressedBytes (declares 100 bytes, expands to 64 KiB)
+                      uncompressedBytes: 100,
+                    },
+                    respondedAt: nowIso,
+                  },
+                },
+              ],
+            },
+          ],
+        }
+      },
+      async download() {
+        return new Response(bombGz, { status: 200 })
+      },
+    } as unknown as VercelBoard
+
+    const bombBridge = createBoardSessionBridge(bombBoard, {
+      rpcTimeoutMs: 1_000,
+      pollIntervalMs: 10,
+    })
+    const bombRes = await bombBridge.readRemoteTranscript({
+      machineId: 'win:Peer',
+      host: 'codex',
+      nativeId: 's-1',
+    })
+    assert.equal(bombRes.status, 'error')
+    assert.match(bombRes.reason, /decompression failed|size/i)
+
+    // 5. RPC serving: fixed error code (never leaks raw stderr) + Board-backed idempotency + fail-closed missing createdAt (A7)
+    const rpcReplies: { id: string; text: string }[] = []
+    const rpcBoard = {
+      async me() {
+        return {
+          actor: 'user:owner',
+          principal: 'user:owner',
+          kind: 'person',
+          profile: null,
+        }
+      },
+      async reply(id: string, input: { text: string }) {
+        rpcReplies.push({ id, text: input.text })
+        return { id: `rep_${rpcReplies.length}` }
+      },
+      async thread(id: string) {
+        if (id === 'm_already_replied') {
+          return {
+            replies: [
+              {
+                id: 'rep_prev',
+                re: 'm_already_replied',
+                createdAt: nowIso,
+                editedAt: null,
+                from: null,
+                by: {
+                  actor: 'user:owner',
+                  principal: 'user:owner',
+                  profile: null,
+                },
+                blocks: [
+                  {
+                    schema: 'glade.session-transcript-page',
+                    version: 1,
+                    data: {
+                      requestId: 'req-dup',
+                      machineId: 'mac:Local',
+                      status: 'not_found',
+                      respondedAt: nowIso,
+                    },
+                  },
+                ],
+              },
+            ],
+          }
+        }
+        return { replies: [] }
+      },
+      channel() {
+        return {
+          async messages() {
+            return {
+              messages: [
+                // Missing server createdAt -> must fail closed even though requestedAt is fresh
+                {
+                  id: 'm_no_created',
+                  editedAt: null,
+                  from: null,
+                  by: {
+                    actor: 'user:owner',
+                    principal: 'user:owner',
+                    profile: null,
+                  },
+                  blocks: [
+                    {
+                      schema: 'glade.session-transcript-request',
+                      version: 1,
+                      data: {
+                        requestId: 'req-no-created',
+                        targetMachineId: 'mac:Local',
+                        host: 'fake',
+                        nativeId: 's1',
+                        limit: 10,
+                        requestedAt: nowIso,
+                      },
+                    },
+                  ],
+                },
+                // Already answered on Board thread (simulating restart with fresh Set)
+                {
+                  id: 'm_already_replied',
+                  createdAt: nowIso,
+                  editedAt: null,
+                  from: null,
+                  by: {
+                    actor: 'user:owner',
+                    principal: 'user:owner',
+                    profile: null,
+                  },
+                  blocks: [
+                    {
+                      schema: 'glade.session-transcript-request',
+                      version: 1,
+                      data: {
+                        requestId: 'req-dup',
+                        targetMachineId: 'mac:Local',
+                        host: 'fake',
+                        nativeId: 's1',
+                        limit: 10,
+                        requestedAt: nowIso,
+                      },
+                    },
+                  ],
+                },
+                // Triggers local error with sensitive stderr -> must map to fixed 'read_failed'
+                {
+                  id: 'm_err',
+                  createdAt: nowIso,
+                  editedAt: null,
+                  from: null,
+                  by: {
+                    actor: 'user:owner',
+                    principal: 'user:owner',
+                    profile: null,
+                  },
+                  blocks: [
+                    {
+                      schema: 'glade.session-transcript-request',
+                      version: 1,
+                      data: {
+                        requestId: 'req-err',
+                        targetMachineId: 'mac:Local',
+                        host: 'fake',
+                        nativeId: 's1',
+                        limit: 10,
+                        requestedAt: nowIso,
+                      },
+                    },
+                  ],
+                },
+              ],
+            }
+          },
+        }
+      },
+    } as unknown as VercelBoard
+
+    const failingRegistry = createSessionRegistry({
+      machineId: 'mac:Local',
+      localProviders: [
+        {
+          host: 'fake',
+          hostLabel: 'Fake',
+          capabilities: baseCap,
+          async listSessions() {
+            return []
+          },
+          async readTranscript() {
+            return {
+              status: 'error',
+              reason: 'rusqlite panic at /private/secret/db.sqlite',
+            }
+          },
+        },
+      ],
+    })
+
+    const answered = new Set<string>()
+    const handled = await handlePendingSessionRpcRequests(rpcBoard, {
+      machineId: 'mac:Local',
+      share: 'transcripts',
+      registry: failingRegistry,
+      answeredRequestIds: answered,
+      nowMs,
+    })
+    assert.equal(handled, 1)
+    assert.equal(rpcReplies.length, 1)
+    assert.equal(rpcReplies[0]!.id, 'm_err')
+    assert.match(rpcReplies[0]!.text, /"error":\s*"read_failed"/)
+    assert.doesNotMatch(rpcReplies[0]!.text, /\/private\/secret\/db\.sqlite/)
+
+    // 6. Delegated worker env check recognizes GLADE_DESKTOP_SHIM_SOCKET
+    assert.equal(
+      isDelegatedWorkerEnv({ GLADE_DESKTOP_SHIM_SOCKET: '/tmp/shim.sock' }),
+      true,
+    )
+    assert.equal(isDelegatedWorkerEnv({}), false)
   })
 })

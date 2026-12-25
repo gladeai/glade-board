@@ -134,6 +134,7 @@ export interface LocalTranscriptPage {
   readonly hasMore: boolean
   readonly nextCursor?: string | undefined
   readonly tailCursor?: string | undefined
+  readonly truncated?: boolean | undefined
   readonly updatedAt: string
 }
 
@@ -199,13 +200,37 @@ export interface SessionRegistry {
   ): Promise<TranscriptResult>
 }
 
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+
+export function isCanonicalRepoSlug(
+  value: string | undefined,
+): value is string {
+  return typeof value === 'string' && REPO_SLUG_RE.test(value.trim())
+}
+
 /**
  * Strip machine-local paths/URIs before publishing a SessionSummary onto a shared Board channel.
+ * When `tier === 'summaries'`, also withholds free-text `summary` and `statusDetail` and
+ * replaces non-`org/repo` directory basenames with the fixed `hostLabel`.
  */
 export function redactSessionSummaryForWire(
   summary: SessionSummary,
+  options?: { readonly tier?: 'summaries' | 'transcripts' | undefined },
 ): WireSessionSummary {
   const { local: _local, ...wire } = summary
+  if (options?.tier === 'summaries') {
+    const {
+      summary: _freeSummary,
+      statusDetail: _statusDetail,
+      ...tiered
+    } = wire
+    return {
+      ...tiered,
+      project: isCanonicalRepoSlug(wire.project)
+        ? wire.project.trim()
+        : wire.hostLabel,
+    }
+  }
   return wire
 }
 
@@ -368,16 +393,305 @@ function asObj(v: unknown): Record<string, unknown> | null {
     : null
 }
 
-function reqStr(obj: Record<string, unknown>, key: string): string | null {
+export const MIN_SESSION_PRESENCE_TTL_MS = 1_000
+export const MAX_SESSION_PRESENCE_TTL_MS = 86_400_000
+export const MAX_SESSION_PRESENCE_ITEMS = 60
+export const MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES = 2 * 1024 * 1024
+export const MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES = 16 * 1024 * 1024
+
+const VALID_SESSION_STATUSES = new Set<SessionStatus>([
+  'running',
+  'awaiting_input',
+  'failed',
+  'idle',
+])
+
+const VALID_TURN_ROLES = new Set<TranscriptTurnRole>([
+  'user',
+  'assistant',
+  'system',
+  'activity',
+  'work',
+  'question',
+])
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
+
+function reqBoundedStr(
+  obj: Record<string, unknown>,
+  key: string,
+  minLen: number,
+  maxLen: number,
+): string | null {
   const v = obj[key]
-  return typeof v === 'string' && v.trim().length > 0 ? v : null
+  if (typeof v !== 'string') return null
+  const trimmed = v.trim()
+  if (trimmed.length < minLen || v.length > maxLen) return null
+  return v
 }
 
 function isValidSessionRef(v: unknown): v is SessionRef {
   const o = asObj(v)
   return Boolean(
-    o && reqStr(o, 'machineId') && reqStr(o, 'host') && reqStr(o, 'nativeId'),
+    o &&
+    reqBoundedStr(o, 'machineId', 1, 128) &&
+    reqBoundedStr(o, 'host', 1, 64) &&
+    reqBoundedStr(o, 'nativeId', 1, 128),
   )
+}
+
+function isValidCapabilities(v: unknown): v is SessionCapabilities {
+  const o = asObj(v)
+  if (!o) return false
+  return (
+    typeof o.transcript === 'boolean' &&
+    typeof o.stream === 'boolean' &&
+    typeof o.reply === 'boolean' &&
+    typeof o.approvals === 'boolean' &&
+    (o.archive === undefined || typeof o.archive === 'boolean')
+  )
+}
+
+function isValidWireSessionSummary(
+  v: unknown,
+  expectedMachineId: string,
+): v is WireSessionSummary {
+  const so = asObj(v)
+  if (!so) return false
+  if ('local' in so && so.local !== undefined) return false
+  if (!isValidSessionRef(so.ref)) return false
+  if (so.ref.machineId !== expectedMachineId) return false
+  if (!reqBoundedStr(so, 'hostLabel', 1, 64)) return false
+  if (!reqBoundedStr(so, 'title', 1, 512)) return false
+  if (
+    typeof so.status !== 'string' ||
+    !VALID_SESSION_STATUSES.has(so.status as SessionStatus)
+  ) {
+    return false
+  }
+  if (!reqBoundedStr(so, 'updatedAt', 10, 64)) return false
+  if (!isValidCapabilities(so.capabilities)) return false
+  if (
+    so.project !== undefined &&
+    (typeof so.project !== 'string' || so.project.length > 256)
+  ) {
+    return false
+  }
+  if (
+    so.statusDetail !== undefined &&
+    (typeof so.statusDetail !== 'string' || so.statusDetail.length > 512)
+  ) {
+    return false
+  }
+  if (
+    so.summary !== undefined &&
+    (typeof so.summary !== 'string' || so.summary.length > 1024)
+  ) {
+    return false
+  }
+  if (
+    so.createdAt !== undefined &&
+    (typeof so.createdAt !== 'string' || so.createdAt.length > 64)
+  ) {
+    return false
+  }
+  if (
+    so.model !== undefined &&
+    (typeof so.model !== 'string' || so.model.length > 128)
+  ) {
+    return false
+  }
+  return true
+}
+
+function isValidTranscriptTurn(v: unknown): v is TranscriptTurn {
+  const o = asObj(v)
+  if (!o) return false
+  if (typeof o.id !== 'string' || o.id.length === 0 || o.id.length > 256) {
+    return false
+  }
+  if (
+    typeof o.role !== 'string' ||
+    !VALID_TURN_ROLES.has(o.role as TranscriptTurnRole)
+  ) {
+    return false
+  }
+  if (typeof o.author !== 'string' || o.author.length > 128) return false
+  if (typeof o.at !== 'string' || o.at.length > 64) return false
+  if (typeof o.text !== 'string') return false
+  if (
+    o.status !== undefined &&
+    o.status !== 'running' &&
+    o.status !== 'completed' &&
+    o.status !== 'failed'
+  ) {
+    return false
+  }
+  if (o.work !== undefined) {
+    const w = asObj(o.work)
+    if (
+      !w ||
+      typeof w.headline !== 'string' ||
+      typeof w.startedAt !== 'string' ||
+      typeof w.stepCount !== 'number' ||
+      !Array.isArray(w.steps)
+    ) {
+      return false
+    }
+    for (const step of w.steps) {
+      const s = asObj(step)
+      if (
+        !s ||
+        typeof s.id !== 'string' ||
+        typeof s.kind !== 'string' ||
+        typeof s.label !== 'string' ||
+        typeof s.at !== 'string' ||
+        (s.detail !== undefined && typeof s.detail !== 'string')
+      ) {
+        return false
+      }
+    }
+    if (w.checklist !== undefined) {
+      if (!Array.isArray(w.checklist)) return false
+      for (const item of w.checklist) {
+        const c = asObj(item)
+        if (!c || typeof c.title !== 'string' || typeof c.status !== 'string') {
+          return false
+        }
+      }
+    }
+  }
+  if (o.question !== undefined) {
+    const q = asObj(o.question)
+    if (!q || typeof q.pending !== 'boolean' || !Array.isArray(q.items)) {
+      return false
+    }
+    for (const item of q.items) {
+      const qi = asObj(item)
+      if (
+        !qi ||
+        typeof qi.question !== 'string' ||
+        !Array.isArray(qi.options) ||
+        !qi.options.every((opt) => typeof opt === 'string') ||
+        (qi.answer !== undefined && typeof qi.answer !== 'string')
+      ) {
+        return false
+      }
+    }
+  }
+  if (o.segments !== undefined) {
+    if (!Array.isArray(o.segments)) return false
+    for (const seg of o.segments) {
+      const sg = asObj(seg)
+      if (
+        !sg ||
+        typeof sg.text !== 'string' ||
+        (sg.quote !== undefined && typeof sg.quote !== 'string')
+      ) {
+        return false
+      }
+    }
+  }
+  if (o.meta !== undefined) {
+    const m = asObj(o.meta)
+    if (
+      !m ||
+      (m.command !== undefined && typeof m.command !== 'string') ||
+      (m.exitCode !== undefined &&
+        m.exitCode !== null &&
+        typeof m.exitCode !== 'number') ||
+      (m.threadId !== undefined && typeof m.threadId !== 'string') ||
+      (m.colleague !== undefined && typeof m.colleague !== 'string')
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+export function validateTranscriptPage(v: unknown): TranscriptPage | null {
+  const o = asObj(v)
+  if (!o) return null
+  if (!isValidSessionRef(o.ref)) return null
+  if (!Array.isArray(o.turns) || o.turns.length > 500) return null
+  for (const t of o.turns) {
+    if (!isValidTranscriptTurn(t)) return null
+  }
+  if (typeof o.hasMore !== 'boolean') return null
+  if (!reqBoundedStr(o, 'updatedAt', 10, 64)) return null
+  if (
+    o.totalTurns !== undefined &&
+    (typeof o.totalTurns !== 'number' ||
+      !Number.isInteger(o.totalTurns) ||
+      o.totalTurns < 0)
+  ) {
+    return null
+  }
+  if (
+    o.nextCursor !== undefined &&
+    (typeof o.nextCursor !== 'string' || o.nextCursor.length > 128)
+  ) {
+    return null
+  }
+  if (
+    o.tailCursor !== undefined &&
+    (typeof o.tailCursor !== 'string' || o.tailCursor.length > 128)
+  ) {
+    return null
+  }
+  if (o.truncated !== undefined && typeof o.truncated !== 'boolean') {
+    return null
+  }
+  return {
+    ref: {
+      machineId: o.ref.machineId,
+      host: o.ref.host,
+      nativeId: o.ref.nativeId,
+    },
+    turns: o.turns,
+    ...(o.totalTurns !== undefined ? { totalTurns: o.totalTurns } : {}),
+    hasMore: o.hasMore,
+    ...(o.nextCursor !== undefined ? { nextCursor: o.nextCursor } : {}),
+    ...(o.tailCursor !== undefined ? { tailCursor: o.tailCursor } : {}),
+    ...(o.truncated !== undefined ? { truncated: o.truncated } : {}),
+    updatedAt: o.updatedAt as string,
+  }
+}
+
+function validateTranscriptAttachment(
+  v: unknown,
+): GladeSessionTranscriptAttachment | null {
+  const o = asObj(v)
+  if (!o) return null
+  const id = reqBoundedStr(o, 'id', 1, 256)
+  const sha256 = reqBoundedStr(o, 'sha256', 64, 64)
+  if (!id || !sha256 || !SHA256_HEX_RE.test(sha256)) return null
+  if (o.encoding !== 'gzip+json') return null
+  const compressedBytes = o.compressedBytes
+  const uncompressedBytes = o.uncompressedBytes
+  if (
+    typeof compressedBytes !== 'number' ||
+    !Number.isInteger(compressedBytes) ||
+    compressedBytes < 1 ||
+    compressedBytes > MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES
+  ) {
+    return null
+  }
+  if (
+    typeof uncompressedBytes !== 'number' ||
+    !Number.isInteger(uncompressedBytes) ||
+    uncompressedBytes < 1 ||
+    uncompressedBytes > MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES
+  ) {
+    return null
+  }
+  return {
+    id,
+    encoding: 'gzip+json',
+    sha256,
+    compressedBytes,
+    uncompressedBytes,
+  }
 }
 
 const sessionRefJsonSchema = {
@@ -399,36 +713,78 @@ export const gladeSessionsFrameSchema = makeSchema<GladeSessionsV1>(
     properties: {
       machineId: { type: 'string', minLength: 1, maxLength: 128 },
       publishedAt: { type: 'string', minLength: 10, maxLength: 64 },
-      ttlMs: { type: 'integer', minimum: 1000, maximum: 86_400_000 },
-      sessions: { type: 'array', maxItems: 60, items: { type: 'object' } },
+      ttlMs: {
+        type: 'integer',
+        minimum: MIN_SESSION_PRESENCE_TTL_MS,
+        maximum: MAX_SESSION_PRESENCE_TTL_MS,
+      },
+      sessions: {
+        type: 'array',
+        maxItems: MAX_SESSION_PRESENCE_ITEMS,
+        items: { type: 'object' },
+      },
     },
   },
   (input) => {
     const o = asObj(input)
     if (!o) return 'Expected glade.sessions@1 object.'
-    const machineId = reqStr(o, 'machineId')
-    const publishedAt = reqStr(o, 'publishedAt')
+    const machineId = reqBoundedStr(o, 'machineId', 1, 128)
+    const publishedAt = reqBoundedStr(o, 'publishedAt', 10, 64)
     const ttlMs = o.ttlMs
-    if (!machineId) return 'machineId is required.'
-    if (!publishedAt) return 'publishedAt is required.'
-    if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs < 1000) {
-      return 'ttlMs must be >= 1000.'
+    if (!machineId) return 'machineId is required (1..128 chars).'
+    if (!publishedAt) return 'publishedAt is required (10..64 chars).'
+    if (
+      typeof ttlMs !== 'number' ||
+      !Number.isInteger(ttlMs) ||
+      ttlMs < MIN_SESSION_PRESENCE_TTL_MS ||
+      ttlMs > MAX_SESSION_PRESENCE_TTL_MS
+    ) {
+      return `ttlMs must be an integer between ${MIN_SESSION_PRESENCE_TTL_MS} and ${MAX_SESSION_PRESENCE_TTL_MS}.`
     }
-    if (!Array.isArray(o.sessions)) return 'sessions must be an array.'
+    if (
+      !Array.isArray(o.sessions) ||
+      o.sessions.length > MAX_SESSION_PRESENCE_ITEMS
+    ) {
+      return `sessions must be an array of at most ${MAX_SESSION_PRESENCE_ITEMS} entries.`
+    }
+    const cleanSessions: WireSessionSummary[] = []
     for (const s of o.sessions) {
-      const so = asObj(s)
-      if (!so || !isValidSessionRef(so.ref) || !reqStr(so, 'title')) {
-        return 'Each session entry must carry a valid ref and title.'
+      if (!isValidWireSessionSummary(s, machineId)) {
+        return 'Each wire session entry must carry a valid ref matching machineId, required fields, and no local metadata.'
       }
-      if ('local' in so && so.local !== undefined) {
-        return 'Wire session summaries must not include machine-local metadata.'
-      }
+      cleanSessions.push({
+        ref: {
+          machineId: s.ref.machineId,
+          host: s.ref.host,
+          nativeId: s.ref.nativeId,
+        },
+        hostLabel: s.hostLabel,
+        title: s.title,
+        ...(s.project !== undefined ? { project: s.project } : {}),
+        status: s.status,
+        ...(s.statusDetail !== undefined
+          ? { statusDetail: s.statusDetail }
+          : {}),
+        updatedAt: s.updatedAt,
+        ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+        ...(s.model !== undefined ? { model: s.model } : {}),
+        ...(s.summary !== undefined ? { summary: s.summary } : {}),
+        capabilities: {
+          transcript: s.capabilities.transcript,
+          stream: s.capabilities.stream,
+          reply: s.capabilities.reply,
+          approvals: s.capabilities.approvals,
+          ...(s.capabilities.archive !== undefined
+            ? { archive: s.capabilities.archive }
+            : {}),
+        },
+      })
     }
     return {
       machineId,
       publishedAt,
       ttlMs,
-      sessions: o.sessions as readonly WireSessionSummary[],
+      sessions: cleanSessions,
     }
   },
 )
@@ -461,11 +817,11 @@ export const gladeSessionTranscriptRequestSchema =
     (input) => {
       const o = asObj(input)
       if (!o) return 'Expected glade.session-transcript-request@1 object.'
-      const requestId = reqStr(o, 'requestId')
-      const targetMachineId = reqStr(o, 'targetMachineId')
-      const host = reqStr(o, 'host')
-      const nativeId = reqStr(o, 'nativeId')
-      const requestedAt = reqStr(o, 'requestedAt')
+      const requestId = reqBoundedStr(o, 'requestId', 4, 128)
+      const targetMachineId = reqBoundedStr(o, 'targetMachineId', 1, 128)
+      const host = reqBoundedStr(o, 'host', 1, 64)
+      const nativeId = reqBoundedStr(o, 'nativeId', 1, 128)
+      const requestedAt = reqBoundedStr(o, 'requestedAt', 10, 64)
       const limit = o.limit
       if (
         !requestId ||
@@ -474,7 +830,7 @@ export const gladeSessionTranscriptRequestSchema =
         !nativeId ||
         !requestedAt
       ) {
-        return 'Missing required session transcript request fields.'
+        return 'Missing or out-of-bounds required session transcript request fields.'
       }
       if (
         typeof limit !== 'number' ||
@@ -483,6 +839,24 @@ export const gladeSessionTranscriptRequestSchema =
         limit > 100
       ) {
         return 'limit must be an integer between 1 and 100.'
+      }
+      if (
+        o.before !== undefined &&
+        (typeof o.before !== 'string' || o.before.length > 128)
+      ) {
+        return 'before must be a string <= 128 chars.'
+      }
+      if (
+        o.after !== undefined &&
+        (typeof o.after !== 'string' || o.after.length > 128)
+      ) {
+        return 'after must be a string <= 128 chars.'
+      }
+      if (
+        o.includeActivity !== undefined &&
+        typeof o.includeActivity !== 'boolean'
+      ) {
+        return 'includeActivity must be a boolean.'
       }
       return {
         requestId,
@@ -525,11 +899,19 @@ export const gladeSessionTranscriptPageSchema =
             'uncompressedBytes',
           ],
           properties: {
-            id: { type: 'string', minLength: 1 },
+            id: { type: 'string', minLength: 1, maxLength: 256 },
             encoding: { type: 'string', enum: ['gzip+json'] },
             sha256: { type: 'string', minLength: 64, maxLength: 64 },
-            compressedBytes: { type: 'integer', minimum: 1 },
-            uncompressedBytes: { type: 'integer', minimum: 1 },
+            compressedBytes: {
+              type: 'integer',
+              minimum: 1,
+              maximum: MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES,
+            },
+            uncompressedBytes: {
+              type: 'integer',
+              minimum: 1,
+              maximum: MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES,
+            },
           },
         },
         truncated: { type: 'boolean' },
@@ -540,12 +922,12 @@ export const gladeSessionTranscriptPageSchema =
     (input) => {
       const o = asObj(input)
       if (!o) return 'Expected glade.session-transcript-page@1 object.'
-      const requestId = reqStr(o, 'requestId')
-      const machineId = reqStr(o, 'machineId')
-      const respondedAt = reqStr(o, 'respondedAt')
+      const requestId = reqBoundedStr(o, 'requestId', 4, 128)
+      const machineId = reqBoundedStr(o, 'machineId', 1, 128)
+      const respondedAt = reqBoundedStr(o, 'respondedAt', 10, 64)
       const status = o.status
       if (!requestId || !machineId || !respondedAt) {
-        return 'Missing required session transcript page fields.'
+        return 'Missing or out-of-bounds required session transcript page fields.'
       }
       if (
         status !== 'ok' &&
@@ -555,14 +937,37 @@ export const gladeSessionTranscriptPageSchema =
       ) {
         return 'Invalid status in session transcript page.'
       }
+      let page: TranscriptPage | undefined
+      if (o.page !== undefined) {
+        const validated = validateTranscriptPage(o.page)
+        if (!validated) {
+          return 'Invalid inline transcript page payload.'
+        }
+        page = validated
+      }
+      let attachment: GladeSessionTranscriptAttachment | undefined
+      if (o.attachment !== undefined) {
+        const validated = validateTranscriptAttachment(o.attachment)
+        if (!validated) {
+          return 'Invalid transcript attachment metadata.'
+        }
+        attachment = validated
+      }
+      if (o.truncated !== undefined && typeof o.truncated !== 'boolean') {
+        return 'truncated must be a boolean.'
+      }
+      if (
+        o.error !== undefined &&
+        (typeof o.error !== 'string' || o.error.length > 1000)
+      ) {
+        return 'error must be a string <= 1000 chars.'
+      }
       return {
         requestId,
         machineId,
         status,
-        ...(o.page !== undefined ? { page: o.page as TranscriptPage } : {}),
-        ...(o.attachment !== undefined
-          ? { attachment: o.attachment as GladeSessionTranscriptAttachment }
-          : {}),
+        ...(page !== undefined ? { page } : {}),
+        ...(attachment !== undefined ? { attachment } : {}),
         ...(typeof o.truncated === 'boolean' ? { truncated: o.truncated } : {}),
         ...(typeof o.error === 'string' ? { error: o.error } : {}),
         respondedAt,
@@ -587,13 +992,17 @@ export const gladeSessionTriageSchema = makeSchema<GladeSessionTriageV1>(
     if (!o) return 'Expected glade.session-triage@1 object.'
     if (!isValidSessionRef(o.ref)) return 'Valid ref is required.'
     if (typeof o.archived !== 'boolean') return 'archived boolean is required.'
-    const archivedAtUpdatedAt = reqStr(o, 'archivedAtUpdatedAt')
-    const recordedAt = reqStr(o, 'recordedAt')
+    const archivedAtUpdatedAt = reqBoundedStr(o, 'archivedAtUpdatedAt', 10, 64)
+    const recordedAt = reqBoundedStr(o, 'recordedAt', 10, 64)
     if (!archivedAtUpdatedAt || !recordedAt) {
-      return 'archivedAtUpdatedAt and recordedAt are required.'
+      return 'archivedAtUpdatedAt and recordedAt are required (10..64 chars).'
     }
     return {
-      ref: o.ref,
+      ref: {
+        machineId: o.ref.machineId,
+        host: o.ref.host,
+        nativeId: o.ref.nativeId,
+      },
       archived: o.archived,
       archivedAtUpdatedAt,
       recordedAt,

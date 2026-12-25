@@ -48,6 +48,7 @@ import {
   DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS,
   handlePendingSessionRpcRequests,
   publishMachineSessionPresence,
+  publishSessionPresenceTombstone,
   watchSessions,
   type SessionWatchEvent,
   type WatchSessionsOptions,
@@ -519,11 +520,29 @@ export async function runSupervisedWorkers(
       }
       if (isShuttingDown()) return
       state.machineName = config.board?.name
+      const prevSessionShare = state.sessionShare
       state.sessionShare = config.sessions?.share ?? 'off'
       if (state.sessionShare === 'off') {
         stopSessionPresenceWatcher()
         stopSessionRpcEvents()
+        if (
+          prevSessionShare !== 'off' ||
+          lastSessionPublishedAtMs !== undefined
+        ) {
+          lastSessionDigest = undefined
+          lastSessionPublishedAtMs = undefined
+          await ensureSessionSchemasOnce()
+            .then(() => publishSessionPresenceTombstone(raw, { machineId }))
+            .catch((err: unknown) => {
+              logError(
+                `[glade-board] failed to publish session presence tombstone: ${err instanceof Error ? err.message : String(err)}`,
+              )
+            })
+        }
       } else {
+        if (prevSessionShare !== state.sessionShare) {
+          lastSessionDigest = undefined
+        }
         startSessionPresenceWatcher()
         startSessionRpcEvents()
       }
@@ -759,6 +778,8 @@ export async function runSupervisedWorkers(
         const published = await publishMachineSessionPresence(raw, {
           machineId,
           sessions: [...watchedSessions.values()],
+          share:
+            state.sessionShare === 'summaries' ? 'summaries' : 'transcripts',
           lastDigest: lastSessionDigest,
           lastPublishedAtMs: lastSessionPublishedAtMs,
           minPublishIntervalMs:
@@ -900,6 +921,7 @@ export async function runSupervisedWorkers(
       const published = await publishMachineSessionPresence(raw, {
         machineId,
         sessions,
+        share: state.sessionShare === 'summaries' ? 'summaries' : 'transcripts',
         lastDigest: lastSessionDigest,
         lastPublishedAtMs: lastSessionPublishedAtMs,
       })
