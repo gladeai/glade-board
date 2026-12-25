@@ -65,7 +65,7 @@ glade-board fleet update --wait
 - [`packages/desktop`](packages/desktop) — `@gladeai/glade-board-desktop` (MIT, optional dynamically loaded Playwright browser broker for lease-bound desktop grants and blind human handoffs).
 - [`install.sh`](install.sh) & [`install.ps1`](install.ps1) — Zero-Node self-contained installers for macOS, Linux, and Windows.
 - [`site/`](site) — Standalone Geistdocs site deployed to [glade-board.vercel.app](https://glade-board.vercel.app/).
-- [`docs/canon/`](docs/canon/board-mediation.md) & [`docs/rfcs/`](docs/rfcs/INDEX.md) — Architecture canon ([board mediation](docs/canon/board-mediation.md), [typed board protocols](docs/canon/board-protocols.md), [desktop grants & human handoff](docs/canon/desktop-grants.md), [host-session & local resource lifecycle](docs/canon/resource-lifecycle.md)) and design RFCs.
+- [`docs/canon/`](docs/canon/board-mediation.md) & [`docs/rfcs/`](docs/rfcs/INDEX.md) — Architecture canon ([board mediation](docs/canon/board-mediation.md), [typed board protocols](docs/canon/board-protocols.md), [portable sessions](docs/canon/sessions.md), [desktop grants & human handoff](docs/canon/desktop-grants.md), [host-session & local resource lifecycle](docs/canon/resource-lifecycle.md)) and design RFCs.
 
 ## Development
 
