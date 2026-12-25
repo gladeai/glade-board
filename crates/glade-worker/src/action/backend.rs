@@ -9,6 +9,7 @@ use crate::{
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::{future::Future, path::Path};
 use tokio::time::{Duration, Instant, timeout, timeout_at};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
@@ -318,6 +319,39 @@ pub(super) fn session_channels(sessions: &[&str]) -> Result<Vec<String>> {
     Ok(channels)
 }
 
+pub(super) struct DesktopMcpPlugin {
+    plugin: Plugin,
+    server_name: String,
+    revision: String,
+}
+
+impl DesktopMcpPlugin {
+    fn open_from_route(route: &Value) -> Result<Option<Self>> {
+        let Some(mcp_path) = route.get("desktopMcpConfig").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let path = std::path::Path::new(mcp_path);
+        let mcp = crate::desktop_mcp::DesktopMcpServerConfig::load_from_path(path)?;
+        let plugin_dir = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("desktop-mcp-plugin");
+        mcp.materialize_ahp_plugin(&plugin_dir)?;
+        let plugin = Plugin::open(&plugin_dir).map_err(str::to_owned)?;
+        let digest = sha2::Sha256::digest(mcp.ahp_mcp_json().to_string().as_bytes());
+        let revision = format!("desktop-mcp-{digest:x}");
+        Ok(Some(Self {
+            plugin,
+            server_name: mcp.server_name,
+            revision,
+        }))
+    }
+
+    fn nonce(&self, client_id: &str) -> String {
+        crate::assignment::plugin::nonce(Some(&self.revision), client_id)
+    }
+}
+
 pub(super) struct Ahp {
     socket: Option<WebSocketStream<LocalStream>>,
     connected: bool,
@@ -335,6 +369,7 @@ pub(super) struct Ahp {
     route: Value,
     sequence: u64,
     plugin: Option<Plugin>,
+    desktop_plugin: Option<DesktopMcpPlugin>,
     skills_ready: bool,
     client_id: String,
     turn_id: String,
@@ -662,7 +697,18 @@ impl Ahp {
                 .map(|path| Plugin::open(path).map_err(str::to_owned))
                 .transpose()?,
         };
-        let mut ahp = Self::unconnected(config, action.route.clone(), role, transport, plugin);
+        let desktop_plugin = match role {
+            Role::Observer => None,
+            Role::Owner | Role::Service => DesktopMcpPlugin::open_from_route(&action.route)?,
+        };
+        let mut ahp = Self::unconnected(
+            config,
+            action.route.clone(),
+            role,
+            transport,
+            plugin,
+            desktop_plugin,
+        );
         // Only an observer keeps its fresh identity.
         if role != Role::Observer {
             ahp.client_id = action.client_id.clone();
@@ -707,7 +753,7 @@ impl Ahp {
     ) -> Result<(Self, SessionSnapshots)> {
         let channels = session_channels(sessions)?;
         let config = Config::from_route(route.clone()).map_err(str::to_owned)?;
-        let mut ahp = Self::unconnected(config, route.clone(), Role::Observer, transport, None);
+        let mut ahp = Self::unconnected(config, route.clone(), Role::Observer, transport, None, None);
         ahp.open().await?;
         let reply = ahp.initialize_with(&channels).await?;
         let snapshots = SessionSnapshots::from_initialize(&reply, &channels)?;
@@ -719,6 +765,7 @@ impl Ahp {
         role: Role,
         transport: Transport,
         plugin: Option<Plugin>,
+        desktop_plugin: Option<DesktopMcpPlugin>,
     ) -> Self {
         Self {
             socket: None,
@@ -734,6 +781,7 @@ impl Ahp {
             route,
             sequence: 0,
             plugin,
+            desktop_plugin,
             skills_ready: false,
             // A fresh identity that matches no recorded turn or sequence.
             client_id: uuid::Uuid::new_v4().to_string(),
@@ -969,7 +1017,7 @@ impl Ahp {
     }
     /// A plugin is captured for this action but the session has not loaded it.
     pub fn needs_customizations(&self) -> bool {
-        self.plugin.is_some() && !self.skills_ready
+        (self.plugin.is_some() || self.desktop_plugin.is_some()) && !self.skills_ready
     }
     fn nonce(&self) -> String {
         crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &self.client_id)
@@ -981,41 +1029,75 @@ impl Ahp {
         self.recovery_identity
     }
     fn customizations(&self) -> Value {
-        let Some(plugin) = &self.plugin else {
-            return json!([]);
-        };
-        let name = self
-            .config
-            .plugin_name
-            .clone()
-            .or_else(|| plugin.manifest_name())
-            .unwrap_or_else(|| "delegation skills".into());
-        json!([{"type":"plugin","id":plugin.uri,"uri":plugin.uri,"name":name,"enabled":true,"nonce":self.nonce()}])
+        let mut items = Vec::new();
+        if let Some(plugin) = &self.plugin {
+            let name = self
+                .config
+                .plugin_name
+                .clone()
+                .or_else(|| plugin.manifest_name())
+                .unwrap_or_else(|| "delegation skills".into());
+            items.push(json!({"type":"plugin","id":plugin.uri,"uri":plugin.uri,"name":name,"enabled":true,"nonce":self.nonce()}));
+        }
+        if let Some(dp) = &self.desktop_plugin {
+            items.push(json!({
+                "type": "plugin",
+                "id": dp.plugin.uri,
+                "uri": dp.plugin.uri,
+                "name": dp.server_name,
+                "enabled": true,
+                "nonce": dp.nonce(&self.client_id),
+            }));
+        }
+        Value::Array(items)
     }
     fn skills_loaded(&self, state: &Value) -> bool {
-        let Some(plugin) = &self.plugin else {
-            return true;
-        };
-        state["customizations"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["type"] == "plugin"
-                    && item["id"] == plugin.uri
-                    && item["uri"] == plugin.uri
-                    && item["clientId"] == self.client_id
-                    && item["nonce"] == self.nonce()
-                    && item["load"]["kind"] == "loaded"
-                    && self.config.required_skills.iter().all(|name| {
-                        item["children"].as_array().is_some_and(|children| {
-                            children
-                                .iter()
-                                .any(|child| child["type"] == "skill" && child["name"] == *name)
+        let skills_ok = match &self.plugin {
+            None => true,
+            Some(plugin) => state["customizations"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["type"] == "plugin"
+                        && item["id"] == plugin.uri
+                        && item["uri"] == plugin.uri
+                        && item["clientId"] == self.client_id
+                        && item["nonce"] == self.nonce()
+                        && item["load"]["kind"] == "loaded"
+                        && self.config.required_skills.iter().all(|name| {
+                            item["children"].as_array().is_some_and(|children| {
+                                children
+                                    .iter()
+                                    .any(|child| child["type"] == "skill" && child["name"] == *name)
+                            })
                         })
+                })
+            }),
+        };
+        let desktop_ok = match &self.desktop_plugin {
+            None => true,
+            Some(dp) => {
+                let expected_nonce = dp.nonce(&self.client_id);
+                state["customizations"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["type"] == "plugin"
+                            && item["id"] == dp.plugin.uri
+                            && item["uri"] == dp.plugin.uri
+                            && item["clientId"] == self.client_id
+                            && item["nonce"] == expected_nonce
+                            && item["load"]["kind"] == "loaded"
+                            && item["children"].as_array().is_some_and(|children| {
+                                children.iter().any(|child| {
+                                    child["type"] == "mcpServer"
+                                        && child["name"] == dp.server_name
+                                })
+                            })
                     })
-            })
-        })
+                })
+            }
+        };
+        skills_ok && desktop_ok
     }
     async fn wait_skills(&mut self, session: &str) -> Result<()> {
-        if self.plugin.is_none() {
+        if self.plugin.is_none() && self.desktop_plugin.is_none() {
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1036,27 +1118,54 @@ impl Ahp {
                     self.skills_ready = true;
                     return Ok(());
                 }
-                if state["customizations"].as_array().is_some_and(|items| {
+                let skills_terminal_failure = state["customizations"].as_array().is_some_and(|items| {
                     items.iter().any(|item| {
-                        self.plugin
-                            .as_ref()
-                            .is_some_and(|plugin| item["id"] == plugin.uri)
+                        let matches_skills = self.plugin.as_ref().is_some_and(|plugin| {
+                            item["id"] == plugin.uri && item["nonce"] == self.nonce()
+                        });
+                        let matches_desktop = self.desktop_plugin.as_ref().is_some_and(|dp| {
+                            item["id"] == dp.plugin.uri
+                                && item["nonce"] == dp.nonce(&self.client_id)
+                        });
+                        (matches_skills || matches_desktop)
                             && item["clientId"] == self.client_id
-                            && item["nonce"] == self.nonce()
                             && matches!(
                                 item["load"]["kind"].as_str(),
                                 Some("error" | "degraded" | "loaded")
                             )
+                            && (matches_skills && !self.plugin.as_ref().is_none_or(|p| {
+                                item["id"] != p.uri
+                                    || (item["load"]["kind"] == "loaded"
+                                        && self.config.required_skills.iter().all(|name| {
+                                            item["children"].as_array().is_some_and(|children| {
+                                                children.iter().any(|child| {
+                                                    child["type"] == "skill"
+                                                        && child["name"] == *name
+                                                })
+                                            })
+                                        }))
+                            }) || matches_desktop
+                                && !self.desktop_plugin.as_ref().is_none_or(|dp| {
+                                    item["id"] != dp.plugin.uri
+                                        || (item["load"]["kind"] == "loaded"
+                                            && item["children"].as_array().is_some_and(|children| {
+                                                children.iter().any(|child| {
+                                                    child["type"] == "mcpServer"
+                                                        && child["name"] == dp.server_name
+                                                })
+                                            }))
+                                }))
                     })
-                }) {
-                    return Err("required owner plugin skills unavailable".into());
+                });
+                if skills_terminal_failure {
+                    return Err("required owner plugin customizations unavailable".into());
                 }
                 self.serve_until((Instant::now() + Duration::from_millis(250)).min(deadline))
                     .await?;
             }
         })
         .await
-        .map_err(|_| "required owner plugin skills did not load")?
+        .map_err(|_| "required owner plugin customizations did not load")?
     }
     async fn send(&mut self, value: Value) -> Result<()> {
         let sent = send_frame(
@@ -1175,7 +1284,12 @@ impl Ahp {
                 let result = self
                     .plugin
                     .as_ref()
-                    .and_then(|plugin| plugin.resource(method, &message["params"]));
+                    .and_then(|plugin| plugin.resource(method, &message["params"]))
+                    .or_else(|| {
+                        self.desktop_plugin
+                            .as_ref()
+                            .and_then(|dp| dp.plugin.resource(method, &message["params"]))
+                    });
                 if method == "resourceRead" && result.is_some() {
                     self.resource_reads += 1;
                     self.last_resource_read = Some(chrono::Utc::now().to_rfc3339());
@@ -1388,7 +1502,7 @@ impl Ahp {
         a: &ActionRecord,
         reserved: Reserved,
     ) -> Result<()> {
-        if self.role != Role::Service || self.plugin.is_none() {
+        if self.role != Role::Service || (self.plugin.is_none() && self.desktop_plugin.is_none()) {
             return Err("only a plugin service can restore customizations".into());
         }
         self.send(json!({
@@ -1635,6 +1749,7 @@ pub(super) mod tests {
             route,
             sequence: 0,
             plugin: with_plugin.then(|| Plugin::open(root.path()).unwrap()),
+            desktop_plugin: None,
             skills_ready: false,
             client_id: "owner".into(),
             turn_id: "turn".into(),
@@ -1668,7 +1783,7 @@ pub(super) mod tests {
         let right = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
         let transport = Transport::captured(&route).unwrap();
         let config = Config::from_route(route.clone()).unwrap();
-        let mut ahp = Ahp::unconnected(config, route, super::Role::Observer, transport, None);
+        let mut ahp = Ahp::unconnected(config, route, super::Role::Observer, transport, None, None);
         ahp.socket = Some(left);
         ahp.connected = true;
         (ahp, right, channels)
@@ -2529,11 +2644,12 @@ pub(super) mod tests {
     #[tokio::test]
     async fn desktop_mcp_config_validation_and_create_session_projection() {
         let (root, mut ahp, _peer) = pair(false).await;
-        // Absent desktopMcpConfig leaves createSession params without mcpServers.
+        // Absent desktopMcpConfig leaves createSession params without desktop customizations.
         let base_params = ahp
             .build_create_session_params("ahp-session:/1", "client-1")
             .unwrap();
         assert!(base_params.get("mcpServers").is_none());
+        assert_eq!(base_params["activeClient"]["customizations"], json!([]));
 
         // Malformed desktopMcpConfig fails route validation.
         for bad in [json!(""), json!("   "), json!(null), json!(42), json!({})] {
@@ -2542,7 +2658,8 @@ pub(super) mod tests {
             assert!(Ahp::validate_managed_route(&route).is_err());
         }
 
-        // Valid descriptor file injects mcpServers into createSession params.
+        // Valid descriptor file materializes an ephemeral AHP plugin customization
+        // (and never writes an ignored top-level mcpServers field).
         let mcp_path = root.path().join("desktop-mcp.json");
         crate::provider_io::create_json_exclusive(
             &mcp_path,
@@ -2563,14 +2680,44 @@ pub(super) mod tests {
         let with_mcp = ahp
             .build_create_session_params("ahp-session:/1", "client-1")
             .unwrap();
-        assert_eq!(with_mcp["mcpServers"]["glade-desktop"]["type"], "stdio");
-        assert_eq!(with_mcp["mcpServers"]["glade-desktop"]["command"], "node");
+        assert!(with_mcp.get("mcpServers").is_none());
+        let customs = with_mcp["activeClient"]["customizations"].as_array().unwrap();
+        assert_eq!(customs.len(), 1);
+        assert_eq!(customs[0]["type"], "plugin");
+        assert_eq!(customs[0]["name"], "glade-desktop");
+        assert_eq!(customs[0]["enabled"], true);
+        let plugin_uri = customs[0]["uri"].as_str().unwrap();
+
+        // Served over resourceRead (base64-encoded .mcp.json).
+        let mcp_read = ahp
+            .desktop_plugin
+            .as_ref()
+            .unwrap()
+            .plugin
+            .resource("resourceRead", &json!({"uri": format!("{plugin_uri}/.mcp.json")}))
+            .unwrap();
+        let decoded = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            mcp_read["data"].as_str().unwrap(),
+        )
+        .unwrap();
+        let mcp_doc: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(mcp_doc["mcpServers"]["glade-desktop"]["type"], "stdio");
+        assert_eq!(mcp_doc["mcpServers"]["glade-desktop"]["command"], "node");
         assert_eq!(
-            with_mcp["mcpServers"]["glade-desktop"]["env"]["GLADE_DESKTOP_ATTEMPT_TOKEN"],
+            mcp_doc["mcpServers"]["glade-desktop"]["env"]["GLADE_DESKTOP_ATTEMPT_TOKEN"],
             "tok-ahp-1"
         );
 
+        // skills_loaded verifies the desktop plugin's mcpServer child loaded.
+        let mut loaded_item = customs[0].clone();
+        loaded_item["clientId"] = json!("owner");
+        loaded_item["load"] = json!({"kind": "loaded"});
+        loaded_item["children"] = json!([{"type": "mcpServer", "name": "glade-desktop"}]);
+        assert!(ahp.skills_loaded(&json!({"customizations": [loaded_item]})));
+
         // Missing file fails closed.
+        ahp.desktop_plugin = None;
         ahp.route["desktopMcpConfig"] = json!(root.path().join("missing.json").display().to_string());
         assert!(
             ahp.build_create_session_params("ahp-session:/1", "client-1")
@@ -2582,10 +2729,15 @@ impl Ahp {
     fn build_create_session_params(&mut self, session: &str, client_id: &str) -> Result<Value> {
         let workspace = url::Url::from_file_path(&self.config.target.workspace)
             .map_err(|_| "invalid workspace path")?;
+        if self.desktop_plugin.is_none() && self.route.get("desktopMcpConfig").is_some() {
+            self.desktop_plugin = DesktopMcpPlugin::open_from_route(&self.route).map_err(|_| {
+                self.setup_error(SetupPhase::CreateSession, SetupCode::InvalidBinding)
+            })?;
+        }
         let policy = self.route.get("sessionPolicy").cloned().unwrap_or_else(
             || json!({"isolation":"folder","mode":"interactive","autoApprove":"default"}),
         );
-        let mut create_params = json!({
+        let create_params = json!({
             "channel": session,
             "provider": self.config.target.provider,
             "workingDirectories": [workspace.as_str()],
@@ -2597,14 +2749,206 @@ impl Ahp {
                 "customizations": self.customizations()
             }
         });
-        if let Some(mcp_path) = self.route.get("desktopMcpConfig").and_then(Value::as_str) {
-            let mcp = crate::desktop_mcp::DesktopMcpServerConfig::load_from_path(
-                std::path::Path::new(mcp_path),
-            )
-            .map_err(|_| self.setup_error(SetupPhase::CreateSession, SetupCode::InvalidBinding))?;
-            create_params["mcpServers"] = mcp.ahp_mcp_servers_json();
-        }
         Ok(create_params)
+    }
+}
+
+/// Zero-token real-harness check against a running local VS Code Agent Host:
+/// opens a disposable AHP session (`createSession` -> `wait_skills` ->
+/// `disposeSession`, with zero prompt dispatched) carrying an ephemeral
+/// `glade-desktop` plugin customization and verifies that VS Code fetches the
+/// plugin resources over WebSocket and reports `load.kind == "loaded"` with an
+/// `mcpServer` child named `glade-desktop`.
+pub(crate) async fn verify_ahp_desktop_mcp_handshake(
+    code_bin: &str,
+    user_data_dir: Option<&str>,
+) -> crate::desktop_mcp::HarnessVerification {
+    use crate::desktop_mcp::{HarnessVerification, probe_desktop_mcp_config};
+
+    let mut command = match code_agent(code_bin, &["endpoints"], user_data_dir) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            return HarnessVerification::skipped(
+                "ahp",
+                format!("cannot invoke VS Code CLI ({code_bin}): {err}"),
+            );
+        }
+    };
+    command.env_remove("VSCODE_IPC_HOOK_CLI").kill_on_drop(true);
+    let output = match timeout(Duration::from_secs(10), command.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return HarnessVerification::skipped("ahp", format!("{code_bin} not found on PATH"));
+        }
+        Ok(Err(err)) => {
+            return HarnessVerification::skipped(
+                "ahp",
+                format!("VS Code endpoint discovery unavailable: {err}"),
+            );
+        }
+        Err(_) => {
+            return HarnessVerification::skipped(
+                "ahp",
+                "VS Code `code agent endpoints` timed out after 10s",
+            );
+        }
+    };
+    if !output.status.success() {
+        return HarnessVerification::skipped(
+            "ahp",
+            "VS Code Agent Host is not running (endpoints exited non-zero)",
+        );
+    }
+    let endpoints =
+        match crate::parse_editor_inventory(&output.stdout, crate::InventoryKind::Endpoints) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return HarnessVerification::failed(
+                    "ahp",
+                    format!("failed to parse `code agent endpoints`: {err}"),
+                );
+            }
+        };
+    let Some(endpoint) = endpoints["endpoints"]
+        .as_array()
+        .and_then(|list| list.iter().find(|e| e["type"] == "editor"))
+    else {
+        return HarnessVerification::skipped(
+            "ahp",
+            "no running VS Code editor instance reported by `code agent endpoints`",
+        );
+    };
+    let instance_id = endpoint["instanceId"].as_str().unwrap_or("unknown");
+    let profile_path = endpoints["userDataPath"].as_str().unwrap_or("/tmp");
+    let abs_code_cli = if Path::new(code_bin).is_absolute() {
+        std::path::PathBuf::from(code_bin)
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(code_bin))
+                    .find(|cand| cand.is_file())
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("/usr/local/bin/code"))
+    };
+
+    let temp = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            return HarnessVerification::failed("ahp", format!("tempdir failed: {err}"));
+        }
+    };
+    let workspace_dir = temp.path().join("workspace");
+    if let Err(err) = std::fs::create_dir_all(&workspace_dir) {
+        return HarnessVerification::failed("ahp", format!("create workspace dir failed: {err}"));
+    }
+    let mcp_path = temp.path().join("desktop-mcp.json");
+    let probe = probe_desktop_mcp_config();
+    if let Err(err) = crate::provider_io::create_json_exclusive(
+        &mcp_path,
+        &json!({
+            "serverName": probe.server_name,
+            "command": probe.command,
+            "args": probe.args,
+            "env": probe.env,
+        }),
+    ) {
+        return HarnessVerification::failed("ahp", format!("write desktop-mcp.json failed: {err}"));
+    }
+
+    let route = json!({
+        "cli": abs_code_cli,
+        "profile": profile_path,
+        "instanceId": instance_id,
+        "workspace": workspace_dir,
+        "provider": "copilotcli",
+        "model": {
+            "id": "probe"
+        },
+        "sessionPolicy": {
+            "isolation": "folder",
+            "mode": "interactive",
+            "autoApprove": "default"
+        },
+        "desktopMcpConfig": mcp_path,
+    });
+    let config = match Config::from_route(route.clone()) {
+        Ok(c) => c,
+        Err(err) => return HarnessVerification::failed("ahp", format!("route config error: {err}")),
+    };
+    let desktop_plugin = match DesktopMcpPlugin::open_from_route(&route) {
+        Ok(dp) => dp,
+        Err(err) => {
+            return HarnessVerification::failed(
+                "ahp",
+                format!("materialize desktop plugin failed: {err}"),
+            );
+        }
+    };
+    let transport = Transport {
+        cli: abs_code_cli,
+        profile: std::path::PathBuf::from(profile_path),
+        instance_id: instance_id.to_string(),
+    };
+    let mut ahp = Ahp::unconnected(config, route, Role::Owner, transport, None, desktop_plugin);
+    let socket = match timeout(Duration::from_secs(15), connect_endpoint(endpoint)).await {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(err)) => {
+            return HarnessVerification::failed(
+                "ahp",
+                format!("connect to VS Code Agent Host endpoint failed: {err}"),
+            );
+        }
+        Err(_) => {
+            return HarnessVerification::failed(
+                "ahp",
+                "connect to VS Code Agent Host endpoint timed out",
+            );
+        }
+    };
+    ahp.socket = Some(socket);
+    ahp.connected = true;
+
+    if let Err(err) = ahp.initialize().await {
+        return HarnessVerification::failed("ahp", format!("AHP initialize failed: {err}"));
+    }
+
+    let session = format!("ahp-session:/glade-desktop-probe-{}", uuid::Uuid::new_v4());
+    let client_id = ahp.client_id.clone();
+    let create_params = match ahp.build_create_session_params(&session, &client_id) {
+        Ok(p) => p,
+        Err(err) => {
+            return HarnessVerification::failed(
+                "ahp",
+                format!("build_create_session_params failed: {err}"),
+            );
+        }
+    };
+    if let Err(err) = ahp.rpc("createSession", create_params).await {
+        return HarnessVerification::failed("ahp", format!("AHP createSession failed: {err}"));
+    }
+
+    let wait_result = ahp.wait_skills(&session).await;
+    let reads = ahp.resource_reads;
+    ahp.dispose_session_best_effort(&session).await;
+
+    match wait_result {
+        Ok(()) if reads > 0 => HarnessVerification::passed(
+            "ahp",
+            format!(
+                "VS Code Agent Host ({instance_id}) loaded glade-desktop plugin customization over WebSocket ({reads} resourceRead(s)) and disposed probe session cleanly"
+            ),
+        ),
+        Ok(()) => HarnessVerification::passed(
+            "ahp",
+            format!(
+                "VS Code Agent Host ({instance_id}) reported glade-desktop plugin customization loaded (cached) and disposed probe session cleanly"
+            ),
+        ),
+        Err(err) => HarnessVerification::failed(
+            "ahp",
+            format!("VS Code Agent Host ({instance_id}) did not load glade-desktop plugin customization: {err}"),
+        ),
     }
 }
 impl AssignmentBackend for Ahp {

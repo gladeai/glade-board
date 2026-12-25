@@ -558,40 +558,17 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
         env_map.insert("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS".into(), "1".into());
     }
 
-    let cli_args = vec![
-        "-p".to_string(),
-        "--model".to_string(),
-        model.clone(),
-        "--input-format".to_string(),
-        "stream-json".to_string(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--replay-user-messages".to_string(),
-        "--verbose".to_string(),
-        "--max-turns".to_string(),
-        max_turns.to_string(),
-        "--max-budget-usd".to_string(),
-        max_budget_usd.to_string(),
-        if resume_from.is_some() {
-            "--resume".to_string()
-        } else {
-            "--session-id".to_string()
-        },
-        session_id.clone(),
-        "--safe-mode".to_string(),
-        "--strict-mcp-config".to_string(),
-        "--mcp-config".to_string(),
-        mcp_file.display().to_string(),
-        "--no-chrome".to_string(),
-        "--tools".to_string(),
-        tools.clone(),
-        "--allowedTools".to_string(),
-        effective_allowed_tools,
-        "--permission-mode".to_string(),
-        "dontAsk".to_string(),
-        "--permission-prompts".to_string(),
-        "none".to_string(),
-    ];
+    let cli_args = build_cli_args(
+        &model,
+        max_turns,
+        max_budget_usd,
+        resume_from.is_some(),
+        &session_id,
+        desktop_mcp.is_some(),
+        &mcp_file,
+        &tools,
+        &effective_allowed_tools,
+    );
 
     let intent = json!({
         "schema": 1,
@@ -613,7 +590,7 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
             "claudeBin": claude_bin,
             "claudePrefixArgs": claude_prefix,
             "lockDir": lock_dir,
-            "safeMode": true,
+            "safeMode": desktop_mcp.is_none(),
             "strictMcp": true,
             "desktopMcp": desktop_mcp.is_some(),
             "chrome": false,
@@ -975,6 +952,68 @@ fn status_of(run_dir: &Path) -> Result<Value, String> {
         "completion": if completion.is_some() { json!(run_dir.join("completion.json")) } else { Value::Null },
         "finalTextFile": completion.as_ref().map(|c| c["finalTextFile"].clone()).unwrap_or(Value::Null),
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cli_args(
+    model: &str,
+    max_turns: u64,
+    max_budget_usd: f64,
+    is_resume: bool,
+    session_id: &str,
+    has_desktop_mcp: bool,
+    mcp_file: &Path,
+    tools: &str,
+    effective_allowed_tools: &str,
+) -> Vec<String> {
+    let mut cli_args = vec![
+        "-p".to_string(),
+        "--model".to_string(),
+        model.to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--replay-user-messages".to_string(),
+        "--verbose".to_string(),
+        "--max-turns".to_string(),
+        max_turns.to_string(),
+        "--max-budget-usd".to_string(),
+        max_budget_usd.to_string(),
+        if is_resume {
+            "--resume".to_string()
+        } else {
+            "--session-id".to_string()
+        },
+        session_id.to_string(),
+    ];
+    // Claude Code's `--safe-mode` disables all MCP servers even when
+    // `--mcp-config` is passed explicitly. When injecting `glade-desktop`,
+    // isolate settings/skills via `--setting-sources ""` and
+    // `--disable-slash-commands` so `--strict-mcp-config --mcp-config` loads
+    // only the brokered desktop shim while keeping claude.ai OAuth intact.
+    if has_desktop_mcp {
+        cli_args.push("--setting-sources".to_string());
+        cli_args.push(String::new());
+        cli_args.push("--disable-slash-commands".to_string());
+    } else {
+        cli_args.push("--safe-mode".to_string());
+    }
+    cli_args.extend([
+        "--strict-mcp-config".to_string(),
+        "--mcp-config".to_string(),
+        mcp_file.display().to_string(),
+        "--no-chrome".to_string(),
+        "--tools".to_string(),
+        tools.to_string(),
+        "--allowedTools".to_string(),
+        effective_allowed_tools.to_string(),
+        "--permission-mode".to_string(),
+        "dontAsk".to_string(),
+        "--permission-prompts".to_string(),
+        "none".to_string(),
+    ]);
+    cli_args
 }
 
 pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {

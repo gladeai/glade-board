@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import type { Board } from '@vercel/board'
+import { board, type Board } from '@vercel/board'
+import { local } from '@vercel/board/backend-local'
 import type { DesktopBrokerSession } from '@gladeai/glade-board-protocol/desktop'
 import {
   DesktopHandoffControlHub,
@@ -15,6 +16,7 @@ import {
   loadPrebuiltInspectorBundle,
   startDelegationInspector,
 } from '../src/inspect.ts'
+import { createInspectorProxyBackend } from '../src/inspector-proxy-backend.ts'
 
 function rawLoopbackHttp(opts: {
   readonly port: number
@@ -355,6 +357,68 @@ describe('glade-board inspect server', () => {
     })
     assert.equal(revokeRes.status, 200)
     assert.equal(hub.isAttemptHumanRevoked('assign-insp', 'attempt-insp'), true)
+  })
+
+  it('proxies real Board HTTP protocol calls through createInspectorProxyBackend without stray slug query params', async (t) => {
+    const backend = local({ memory: true })
+    t.after(() => backend.close())
+    const srvBoard = board({ backend })
+    await srvBoard.post('delegation/demo', 'hello from inspector test')
+
+    const seenUrls: string[] = []
+    const running = await startDelegationInspector({
+      board: srvBoard,
+      port: 0,
+      page: 'console.log("ok")',
+    })
+    t.after(() => running.close())
+
+    const html = await (await fetch(running.url)).text()
+    const token = /<meta name="inspect-token" content="([^"]+)">/.exec(
+      html,
+    )?.[1]
+    assert.ok(token)
+
+    const client = board({
+      backend: createInspectorProxyBackend({
+        baseUrl: `${running.url}/board`,
+        token,
+        fetch: (input, init) => {
+          const url = typeof input === 'string' ? input : input.toString()
+          seenUrls.push(url)
+          const headers = new Headers(init?.headers)
+          if (init?.method && init.method !== 'GET' && init.method !== 'HEAD') {
+            headers.set('origin', running.url)
+          }
+          return fetch(input, { ...init, headers })
+        },
+      }),
+    })
+
+    const me = await client.me()
+    assert.equal(me.profile, null)
+    const channels = await client.channels()
+    assert.ok(channels.channels.some((c) => c.path === 'delegation/demo'))
+    const threads = await client.threads({ channel: 'delegation/demo' })
+    assert.equal(threads.threads.length, 1)
+    assert.equal(threads.threads[0]?.message.text, 'hello from inspector test')
+
+    // Writes pass through cleanly too.
+    const posted = await client.post('delegation/demo', 'second message')
+    assert.equal(posted.text, 'second message')
+
+    for (const url of seenUrls) {
+      assert.equal(
+        url.includes('slug='),
+        false,
+        `inspector proxy must never append ?slug= (saw ${url})`,
+      )
+      assert.equal(
+        url.includes('/v1/messageboard/'),
+        false,
+        `inspector proxy must speak Board HTTP paths directly (saw ${url})`,
+      )
+    }
   })
 
   it('never exposes desktop approval, resume, or revoke tools on glade-board mcp', async () => {

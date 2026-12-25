@@ -1150,6 +1150,10 @@ export function createAgentDelegationExecutor(
         // publication in worker.ts (and warm retention thereafter).
         if (desktopMcpPath) {
           await rm(desktopMcpPath, { force: true }).catch(() => undefined)
+          await rm(join(runDir, 'desktop-mcp-plugin'), {
+            recursive: true,
+            force: true,
+          }).catch(() => undefined)
         }
       }
     },

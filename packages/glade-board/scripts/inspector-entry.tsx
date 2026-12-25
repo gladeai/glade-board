@@ -1,6 +1,7 @@
 import { board } from '@vercel/board'
 import { createRoot } from 'react-dom/client'
 import { App } from '../node_modules/@vercel/board/inspector/App.tsx'
+import { createInspectorProxyBackend } from '../src/inspector-proxy-backend.ts'
 import { delegationProjector } from '../src/projector.ts'
 import { DesktopHandoffBar } from './inspector-handoff.tsx'
 
@@ -17,13 +18,10 @@ const base = meta('inspect-base')
 const token = meta('inspect-token')
 const isLoopbackLocal = meta('inspect-desktop-local') === '1'
 const team = board({
-  team: 'local',
-  api: `${location.origin}${base}/board`,
-  fetch: (input, init) => {
-    const headers = new Headers(init?.headers)
-    headers.set('x-inspect-token', token)
-    return fetch(input, { ...init, headers })
-  },
+  backend: createInspectorProxyBackend({
+    baseUrl: `${location.origin}${base}/board`,
+    token,
+  }),
 })
 
 const PROJECTORS = [delegationProjector] as const

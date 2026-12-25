@@ -38,6 +38,8 @@ pub struct DesktopHealth {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<DesktopBackendAttestation>,
     pub verified_features: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub harness_verification: Vec<crate::desktop_mcp::HarnessVerification>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,7 +149,65 @@ struct CodexModelProvider {
     base_url: Option<String>,
 }
 
-pub fn run(config_path: Option<&Path>, target_filter: Option<&str>, json_output: bool) -> Result<String, String> {
+#[cfg(test)]
+pub fn run(
+    config_path: Option<&Path>,
+    target_filter: Option<&str>,
+    json_output: bool,
+) -> Result<String, String> {
+    let report = build_report(config_path, target_filter)?;
+    render_report(&report, json_output)
+}
+
+pub async fn run_async(
+    config_path: Option<&Path>,
+    target_filter: Option<&str>,
+    json_output: bool,
+    verify_desktop_harnesses: bool,
+) -> Result<String, String> {
+    let mut report = build_report(config_path, target_filter)?;
+    if verify_desktop_harnesses {
+        let checks = verify_desktop_harnesses_zero_token().await;
+        let failed: Vec<String> = checks
+            .iter()
+            .filter(|c| c.status == "failed")
+            .map(|c| format!("{}: {}", c.harness, c.detail))
+            .collect();
+        let desktop = report.desktop.get_or_insert_with(|| check_desktop_health(None));
+        desktop.harness_verification = checks;
+        if !failed.is_empty() {
+            desktop.ready = false;
+            desktop.status = "degraded".into();
+            desktop.reason = Some("desktop_harness_verification_failed".into());
+            desktop.remediation = Some(format!(
+                "One or more local harnesses rejected glade-desktop MCP injection: {}",
+                failed.join("; ")
+            ));
+        }
+    }
+    render_report(&report, json_output)
+}
+
+pub async fn verify_desktop_harnesses_zero_token() -> Vec<crate::desktop_mcp::HarnessVerification> {
+    let codex = crate::desktop_mcp::verify_codex_desktop_mcp_config();
+    let claude = crate::desktop_mcp::verify_claude_desktop_mcp_flags();
+    let ahp = crate::action::verify_ahp_desktop_mcp_handshake("code", None).await;
+    vec![codex, claude, ahp]
+}
+
+fn render_report(report: &DoctorReport, json_output: bool) -> Result<String, String> {
+    if json_output {
+        serde_json::to_string_pretty(report)
+            .map_err(|e| format!("failed to serialize doctor report: {e}"))
+    } else {
+        Ok(format_human_report(report))
+    }
+}
+
+fn build_report(
+    config_path: Option<&Path>,
+    target_filter: Option<&str>,
+) -> Result<DoctorReport, String> {
     let resolved_path = match config_path {
         Some(p) => Some(p.to_path_buf()),
         None => default_config_path(),
@@ -174,6 +234,7 @@ pub fn run(config_path: Option<&Path>, target_filter: Option<&str>, json_output:
                             status: "degraded".into(),
                             backend: None,
                             verified_features: Vec::new(),
+                            harness_verification: Vec::new(),
                             reason: Some("desktop_config_invalid".into()),
                             remediation: Some(err),
                             details: json!({}),
@@ -239,20 +300,14 @@ pub fn run(config_path: Option<&Path>, target_filter: Option<&str>, json_output:
             .collect()
     });
 
-    let report = DoctorReport {
+    Ok(DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         config_path: resolved_path.map(|p| p.display().to_string()),
         config_exists,
         config_error,
         targets,
         desktop,
-    };
-
-    if json_output {
-        serde_json::to_string_pretty(&report).map_err(|e| format!("failed to serialize doctor report: {e}"))
-    } else {
-        Ok(format_human_report(&report))
-    }
+    })
 }
 
 fn default_config_path() -> Option<PathBuf> {
@@ -1501,6 +1556,7 @@ fn desktop_degraded(
         status: "degraded".into(),
         backend: None,
         verified_features: Vec::new(),
+        harness_verification: Vec::new(),
         reason: Some(reason.into()),
         remediation: Some(remediation.into()),
         details,
@@ -1844,6 +1900,7 @@ pub fn check_desktop_health_with_overrides(
             status: "disabled".into(),
             backend: None,
             verified_features: Vec::new(),
+            harness_verification: Vec::new(),
             reason: Some("desktop_disabled".into()),
             remediation: None,
             details: json!({}),
@@ -1859,6 +1916,7 @@ pub fn check_desktop_health_with_overrides(
             status: "disabled".into(),
             backend: None,
             verified_features: Vec::new(),
+            harness_verification: Vec::new(),
             reason: Some("desktop_disabled".into()),
             remediation: None,
             details: Value::Object(summary),
@@ -2084,6 +2142,7 @@ pub fn check_desktop_health_with_overrides(
         status: "ready".into(),
         backend: Some(backend),
         verified_features: declared_features,
+        harness_verification: Vec::new(),
         reason: None,
         remediation: None,
         details: Value::Object(summary),
@@ -2163,6 +2222,20 @@ fn format_human_report(report: &DoctorReport) -> String {
                 "          features: {}\n",
                 desktop.verified_features.join(", ")
             ));
+        }
+        if !desktop.harness_verification.is_empty() {
+            out.push_str("  Desktop Harnesses (zero-token verification):\n");
+            for check in &desktop.harness_verification {
+                let tag = match check.status.as_str() {
+                    "passed" => "PASS",
+                    "skipped" => "SKIP",
+                    _ => "FAIL",
+                };
+                out.push_str(&format!(
+                    "    [{tag}] {}: {}\n",
+                    check.harness, check.detail
+                ));
+            }
         }
         if let Some(reason) = &desktop.reason {
             out.push_str(&format!("          reason:   {reason}\n"));
