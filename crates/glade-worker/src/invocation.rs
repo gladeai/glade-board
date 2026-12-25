@@ -44,6 +44,7 @@ pub enum Invocation {
         config: Option<PathBuf>,
         target: Option<String>,
         json: bool,
+        verify_desktop_harnesses: bool,
     },
     Config {
         config: Option<PathBuf>,

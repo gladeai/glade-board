@@ -16,6 +16,7 @@
     "guard:public": "node scripts/guard-public-hygiene.ts",
     "install:local": "node scripts/install-local.ts",
     "test": "pnpm -r test",
+    "test:live-harnesses": "GLADE_REQUIRE_REAL_HARNESSES=1 cargo test -p glade-worker --test desktop_mcp_harnesses && GLADE_LIVE_HARNESS_TESTS=1 pnpm --filter @gladeai/glade-board exec node --test test/desktop-live-harnesses.test.ts",
     "test:rust": "cargo test --workspace",
     "lint": "pnpm -r lint",
     "format:check": "pnpm -r format:check",

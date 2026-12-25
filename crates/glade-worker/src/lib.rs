@@ -7,7 +7,7 @@ mod capabilities;
 mod claude;
 mod codex;
 mod config;
-mod desktop_mcp;
+pub mod desktop_mcp;
 mod doctor;
 mod env;
 mod google;
@@ -475,6 +475,10 @@ async fn run_chat(
     Ok(())
 }
 
+pub async fn verify_desktop_harnesses_zero_token() -> Vec<desktop_mcp::HarnessVerification> {
+    doctor::verify_desktop_harnesses_zero_token().await
+}
+
 /// Entrypoint for `glade-worker`.
 pub async fn run_worker_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -594,7 +598,15 @@ async fn run_native_cli(args: Vec<String>, brand: BinaryBrand) {
             config,
             target,
             json,
-        } => match doctor::run(config.as_deref(), target.as_deref(), json) {
+            verify_desktop_harnesses,
+        } => match doctor::run_async(
+            config.as_deref(),
+            target.as_deref(),
+            json,
+            verify_desktop_harnesses,
+        )
+        .await
+        {
             Ok(output) => println!("{output}"),
             Err(error) => {
                 eprintln!("{error}");

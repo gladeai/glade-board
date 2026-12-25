@@ -496,11 +496,16 @@ fn parse_doctor(args: &[String], initial_config: Option<PathBuf>) -> Result<Invo
     let mut config = initial_config;
     let mut target: Option<String> = None;
     let mut json = false;
+    let mut verify_desktop_harnesses = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => {
                 json = true;
+                i += 1;
+            }
+            "--verify-desktop-harnesses" => {
+                verify_desktop_harnesses = true;
                 i += 1;
             }
             "--config" => {
@@ -520,6 +525,7 @@ fn parse_doctor(args: &[String], initial_config: Option<PathBuf>) -> Result<Invo
         config,
         target,
         json,
+        verify_desktop_harnesses,
     })
 }
 

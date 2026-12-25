@@ -19,6 +19,7 @@ mod migration;
 mod runtime;
 mod service;
 mod settlement;
+pub(crate) use backend::verify_ahp_desktop_mcp_handshake;
 pub(crate) use migration::{MigrationGuard, migration_guard};
 mod store;
 mod types;

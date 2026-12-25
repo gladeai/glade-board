@@ -106,10 +106,10 @@ Every attempt handle (`WorkerDesktopAttemptHandle`) binds to `(threadId, assignm
 
 | Harness | Injection Mechanism | Secret & Resume Isolation |
 | --- | --- | --- |
-| **Claude Code** (`claude.rs`) | `--desktop-mcp <FILE>` -> mode-`0600` `desktop-mcp-config.json` + `--mcp-config` + live `--allowedTools mcp__glade-desktop__*`. | Token stays in mode-`0600` JSON; `mcp__glade-desktop__*` is excluded from persisted `intent["config"]["allowedTools"]` so later `--resume-from` runs do not inherit stale permissions. |
-| **Codex** (`codex.rs`) | `--desktop-mcp <FILE>` -> top-level `-c mcp_servers.glade-desktop.command=...`, `args=[...]`, `env_vars=["GLADE_DESKTOP_ATTEMPT_TOKEN","GLADE_DESKTOP_SHIM_SOCKET"]`. | Secret values are passed strictly via child process `env`, never on argv. |
+| **Claude Code** (`claude.rs`) | `--desktop-mcp <FILE>` -> mode-`0600` `desktop-mcp-config.json` + `--setting-sources "" --disable-slash-commands --strict-mcp-config --mcp-config` + live `--allowedTools mcp__glade-desktop__*`. | Token stays in mode-`0600` JSON; `mcp__glade-desktop__*` is excluded from persisted `intent["config"]["allowedTools"]` so later `--resume-from` runs do not inherit stale permissions. |
+| **Codex** (`codex.rs`) | `--desktop-mcp <FILE>` -> top-level `-c mcp_servers.glade-desktop.command=...`, `args=[...]`, `default_tools_approval_mode="approve"`, `env_vars=["GLADE_DESKTOP_ATTEMPT_TOKEN","GLADE_DESKTOP_SHIM_SOCKET"]`. | Secret values are passed strictly via child process `env`, never on argv. |
 | **Google / Antigravity** (`google.rs`) | `--desktop-mcp <FILE>` -> mode-`0600` `agy-settings.json` (`toolPermission: "request-review"`, `mcpServers`) + `--settings`. | Secret values live in mode-`0600` settings and child process `env`. |
-| **VS Code AHP** (`action/backend.rs`, `ahp-runner.ts`) | `route.json` stores only `"desktopMcpConfig": "<path>"`; `Ahp::build_create_session_params` loads the descriptor and projects `mcpServers` into `createSession`. | Ephemeral bearer tokens never enter the durable AHP action journal or cloned continuations; missing descriptors fail closed. |
+| **VS Code AHP** (`action/backend.rs`, `ahp-runner.ts`) | `route.json` stores only `"desktopMcpConfig": "<path>"`; `Ahp` materializes an ephemeral mode-`0700` `desktop-mcp-plugin` (`plugin.json` + mode-`0600` `.mcp.json`) and projects it as a `type: "plugin"` entry in `activeClient.customizations`, served over WebSocket `resourceRead`/`resourceList` and verified loaded before prompt dispatch. | Ephemeral bearer tokens never enter the durable AHP action journal or cloned continuations; missing descriptors fail closed and `desktop-mcp-plugin` is deleted in `executor.ts`'s `finally` block. |
 
 ---
 
@@ -132,6 +132,8 @@ Parsed solely by `crates/glade-worker/src/config.rs` (raw `profile_root` paths a
 When `[desktop].mode == "browser"`, `glade-worker doctor` resolves `@gladeai/glade-board-desktop` (from the self-contained release archive `runtime/node_modules/` or workspace `packages/desktop`), checks pinned `@playwright/mcp` + Playwright runtime + branded Chrome availability, and attests five concrete capabilities:
 
 `playwright-mcp-embed`, `private-pipe-launch`, `cdp-fetch-origin-fence`, `tool-and-arg-allowlist`, `blind-handoff`.
+
+Operators can additionally run `glade-board doctor --verify-desktop-harnesses` (zero LLM tokens) to verify live harness-side MCP injection against the locally installed `codex` (`--strict-config` TOML schema check), `claude` (CLI isolation-flag check without `--safe-mode`), and running VS Code Agent Host (`createSession` -> ephemeral `glade-desktop` plugin load -> `disposeSession`).
 
 Presence snapshots (`delegation/workers`) publish only the redacted `toWorkerDesktopPresence(...)` summary. If a task matches a standing grant while `doctor.desktop.ready === false`, `runWorkerTask` fails closed with a `constraint_mismatch` verdict (`DesktopPreflightError`) rather than silently running without brokerage.
 
