@@ -12,6 +12,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
+  loadWarmWorktreeState,
+  saveWarmWorktreeState,
+} from '../src/predecessor.ts'
+import {
+  discardProvisionalResource,
+  findResourceManifestForPredecessor,
   loadResourceManifest,
   markResourceRetained,
   pruneLocalStorage,
@@ -398,5 +404,86 @@ describe('RFC 0009 Slice 4: resource manifests, atomic transfer, supervisor reap
     assert.equal(report.prunedRuns, 1)
     assert.equal(existsSync(oldSettledRun), false)
     assert.equal(existsSync(activeRun), true)
+  })
+
+  it('stores AHP warm worktree-state outside ahp-action-store and resolves AHP predecessor manifests for atomic transfer', async (t) => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'glade-ahp-warm-'))
+    t.after(() => rm(rootDir, { recursive: true, force: true }))
+
+    const runsDir = join(rootDir, 'runs')
+    const threadKey = 'msg_demo_1'
+    const threadDir = join(runsDir, 'threads', threadKey)
+    const actionStore = join(threadDir, 'ahp-action-store')
+    const wtDir = join(rootDir, 'worktrees', 'assign-ahp-1')
+    await mkdir(actionStore, { recursive: true })
+    await mkdir(wtDir, { recursive: true })
+
+    await saveWarmWorktreeState([threadDir], {
+      version: 1,
+      bareDir: join(rootDir, 'git-cache', 'demo.git'),
+      worktreeDir: wtDir,
+      baseOid: 'a'.repeat(40),
+      treeOid: 'b'.repeat(40),
+      pinnedRef: 'refs/glade/checkpoints/assign-ahp-1',
+    })
+
+    // Ensure ahp-action-store stays free of non-operation entries.
+    assert.equal(existsSync(join(actionStore, 'worktree-state.json')), false)
+    assert.equal(existsSync(join(threadDir, 'worktree-state.json')), true)
+
+    const loaded = await loadWarmWorktreeState(
+      runsDir,
+      JSON.stringify({ threadKey }),
+    )
+    assert.equal(loaded?.worktreeDir, wtDir)
+
+    const m1 = await registerProvisionalResource(rootDir, {
+      backend: 'ahp',
+      targetKind: 'colleague',
+      targetName: 'work-fable',
+      projectName: 'acme/demo',
+      workspaceMode: 'worktree',
+      ownedPath: wtDir,
+      referencedRunDirs: [join(runsDir, 'assign-1', 'att-1')],
+      hostHandle: {
+        runDir: join(runsDir, 'assign-1', 'att-1'),
+        actionStore,
+        nativeSessionId: 'ahp-session:/demo-1',
+      },
+      threadId: threadKey,
+      assignmentId: 'assign-1',
+      attemptId: 'att-1',
+    })
+
+    const matched = await findResourceManifestForPredecessor(rootDir, {
+      actionStore,
+      targetName: 'work-fable',
+    })
+    assert.equal(matched?.resourceId, m1.resourceId)
+
+    const transferred = await transferResourceToSuccessor(
+      rootDir,
+      matched!.resourceId,
+      matched!.owner.generation,
+      {
+        threadId: threadKey,
+        assignmentId: 'assign-2',
+        attemptId: 'att-2',
+        runDir: join(runsDir, 'assign-2', 'att-2'),
+      },
+    )
+    assert.equal(transferred?.owner.generation, 2)
+    assert.equal(transferred?.owner.assignmentId, 'assign-2')
+
+    // Discarding an unused provisional manifest checks generation and removes it.
+    assert.equal(
+      await discardProvisionalResource(rootDir, m1.resourceId, 1),
+      false,
+    )
+    assert.equal(
+      await discardProvisionalResource(rootDir, m1.resourceId, 2),
+      true,
+    )
+    assert.equal(await loadResourceManifest(rootDir, m1.resourceId), null)
   })
 })

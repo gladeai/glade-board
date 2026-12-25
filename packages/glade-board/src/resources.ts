@@ -282,6 +282,43 @@ export async function findResourceManifestByRunDir(
   )
 }
 
+export async function findResourceManifestForPredecessor(
+  rootDir: string,
+  lookup: {
+    readonly priorRunDir?: string | undefined
+    readonly actionStore?: string | undefined
+    readonly ownedPath?: string | undefined
+    readonly targetName?: string | undefined
+  },
+): Promise<LocalResourceManifest | null> {
+  if (lookup.priorRunDir) {
+    const byRun = await findResourceManifestByRunDir(
+      rootDir,
+      lookup.priorRunDir,
+    )
+    if (byRun) return byRun
+  }
+  const manifests = await listResourceManifests(rootDir)
+  if (lookup.actionStore) {
+    const targetStore = resolve(lookup.actionStore)
+    const byStore = manifests.find(
+      (m) =>
+        m.hostHandle.actionStore &&
+        resolve(m.hostHandle.actionStore) === targetStore &&
+        (!lookup.targetName || m.targetName === lookup.targetName),
+    )
+    if (byStore) return byStore
+  }
+  if (lookup.ownedPath) {
+    const targetOwned = resolve(lookup.ownedPath)
+    const byOwned = manifests.find(
+      (m) => m.ownedPath && resolve(m.ownedPath) === targetOwned,
+    )
+    if (byOwned) return byOwned
+  }
+  return null
+}
+
 export async function registerProvisionalResource(
   rootDir: string,
   input: {
@@ -405,6 +442,26 @@ export async function transferResourceToSuccessor(
       }
     },
   )
+}
+
+/**
+ * Remove a newly registered provisional manifest when an attempt settles as
+ * `not_sent` before launching any host session, preventing handle-less
+ * manifests from lingering in `resources/`.
+ */
+export async function discardProvisionalResource(
+  rootDir: string,
+  resourceId: string,
+  expectedGeneration: number,
+): Promise<boolean> {
+  const current = await loadResourceManifest(rootDir, resourceId)
+  if (!current || current.owner.generation !== expectedGeneration) {
+    return false
+  }
+  await rm(manifestPath(rootDir, resourceId), { force: true }).catch(
+    () => undefined,
+  )
+  return true
 }
 
 export async function markResourceTransferPending(

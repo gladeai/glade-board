@@ -420,16 +420,28 @@ describe('RFC 0009 Slice 3: exhaustive ProviderBackendAdapter and <backend> disp
   it(
     'runSubprocess escalates SIGTERM to SIGKILL on Unix when child ignores SIGTERM',
     { skip: process.platform === 'win32' },
-    async () => {
+    async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), 'glade-sigkill-'))
+      t.after(() => rm(dir, { recursive: true, force: true }))
+      const readyPath = join(dir, 'ready')
       const ctrl = new AbortController()
-      setTimeout(() => ctrl.abort(), 150)
-      const startedAt = Date.now()
-      const res = await runSubprocess(
+      const proc = runSubprocess(
         process.execPath,
-        ['-e', `process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`],
+        [
+          '-e',
+          `const fs = require('node:fs'); process.on('SIGTERM', () => {}); fs.writeFileSync(${JSON.stringify(readyPath)}, 'ok'); setInterval(() => {}, 1000);`,
+        ],
         { env: process.env, signal: ctrl.signal },
       )
-      const elapsedMs = Date.now() - startedAt
+      const waitDeadline = Date.now() + 10_000
+      while (!existsSync(readyPath) && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.equal(existsSync(readyPath), true, 'child installed SIGTERM trap')
+      const abortAt = Date.now()
+      ctrl.abort()
+      const res = await proc
+      const elapsedMs = Date.now() - abortAt
       assert.equal(res.signal, 'SIGKILL')
       assert.ok(elapsedMs >= 2500 && elapsedMs < 10_000, `elapsed=${elapsedMs}`)
     },

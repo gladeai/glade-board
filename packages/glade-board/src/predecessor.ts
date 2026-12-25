@@ -445,13 +445,7 @@ export async function loadWarmWorktreeState(
         !parsed.threadKey.includes('..')
       ) {
         candidatePaths.push(
-          join(
-            runsDir,
-            'threads',
-            parsed.threadKey,
-            'ahp-action-store',
-            WORKTREE_STATE_FILE,
-          ),
+          join(runsDir, 'threads', parsed.threadKey, WORKTREE_STATE_FILE),
         )
       }
     } catch {
