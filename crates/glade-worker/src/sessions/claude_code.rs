@@ -8,13 +8,14 @@ use super::{
         load_delegated_ids_from_manifests_and_tombstones, path_basename,
         resolve_git_repo_slug_from_dir,
     },
+    scrub::{scrub_and_truncate_chars, scrub_and_truncate_with_ellipsis, scrub_text},
     types::{
         DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, ListSessionsOptions, LocalSessionMetadata,
         LocalSessionSummary, LocalTranscriptPage, ProviderDiagnostic, QuestionBlockMeta,
         QuestionPromptItem, ReadTranscriptOptions, SessionCapabilities, SessionStatus,
         TranscriptResult, TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta,
         WorkStepKind, WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
-        system_time_to_ms, truncate_chars, truncate_with_ellipsis,
+        system_time_to_ms, truncate_chars,
     },
 };
 use crate::service::user_home_dir;
@@ -35,16 +36,6 @@ fn might_be_relevant_claude_line(line: &str, include_last_prompt: bool) -> bool 
     if !line.starts_with('{') {
         return false;
     }
-    if line.contains("\"type\":\"api-request")
-        || line.contains("\"type\":\"attachment\"")
-        || line.contains("\"type\":\"file-history-snapshot\"")
-        || line.contains("\"type\":\"progress\"")
-        || line.contains("\"type\":\"cost-state\"")
-        || line.contains("\"type\":\"tools-used\"")
-        || line.contains("\"type\":\"atis-latch\"")
-    {
-        return false;
-    }
     if line.contains("\"type\":\"user\"")
         || line.contains("\"type\":\"assistant\"")
         || line.contains("\"type\":\"system\"")
@@ -59,41 +50,76 @@ fn might_be_relevant_claude_line(line: &str, include_last_prompt: bool) -> bool 
     {
         return true;
     }
+    if line.contains("\"type\":\"api-request")
+        || line.contains("\"type\":\"attachment\"")
+        || line.contains("\"type\":\"file-history-snapshot\"")
+        || line.contains("\"type\":\"progress\"")
+        || line.contains("\"type\":\"cost-state\"")
+        || line.contains("\"type\":\"tools-used\"")
+        || line.contains("\"type\":\"atis-latch\"")
+    {
+        return false;
+    }
     false
 }
 
-fn find_tag_ci(haystack: &str, open: &str, close: &str) -> Option<(usize, usize, usize, usize)> {
-    let lower = haystack.to_ascii_lowercase();
-    let start = lower.find(&open.to_ascii_lowercase())?;
-    let c_start = start + open.len();
-    let rel_end = lower[c_start..].find(&close.to_ascii_lowercase())?;
+fn find_tag_ci_from(
+    lower: &str,
+    from: usize,
+    open_lower: &str,
+    close_lower: &str,
+) -> Option<(usize, usize, usize, usize)> {
+    let rel_start = lower[from..].find(open_lower)?;
+    let start = from + rel_start;
+    let c_start = start + open_lower.len();
+    let rel_end = lower[c_start..].find(close_lower)?;
     let c_end = c_start + rel_end;
-    let end = c_end + close.len();
+    let end = c_end + close_lower.len();
     Some((start, c_start, c_end, end))
 }
 
 fn strip_tag_ci(input: &str, open: &str, close: &str) -> String {
-    let mut out = input.to_string();
-    while let Some((start, _, _, end)) = find_tag_ci(&out, open, close) {
-        out.replace_range(start..end, "");
+    let lower = input.to_ascii_lowercase();
+    let open_lower = open.to_ascii_lowercase();
+    let close_lower = close.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some((start, _, _, end)) = find_tag_ci_from(&lower, cursor, &open_lower, &close_lower)
+    {
+        out.push_str(&input[cursor..start]);
+        cursor = end;
     }
+    if cursor == 0 {
+        return input.to_string();
+    }
+    out.push_str(&input[cursor..]);
     out
 }
 
 fn unwrap_tag_ci(input: &str, open: &str, close: &str, prefix: &str) -> String {
-    let mut out = input.to_string();
-    while let Some((start, cs, ce, end)) = find_tag_ci(&out, open, close) {
-        let inner = out[cs..ce].trim().to_string();
+    let lower = input.to_ascii_lowercase();
+    let open_lower = open.to_ascii_lowercase();
+    let close_lower = close.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some((start, cs, ce, end)) =
+        find_tag_ci_from(&lower, cursor, &open_lower, &close_lower)
+    {
+        let inner = input[cs..ce].trim();
         if inner.contains('<') {
             break;
         }
-        let replacement = if prefix.is_empty() {
-            inner
-        } else {
-            format!("{prefix}{inner}")
-        };
-        out.replace_range(start..end, &replacement);
+        out.push_str(&input[cursor..start]);
+        if !prefix.is_empty() {
+            out.push_str(prefix);
+        }
+        out.push_str(inner);
+        cursor = end;
     }
+    if cursor == 0 {
+        return input.to_string();
+    }
+    out.push_str(&input[cursor..]);
     out
 }
 
@@ -327,11 +353,12 @@ fn summarize_claude_tool_use(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            let scrubbed_cmd = scrub_text(cmd);
             let label = if !desc.is_empty() {
-                desc.to_string()
-            } else if !cmd.is_empty() {
-                let clipped = truncate_chars(cmd, 72);
-                if cmd.chars().count() > 72 {
+                scrub_text(desc)
+            } else if !scrubbed_cmd.is_empty() {
+                let clipped = truncate_chars(&scrubbed_cmd, 72);
+                if scrubbed_cmd.chars().count() > 72 {
                     format!("$ {clipped}…")
                 } else {
                     format!("$ {clipped}")
@@ -343,7 +370,7 @@ fn summarize_claude_tool_use(
                 id,
                 kind: WorkStepKind::Command,
                 label,
-                detail: (!cmd.is_empty()).then(|| truncate_chars(cmd, 140)),
+                detail: (!scrubbed_cmd.is_empty()).then(|| truncate_chars(&scrubbed_cmd, 140)),
                 at: at.to_string(),
             }
         }
@@ -390,9 +417,10 @@ fn summarize_claude_tool_use(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let label = if !pattern.is_empty() {
-                let clipped = truncate_chars(pattern, 64);
-                if pattern.chars().count() > 64 {
+            let scrubbed_pattern = scrub_text(pattern);
+            let label = if !scrubbed_pattern.is_empty() {
+                let clipped = truncate_chars(&scrubbed_pattern, 64);
+                if scrubbed_pattern.chars().count() > 64 {
                     format!("Searched {clipped}…")
                 } else {
                     format!("Searched {clipped}")
@@ -404,7 +432,8 @@ fn summarize_claude_tool_use(
                 id,
                 kind: WorkStepKind::Read,
                 label,
-                detail: (!pattern.is_empty()).then(|| truncate_chars(pattern, 140)),
+                detail: (!scrubbed_pattern.is_empty())
+                    .then(|| truncate_chars(&scrubbed_pattern, 140)),
                 at: at.to_string(),
             }
         }
@@ -1066,7 +1095,7 @@ fn inspect_claude_code_tail_chunk(
     let mut status_detail = None;
     if let Some((_, first_q)) = pending_questions.first() {
         status = SessionStatus::AwaitingInput;
-        status_detail = Some(truncate_with_ellipsis(first_q, 80));
+        status_detail = Some(scrub_and_truncate_with_ellipsis(first_q, 80));
     } else if last_error && !in_turn {
         status = SessionStatus::Failed;
     } else if (in_turn || !open_tools.is_empty()) && now - mtime_ms < RUNNING_FRESHNESS_MS {
@@ -1552,11 +1581,11 @@ impl ClaudeCodeProvider {
                 .unwrap_or_else(|| derive_project_fallback(meta.cwd.as_deref()));
             let default_title = truncate_chars(&item.native_id, 8);
             let raw_title = meta.title.as_deref().unwrap_or(&default_title);
-            let title = truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
+            let title = scrub_and_truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
             let clean_summary = meta
                 .summary
                 .as_deref()
-                .map(|s| truncate_chars(&normalize_whitespace(s), 160));
+                .map(|s| scrub_and_truncate_chars(&normalize_whitespace(s), 160));
 
             out.push(LocalSessionSummary {
                 host: "claude-code".to_string(),
@@ -1584,6 +1613,41 @@ impl ClaudeCodeProvider {
         Ok(out)
     }
 
+    fn is_readable(&mut self, native_id: &str, authorized: &Path, now: i64) -> bool {
+        self.load_delegated_claude_session_ids(now);
+        if self.exclude_ids.contains(native_id) || self.delegated_ids.contains(native_id) {
+            return false;
+        }
+        let Ok(st) = fs::metadata(authorized) else {
+            return false;
+        };
+        if !st.is_file() || st.len() == 0 {
+            return false;
+        }
+        let mtime_ms = st.modified().map(system_time_to_ms).unwrap_or(0);
+        let ident = file_identity(authorized, &st);
+        let meta = match self.meta_cache.get(authorized) {
+            Some(cached)
+                if cached.file_identity == ident
+                    && cached.mtime_ms == mtime_ms
+                    && cached.size == st.len() =>
+            {
+                cached.clone()
+            }
+            _ => match read_claude_session_meta(authorized, ident, mtime_ms, st.len(), now) {
+                Ok(fresh) => {
+                    self.meta_cache.insert(authorized.to_path_buf(), fresh.clone());
+                    fresh
+                }
+                Err(_) => return false,
+            },
+        };
+        if meta.is_sidechain_only || !meta.has_conversation || is_noise_cwd(meta.cwd.as_deref()) {
+            return false;
+        }
+        true
+    }
+
     pub fn read_transcript(
         &mut self,
         native_id: &str,
@@ -1592,7 +1656,11 @@ impl ClaudeCodeProvider {
         let Some(authorized) = self.locate_session_file(native_id) else {
             return TranscriptResult::NotFound;
         };
-        let (tail_status, _) = inspect_claude_code_tail_status(&authorized, now_ms());
+        let now = now_ms();
+        if !self.is_readable(native_id, &authorized, now) {
+            return TranscriptResult::NotFound;
+        }
+        let (tail_status, _) = inspect_claude_code_tail_status(&authorized, now);
         self.store.read_page(
             &authorized,
             "claude-code",
@@ -1608,7 +1676,11 @@ impl ClaudeCodeProvider {
         prev_cursor: Option<&JsonlCursor>,
     ) -> Option<JsonlDelta> {
         let authorized = self.locate_session_file(native_id)?;
-        let (tail_status, _) = inspect_claude_code_tail_status(&authorized, now_ms());
+        let now = now_ms();
+        if !self.is_readable(native_id, &authorized, now) {
+            return None;
+        }
+        let (tail_status, _) = inspect_claude_code_tail_status(&authorized, now);
         self.store
             .read_delta(
                 &authorized,
@@ -1765,5 +1837,92 @@ mod tests {
         let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].native_id, "sess-human-1");
+
+        // A10: read_transcript enforces the same delegated exclusion as list_sessions
+        assert_eq!(
+            provider.read_transcript("sess-delegated-intent", &ReadTranscriptOptions::default()),
+            TranscriptResult::NotFound
+        );
+        assert_eq!(
+            provider.read_transcript("sess-delegated-state", &ReadTranscriptOptions::default()),
+            TranscriptResult::NotFound
+        );
+    }
+
+    #[test]
+    fn keeps_user_lines_quoting_progress_type_and_scrubs_before_truncation() {
+        let quoted_progress = json!({
+            "type": "user",
+            "uuid": "u-quote",
+            "cwd": "/srv/demo/glade-board",
+            "timestamp": "2026-12-24T00:00:00Z",
+            "message": {
+                "role": "user",
+                "content": "Why did {\"type\":\"progress\"} show up in the log?"
+            }
+        })
+        .to_string();
+        assert!(might_be_relevant_claude_line(&quoted_progress, false));
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("projects").join("-srv-demo-glade-board");
+        fs::create_dir_all(&proj).unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+        let secret_token = "sk-proj-1234567890abcdef1234567890abcdef";
+        let secret_cmd = format!(
+            "curl -H 'Authorization: Bearer {}' https://api.example.com/v1/items",
+            "A".repeat(80)
+        );
+        let sess_path = proj.join("sess-secret.jsonl");
+        fs::write(
+            &sess_path,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "user",
+                    "uuid": "u1",
+                    "cwd": "/srv/demo/glade-board",
+                    "timestamp": now_iso,
+                    "message": { "role": "user", "content": format!("Rotate key {secret_token} right away") }
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "a1",
+                    "cwd": "/srv/demo/glade-board",
+                    "timestamp": now_iso,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "tu-bash",
+                            "name": "Bash",
+                            "input": { "command": secret_cmd }
+                        }]
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let mut provider = ClaudeCodeProvider::new(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().join("runs")),
+            None,
+            HashSet::new(),
+        );
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].title.contains("sk-proj-1234"));
+        assert!(listed[0].title.contains("[REDACTED]"));
+
+        let TranscriptResult::Ok { page } =
+            provider.read_transcript("sess-secret", &ReadTranscriptOptions::default())
+        else {
+            panic!("expected ok");
+        };
+        let serialized = serde_json::to_string(&page).unwrap();
+        assert!(!serialized.contains("sk-proj-1234"));
+        assert!(!serialized.contains("AAAA"));
+        assert!(serialized.contains("[REDACTED]"));
     }
 }

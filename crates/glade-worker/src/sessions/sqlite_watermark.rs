@@ -9,9 +9,13 @@ use std::{
 };
 
 /// Watermark for incremental SQLite store scanning across `list` and `watch`.
-/// Tracks both main DB and `-wal` sidecar metadata plus `PRAGMA data_version`
-/// and `max_updated_at` so unchanged DBs require zero queries and changed DBs
-/// fetch only updated rows.
+/// Tracks both main DB and `-wal` sidecar metadata plus `max_updated_at` so
+/// unchanged DBs require zero queries and changed DBs fetch only updated rows.
+///
+/// Note: SQLite's `PRAGMA data_version` is per-connection and always starts at
+/// `1` on a newly opened connection, so `data_version` is retained only for
+/// cursor wire compatibility and must never be used to short-circuit queries
+/// across fresh read-only connections.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SqliteWatermark {

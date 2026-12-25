@@ -1,6 +1,9 @@
-use super::types::{
-    DEFAULT_READ_LIMIT, LocalTranscriptPage, ReadTranscriptOptions, TranscriptResult,
-    TranscriptTurn, epoch_ms_to_iso, now_ms, system_time_to_ms,
+use super::{
+    scrub::{scrub_transcript_page, scrub_transcript_turn},
+    types::{
+        DEFAULT_READ_LIMIT, LocalTranscriptPage, ReadTranscriptOptions, TranscriptResult,
+        TranscriptTurn, epoch_ms_to_iso, now_ms, system_time_to_ms,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,8 +16,17 @@ use std::{
 
 pub const DEFAULT_INITIAL_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB
 pub const FULL_READ_THRESHOLD_BYTES: u64 = 1536 * 1024; // <= 1.5 MiB: read from byte 0
+pub const MAX_FULL_READ_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB hard cap on single-window reads
 pub const PREFIX_HASH_BYTES: usize = 4096;
 const MAX_CACHE_ENTRIES: usize = 24;
+
+fn format_read_error(context: &str, err: io::Error) -> String {
+    if err.kind() == io::ErrorKind::FileTooLarge {
+        "too_large".to_string()
+    } else {
+        format!("{context}: {err}")
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct IndexedTurn {
@@ -228,6 +240,7 @@ struct CacheEntry<S> {
 pub struct IncrementalJsonlStore<P: IncrementalParser> {
     parser: P,
     initial_tail_bytes: u64,
+    max_full_read_bytes: u64,
     cache: HashMap<PathBuf, CacheEntry<P::State>>,
 }
 
@@ -240,8 +253,15 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
         Self {
             parser,
             initial_tail_bytes,
+            max_full_read_bytes: MAX_FULL_READ_BYTES,
             cache: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_max_full_read_bytes(mut self, max_full_read_bytes: u64) -> Self {
+        self.max_full_read_bytes = max_full_read_bytes;
+        self
     }
 
     fn evict_if_needed(&mut self) {
@@ -266,8 +286,12 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
         file_size: u64,
         start_byte: u64,
     ) -> io::Result<()> {
+        let span = file_size.saturating_sub(start_byte);
+        if span > self.max_full_read_bytes {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "too_large"));
+        }
         let skip_first = start_byte > 0;
-        let buf = read_byte_range_from_file(file, start_byte, file_size.saturating_sub(start_byte))?;
+        let buf = read_byte_range_from_file(file, start_byte, span)?;
         let mut state = self.parser.create_state();
         let window_start_byte = if skip_first {
             match buf.iter().position(|&b| b == b'\n') {
@@ -310,7 +334,11 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             entry.last_accessed_at = now_ms();
             return Ok(());
         }
-        let delta = read_byte_range_from_file(file, entry.end_byte, file_size - entry.end_byte)?;
+        let span = file_size - entry.end_byte;
+        if span > self.max_full_read_bytes {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "too_large"));
+        }
+        let delta = read_byte_range_from_file(file, entry.end_byte, span)?;
         entry.end_byte =
             feed_complete_lines(&delta, entry.end_byte, &self.parser, &mut entry.state, false);
         if entry.prefix_len < PREFIX_HASH_BYTES {
@@ -357,15 +385,28 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             None => (0, false),
         };
 
-        let buf =
-            read_byte_range_from_file(&mut file, start_byte, file_size.saturating_sub(start_byte))?;
+        let effective_start = if file_size.saturating_sub(start_byte) > MAX_FULL_READ_BYTES {
+            file_size.saturating_sub(MAX_FULL_READ_BYTES)
+        } else {
+            start_byte
+        };
+        let skip_first = effective_start > start_byte;
+        let buf = read_byte_range_from_file(
+            &mut file,
+            effective_start,
+            file_size.saturating_sub(effective_start),
+        )?;
         let mut state = self.parser.create_state();
-        let end_byte = feed_complete_lines(&buf, start_byte, &self.parser, &mut state, false);
+        let end_byte =
+            feed_complete_lines(&buf, effective_start, &self.parser, &mut state, skip_first);
         let turns = self
             .parser
             .snapshot(&state, is_running)
             .into_iter()
-            .map(|item| item.turn)
+            .map(|mut item| {
+                scrub_transcript_turn(&mut item.turn);
+                item.turn
+            })
             .collect();
         let (prefix_len, prefix_hash) = compute_prefix_hash(&mut file, end_byte as usize)?;
 
@@ -377,7 +418,7 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
                 prefix_len,
                 prefix_hash,
             },
-            truncated,
+            truncated: truncated || skip_first,
         })
     }
 
@@ -448,7 +489,7 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
         };
         if let Err(e) = load_res {
             return TranscriptResult::Error {
-                reason: format!("failed to read transcript: {e}"),
+                reason: format_read_error("failed to read transcript", e),
             };
         }
 
@@ -486,7 +527,7 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             if let Err(e) = self.load_window(path, &mut file, ident.clone(), file_size, next_start)
             {
                 return TranscriptResult::Error {
-                    reason: format!("failed to expand transcript window: {e}"),
+                    reason: format_read_error("failed to expand transcript window", e),
                 };
             }
             if let Some(entry) = self.cache.get(path) {
@@ -502,7 +543,7 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             {
                 if let Err(e) = self.load_window(path, &mut file, ident, file_size, 0) {
                     return TranscriptResult::Error {
-                        reason: format!("failed to full-read transcript: {e}"),
+                        reason: format_read_error("failed to full-read transcript", e),
                     };
                 }
                 if let Some(entry) = self.cache.get(path) {
@@ -546,18 +587,18 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             } else {
                 None
             };
-            return TranscriptResult::Ok {
-                page: LocalTranscriptPage {
-                    host: host.to_string(),
-                    native_id: native_id.to_string(),
-                    turns: slice.iter().map(|s| s.turn.clone()).collect(),
-                    total_turns,
-                    has_more,
-                    next_cursor,
-                    tail_cursor: Some(tail_cursor),
-                    updated_at,
-                },
+            let mut page = LocalTranscriptPage {
+                host: host.to_string(),
+                native_id: native_id.to_string(),
+                turns: slice.iter().map(|s| s.turn.clone()).collect(),
+                total_turns,
+                has_more,
+                next_cursor,
+                tail_cursor: Some(tail_cursor),
+                updated_at,
             };
+            scrub_transcript_page(&mut page);
+            return TranscriptResult::Ok { page };
         }
 
         let end_idx = match before_cursor {
@@ -584,18 +625,18 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             None => format!("byte:{end_byte}"),
         });
 
-        TranscriptResult::Ok {
-            page: LocalTranscriptPage {
-                host: host.to_string(),
-                native_id: native_id.to_string(),
-                turns: slice.iter().map(|s| s.turn.clone()).collect(),
-                total_turns,
-                has_more,
-                next_cursor,
-                tail_cursor,
-                updated_at,
-            },
-        }
+        let mut page = LocalTranscriptPage {
+            host: host.to_string(),
+            native_id: native_id.to_string(),
+            turns: slice.iter().map(|s| s.turn.clone()).collect(),
+            total_turns,
+            has_more,
+            next_cursor,
+            tail_cursor,
+            updated_at,
+        };
+        scrub_transcript_page(&mut page);
+        TranscriptResult::Ok { page }
     }
 }
 
@@ -745,5 +786,34 @@ mod tests {
         assert_eq!(delta_rot.turns.len(), 2);
         assert_eq!(delta_rot.turns[0].text, "msg 10");
         assert_eq!(delta_rot.turns[1].text, "msg 11");
+    }
+
+    #[test]
+    fn full_read_cap_returns_too_large_error() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("huge.jsonl");
+        let content = "{\"n\":1}\n".repeat(40); // 320 bytes
+        fs::write(&file_path, content).unwrap();
+
+        let mut store =
+            IncrementalJsonlStore::with_initial_tail_bytes(CountingParser { fed: Cell::new(0) }, 64)
+                .with_max_full_read_bytes(128);
+        let res = store.read_page(
+            &file_path,
+            "claude-code",
+            "huge-1",
+            false,
+            &ReadTranscriptOptions {
+                before: Some("idx:1".to_string()),
+                limit: Some(5),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            res,
+            TranscriptResult::Error {
+                reason: "too_large".to_string()
+            }
+        );
     }
 }

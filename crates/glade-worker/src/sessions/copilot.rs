@@ -8,6 +8,7 @@ use super::{
         load_delegated_ids_from_manifests_and_tombstones, path_basename,
         resolve_git_repo_slug_from_dir,
     },
+    scrub::{scrub_and_truncate_with_ellipsis, scrub_text},
     sqlite_watermark::{
         SqliteScanDelta, SqliteWatermark, is_sqlite_locked_error, open_readonly, probe_db_files,
         query_data_version,
@@ -18,7 +19,7 @@ use super::{
         ReadTranscriptOptions, SessionCapabilities, SessionStatus, TranscriptResult,
         TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta, WorkStepKind,
         WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
-        system_time_to_ms, truncate_chars, truncate_with_ellipsis,
+        system_time_to_ms, truncate_chars,
     },
 };
 use crate::service::user_home_dir;
@@ -161,11 +162,12 @@ fn summarize_copilot_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            let scrubbed_cmd = scrub_text(cmd);
             let label = if !desc.is_empty() {
-                desc.to_string()
-            } else if !cmd.is_empty() {
-                let clipped = truncate_chars(cmd, 72);
-                if cmd.chars().count() > 72 {
+                scrub_text(desc)
+            } else if !scrubbed_cmd.is_empty() {
+                let clipped = truncate_chars(&scrubbed_cmd, 72);
+                if scrubbed_cmd.chars().count() > 72 {
                     format!("$ {clipped}…")
                 } else {
                     format!("$ {clipped}")
@@ -177,7 +179,7 @@ fn summarize_copilot_tool(
                 id,
                 kind: WorkStepKind::Command,
                 label,
-                detail: (!cmd.is_empty()).then(|| truncate_chars(cmd, 140)),
+                detail: (!scrubbed_cmd.is_empty()).then(|| truncate_chars(&scrubbed_cmd, 140)),
                 at: at.to_string(),
             }
         }
@@ -541,7 +543,7 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(|s| truncate_with_ellipsis(&normalize_whitespace(s), 80))
+                        .map(|s| scrub_and_truncate_with_ellipsis(&normalize_whitespace(s), 80))
                         .unwrap_or_else(|| "Waiting for your answer".to_string());
                     let key = if call_id.is_empty() {
                         "ask_user".to_string()
@@ -1084,20 +1086,6 @@ impl CopilotProvider {
         })?;
         let data_version = query_data_version(&conn);
 
-        if let Some(wm) = &self.watermark
-            && wm.same_db_file(&probe)
-            && wm.data_version.is_some()
-            && wm.data_version == data_version
-            && !self.row_cache.is_empty()
-        {
-            self.watermark = Some(SqliteWatermark::from_probe(
-                &probe,
-                data_version,
-                wm.max_updated_at.clone(),
-            ));
-            return Ok(());
-        }
-
         let can_incremental = self
             .watermark
             .as_ref()
@@ -1275,7 +1263,7 @@ impl CopilotProvider {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| native_id.to_string())
             });
-        let title = truncate_with_ellipsis(&cleaned_title, 82);
+        let title = scrub_and_truncate_with_ellipsis(&cleaned_title, 82);
 
         let events_path = self.state_dir.join(native_id).join("events.jsonl");
         let (status, status_detail) = inspect_copilot_tail_status(&events_path, now);
@@ -1415,6 +1403,62 @@ impl CopilotProvider {
         })
     }
 
+    fn is_readable(&mut self, native_id: &str, now: i64) -> bool {
+        if !is_safe_id(native_id, false) {
+            return false;
+        }
+        self.load_ahp_worker_prompt_prefixes(now);
+        self.load_agent_host_metadata(now);
+        if self.exclude_ids.contains(native_id) || self.delegated_session_ids.contains(native_id) {
+            return false;
+        }
+        if let Some(meta) = self.agent_host_meta.get(native_id)
+            && (meta.archived
+                || matches!(meta.origin_kind.as_deref(), Some("sideChat" | "tool")))
+        {
+            return false;
+        }
+        if let Some(row) = self.row_cache.get(native_id) {
+            if self.is_noise_row(row) {
+                return false;
+            }
+            if let Some(summary) = row.summary.as_deref()
+                && is_raw_side_chat_summary(summary)
+            {
+                return false;
+            }
+            return true;
+        }
+        if !self.db_path.is_file() {
+            return true;
+        }
+        let Ok(conn) = open_readonly(&self.db_path) else {
+            return false;
+        };
+        let row = conn
+            .query_row(
+                "SELECT id, cwd, repository, summary, created_at, updated_at
+                 FROM sessions
+                 WHERE id = ?1
+                 LIMIT 1",
+                params![native_id],
+                map_copilot_row,
+            )
+            .ok();
+        let Some(row) = row else {
+            return false;
+        };
+        if self.is_noise_row(&row) {
+            return false;
+        }
+        if let Some(summary) = row.summary.as_deref()
+            && is_raw_side_chat_summary(summary)
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn transcript_path(&self, native_id: &str) -> Option<PathBuf> {
         if !is_safe_id(native_id, false) {
             return None;
@@ -1430,10 +1474,14 @@ impl CopilotProvider {
         native_id: &str,
         opts: &ReadTranscriptOptions,
     ) -> TranscriptResult<LocalTranscriptPage> {
+        let now = now_ms();
+        if !self.is_readable(native_id, now) {
+            return TranscriptResult::NotFound;
+        }
         let Some(authorized) = self.transcript_path(native_id) else {
             return TranscriptResult::NotFound;
         };
-        let (status, _) = inspect_copilot_tail_status(&authorized, now_ms());
+        let (status, _) = inspect_copilot_tail_status(&authorized, now);
         self.store.read_page(
             &authorized,
             host,
@@ -1444,12 +1492,16 @@ impl CopilotProvider {
     }
 
     pub fn read_transcript_delta(
-        &self,
+        &mut self,
         native_id: &str,
         prev_cursor: Option<&JsonlCursor>,
     ) -> Option<JsonlDelta> {
+        let now = now_ms();
+        if !self.is_readable(native_id, now) {
+            return None;
+        }
         let authorized = self.transcript_path(native_id)?;
-        let (status, _) = inspect_copilot_tail_status(&authorized, now_ms());
+        let (status, _) = inspect_copilot_tail_status(&authorized, now);
         self.store
             .read_delta(&authorized, prev_cursor, status == SessionStatus::Running)
             .ok()
@@ -1827,6 +1879,28 @@ mod tests {
             .find(|s| s.native_id == "sdk-unmapped-slash")
             .unwrap();
         assert_eq!(slash_sess.title, "Clean trailing task");
+
+        // A10: sideChat, tool, and archived sessions cannot be read directly even when events.jsonl exists
+        for hidden_id in ["sdk-side", "sdk-tool", "sdk-archived"] {
+            let state = provider.state_dir.join(hidden_id);
+            fs::create_dir_all(&state).unwrap();
+            fs::write(
+                state.join("events.jsonl"),
+                json!({
+                    "type": "user.message",
+                    "timestamp": now_iso,
+                    "data": { "content": "hidden content" }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .unwrap();
+            assert_eq!(
+                provider.read_transcript("vscode-copilot", hidden_id, &ReadTranscriptOptions::default()),
+                TranscriptResult::NotFound,
+                "{hidden_id} must not be readable"
+            );
+        }
     }
 
     #[test]
