@@ -4,7 +4,11 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 0 | 0 | 3 | 4 | 0 |
+| 2 | 1 | 0 | 3 | 4 | 0 |
+
+## Proposals (Stage 1)
+
+- [0010: Agent-Facing MCP Session Tools](0010-agent-mcp-session-tools.md)
 
 ## Available (Stage 3)
 
