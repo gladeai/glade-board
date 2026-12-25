@@ -4,6 +4,7 @@ use super::{
     codex::CodexProvider,
     copilot::CopilotProvider,
     jsonl::{JsonlCursor, JsonlDelta, hex_encode, probe_eof_cursor},
+    scrub::scrub_session_summary,
     sqlite_watermark::{SqliteScanDelta, SqliteWatermark},
     types::{
         DEFAULT_LIST_LIMIT, DiagnosticCode, ListSessionsOptions, ListSessionsResponse,
@@ -317,7 +318,10 @@ impl SessionEngine {
 
         let mut sessions: Vec<SessionSummary> = local_sessions
             .into_iter()
-            .map(|s| s.into_session_summary(&self.machine_id))
+            .map(|mut s| {
+                scrub_session_summary(&mut s);
+                s.into_session_summary(&self.machine_id)
+            })
             .collect();
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         let limit = opts.limit.unwrap_or(DEFAULT_LIST_LIMIT);
@@ -395,10 +399,11 @@ impl SessionEngine {
         let prev_keys = self.known_keys_for_hosts(hosts);
         let mut seen_keys = HashSet::new();
 
-        for local in summaries {
+        for mut local in summaries {
             if !self.is_enabled(&local.host) {
                 continue;
             }
+            scrub_session_summary(&mut local);
             let key = session_key(&local.host, &local.native_id);
             seen_keys.insert(key.clone());
             let summary = local.into_session_summary(&self.machine_id);
@@ -442,10 +447,11 @@ impl SessionEngine {
                 removed_ids,
                 ..
             } => {
-                for local in upserted {
+                for mut local in upserted {
                     if !self.is_enabled(&local.host) {
                         continue;
                     }
+                    scrub_session_summary(&mut local);
                     let native_id = local.native_id.clone();
                     let host = local.host.clone();
                     // If a session's host classification changed (e.g. copilot -> vscode-copilot),

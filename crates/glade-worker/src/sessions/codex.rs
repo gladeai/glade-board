@@ -4,6 +4,7 @@ use super::{
         is_inside_root, is_noise_cwd, parse_github_slug_from_origin_url, path_basename,
         resolve_git_repo_slug_from_dir,
     },
+    scrub::scrub_and_truncate_with_ellipsis,
     sqlite_watermark::{
         SqliteScanDelta, SqliteWatermark, is_sqlite_locked_error, open_readonly, probe_db_files,
         query_data_version,
@@ -14,7 +15,6 @@ use super::{
         ReadTranscriptOptions, SessionCapabilities, SessionStatus, TranscriptResult,
         TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta, WorkStepKind,
         WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
-        truncate_with_ellipsis,
     },
 };
 use crate::service::user_home_dir;
@@ -417,20 +417,6 @@ impl CodexProvider {
         })?;
         let data_version = query_data_version(&conn);
 
-        if let Some(wm) = &self.watermark
-            && wm.same_db_file(&probe)
-            && wm.data_version.is_some()
-            && wm.data_version == data_version
-            && !self.row_cache.is_empty()
-        {
-            self.watermark = Some(SqliteWatermark::from_probe(
-                &probe,
-                data_version,
-                wm.max_updated_at.clone(),
-            ));
-            return Ok(());
-        }
-
         let can_incremental = self
             .watermark
             .as_ref()
@@ -572,7 +558,7 @@ impl CodexProvider {
         } else {
             native_id
         };
-        let title = truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
+        let title = scrub_and_truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
 
         Some(LocalSessionSummary {
             host: "codex".to_string(),
@@ -712,30 +698,45 @@ impl CodexProvider {
     }
 
     pub fn transcript_path(&self, native_id: &str) -> Result<Option<PathBuf>, String> {
-        if !is_safe_id(native_id, true) {
+        if !is_safe_id(native_id, true) || self.exclude_ids.contains(native_id) {
             return Ok(None);
         }
         let rollout_path = if let Some(row) = self.row_cache.get(native_id) {
+            if self.is_noise_row(row) {
+                return Ok(None);
+            }
             row.rollout_path.clone()
         } else {
             let Some(db_path) = find_newest_codex_state_db(&self.codex_dir) else {
                 return Ok(None);
             };
             let conn = open_readonly(&db_path).map_err(|e| e.to_string())?;
-            conn.query_row(
-                "SELECT rollout_path FROM threads WHERE id = ?1 LIMIT 1",
-                params![native_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            let row = conn
+                .query_row(
+                    "SELECT id, title, name, preview, source, cwd, git_origin_url, updated_at, created_at, rollout_path
+                     FROM threads
+                     WHERE id = ?1 AND archived = 0
+                     LIMIT 1",
+                    params![native_id],
+                    map_codex_row,
+                )
+                .ok();
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            if self.is_noise_row(&row) {
+                return Ok(None);
+            }
+            row.rollout_path
         };
         let Some(rollout) = rollout_path else {
             return Ok(None);
         };
-        let Some(authorized) = is_inside_root(&self.sessions_dir, Path::new(&rollout)) else {
+        let rollout_pb = Path::new(&rollout);
+        if !rollout_pb.is_absolute() {
+            return Ok(None);
+        }
+        let Some(authorized) = is_inside_root(&self.sessions_dir, rollout_pb) else {
             return Ok(None);
         };
         Ok(authorized.is_file().then_some(authorized))
@@ -885,5 +886,24 @@ mod tests {
         assert_eq!(page.turns[0].text, "Ship it");
         assert_eq!(page.turns[1].role, TranscriptTurnRole::Work);
         assert_eq!(page.turns[1].work.as_ref().unwrap().steps[0].label, "$ cargo test");
+
+        // A10: exec/noise rows cannot be read directly even when the nativeId is known
+        assert_eq!(
+            provider.read_transcript("thr-noise", &ReadTranscriptOptions::default()),
+            TranscriptResult::NotFound
+        );
+
+        // C4: relative rollout_path is rejected fail-closed
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES ('thr-rel', 'Relative rollout', '', '', 'cli', '/tmp/repo', '', ?1, ?1, 0, 'sessions/rollout-1.jsonl')",
+            params![now_sec],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            provider.read_transcript("thr-rel", &ReadTranscriptOptions::default()),
+            TranscriptResult::NotFound
+        );
     }
 }

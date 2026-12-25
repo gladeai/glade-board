@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
@@ -152,7 +152,6 @@ pub fn is_inside_root(root_dir: &Path, candidate_path: &Path) -> Option<PathBuf>
             match (root_comps.next(), path_comps.next()) {
                 (None, _) => return Some(canon_path),
                 (Some(a), Some(b)) if a == b => continue,
-                (Some(Component::CurDir), Some(_)) => continue,
                 _ => return None,
             }
         }

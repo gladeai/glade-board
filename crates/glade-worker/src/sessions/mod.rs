@@ -5,6 +5,7 @@ pub mod copilot;
 pub mod engine;
 pub mod jsonl;
 pub mod paths;
+pub mod scrub;
 pub mod sqlite_watermark;
 pub mod types;
 
@@ -26,6 +27,9 @@ fn take_val(args: &[String], index: &mut usize, flag: &str) -> Result<String, St
     let val = args
         .get(*index + 1)
         .ok_or_else(|| format!("{flag} requires a value"))?;
+    if val.starts_with("--") {
+        return Err(format!("{flag} requires a value (got flag {val:?})"));
+    }
     *index += 2;
     Ok(val.clone())
 }
@@ -194,57 +198,98 @@ fn run_list(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_read(args: &[String]) -> Result<(), String> {
+struct ParsedReadArgs {
+    cfg: SessionsConfig,
+    opts: ReadTranscriptOptions,
+    json: bool,
+    provider: String,
+    native_id: String,
+}
+
+fn parse_read_args(args: &[String]) -> Result<ParsedReadArgs, String> {
     let mut cfg = SessionsConfig::default();
     let mut opts = ReadTranscriptOptions::default();
     let mut json = false;
     let mut positional: Vec<String> = Vec::new();
+    let mut end_of_flags = false;
     let mut i = 0;
 
     while i < args.len() {
-        if parse_common_flag(args, &mut i, &mut cfg)? {
-            continue;
+        if !end_of_flags {
+            if args[i] == "--" {
+                end_of_flags = true;
+                i += 1;
+                continue;
+            }
+            if parse_common_flag(args, &mut i, &mut cfg)? {
+                continue;
+            }
+            match args[i].as_str() {
+                "--json" => {
+                    json = true;
+                    i += 1;
+                    continue;
+                }
+                "--cursor" | "--before" => {
+                    let flag = args[i].clone();
+                    opts.before = Some(take_val(args, &mut i, &flag)?);
+                    continue;
+                }
+                "--after" => {
+                    opts.after = Some(take_val(args, &mut i, "--after")?);
+                    continue;
+                }
+                "--limit" => {
+                    let raw = take_val(args, &mut i, "--limit")?;
+                    opts.limit = Some(
+                        raw.parse::<usize>()
+                            .map_err(|_| format!("invalid --limit value: {raw}"))?,
+                    );
+                    continue;
+                }
+                "--include-activity" => {
+                    opts.include_activity = true;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown sessions read flag: {other}"));
+                }
+                _ => {}
+            }
         }
-        match args[i].as_str() {
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            "--cursor" | "--before" => {
-                let flag = args[i].clone();
-                opts.before = Some(take_val(args, &mut i, &flag)?);
-            }
-            "--after" => {
-                opts.after = Some(take_val(args, &mut i, "--after")?);
-            }
-            "--limit" => {
-                let raw = take_val(args, &mut i, "--limit")?;
-                opts.limit = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid --limit value: {raw}"))?,
-                );
-            }
-            "--include-activity" => {
-                opts.include_activity = true;
-                i += 1;
-            }
-            other if other.starts_with("--") => {
-                return Err(format!("unknown sessions read flag: {other}"));
-            }
-            other => {
-                positional.push(other.to_string());
-                i += 1;
-            }
+
+        let token = &args[i];
+        if token.starts_with('-') {
+            return Err(format!(
+                "invalid positional argument starting with '-': {token}"
+            ));
         }
+        positional.push(token.clone());
+        i += 1;
     }
 
     let [provider, native_id] = positional.as_slice() else {
-        return Err("use glade-worker sessions read [--json] <provider> <nativeId>".to_string());
+        return Err(
+            "use glade-worker sessions read [--json] [options] -- <provider> <nativeId>"
+                .to_string(),
+        );
     };
 
-    let mut engine = SessionEngine::new(cfg);
-    let result = engine.read_transcript(provider, native_id, &opts);
-    if json {
+    Ok(ParsedReadArgs {
+        cfg,
+        opts,
+        json,
+        provider: provider.clone(),
+        native_id: native_id.clone(),
+    })
+}
+
+fn run_read(args: &[String]) -> Result<(), String> {
+    let parsed = parse_read_args(args)?;
+    let mut engine = SessionEngine::new(parsed.cfg);
+    let result = engine.read_transcript(&parsed.provider, &parsed.native_id, &parsed.opts);
+    if parsed.json {
         let out = serde_json::to_string(&result)
             .map_err(|e| format!("failed to serialize transcript result: {e}"))?;
         println!("{out}");
@@ -326,4 +371,43 @@ fn run_watch(args: &[String]) -> Result<(), String> {
     let res = engine.watch_stream(&opts, since.as_deref(), debounce_ms, rescan_ms, &mut handle);
     let _ = handle.flush();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_read_args_honors_double_dash_and_rejects_flag_confusion() {
+        let ok = parse_read_args(&s(&[
+            "--json",
+            "--machine-id",
+            "mac:workstation",
+            "--",
+            "codex",
+            "thr-123",
+        ]))
+        .expect("should parse valid args after --");
+        assert!(ok.json);
+        assert_eq!(ok.cfg.machine_id.as_deref(), Some("mac:workstation"));
+        assert_eq!(ok.provider, "codex");
+        assert_eq!(ok.native_id, "thr-123");
+
+        // Positional starting with '-' after '--' is rejected (A8)
+        let err_after_dd = parse_read_args(&s(&["--json", "--", "codex", "--codex-dir"]))
+            .err()
+            .expect("must reject leading-dash positional");
+        assert!(err_after_dd.contains("starting with '-'"));
+
+        // Without '--', a flag-shaped nativeId cannot smuggle root overrides into positionals
+        let err_smuggle =
+            parse_read_args(&s(&["--json", "codex", "--codex-dir", "--machine-id", "m1"]))
+                .err()
+                .expect("must reject flag-shaped nativeId swallowing next flag");
+        assert!(err_smuggle.contains("requires a value"));
+    }
 }

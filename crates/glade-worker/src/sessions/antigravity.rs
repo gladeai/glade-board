@@ -1,6 +1,7 @@
 use super::{
     jsonl::{IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta, read_byte_range},
     paths::{is_inside_root, path_basename, resolve_git_repo_slug_from_dir},
+    scrub::{scrub_and_truncate_with_ellipsis, scrub_text},
     sqlite_watermark::{
         SqliteScanDelta, SqliteWatermark, is_sqlite_locked_error, open_readonly, probe_db_files,
         query_data_version,
@@ -11,8 +12,8 @@ use super::{
         ProviderDiagnostic, QuestionBlockMeta, QuestionPromptItem, ReadTranscriptOptions,
         SessionCapabilities, SessionStatus, TranscriptResult, TranscriptTurn, TranscriptTurnRole,
         TurnStatus, UserQuoteSegment, WorkBlockMeta, WorkStepKind, WorkStepSummary, epoch_ms_to_iso,
-        is_safe_id, now_ms, parse_iso_to_ms, parse_sqlite_iso, truncate_chars,
-        truncate_with_ellipsis,
+        is_safe_id, normalize_whitespace, now_ms, parse_iso_to_ms, parse_sqlite_iso,
+        truncate_chars,
     },
 };
 use crate::service::user_home_dir;
@@ -98,23 +99,44 @@ fn derive_workspace_label(paths: &[String]) -> String {
     }
 }
 
-fn find_tag_range_ci(haystack: &str, open_tag: &str, close_tag: &str) -> Option<(usize, usize, usize, usize)> {
-    let lower = haystack.to_ascii_lowercase();
-    let open_lower = open_tag.to_ascii_lowercase();
-    let close_lower = close_tag.to_ascii_lowercase();
-    let start = lower.find(&open_lower)?;
+fn find_tag_range_ci_from(
+    lower: &str,
+    from: usize,
+    open_lower: &str,
+    close_lower: &str,
+) -> Option<(usize, usize, usize, usize)> {
+    let rel_start = lower[from..].find(open_lower)?;
+    let start = from + rel_start;
     let content_start = start + open_lower.len();
-    let rel_end = lower[content_start..].find(&close_lower)?;
+    let rel_end = lower[content_start..].find(close_lower)?;
     let content_end = content_start + rel_end;
     let end = content_end + close_lower.len();
     Some((start, content_start, content_end, end))
 }
 
+fn find_tag_range_ci(haystack: &str, open_tag: &str, close_tag: &str) -> Option<(usize, usize, usize, usize)> {
+    let lower = haystack.to_ascii_lowercase();
+    let open_lower = open_tag.to_ascii_lowercase();
+    let close_lower = close_tag.to_ascii_lowercase();
+    find_tag_range_ci_from(&lower, 0, &open_lower, &close_lower)
+}
+
 fn strip_tag_blocks_ci(input: &str, open_tag: &str, close_tag: &str) -> String {
-    let mut out = input.to_string();
-    while let Some((start, _, _, end)) = find_tag_range_ci(&out, open_tag, close_tag) {
-        out.replace_range(start..end, "");
+    let lower = input.to_ascii_lowercase();
+    let open_lower = open_tag.to_ascii_lowercase();
+    let close_lower = close_tag.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some((start, _, _, end)) =
+        find_tag_range_ci_from(&lower, cursor, &open_lower, &close_lower)
+    {
+        out.push_str(&input[cursor..start]);
+        cursor = end;
     }
+    if cursor == 0 {
+        return input.to_string();
+    }
+    out.push_str(&input[cursor..]);
     out
 }
 
@@ -377,11 +399,12 @@ fn summarize_antigravity_tool_call(
         "run_command" => {
             let summary = unwrap_transcript_arg(args.and_then(|a| a.get("toolSummary")));
             let cmd = unwrap_transcript_arg(args.and_then(|a| a.get("CommandLine")));
+            let scrubbed_cmd = scrub_text(&cmd);
             let label = if !summary.is_empty() {
-                summary
-            } else if !cmd.is_empty() {
-                let clipped = truncate_chars(&cmd, 72);
-                if cmd.chars().count() > 72 {
+                scrub_text(&summary)
+            } else if !scrubbed_cmd.is_empty() {
+                let clipped = truncate_chars(&scrubbed_cmd, 72);
+                if scrubbed_cmd.chars().count() > 72 {
                     format!("$ {clipped}…")
                 } else {
                     format!("$ {clipped}")
@@ -389,7 +412,7 @@ fn summarize_antigravity_tool_call(
             } else {
                 "Ran command".to_string()
             };
-            let detail = (!cmd.is_empty()).then(|| truncate_chars(&cmd, 140));
+            let detail = (!scrubbed_cmd.is_empty()).then(|| truncate_chars(&scrubbed_cmd, 140));
             (
                 Some(WorkStepSummary {
                     id,
@@ -1071,8 +1094,43 @@ impl AntigravityProvider {
         paths
     }
 
+    fn is_readable(&self, native_id: &str) -> bool {
+        if !is_safe_id(native_id, false) || self.archived_ids.contains(native_id) {
+            return false;
+        }
+        if !self.db_path.is_file() {
+            return false;
+        }
+        let Ok(conn) = open_readonly(&self.db_path) else {
+            return false;
+        };
+        let is_archived = conn
+            .query_row(
+                "SELECT 1 FROM conversations_fts_content WHERE c0 = ?1 AND c1 = -1 AND c7 = 1 LIMIT 1",
+                params![native_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .is_ok();
+        if is_archived {
+            return false;
+        }
+        conn.query_row(
+            "SELECT 1 FROM conversation_summaries
+             WHERE conversation_id = ?1
+               AND parent_conversation_id = ''
+               AND agent_name = ''
+               AND nesting_depth = 0
+               AND killed = 0
+               AND source != 'CORTEX_TRAJECTORY_SOURCE_CLI'
+             LIMIT 1",
+            params![native_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok()
+    }
+
     pub fn transcript_path(&self, native_id: &str) -> Option<PathBuf> {
-        if !is_safe_id(native_id, false) {
+        if !self.is_readable(native_id) {
             return None;
         }
         let candidate = self
@@ -1129,20 +1187,6 @@ impl AntigravityProvider {
             message: e.to_string(),
         })?;
         let data_version = query_data_version(&conn);
-
-        if let Some(wm) = &self.watermark
-            && wm.same_db_file(&probe)
-            && wm.data_version.is_some()
-            && wm.data_version == data_version
-            && !self.row_cache.is_empty()
-        {
-            self.watermark = Some(SqliteWatermark::from_probe(
-                &probe,
-                data_version,
-                wm.max_updated_at.clone(),
-            ));
-            return Ok(());
-        }
 
         // Load archived IDs (best-effort if FTS schema differs).
         let mut archived_ids = HashSet::new();
@@ -1312,7 +1356,7 @@ impl AntigravityProvider {
         } else {
             native_id
         };
-        let title = truncate_with_ellipsis(raw_title, 82);
+        let title = scrub_and_truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
 
         let transcript_path = self
             .brain_dir
@@ -1683,5 +1727,28 @@ mod tests {
         assert_eq!(page.turns.len(), 2);
         assert_eq!(page.turns[1].role, TranscriptTurnRole::Question);
         assert!(page.turns[1].question.as_ref().unwrap().pending);
+
+        // A10: archived conversations cannot be read even when transcript.jsonl exists
+        let arch_logs = provider
+            .brain_dir
+            .join("conv-arch")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&arch_logs).unwrap();
+        fs::write(
+            arch_logs.join("transcript.jsonl"),
+            json!({
+                "type": "USER_INPUT",
+                "created_at": now_iso,
+                "content": "<USER_REQUEST>Secret archived chat</USER_REQUEST>"
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        assert_eq!(
+            provider.read_transcript("conv-arch", &ReadTranscriptOptions::default()),
+            TranscriptResult::NotFound
+        );
     }
 }
