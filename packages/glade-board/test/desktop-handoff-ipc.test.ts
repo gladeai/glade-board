@@ -33,6 +33,7 @@ import {
   formatHandoffInboxText,
   runHandoffCliCommand,
 } from '../src/handoff-cli.ts'
+import { createMacOsDesktopNotifier } from '../src/desktop-notify.ts'
 import { httpBoard } from './http-board.ts'
 
 async function makeTempDir(t: TestContext): Promise<string> {
@@ -685,5 +686,229 @@ describe('RFC 0008 Slice 4: mode-0600 audit WAL, outbox, confirmation IPC, and h
     })
     assert.match(emptyText, /Pending requests: \(none\)/)
     assert.match(emptyText, /Active grants: \(none\)/)
+  })
+
+  it('decouples slow expand/resume browser provisioning into non-blocking status="provisioning" and persists remember grants', async (t) => {
+    const dir = await makeTempDir(t)
+    const rememberedCalls: {
+      readonly project: string
+      readonly origins: readonly string[]
+      readonly profile?: string | undefined
+    }[] = []
+    let overridePersonaSeen: string | undefined
+
+    let resolveExpand!: (origins: readonly string[]) => void
+    const expandDeferred = new Promise<readonly string[]>((resolve) => {
+      resolveExpand = resolve
+    })
+
+    const hub = new DesktopHandoffControlHub({
+      rootDir: dir,
+      decisionProvisionWaitMs: 25,
+      onRememberStandingGrant: async (input) => {
+        rememberedCalls.push(input)
+        return {
+          path: join(dir, 'targets.toml'),
+          id: 'allow-gladeai-glade-board',
+          project: input.project,
+          ...(input.profile ? { profile: input.profile } : {}),
+          allowedOrigins: [...input.origins],
+          created: true,
+        }
+      },
+    })
+    t.after(() => hub.close())
+
+    const attemptKey = hub.registerAttempt({
+      threadId: 'thread-async',
+      assignmentId: 'assign-async',
+      attemptId: 'attempt-async',
+      leaseEpoch: 1,
+      project: 'gladeai/glade-board',
+      colleague: 'personal-claude',
+      persona: 'default-proj',
+      heldRenew: async () => {},
+      onExpandApproved: async (_addOrigins, _decisionId, overridePersona) => {
+        overridePersonaSeen = overridePersona
+        return expandDeferred
+      },
+    })
+
+    const req = makeRequestFrame({
+      threadId: 'thread-async',
+      assignmentId: 'assign-async',
+      attemptId: 'attempt-async',
+      leaseEpoch: 1,
+      requestId: 'req-async-expand',
+      kind: 'expand',
+      addOrigins: ['https://github.com'],
+    })
+    const reg = await hub.submitAgentRequest({
+      requestMessageId: 'msg-async-expand',
+      request: req,
+    })
+    assert.equal(reg.status, 'pending')
+
+    const inboxBefore = hub.getInboxSnapshot()
+    const snap = inboxBefore.requests[0]!
+
+    // Reject remember on denied decisions.
+    await assert.rejects(
+      hub.submitLocalDecision({
+        requestMessageId: snap.requestMessageId,
+        requestDigest: snap.requestDigest,
+        brokerNonce: snap.brokerNonce,
+        decision: 'denied',
+        confirmationSurface: 'workbench-local',
+        remember: { scope: 'project' },
+      }),
+      (err: unknown) =>
+        err instanceof DesktopControlIpcError &&
+        err.code === 'remember_not_allowed',
+    )
+
+    // Approve with remember + persona -> returns immediately with status="provisioning".
+    const waitPromise = hub.waitForRequest(
+      attemptKey,
+      'req-async-expand',
+      5_000,
+    )
+    const decisionRes = await hub.submitLocalDecision({
+      requestMessageId: snap.requestMessageId,
+      requestDigest: snap.requestDigest,
+      brokerNonce: snap.brokerNonce,
+      decision: 'approved',
+      confirmationSurface: 'workbench-local',
+      remember: { scope: 'project', profile: 'personal-github' },
+    })
+    assert.equal(decisionRes.status, 'provisioning')
+    assert.equal(decisionRes.decision, 'approved')
+    assert.equal(decisionRes.remembered?.id, 'allow-gladeai-glade-board')
+    assert.equal(decisionRes.remembered?.profile, 'personal-github')
+    assert.equal(rememberedCalls.length, 1)
+    assert.equal(overridePersonaSeen, 'personal-github')
+
+    // While provisioning, inbox exposes provisioning state and rejects duplicate clicks.
+    const inboxDuring = hub.getInboxSnapshot()
+    assert.equal(inboxDuring.requests.length, 1)
+    assert.equal(inboxDuring.requests[0]?.provisioning?.decision, 'approved')
+    await assert.rejects(
+      hub.submitLocalDecision({
+        requestMessageId: snap.requestMessageId,
+        requestDigest: snap.requestDigest,
+        brokerNonce: snap.brokerNonce,
+        decision: 'approved',
+        confirmationSurface: 'workbench-local',
+      }),
+      (err: unknown) =>
+        err instanceof DesktopControlIpcError &&
+        err.code === 'decision_in_flight',
+    )
+
+    // Completing background Chrome launch settles waitForRequest cleanly.
+    resolveExpand(['https://github.com'])
+    const settled = await waitPromise
+    assert.equal(settled.status, 'satisfied')
+    assert.deepEqual(settled.allowedOrigins, ['https://github.com'])
+    assert.equal(hub.getInboxSnapshot().requests.length, 0)
+  })
+
+  it('settles waitForRequest as declined when background expand provisioning fails after returning provisioning', async (t) => {
+    const dir = await makeTempDir(t)
+    let rejectExpand!: (err: Error) => void
+    const expandDeferred = new Promise<readonly string[]>(
+      (_resolve, reject) => {
+        rejectExpand = reject
+      },
+    )
+
+    const hub = new DesktopHandoffControlHub({
+      rootDir: dir,
+      decisionProvisionWaitMs: 20,
+    })
+    t.after(() => hub.close())
+
+    const attemptKey = hub.registerAttempt({
+      threadId: 'thread-async-fail',
+      assignmentId: 'assign-async-fail',
+      attemptId: 'attempt-async-fail',
+      leaseEpoch: 1,
+      project: 'gladeai/glade-board',
+      colleague: 'personal-claude',
+      persona: 'default-proj',
+      heldRenew: async () => {},
+      onExpandApproved: () => expandDeferred,
+    })
+
+    await hub.submitAgentRequest({
+      requestMessageId: 'msg-async-fail',
+      request: makeRequestFrame({
+        threadId: 'thread-async-fail',
+        assignmentId: 'assign-async-fail',
+        attemptId: 'attempt-async-fail',
+        leaseEpoch: 1,
+        requestId: 'req-async-fail',
+        kind: 'expand',
+        addOrigins: ['https://github.com'],
+      }),
+    })
+    const snap = hub.getInboxSnapshot().requests[0]!
+    const waitPromise = hub.waitForRequest(attemptKey, 'req-async-fail', 5_000)
+
+    const res = await hub.submitLocalDecision({
+      requestMessageId: snap.requestMessageId,
+      requestDigest: snap.requestDigest,
+      brokerNonce: snap.brokerNonce,
+      decision: 'approved',
+      confirmationSurface: 'workbench-local',
+    })
+    assert.equal(res.status, 'provisioning')
+
+    rejectExpand(new Error('Chrome exited unexpectedly'))
+    const settled = await waitPromise
+    assert.equal(settled.status, 'declined')
+    assert.match(settled.reason ?? '', /Chrome exited unexpectedly/)
+  })
+
+  it('fires deduplicated macOS notifications using argv only and never includes untrusted agent text', () => {
+    const calls: (readonly string[])[] = []
+    const notifier = createMacOsDesktopNotifier({
+      platform: 'darwin',
+      env: {},
+      runOsascript: (args) => calls.push(args),
+    })
+
+    const sampleReq = {
+      requestMessageId: 'msg-notif-1',
+      requestId: 'req-notif-1',
+      requestDigest: 'sha256:abc',
+      brokerNonce: 'nonce',
+      threadId: 't1',
+      assignmentId: 'a1',
+      attemptId: 'att1',
+      leaseEpoch: 1,
+      kind: 'expand' as const,
+      surface: 'browser-origin' as const,
+      project: 'gladeai/glade-board',
+      colleague: 'personal-claude',
+      persona: 'default',
+      originatingPageUrl: null,
+      blockedNavigation: null,
+      addOrigins: ['https://github.com'],
+      requestedAt: '2026-04-20T00:00:00Z',
+      expiresAt: '2026-04-20T00:05:00Z',
+      remainingMs: 300_000,
+      untrustedAgentReason: 'SECRET_UNTRUSTED_INJECTION "do shell script"',
+    }
+
+    notifier.notify(sampleReq)
+    notifier.notify(sampleReq) // duplicate requestId ignored
+    assert.equal(calls.length, 1)
+    const argv = calls[0]!
+    assert.equal(argv[0], '-e')
+    assert.equal(argv[2], '--')
+    const joined = argv.join(' ')
+    assert.match(joined, /https:\/\/github\.com/)
+    assert.equal(joined.includes('SECRET_UNTRUSTED_INJECTION'), false)
   })
 })

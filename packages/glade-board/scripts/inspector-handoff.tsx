@@ -109,6 +109,7 @@ export function DesktopHandoffBar({
     async (
       req: DesktopPendingRequestSnapshot,
       decision: DesktopDecisionOutcome,
+      remember?: { readonly scope: 'project'; readonly profile?: string },
     ) => {
       setBusyKey(req.requestMessageId)
       try {
@@ -123,6 +124,7 @@ export function DesktopHandoffBar({
             requestDigest: req.requestDigest,
             brokerNonce: req.brokerNonce,
             decision,
+            ...(remember ? { remember } : {}),
           }),
         })
         const payload = (await res.json()) as
@@ -146,6 +148,17 @@ export function DesktopHandoffBar({
             [req.requestMessageId]: {
               kind: 'error',
               text: `Postcondition unsatisfied: ${result.reason}${result.currentOrigin ? ` (current origin: ${result.currentOrigin})` : ''}. Finish in Chrome and click Resume again.`,
+            },
+          }))
+        } else if (result.status === 'provisioning') {
+          setFeedbackByKey((prev) => ({
+            ...prev,
+            [req.requestMessageId]: {
+              kind: 'info',
+              text:
+                result.decision === 'resumed'
+                  ? 'Confirmed — rotating to a clean landing page in Chrome…'
+                  : `Confirmed${result.remembered ? ` and saved to targets.toml for ${result.remembered.project}` : ''} — launching dedicated Chrome…`,
             },
           }))
         } else {
@@ -269,7 +282,8 @@ export function DesktopHandoffBar({
 
       {inbox.requests.map((req) => {
         const feedback = feedbackByKey[req.requestMessageId]
-        const busy = busyKey === req.requestMessageId
+        const provisioning = req.provisioning !== undefined
+        const busy = busyKey === req.requestMessageId || provisioning
         const matchingGrant = inbox.grants.find(
           (g) =>
             g.assignmentId === req.assignmentId &&
@@ -414,17 +428,36 @@ export function DesktopHandoffBar({
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  disabled={busy}
-                  style={{
-                    ...PRIMARY_BUTTON_STYLE,
-                    opacity: busy ? 0.6 : 1,
-                  }}
-                  onClick={() => void submitDecision(req, 'approved')}
-                >
-                  {busy ? 'Working…' : 'Approve'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    style={{
+                      ...PRIMARY_BUTTON_STYLE,
+                      opacity: busy ? 0.6 : 1,
+                    }}
+                    onClick={() => void submitDecision(req, 'approved')}
+                  >
+                    {provisioning
+                      ? 'Launching Chrome…'
+                      : busy
+                        ? 'Working…'
+                        : 'Allow once'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    style={{
+                      ...SECONDARY_BUTTON_STYLE,
+                      opacity: busy ? 0.6 : 1,
+                    }}
+                    onClick={() =>
+                      void submitDecision(req, 'approved', { scope: 'project' })
+                    }
+                  >
+                    Always allow for project
+                  </button>
+                </>
               )}
               <button
                 type="button"

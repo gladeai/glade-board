@@ -1291,3 +1291,93 @@ describe('RFC 0008 Slice 5 — executor desktop-mcp.json mode-0600 injection & c
     assert.ok((await stat(runsDir)).isDirectory())
   })
 })
+
+describe('STATIC_BROWSER_TOOL_DEFINITIONS parity with @gladeai/glade-board-desktop tool policy', () => {
+  it('matches ALLOWED_BROWSER_TOOLS 1-to-1 and validates representative arguments against tool-policy.ts', async () => {
+    const { ALLOWED_BROWSER_TOOLS, validateBrowserToolCall } =
+      await import('../../desktop/src/tool-policy.ts')
+
+    const staticNames = STATIC_BROWSER_TOOL_DEFINITIONS.map((t) => t.name)
+    assert.deepEqual(
+      [...staticNames].sort(),
+      [...ALLOWED_BROWSER_TOOLS].sort(),
+      'STATIC_BROWSER_TOOL_DEFINITIONS must match ALLOWED_BROWSER_TOOLS 1-to-1',
+    )
+
+    const ctx = {
+      epoch: 1,
+      allowedOrigins: new Set(['https://example.com']),
+      extraDeniedOrigins: [] as readonly string[],
+    }
+
+    const samples: Record<string, Record<string, unknown>> = {
+      browser_navigate: { url: 'https://example.com/docs' },
+      browser_navigate_back: {},
+      browser_snapshot: { target: '1:e1', depth: 4, boxes: false },
+      browser_take_screenshot: {
+        target: '1:e1',
+        element: 'Hero',
+        type: 'png',
+        scale: 'css',
+        omitBackground: false,
+      },
+      browser_click: { target: '1:e2', element: 'Submit', button: 'left' },
+      browser_hover: { target: '1:e3', element: 'Menu' },
+      browser_type: { target: '1:e4', text: 'hello', submit: false },
+      browser_fill_form: {
+        fields: [
+          {
+            element: 'Email',
+            name: 'email',
+            type: 'textbox',
+            target: '1:e5',
+            value: 'a@example.com',
+          },
+        ],
+      },
+      browser_select_option: { target: '1:e6', values: ['opt1'] },
+      browser_drag: { startTarget: '1:e7', endTarget: '1:e8' },
+      browser_press_key: { key: 'Enter' },
+      browser_wait_for: { text: 'Ready' },
+      browser_handle_dialog: { accept: true },
+      browser_resize: { width: 1280, height: 800 },
+      browser_tabs: { action: 'new', url: 'https://example.com/tab' },
+      browser_find: { text: 'Sign in', maxResults: 10 },
+    }
+
+    for (const def of STATIC_BROWSER_TOOL_DEFINITIONS) {
+      const sample = samples[def.name]
+      assert.ok(sample, `missing sample for ${def.name}`)
+      const props =
+        (def.inputSchema as { properties?: Record<string, unknown> })
+          .properties ?? {}
+      for (const key of Object.keys(sample)) {
+        assert.ok(
+          key in props,
+          `STATIC_BROWSER_TOOL_DEFINITIONS[${def.name}] missing property "${key}"`,
+        )
+      }
+      assert.doesNotThrow(
+        () => validateBrowserToolCall(def.name, sample, ctx),
+        `tool-policy rejected sample args for ${def.name}`,
+      )
+    }
+
+    // Also verify browser_find regex mode matches the fallback schema.
+    const findDef = STATIC_BROWSER_TOOL_DEFINITIONS.find(
+      (t) => t.name === 'browser_find',
+    )
+    assert.ok(findDef)
+    const findProps =
+      (findDef.inputSchema as { properties?: Record<string, unknown> })
+        .properties ?? {}
+    assert.ok(
+      'text' in findProps && 'regex' in findProps && 'maxResults' in findProps,
+    )
+    assert.equal('role' in findProps, false)
+    assert.equal('label' in findProps, false)
+    assert.doesNotThrow(() =>
+      validateBrowserToolCall('browser_find', { regex: 'Sign.*' }, ctx),
+    )
+  })
+})
