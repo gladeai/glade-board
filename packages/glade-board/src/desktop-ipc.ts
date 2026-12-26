@@ -1286,6 +1286,29 @@ export class DesktopHandoffControlHub {
     }
   }
 
+  /**
+   * Bring an active grant's dedicated Chrome window to the foreground for a
+   * local human operator (e.g. from the loopback inspector "Focus Chrome"
+   * button during a suspended handoff).
+   */
+  async focusGrant(
+    grantId: string,
+  ): Promise<{ readonly ok: true; readonly grantId: string }> {
+    this.sweepExpired()
+    const grant = this.grantsById.get(grantId)
+    if (!grant || grant.revoked) {
+      throw new DesktopControlIpcError(
+        404,
+        'grant_not_found',
+        `No active desktop grant found for grantId "${grantId}".`,
+      )
+    }
+    if (typeof grant.session.focusWindow === 'function') {
+      await grant.session.focusWindow()
+    }
+    return { ok: true, grantId }
+  }
+
   private async revokeGrantInternal(
     grantId: string,
     endReason: DesktopGrantEndReason,
@@ -1484,6 +1507,14 @@ export async function startDesktopControlIpcServer(options: {
         return
       }
 
+      const focusMatch = /^\/v1\/grants\/([^/]+)\/focus$/.exec(url.pathname)
+      if (req.method === 'POST' && focusMatch) {
+        const grantId = decodeURIComponent(focusMatch[1]!)
+        const result = await options.hub.focusGrant(grantId)
+        sendJson(res, 200, result)
+        return
+      }
+
       sendJson(res, 404, {
         error: { code: 'not_found', message: `Unknown route ${url.pathname}` },
       })
@@ -1552,6 +1583,9 @@ export interface DesktopControlIpcClient {
     input: DesktopLocalDecisionInput,
   ): Promise<DesktopLocalDecisionResult>
   revokeGrant(grantId: string): Promise<DesktopLocalRevokeResult>
+  focusGrant(
+    grantId: string,
+  ): Promise<{ readonly ok: true; readonly grantId: string }>
 }
 
 function sendIpcJsonRequest<T>(
@@ -1697,6 +1731,15 @@ export function createDesktopControlIpcClient(options?: {
         socketPath,
         'POST',
         `/v1/grants/${encodeURIComponent(grantId)}/revoke`,
+        {},
+        timeoutMs,
+      )
+    },
+    focusGrant(grantId) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        `/v1/grants/${encodeURIComponent(grantId)}/focus`,
         {},
         timeoutMs,
       )

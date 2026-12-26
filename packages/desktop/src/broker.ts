@@ -1,7 +1,9 @@
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import {
   checkNonGrantableTarget,
   evaluateBrowserHandoffPostcondition,
@@ -52,6 +54,38 @@ export const REQUIRED_BROWSER_FEATURES: readonly string[] = Object.freeze([
 const DISPOSAL_DRAIN_TIMEOUT_MS = 3_000
 const DISPOSAL_DRAIN_POLL_MS = 10
 const INFLIGHT_QUIESCE_TIMEOUT_MS = 5_000
+const execFileAsync = promisify(execFile)
+
+async function findDedicatedChromePid(
+  userDataDir: string,
+): Promise<number | null> {
+  if (process.platform !== 'darwin') return null
+  try {
+    const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,args='], {
+      timeout: 2_000,
+      maxBuffer: 2 * 1024 * 1024,
+    })
+    const needle = `--user-data-dir=${userDataDir}`
+    for (const line of stdout.split('\n')) {
+      if (!line.includes(needle)) continue
+      // Only match the root browser process (helpers pass `--type=...`).
+      if (line.includes('--type=')) continue
+      const match = /^\s*(\d+)\s/.exec(line)
+      if (match) {
+        const pid = Number.parseInt(match[1]!, 10)
+        if (Number.isInteger(pid) && pid > 0) return pid
+      }
+    }
+  } catch {
+    // Best-effort OS process lookup.
+  }
+  return null
+}
+
+async function activateMacOsPid(pid: number): Promise<void> {
+  const script = `tell application "System Events" to set frontmost of first process whose unix id is ${String(pid)} to true`
+  await execFileAsync('osascript', ['-e', script], { timeout: 2_000 })
+}
 
 /**
  * Audited explicit Chromium launch flags used when launching headed macOS
@@ -86,6 +120,7 @@ const AUDITED_ZERO_FOCUS_CHROME_ARGS: readonly string[] = Object.freeze([
   '--disable-infobars',
   '--disable-sync',
   '--do-not-de-elevate',
+  '--disable-blink-features=AutomationControlled',
 ])
 
 export interface BuiltChromeLaunchOptions {
@@ -153,6 +188,7 @@ export function buildChromeLaunchOptions(input: {
     playwrightOptions: {
       ...baseOptions,
       ignoreDefaultArgs,
+      args: ['--disable-blink-features=AutomationControlled'],
     } as Parameters<typeof chromium.launchPersistentContext>[1],
   }
 }
@@ -227,6 +263,8 @@ class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
   private readonly originFence: BrowserOriginFence
   private readonly audit: GrantAuditLog
   private readonly handoffOrigins: ReadonlySet<string>
+  private readonly userDataDir: string
+  private readonly headless: boolean
   private readonly outputBaseDir: string
   private readonly ownsOutputBaseDir: boolean
   private readonly redactPaths: readonly string[]
@@ -251,6 +289,8 @@ class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
     readonly originFence: BrowserOriginFence
     readonly audit: GrantAuditLog
     readonly handoffOrigins: ReadonlySet<string>
+    readonly userDataDir: string
+    readonly headless: boolean
     readonly outputBaseDir: string
     readonly ownsOutputBaseDir: boolean
     readonly redactPaths: readonly string[]
@@ -265,6 +305,8 @@ class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
     this.originFence = init.originFence
     this.audit = init.audit
     this.handoffOrigins = init.handoffOrigins
+    this.userDataDir = init.userDataDir
+    this.headless = init.headless
     this.outputBaseDir = init.outputBaseDir
     this.ownsOutputBaseDir = init.ownsOutputBaseDir
     this.redactPaths = init.redactPaths
@@ -656,6 +698,56 @@ class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
         })
       }
     }
+
+    // Bring the dedicated Chrome window to the foreground for human auth.
+    await this.focusWindow().catch(() => {})
+  }
+
+  async focusWindow(): Promise<void> {
+    if (this.headless || this.sessionState === 'revoked') return
+    const page = this.activePage()
+    if (page && !page.isClosed()) {
+      await page.bringToFront().catch(() => {})
+      try {
+        const browser = this.context.browser()
+        if (browser) {
+          const cdp = await browser.newBrowserCDPSession()
+          try {
+            const { targets } = (await cdp.send('Target.getTargets')) as {
+              targets?: { targetId: string; type: string; url?: string }[]
+            }
+            const pageUrl = page.url()
+            const target =
+              targets?.find((t) => t.type === 'page' && t.url === pageUrl) ??
+              targets?.find((t) => t.type === 'page')
+            if (target) {
+              const { windowId } = (await cdp.send(
+                'Browser.getWindowForTarget',
+                { targetId: target.targetId },
+              )) as { windowId?: number }
+              if (typeof windowId === 'number') {
+                await cdp
+                  .send('Browser.setWindowBounds', {
+                    windowId,
+                    bounds: { windowState: 'normal' },
+                  })
+                  .catch(() => {})
+              }
+            }
+          } finally {
+            await cdp.detach().catch(() => {})
+          }
+        }
+      } catch {
+        // Best-effort un-minimize via CDP.
+      }
+    }
+    if (process.platform === 'darwin') {
+      const pid = await findDedicatedChromePid(this.userDataDir)
+      if (pid !== null) {
+        await activateMacOsPid(pid).catch(() => {})
+      }
+    }
   }
 
   async resumeHandoff(
@@ -926,7 +1018,7 @@ export function createPlaywrightDesktopBroker(): DesktopBroker {
           userDataDir: paths.userDataDir,
           headless,
           zeroFocusStartup,
-          allowExtensions: options.allowExtensions ?? false,
+          allowExtensions: options.allowExtensions ?? !headless,
           downloadPolicy,
           downloadsDir,
           executablePath: options.executablePath,
@@ -978,6 +1070,8 @@ export function createPlaywrightDesktopBroker(): DesktopBroker {
           originFence,
           audit,
           handoffOrigins,
+          userDataDir: paths.userDataDir,
+          headless,
           outputBaseDir,
           ownsOutputBaseDir,
           redactPaths: [

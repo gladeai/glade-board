@@ -2087,6 +2087,7 @@ export interface DesktopBrokerSession {
   beginHandoff(options?: {
     readonly autoNavigateUrl?: string | undefined
   }): Promise<void>
+  focusWindow?(): Promise<void>
   resumeHandoff(
     postcondition: HandoffPostcondition,
     options?: { readonly rotatePage?: boolean | undefined },

@@ -532,6 +532,9 @@ test('buildChromeLaunchOptions preserves private pipe, keychain flags, and zero-
     '--use-mock-keychain',
     '--password-store=basic',
   ])
+  assert.deepEqual(headlessOpts.playwrightOptions?.args, [
+    '--disable-blink-features=AutomationControlled',
+  ])
 
   const withExt = buildChromeLaunchOptions({
     userDataDir: '/tmp/persona',
@@ -549,6 +552,9 @@ test('buildChromeLaunchOptions preserves private pipe, keychain flags, and zero-
     '--password-store=basic',
     '--disable-extensions',
   ])
+  assert.deepEqual(withExt.playwrightOptions?.args, [
+    '--disable-blink-features=AutomationControlled',
+  ])
 
   const zeroFocus = buildChromeLaunchOptions({
     userDataDir: '/tmp/persona',
@@ -564,6 +570,7 @@ test('buildChromeLaunchOptions preserves private pipe, keychain flags, and zero-
   assert.ok(args.includes('--remote-debugging-pipe'))
   assert.ok(args.includes('--no-startup-window'))
   assert.ok(args.includes('--disable-extensions'))
+  assert.ok(args.includes('--disable-blink-features=AutomationControlled'))
   assert.ok(args.includes('--user-data-dir=/tmp/persona'))
   assert.equal(
     args.some((a) =>

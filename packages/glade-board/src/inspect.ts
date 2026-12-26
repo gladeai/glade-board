@@ -355,6 +355,16 @@ export async function startDelegationInspector(
         return
       }
 
+      const focusMatch = /^\/desktop\/grants\/([^/]+)\/focus$/.exec(
+        url.pathname,
+      )
+      if (req.method === 'POST' && focusMatch) {
+        const grantId = decodeURIComponent(focusMatch[1]!)
+        const result = await desktopClient.focusGrant(grantId)
+        sendText(res, 200, 'application/json', JSON.stringify(result))
+        return
+      }
+
       sendText(
         res,
         404,
