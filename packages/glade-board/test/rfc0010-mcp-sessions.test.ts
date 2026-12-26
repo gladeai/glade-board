@@ -729,10 +729,32 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
     )
 
     // Ancestor process line matching covers both glade-worker and managed glade-board runner subcommands
-    assert.equal(isDelegatedWorkerProcessLine('/opt/bin/glade-worker codex run'), true)
-    assert.equal(isDelegatedWorkerProcessLine('/opt/bin/glade-board codex run --task t.md'), true)
-    assert.equal(isDelegatedWorkerProcessLine('/opt/bin/glade-board claude run --task t.md'), true)
-    assert.equal(isDelegatedWorkerProcessLine('/opt/bin/glade-board mcp'), false)
+    assert.equal(
+      isDelegatedWorkerProcessLine('/opt/bin/glade-worker codex run'),
+      true,
+    )
+    assert.equal(
+      isDelegatedWorkerProcessLine(
+        '/opt/bin/glade-board codex run --task t.md',
+      ),
+      true,
+    )
+    assert.equal(
+      isDelegatedWorkerProcessLine(
+        '/opt/bin/glade-board claude run --task t.md',
+      ),
+      true,
+    )
+    assert.equal(
+      isDelegatedWorkerProcessLine('/opt/bin/glade-board mcp'),
+      false,
+    )
+    assert.equal(
+      isDelegatedWorkerProcessLine(
+        '/bin/bash -c "GLADE_WORKER_BIN=/opt/bin/glade-worker node --test"',
+      ),
+      false,
+    )
     assert.equal(isDelegatedWorkerProcessLine('node /app/server.js'), false)
 
     // Ancestor process signal (even when both env and cwd are neutral)
@@ -757,8 +779,8 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
     assert.equal(refused.code, 'delegated_worker_fenced')
 
     // Fail-closed when requestProfile is configured on a Board client lacking raw.as()
-    const noAsBridge = createBoardSessionBridge({
-      raw: {
+    const noAsBridge = createBoardSessionBridge(
+      {
         async post() {
           throw new Error('must not post on unprofiled raw owner handle')
         },
@@ -766,9 +788,10 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
           return { messages: [] }
         },
       } as unknown as VercelBoard,
-      localMachineId: 'mac:Lead',
-      requestProfile: SESSION_READER_PROFILE,
-    })
+      {
+        requestProfile: SESSION_READER_PROFILE,
+      },
+    )
     const noAsRes = await noAsBridge.readRemoteTranscript({
       machineId: 'win:Desktop',
       host: 'claude-code',

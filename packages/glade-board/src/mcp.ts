@@ -153,9 +153,14 @@ export function isDelegatedWorkerCwd(
 
 let cachedGladeWorkerAncestor: boolean | undefined
 
-const GLADE_WORKER_BIN_RE = /(?:^|[/\\])glade-worker(?:\.exe)?(?:\s|$)/i
+const GLADE_WORKER_COMM_RE = /(?:^|[/\\])glade-worker(?:\.exe)?$/i
+const GLADE_BOARD_COMM_RE = /(?:^|[/\\])glade-board(?:\.exe)?$/i
+const GLADE_WORKER_BIN_RE =
+  /^"?(?:[^\s"]*[/\\])?glade-worker(?:\.exe)?"?(?:\s|$)/i
 const GLADE_BOARD_WORKER_SUBCMD_RE =
-  /(?:^|[/\\])glade-board(?:\.exe)?\s+(?:codex|claude|google|ahp|action|worker)\b/i
+  /^"?(?:[^\s"]*[/\\])?glade-board(?:\.exe)?"?\s+(?:codex|claude|google|ahp|action|worker)\b/i
+const GLADE_BOARD_WORKER_ARG_RE =
+  /(?:^|[/\\])glade-board(?:\.exe)?"?\s+(?:codex|claude|google|ahp|action|worker)\b/i
 
 export function isDelegatedWorkerProcessLine(cmdLine: string): boolean {
   const trimmed = cmdLine.trim()
@@ -179,7 +184,7 @@ function detectGladeWorkerAncestorProcess(): boolean {
     const visited = new Set<number>()
     for (let depth = 0; depth < 12 && pid > 1 && !visited.has(pid); depth++) {
       visited.add(pid)
-      const out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
+      const out = execFileSync('ps', ['-o', 'ppid=,comm=', '-p', String(pid)], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 250,
@@ -188,10 +193,21 @@ function detectGladeWorkerAncestorProcess(): boolean {
       const m = out.match(/^(\d+)\s+(.+)$/)
       if (!m) break
       const nextPpid = Number(m[1])
-      const args = m[2]!.trim()
-      if (isDelegatedWorkerProcessLine(args)) {
+      const comm = m[2]!.trim()
+      if (GLADE_WORKER_COMM_RE.test(comm)) {
         cachedGladeWorkerAncestor = true
         return true
+      }
+      if (GLADE_BOARD_COMM_RE.test(comm)) {
+        const args = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 250,
+        }).trim()
+        if (GLADE_BOARD_WORKER_ARG_RE.test(args)) {
+          cachedGladeWorkerAncestor = true
+          return true
+        }
       }
       pid = Number.isFinite(nextPpid) ? nextPpid : 0
     }
