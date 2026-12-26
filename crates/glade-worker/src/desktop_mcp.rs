@@ -216,7 +216,7 @@ fn is_valid_env_key(key: &str) -> bool {
 }
 
 /// Encode a Rust string as a valid TOML basic string literal (`"..."`).
-fn toml_basic_string(s: &str) -> String {
+pub(crate) fn toml_basic_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -236,7 +236,7 @@ fn toml_basic_string(s: &str) -> String {
     out
 }
 
-fn toml_string_array<I, S>(items: I) -> String
+pub(crate) fn toml_string_array<I, S>(items: I) -> String
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,

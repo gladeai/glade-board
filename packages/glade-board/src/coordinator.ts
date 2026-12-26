@@ -27,6 +27,7 @@ import {
   type GladeReceiptConsumer,
   type GladeVerdictV1,
   type TargetConstraints,
+  type TranscriptTaintV1,
 } from '@gladeai/glade-board-protocol/collaboration'
 import {
   cancelAsOwner,
@@ -140,6 +141,11 @@ export interface DelegateInput {
    */
   readonly reviewer?: AssignmentReviewer | undefined
   /**
+   * Optional factual taint provenance stamped by `glade-board mcp` when the
+   * calling interactive lead has ingested a foreign session transcript.
+   */
+  readonly transcriptTaint?: TranscriptTaintV1 | undefined
+  /**
    * Optional caller-stable idempotency ID (e.g. `assign-...` or a UI request ID).
    * Re-submitting with the same `assignmentId` is idempotent on the Board.
    */
@@ -185,6 +191,11 @@ export interface ReviewInput {
    * initiated by a human operator in Workbench).
    */
   readonly reviewer?: AssignmentReviewer | undefined
+  /**
+   * Optional factual taint provenance stamped by `glade-board mcp` when the
+   * calling interactive lead has ingested a foreign session transcript.
+   */
+  readonly transcriptTaint?: TranscriptTaintV1 | undefined
   /**
    * When true, create a fresh cold-start continuation (`predecessor.mode: 'cold_start'`)
    * without resuming the prior host session or pinning the prior machine.
@@ -831,6 +842,9 @@ export function createBoardCoordinator(
         assignmentId,
         ...(input.origin ? { origin: input.origin } : {}),
         ...(input.reviewer ? { reviewer: input.reviewer } : {}),
+        ...(input.transcriptTaint
+          ? { transcriptTaint: input.transcriptTaint }
+          : {}),
         project: {
           name: project,
           // Never stamp the caller's machine-local [projects.*].workspace onto
@@ -1113,12 +1127,18 @@ export function createBoardCoordinator(
               decision: 'needs_followup',
               notes,
               successorAssignmentId: nextId,
+              ...(input.transcriptTaint
+                ? { transcriptTaint: input.transcriptTaint }
+                : {}),
             },
             {
               ...reviewedAssignment,
               assignmentId: nextId,
               ...(mergedOrigin ? { origin: mergedOrigin } : {}),
               ...(mergedReviewer ? { reviewer: mergedReviewer } : {}),
+              ...(input.transcriptTaint
+                ? { transcriptTaint: input.transcriptTaint }
+                : {}),
               project: {
                 ...reviewedAssignment.project,
                 ...(reviewedAssignment.project.workspaceMode === 'worktree' &&
@@ -1196,10 +1216,16 @@ export function createBoardCoordinator(
             decision: 'needs_followup',
             notes,
             successorAssignmentId: nextId,
+            ...(input.transcriptTaint
+              ? { transcriptTaint: input.transcriptTaint }
+              : {}),
           },
           {
             ...reviewedAssignment,
             assignmentId: nextId,
+            ...(input.transcriptTaint
+              ? { transcriptTaint: input.transcriptTaint }
+              : {}),
             project: {
               ...reviewedAssignment.project,
               ...(reviewedAssignment.project.workspaceMode === 'worktree' &&
@@ -1233,6 +1259,9 @@ export function createBoardCoordinator(
           verdictMessageId,
           decision,
           notes,
+          ...(input.transcriptTaint
+            ? { transcriptTaint: input.transcriptTaint }
+            : {}),
         },
         { coordinatorProfile: options.coordinatorProfile ?? 'coordinator' },
       )

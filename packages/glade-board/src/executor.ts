@@ -977,6 +977,7 @@ export function createAgentDelegationExecutor(
                 command: request.desktopMcp.command,
                 args: [...request.desktopMcp.args],
                 env: {
+                  GLADE_DELEGATED_WORKER: '1',
                   GLADE_DESKTOP_ATTEMPT_TOKEN: request.desktopMcp.attemptToken,
                   GLADE_DESKTOP_SHIM_SOCKET: request.desktopMcp.shimSocketPath,
                 },

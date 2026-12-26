@@ -672,10 +672,14 @@ model = "claude-test"
       { sessionRegistry: registry, machineId: 'mac:Local', env: {} },
     )) as {
       status: string
-      page?: { ref: { host: string }; turns: { text: string }[] }
+      untrusted?: boolean
+      source?: { machineId: string; host: string; nativeId: string }
+      turns?: { text: string }[]
     }
     assert.equal(page.status, 'ok')
-    assert.equal(page.page?.ref.host, 'vscode-copilot')
-    assert.equal(page.page?.turns[0]?.text, 'Ship Phase A')
+    assert.equal(page.untrusted, true)
+    assert.equal(page.source?.host, 'vscode-copilot')
+    assert.equal(page.source?.nativeId, 'vsc-1')
+    assert.equal(page.turns?.[0]?.text, 'Ship Phase A')
   })
 })

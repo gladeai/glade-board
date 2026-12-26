@@ -249,6 +249,13 @@ fn parse_read_args(args: &[String]) -> Result<ParsedReadArgs, String> {
                 }
                 "--include-activity" => {
                     opts.include_activity = true;
+                    opts.omit_work = false;
+                    i += 1;
+                    continue;
+                }
+                "--omit-work" | "--no-include-activity" => {
+                    opts.omit_work = true;
+                    opts.include_activity = false;
                     i += 1;
                     continue;
                 }
@@ -409,5 +416,11 @@ mod tests {
                 .err()
                 .expect("must reject flag-shaped nativeId swallowing next flag");
         assert!(err_smuggle.contains("requires a value"));
+
+        // Verify --omit-work flag parses cleanly
+        let omit = parse_read_args(&s(&["--json", "--omit-work", "--", "codex", "thr-123"]))
+            .expect("should parse --omit-work");
+        assert!(omit.opts.omit_work);
+        assert!(!omit.opts.include_activity);
     }
 }
