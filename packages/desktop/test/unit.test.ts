@@ -516,62 +516,74 @@ test('persona paths and kernel-released SQLite lock enforce mutual exclusion and
   await recovered.release()
 })
 
-test('buildChromeLaunchOptions preserves private pipe, keychain flags, and zero-focus mode', () => {
-  const headlessOpts = buildChromeLaunchOptions({
+test('buildChromeLaunchOptions preserves private pipe, keychain flags, zero-focus mode, and macOS CodeSignClone suppression', () => {
+  const headlessLinux = buildChromeLaunchOptions({
     userDataDir: '/tmp/persona',
     headless: true,
     zeroFocusStartup: true,
     allowExtensions: false,
     downloadPolicy: 'disabled',
+    platform: 'linux',
   })
-  assert.equal(headlessOpts.zeroFocusWindowViaCdp, false)
-  assert.equal(headlessOpts.playwrightOptions?.headless, true)
-  assert.equal(headlessOpts.playwrightOptions?.acceptDownloads, false)
-  assert.equal(headlessOpts.playwrightOptions?.serviceWorkers, 'block')
-  assert.deepEqual(headlessOpts.playwrightOptions?.ignoreDefaultArgs, [
+  assert.equal(headlessLinux.zeroFocusWindowViaCdp, false)
+  assert.equal(headlessLinux.playwrightOptions?.headless, true)
+  assert.equal(headlessLinux.playwrightOptions?.acceptDownloads, false)
+  assert.equal(headlessLinux.playwrightOptions?.serviceWorkers, 'block')
+  assert.deepEqual(headlessLinux.playwrightOptions?.ignoreDefaultArgs, [
     '--use-mock-keychain',
     '--password-store=basic',
   ])
-  assert.deepEqual(headlessOpts.playwrightOptions?.args, [
+  assert.deepEqual(headlessLinux.playwrightOptions?.args, [
     '--disable-blink-features=AutomationControlled',
   ])
 
-  const withExt = buildChromeLaunchOptions({
+  const withExtDarwin = buildChromeLaunchOptions({
     userDataDir: '/tmp/persona',
     headless: false,
     zeroFocusStartup: false,
     allowExtensions: true,
     downloadPolicy: 'isolated-dir',
     downloadsDir: '/tmp/downloads',
+    platform: 'darwin',
   })
-  assert.equal(withExt.zeroFocusWindowViaCdp, false)
-  assert.equal(withExt.playwrightOptions?.acceptDownloads, true)
-  assert.equal(withExt.playwrightOptions?.downloadsPath, '/tmp/downloads')
-  assert.deepEqual(withExt.playwrightOptions?.ignoreDefaultArgs, [
+  assert.equal(withExtDarwin.zeroFocusWindowViaCdp, false)
+  assert.equal(withExtDarwin.playwrightOptions?.acceptDownloads, true)
+  assert.equal(withExtDarwin.playwrightOptions?.downloadsPath, '/tmp/downloads')
+  assert.deepEqual(withExtDarwin.playwrightOptions?.ignoreDefaultArgs, [
     '--use-mock-keychain',
     '--password-store=basic',
     '--disable-extensions',
   ])
-  assert.deepEqual(withExt.playwrightOptions?.args, [
-    '--disable-blink-features=AutomationControlled',
-  ])
+  const extArgs = withExtDarwin.playwrightOptions?.args ?? []
+  assert.ok(extArgs.includes('--disable-blink-features=AutomationControlled'))
+  const darwinDisableFeat = extArgs.find((a) =>
+    a.startsWith('--disable-features='),
+  )
+  assert.ok(darwinDisableFeat)
+  assert.match(darwinDisableFeat, /MacAppCodeSignClone/)
+  assert.match(darwinDisableFeat, /AvoidCorsURLLoaderRestartOnRedirect/)
 
-  const zeroFocus = buildChromeLaunchOptions({
+  const zeroFocusDarwin = buildChromeLaunchOptions({
     userDataDir: '/tmp/persona',
     headless: false,
     zeroFocusStartup: true,
     allowExtensions: false,
     downloadPolicy: 'isolated-dir',
     downloadsDir: '/tmp/downloads',
+    platform: 'darwin',
   })
-  assert.equal(zeroFocus.zeroFocusWindowViaCdp, true)
-  assert.equal(zeroFocus.playwrightOptions?.ignoreDefaultArgs, true)
-  const args = zeroFocus.playwrightOptions?.args ?? []
+  assert.equal(zeroFocusDarwin.zeroFocusWindowViaCdp, true)
+  assert.equal(zeroFocusDarwin.playwrightOptions?.ignoreDefaultArgs, true)
+  const args = zeroFocusDarwin.playwrightOptions?.args ?? []
   assert.ok(args.includes('--remote-debugging-pipe'))
   assert.ok(args.includes('--no-startup-window'))
   assert.ok(args.includes('--disable-extensions'))
   assert.ok(args.includes('--disable-blink-features=AutomationControlled'))
   assert.ok(args.includes('--user-data-dir=/tmp/persona'))
+  const zfDisableFeat = args.find((a) => a.startsWith('--disable-features='))
+  assert.ok(zfDisableFeat)
+  assert.match(zfDisableFeat, /MacAppCodeSignClone/)
+  assert.match(zfDisableFeat, /AvoidCorsURLLoaderRestartOnRedirect/)
   assert.equal(
     args.some((a) =>
       /^(--remote-debugging-port|--use-mock-keychain|--password-store=basic|about:blank)/.test(
