@@ -64,7 +64,11 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
         'Capture an accessibility tree snapshot of the current page with generation-bound element refs.',
       inputSchema: {
         type: 'object',
-        properties: {},
+        properties: {
+          target: { type: 'string' },
+          depth: { type: 'number' },
+          boxes: { type: 'boolean' },
+        },
         additionalProperties: false,
       },
     },
@@ -77,21 +81,23 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
           type: { type: 'string', enum: ['png', 'jpeg', 'webp'] },
           fullPage: { type: 'boolean' },
           element: { type: 'string' },
-          ref: { type: 'string' },
+          target: { type: 'string' },
           scale: { type: 'string', enum: ['css', 'device'] },
+          omitBackground: { type: 'boolean' },
         },
         additionalProperties: false,
       },
     },
     {
       name: 'browser_click',
-      description: 'Click an element identified by a generation-bound ref.',
+      description:
+        'Click an element identified by a generation-bound target ref.',
       inputSchema: {
         type: 'object',
-        required: ['ref'],
+        required: ['target'],
         properties: {
           element: { type: 'string' },
-          ref: { type: 'string' },
+          target: { type: 'string' },
           doubleClick: { type: 'boolean' },
           button: { type: 'string', enum: ['left', 'right', 'middle'] },
           modifiers: {
@@ -108,13 +114,13 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
     {
       name: 'browser_hover',
       description:
-        'Hover over an element identified by a generation-bound ref.',
+        'Hover over an element identified by a generation-bound target ref.',
       inputSchema: {
         type: 'object',
-        required: ['ref'],
+        required: ['target'],
         properties: {
           element: { type: 'string' },
-          ref: { type: 'string' },
+          target: { type: 'string' },
         },
         additionalProperties: false,
       },
@@ -124,10 +130,10 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
       description: 'Type text into an editable element.',
       inputSchema: {
         type: 'object',
-        required: ['ref', 'text'],
+        required: ['target', 'text'],
         properties: {
           element: { type: 'string' },
-          ref: { type: 'string' },
+          target: { type: 'string' },
           text: { type: 'string' },
           submit: { type: 'boolean' },
           slowly: { type: 'boolean' },
@@ -137,7 +143,8 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
     },
     {
       name: 'browser_fill_form',
-      description: 'Fill multiple form fields using generation-bound refs.',
+      description:
+        'Fill multiple form fields using generation-bound target refs.',
       inputSchema: {
         type: 'object',
         required: ['fields'],
@@ -146,14 +153,15 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
             type: 'array',
             items: {
               type: 'object',
-              required: ['name', 'type', 'ref', 'value'],
+              required: ['name', 'type', 'target', 'value'],
               properties: {
+                element: { type: 'string' },
                 name: { type: 'string' },
                 type: {
                   type: 'string',
                   enum: ['textbox', 'checkbox', 'radio', 'combobox', 'slider'],
                 },
-                ref: { type: 'string' },
+                target: { type: 'string' },
                 value: { type: 'string' },
               },
               additionalProperties: false,
@@ -168,10 +176,10 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
       description: 'Select option(s) in a dropdown element.',
       inputSchema: {
         type: 'object',
-        required: ['ref', 'values'],
+        required: ['target', 'values'],
         properties: {
           element: { type: 'string' },
-          ref: { type: 'string' },
+          target: { type: 'string' },
           values: { type: 'array', items: { type: 'string' } },
         },
         additionalProperties: false,
@@ -179,15 +187,16 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
     },
     {
       name: 'browser_drag',
-      description: 'Drag from one generation-bound element ref to another.',
+      description:
+        'Drag from one generation-bound element target ref to another.',
       inputSchema: {
         type: 'object',
-        required: ['startRef', 'endRef'],
+        required: ['startTarget', 'endTarget'],
         properties: {
           startElement: { type: 'string' },
-          startRef: { type: 'string' },
+          startTarget: { type: 'string' },
           endElement: { type: 'string' },
-          endRef: { type: 'string' },
+          endTarget: { type: 'string' },
         },
         additionalProperties: false,
       },
@@ -253,19 +262,21 @@ export const STATIC_BROWSER_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition[
         properties: {
           action: { type: 'string', enum: ['list', 'new', 'close', 'select'] },
           index: { type: 'number' },
+          url: { type: 'string' },
         },
         additionalProperties: false,
       },
     },
     {
       name: 'browser_find',
-      description: 'Search the page snapshot by role, label, or text.',
+      description:
+        'Search the page snapshot by literal text or regex (provide exactly one of text or regex).',
       inputSchema: {
         type: 'object',
         properties: {
-          role: { type: 'string' },
           text: { type: 'string' },
-          label: { type: 'string' },
+          regex: { type: 'string' },
+          maxResults: { type: 'number' },
         },
         additionalProperties: false,
       },

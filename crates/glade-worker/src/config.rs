@@ -1721,6 +1721,223 @@ pub fn align_targets_toml(path: &Path) -> Result<AlignmentResult, String> {
 }
 
 #[derive(Debug, Default)]
+pub struct DesktopAllowInput {
+    pub project: String,
+    pub origins: Vec<String>,
+    pub profile: Option<String>,
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAllowResult {
+    pub path: String,
+    pub id: String,
+    pub project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub allowed_origins: Vec<String>,
+    pub created: bool,
+}
+
+fn derive_standing_grant_id(project: &str, existing_ids: &std::collections::BTreeSet<String>) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in project.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let base_core = if trimmed.is_empty() { "project" } else { trimmed };
+    let base = format!("allow-{}", &base_core[..base_core.len().min(48)]);
+    if !existing_ids.contains(&base) {
+        return base;
+    }
+    for n in 2..=9999 {
+        let candidate = format!("{base}-{n}");
+        if !existing_ids.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-next")
+}
+
+/// Authoritatively add or merge canonical `browser-origin` allowed origins into
+/// `[[desktop.standing_grants]]` for `input.project` in `targets.toml`.
+/// Re-validates the entire `[desktop]` section fail-closed before writing.
+pub fn desktop_allow_origins(
+    path: &Path,
+    input: DesktopAllowInput,
+) -> Result<DesktopAllowResult, String> {
+    let project = input.project.trim().to_owned();
+    if project.is_empty() || has_ascii_control(&project) {
+        return Err("Invalid --project: non-empty project name without control characters is required.".into());
+    }
+    if input.origins.is_empty() {
+        return Err("At least one --origin is required.".into());
+    }
+    if let Some(ref profile) = input.profile {
+        if !is_valid_persona_slug(profile) {
+            return Err(format!(
+                "Invalid --profile \"{profile}\": must match [a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}} without \"..\"."
+            ));
+        }
+    }
+    if let Some(ref explicit_id) = input.id {
+        if explicit_id.trim().is_empty() || explicit_id.len() > 128 || has_ascii_control(explicit_id) {
+            return Err("Invalid --id: must be 1..128 characters without control characters.".into());
+        }
+    }
+
+    let mut doc = read_or_scaffold_table(path)?;
+    let mut desktop = match doc.get("desktop") {
+        None => TomlMap::new(),
+        Some(v) => v
+            .as_table()
+            .cloned()
+            .ok_or_else(|| "Invalid [desktop]: expected a TOML table.".to_owned())?,
+    };
+
+    // Fail closed if existing [desktop] config is malformed, and collect
+    // operator-configured `extra_denied_origins`.
+    let existing_cfg = if desktop.is_empty() {
+        None
+    } else {
+        Some(parse_desktop_config_from_table(&desktop)?)
+    };
+    let extra_denied = existing_cfg
+        .as_ref()
+        .map(|c| c.extra_denied_origins.as_slice())
+        .unwrap_or(&[]);
+
+    if !desktop.contains_key("mode") {
+        desktop.insert("mode".into(), toml::Value::String("browser".into()));
+    }
+
+    let mut canonical_new = Vec::with_capacity(input.origins.len());
+    for raw in &input.origins {
+        let canonical = parse_canonical_origin(raw)?;
+        check_non_grantable_origin(&canonical, extra_denied)?;
+        if !canonical_new.contains(&canonical) {
+            canonical_new.push(canonical);
+        }
+    }
+
+    let mut grants_arr = match desktop.get("standing_grants") {
+        None => Vec::new(),
+        Some(v) => v
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "Invalid [desktop.standing_grants]: expected an array of tables.".to_owned())?,
+    };
+
+    let mut existing_ids = std::collections::BTreeSet::new();
+    let mut matched_idx: Option<usize> = None;
+    for (idx, item) in grants_arr.iter().enumerate() {
+        if let Some(tbl) = item.as_table() {
+            if let Some(id) = tbl.get("id").and_then(toml::Value::as_str) {
+                existing_ids.insert(id.to_owned());
+            }
+            let same_project = tbl.get("project").and_then(toml::Value::as_str) == Some(project.as_str());
+            let same_surface = tbl.get("surface").and_then(toml::Value::as_str) == Some("browser-origin");
+            if matched_idx.is_none() && same_project && same_surface {
+                matched_idx = Some(idx);
+            }
+        }
+    }
+
+    let (grant_id, final_origins, final_profile, created) = if let Some(idx) = matched_idx {
+        let mut tbl = grants_arr[idx]
+            .as_table()
+            .cloned()
+            .ok_or_else(|| "Invalid [desktop.standing_grants] entry.".to_owned())?;
+        let id = tbl
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| "Existing standing grant is missing id.".to_owned())?
+            .to_owned();
+        let mut merged: Vec<String> = tbl
+            .get("allowed_origins")
+            .and_then(toml::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for origin in &canonical_new {
+            if !merged.contains(origin) {
+                merged.push(origin.clone());
+            }
+        }
+        if merged.len() > 64 {
+            return Err(format!(
+                "Standing grant \"{id}\" would exceed the maximum of 64 allowed_origins."
+            ));
+        }
+        tbl.insert(
+            "allowed_origins".into(),
+            toml::Value::Array(merged.iter().cloned().map(toml::Value::String).collect()),
+        );
+        if let Some(profile) = &input.profile {
+            tbl.insert("profile".into(), toml::Value::String(profile.clone()));
+        }
+        let final_profile = tbl
+            .get("profile")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
+        grants_arr[idx] = toml::Value::Table(tbl);
+        (id, merged, final_profile, false)
+    } else {
+        let id = match input.id {
+            Some(explicit) => {
+                if existing_ids.contains(&explicit) {
+                    return Err(format!("Standing grant id \"{explicit}\" already exists."));
+                }
+                explicit
+            }
+            None => derive_standing_grant_id(&project, &existing_ids),
+        };
+        let mut tbl = TomlMap::new();
+        tbl.insert("id".into(), toml::Value::String(id.clone()));
+        tbl.insert("project".into(), toml::Value::String(project.clone()));
+        if let Some(ref profile) = input.profile {
+            tbl.insert("profile".into(), toml::Value::String(profile.clone()));
+        }
+        tbl.insert("surface".into(), toml::Value::String("browser-origin".into()));
+        tbl.insert("profile_tier".into(), toml::Value::String("dedicated".into()));
+        tbl.insert(
+            "allowed_origins".into(),
+            toml::Value::Array(canonical_new.iter().cloned().map(toml::Value::String).collect()),
+        );
+        grants_arr.push(toml::Value::Table(tbl));
+        (id, canonical_new, input.profile.clone(), true)
+    };
+
+    desktop.insert("standing_grants".into(), toml::Value::Array(grants_arr));
+    // Re-validate the full updated [desktop] section fail-closed before saving.
+    let _ = parse_desktop_config_from_table(&desktop)?;
+
+    doc.insert("desktop".into(), toml::Value::Table(desktop));
+    write_toml_document(path, &doc)?;
+
+    Ok(DesktopAllowResult {
+        path: path.display().to_string(),
+        id: grant_id,
+        project,
+        profile: final_profile,
+        allowed_origins: final_origins,
+        created,
+    })
+}
+
+#[derive(Debug, Default)]
 pub struct ProjectAddInput {
     pub name: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -1958,7 +2175,7 @@ fn parse_allowed_domains_csv(raw: &str) -> Result<Vec<BillingDomain>, String> {
 pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "Usage: glade-worker config <load|resolve|resolve-desktop|project-add|init|set-board|align> [options]"
+            "Usage: glade-worker config <load|resolve|resolve-desktop|desktop-allow|project-add|init|set-board|align> [options]"
                 .into(),
         );
     };
@@ -1967,6 +2184,7 @@ pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, Str
         "load" => cmd_load(initial_config, rest),
         "resolve" => cmd_resolve(initial_config, rest),
         "resolve-desktop" => cmd_resolve_desktop(initial_config, rest),
+        "desktop-allow" => cmd_desktop_allow(initial_config, rest),
         "project-add" => cmd_project_add(initial_config, rest),
         "init" => cmd_init(initial_config, rest),
         "set-board" => cmd_set_board(initial_config, rest),
@@ -1976,6 +2194,7 @@ pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, Str
              glade-worker config load [--config PATH] --json\n\
              glade-worker config resolve [--config PATH] --project <p> --colleague <c> [--board-policies-json <json>] --json\n\
              glade-worker config resolve-desktop [--config PATH] --project <p> --json\n\
+             glade-worker config desktop-allow [--config PATH] --project <p> --origin <origin> [--origin <origin>...] [--profile <persona>] [--id <id>] [--json]\n\
              glade-worker config project-add [--config PATH] [--name <pattern>] [--cwd <path>] [--repo <owner/repo>] [--workspace <path>] [--publish <never|on-request>] [--allowed <work,personal>] [--prefer <work|personal>] [--personal|--work|--both] [--default-colleague <c>] [--allowed-colleague <c>...] [--json]\n\
              glade-worker config init [--config PATH] [--force] [--json]\n\
              glade-worker config set-board [--config PATH] [--name <label>] [--team <slug>] [--url <url>] [--json]\n\
@@ -1983,6 +2202,58 @@ pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, Str
                 .into(),
         ),
         other => Err(format!("unknown config subcommand: {other}")),
+    }
+}
+
+fn cmd_desktop_allow(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
+    let mut config_override = initial_config.map(Path::to_path_buf);
+    let mut input = DesktopAllowInput::default();
+    let mut json_output = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--config" => {
+                let val = args.get(i + 1).ok_or("--config requires a value")?;
+                config_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--project" => {
+                let val = args.get(i + 1).ok_or("--project requires a value")?;
+                input.project = val.clone();
+                i += 2;
+            }
+            "--origin" => {
+                let val = args.get(i + 1).ok_or("--origin requires a value")?;
+                input.origins.push(val.clone());
+                i += 2;
+            }
+            "--profile" => {
+                let val = args.get(i + 1).ok_or("--profile requires a value")?;
+                input.profile = Some(val.clone());
+                i += 2;
+            }
+            "--id" => {
+                let val = args.get(i + 1).ok_or("--id requires a value")?;
+                input.id = Some(val.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown config desktop-allow argument: {other}")),
+        }
+    }
+    if input.project.trim().is_empty() {
+        return Err("--project is required".into());
+    }
+    let path = resolve_config_path(config_override.as_deref())?;
+    let res = desktop_allow_origins(&path, input)?;
+    if json_output {
+        serde_json::to_string_pretty(&res)
+            .map_err(|e| format!("failed to serialize desktop-allow result: {e}"))
+    } else {
+        Ok(res.path)
     }
 }
 
@@ -2898,5 +3169,105 @@ allowed_origins = ["https://a.example.com/"]
                 "expected failure for case: {case}"
             );
         }
+    }
+
+    #[test]
+    fn desktop_allow_creates_merges_and_fails_closed_on_denylist() {
+        let dir = std::env::temp_dir().join(format!(
+            "glade-desktop-allow-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("targets.toml");
+        fs::write(
+            &path,
+            r#"
+[desktop]
+mode = "browser"
+extra_denied_origins = ["https://vault.internal"]
+"#,
+        )
+        .unwrap();
+
+        // 1. Create a new project standing grant with persona binding.
+        let created = desktop_allow_origins(
+            &path,
+            DesktopAllowInput {
+                project: "gladeai/glade-board".into(),
+                origins: vec!["https://github.com".into()],
+                profile: Some("personal-github".into()),
+                id: None,
+            },
+        )
+        .unwrap();
+        assert!(created.created);
+        assert_eq!(created.project, "gladeai/glade-board");
+        assert_eq!(created.profile.as_deref(), Some("personal-github"));
+        assert_eq!(created.allowed_origins, vec!["https://github.com"]);
+
+        // 2. Merge an additional origin into the same project standing grant.
+        let merged = desktop_allow_origins(
+            &path,
+            DesktopAllowInput {
+                project: "gladeai/glade-board".into(),
+                origins: vec![
+                    "https://github.com".into(),
+                    "https://glade-board.vercel.app".into(),
+                ],
+                profile: None,
+                id: None,
+            },
+        )
+        .unwrap();
+        assert!(!merged.created);
+        assert_eq!(merged.id, created.id);
+        assert_eq!(merged.profile.as_deref(), Some("personal-github"));
+        assert_eq!(
+            merged.allowed_origins,
+            vec!["https://github.com", "https://glade-board.vercel.app"]
+        );
+
+        // 3. Reject denylisted & extra_denied_origins fail-closed without mutating file.
+        assert!(desktop_allow_origins(
+            &path,
+            DesktopAllowInput {
+                project: "gladeai/glade-board".into(),
+                origins: vec!["https://vault.internal".into()],
+                profile: None,
+                id: None,
+            }
+        )
+        .is_err());
+        assert!(desktop_allow_origins(
+            &path,
+            DesktopAllowInput {
+                project: "gladeai/glade-board".into(),
+                origins: vec!["https://my.1password.com".into()],
+                profile: None,
+                id: None,
+            }
+        )
+        .is_err());
+        assert!(desktop_allow_origins(
+            &path,
+            DesktopAllowInput {
+                project: "gladeai/glade-board".into(),
+                origins: vec!["https://example.com".into()],
+                profile: Some("../escape".into()),
+                id: None,
+            }
+        )
+        .is_err());
+
+        // Reload via authoritative parser to verify persisted TOML is clean.
+        let parsed = parse_targets_config(&fs::read_to_string(&path).unwrap()).unwrap();
+        let desktop = parsed.desktop.unwrap();
+        assert_eq!(desktop.standing_grants.len(), 1);
+        assert_eq!(
+            desktop.standing_grants[0].allowed_origins,
+            vec!["https://github.com", "https://glade-board.vercel.app"]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

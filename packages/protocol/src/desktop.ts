@@ -2132,6 +2132,11 @@ export interface DesktopActiveGrantSnapshot {
   readonly backend: VerifiedBackendAttestation
 }
 
+export interface DesktopPendingRequestProvisioningState {
+  readonly decision: 'approved' | 'resumed'
+  readonly startedAt: string
+}
+
 export interface DesktopPendingRequestSnapshot {
   readonly requestMessageId: string
   readonly requestId: string
@@ -2158,6 +2163,11 @@ export interface DesktopPendingRequestSnapshot {
   readonly expiresAt: string
   readonly remainingMs: number
   /**
+   * Set while a confirmed approval/resume is asynchronously provisioning Chrome
+   * or rotating to a clean landing page.
+   */
+  readonly provisioning?: DesktopPendingRequestProvisioningState | undefined
+  /**
    * Untrusted agent-supplied explanation. Confirmation UIs and CLIs MUST render
    * this visually separated from broker-derived facts and explicitly labeled as
    * untrusted agent text.
@@ -2171,6 +2181,25 @@ export interface DesktopHandoffInboxSnapshot {
   readonly requests: readonly DesktopPendingRequestSnapshot[]
 }
 
+/**
+ * Local human-only instruction to persist an approved `expand` origin set as a
+ * standing grant in `targets.toml` (written strictly via `glade-worker config
+ * desktop-allow`). Agents can never request or set this field.
+ */
+export interface DesktopRememberStandingGrantInput {
+  readonly scope: 'project'
+  readonly profile?: string | undefined
+}
+
+export interface DesktopRememberedStandingGrantSummary {
+  readonly path: string
+  readonly id: string
+  readonly project: string
+  readonly profile?: string | undefined
+  readonly allowedOrigins: readonly string[]
+  readonly created: boolean
+}
+
 export interface DesktopLocalDecisionInput {
   readonly requestMessageId: string
   readonly requestDigest: string
@@ -2178,6 +2207,7 @@ export interface DesktopLocalDecisionInput {
   readonly decision: DesktopDecisionOutcome
   readonly confirmationSurface: DesktopConfirmationSurface
   readonly notes?: string | undefined
+  readonly remember?: DesktopRememberStandingGrantInput | undefined
 }
 
 export type DesktopLocalDecisionResult =
@@ -2192,6 +2222,16 @@ export type DesktopLocalDecisionResult =
       readonly landedOrigin?: string | undefined
       readonly epoch?: number | undefined
       readonly allowedOrigins?: readonly string[] | undefined
+      readonly remembered?: DesktopRememberedStandingGrantSummary | undefined
+    }
+  | {
+      readonly status: 'provisioning'
+      readonly decision: 'approved' | 'resumed'
+      readonly requestId: string
+      readonly requestMessageId: string
+      readonly decisionMessageId: string | null
+      readonly outboxQueued: boolean
+      readonly remembered?: DesktopRememberedStandingGrantSummary | undefined
     }
   | {
       readonly status: 'declined'

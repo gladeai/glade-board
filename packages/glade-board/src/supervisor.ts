@@ -229,6 +229,8 @@ export async function runSupervisedWorkers(
     opts.desktopHost ??
     new DesktopRuntimeHost({
       rootDir: paths.rootDir,
+      configPath: opts.configPath,
+      binaryPath: opts.binaryPath,
       boardPoster: createBoardHandleControlPoster(handle),
       ...(opts.loadDesktopBroker ? { loadBroker: opts.loadDesktopBroker } : {}),
     })

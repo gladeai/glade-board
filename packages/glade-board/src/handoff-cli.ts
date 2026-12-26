@@ -134,7 +134,7 @@ export function formatHandoffUsage(): string {
   return [
     'Usage:',
     '  glade-board handoff list [--json] [--dir <home>] [--socket <path>]',
-    '  glade-board handoff approve <requestId> [--notes <text>] [--json] [--dir <home>] [--socket <path>]',
+    '  glade-board handoff approve <requestId> [--remember] [--profile <persona>] [--notes <text>] [--json] [--dir <home>] [--socket <path>]',
     '  glade-board handoff deny <requestId> [--notes <text>] [--json] [--dir <home>] [--socket <path>]',
     '  glade-board handoff resume <requestId> [--notes <text>] [--json] [--dir <home>] [--socket <path>]',
     '  glade-board handoff revoke <grantId> [--notes <text>] [--json] [--dir <home>] [--socket <path>]',
@@ -233,6 +233,15 @@ export async function runHandoffCliCommand(
       )
     }
     const notes = flagValue(subArgs, '--notes')
+    const rememberFlag = subArgs.includes('--remember')
+    const rememberProfile = flagValue(subArgs, '--profile')
+    if ((rememberFlag || rememberProfile !== undefined) && sub !== 'approve') {
+      throw new DesktopControlIpcError(
+        400,
+        'remember_not_allowed',
+        '--remember and --profile are only supported with `glade-board handoff approve`.',
+      )
+    }
     const inbox = await client.getInbox()
     const req = findPendingRequest(inbox, targetId)
 
@@ -260,6 +269,16 @@ export async function runHandoffCliCommand(
       decision,
       confirmationSurface: 'cli-local',
       ...(notes !== undefined ? { notes } : {}),
+      ...(rememberFlag || rememberProfile !== undefined
+        ? {
+            remember: {
+              scope: 'project' as const,
+              ...(rememberProfile !== undefined
+                ? { profile: rememberProfile }
+                : {}),
+            },
+          }
+        : {}),
     })
 
     if (jsonOutput) {
@@ -278,13 +297,27 @@ export async function runHandoffCliCommand(
       write(
         `Denied desktop request "${result.requestId}"${result.outboxQueued ? ' (WAL fsynced; Board audit queued in outbox)' : ''}.`,
       )
+    } else if (result.status === 'provisioning') {
+      const actionLabel =
+        result.decision === 'resumed'
+          ? 'Confirmed handoff resume'
+          : 'Approved origin expansion'
+      const savedNote = result.remembered
+        ? ` [saved standing grant "${result.remembered.id}" for ${result.remembered.project}]`
+        : ''
+      write(
+        `${actionLabel} "${result.requestId}" (browser provisioning in background)${savedNote}${result.outboxQueued ? ' [WAL fsynced; Board audit queued in outbox]' : ''}.`,
+      )
     } else if (result.decision === 'resumed') {
       write(
         `Resumed handoff "${result.requestId}" on ${result.landedUrl ?? result.landedOrigin ?? 'allowed origin'} (epoch ${String(result.epoch ?? '?')})${result.outboxQueued ? ' [WAL fsynced; Board audit queued in outbox]' : ''}.`,
       )
     } else {
+      const savedNote = result.remembered
+        ? ` [saved standing grant "${result.remembered.id}" for ${result.remembered.project}]`
+        : ''
       write(
-        `Approved origin expansion "${result.requestId}" -> allowedOrigins: ${(result.allowedOrigins ?? []).join(', ')}${result.outboxQueued ? ' [WAL fsynced; Board audit queued in outbox]' : ''}.`,
+        `Approved origin expansion "${result.requestId}" -> allowedOrigins: ${(result.allowedOrigins ?? []).join(', ')}${savedNote}${result.outboxQueued ? ' [WAL fsynced; Board audit queued in outbox]' : ''}.`,
       )
     }
 

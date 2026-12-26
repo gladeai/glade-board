@@ -340,6 +340,9 @@ export async function startDelegationInspector(
           decision: parsed.decision as DesktopLocalDecisionInput['decision'],
           confirmationSurface: 'inspector-local',
           ...(typeof parsed.notes === 'string' ? { notes: parsed.notes } : {}),
+          ...(parsed.remember !== undefined
+            ? { remember: parsed.remember }
+            : {}),
         })
         sendText(res, 200, 'application/json', JSON.stringify(result))
         return

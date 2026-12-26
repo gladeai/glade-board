@@ -5,12 +5,16 @@ import {
   DESKTOP_DEFAULT_GRANT_TTL_MS,
   type DesktopBroker,
   type DesktopGrantEndReason,
+  type DesktopPendingRequestSnapshot,
+  type DesktopRememberedStandingGrantSummary,
 } from '@gladeai/glade-board-protocol/desktop'
 import {
   DesktopHandoffControlHub,
   startDesktopControlIpcServer,
+  type DesktopRememberStandingGrantHandlerInput,
   type RunningDesktopControlIpcServer,
 } from './desktop-ipc.ts'
+import { createMacOsDesktopNotifier } from './desktop-notify.ts'
 import {
   DESKTOP_MCP_SERVER_NAME,
   startDesktopAttemptBridgeServer,
@@ -24,6 +28,8 @@ import {
 import type { DoctorDesktopHealth } from './executor.ts'
 import { resolveLocalBoardPaths } from './local.ts'
 import {
+  addDesktopStandingGrantViaWorker,
+  loadTargetsConfig,
   matchesProjectPattern,
   type DesktopConfig,
   type DesktopStandingGrant,
@@ -215,6 +221,8 @@ export async function loadPlaywrightDesktopBroker(): Promise<DesktopBroker> {
 
 export interface DesktopRuntimeHostOptions {
   readonly rootDir?: string | undefined
+  readonly configPath?: string | undefined
+  readonly binaryPath?: string | undefined
   readonly controlSocketPath?: string | undefined
   readonly shimSocketPath?: string | undefined
   readonly boardPoster?: DesktopWalBoardPoster | undefined
@@ -224,6 +232,16 @@ export interface DesktopRuntimeHostOptions {
     | undefined
   readonly headless?: boolean | undefined
   readonly executablePath?: string | undefined
+  readonly decisionProvisionWaitMs?: number | undefined
+  readonly onRememberStandingGrant?:
+    | ((
+        input: DesktopRememberStandingGrantHandlerInput,
+      ) => Promise<DesktopRememberedStandingGrantSummary>)
+    | undefined
+  readonly notifyOnPendingRequest?:
+    | boolean
+    | ((snapshot: DesktopPendingRequestSnapshot) => void)
+    | undefined
 }
 
 /**
@@ -236,6 +254,8 @@ export interface DesktopRuntimeHostOptions {
  */
 export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
   private readonly rootDir: string | undefined
+  private readonly configPath: string | undefined
+  private readonly binaryPath: string | undefined
   private readonly controlSocketPath: string | undefined
   private readonly shimSocketPath: string | undefined
   private readonly boardPoster: DesktopWalBoardPoster | undefined
@@ -246,6 +266,15 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
   }
   private readonly headless: boolean | undefined
   private readonly executablePath: string | undefined
+  private readonly decisionProvisionWaitMs: number | undefined
+  private readonly customRememberHandler:
+    | ((
+        input: DesktopRememberStandingGrantHandlerInput,
+      ) => Promise<DesktopRememberedStandingGrantSummary>)
+    | undefined
+  private readonly pendingRequestNotifier:
+    | ((snapshot: DesktopPendingRequestSnapshot) => void)
+    | undefined
 
   private desktopConfig: DesktopConfig | undefined
   private doctorHealth: DoctorDesktopHealth | undefined
@@ -258,6 +287,8 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
 
   constructor(options: DesktopRuntimeHostOptions = {}) {
     this.rootDir = options.rootDir
+    this.configPath = options.configPath
+    this.binaryPath = options.binaryPath
     this.controlSocketPath = options.controlSocketPath
     this.shimSocketPath = options.shimSocketPath
     this.boardPoster = options.boardPoster
@@ -265,6 +296,16 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
     this.shimCommandFn = options.shimCommand ?? defaultDesktopShimCommand
     this.headless = options.headless
     this.executablePath = options.executablePath
+    this.decisionProvisionWaitMs = options.decisionProvisionWaitMs
+    this.customRememberHandler = options.onRememberStandingGrant
+    if (typeof options.notifyOnPendingRequest === 'function') {
+      this.pendingRequestNotifier = options.notifyOnPendingRequest
+    } else if (options.notifyOnPendingRequest !== false) {
+      const macNotifier = createMacOsDesktopNotifier()
+      this.pendingRequestNotifier = (snapshot) => macNotifier.notify(snapshot)
+    } else {
+      this.pendingRequestNotifier = undefined
+    }
   }
 
   get controlHub(): DesktopHandoffControlHub | null {
@@ -318,6 +359,37 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
         rootDir: this.rootDir,
         wal,
         poster: this.boardPoster,
+        ...(this.decisionProvisionWaitMs !== undefined
+          ? { decisionProvisionWaitMs: this.decisionProvisionWaitMs }
+          : {}),
+        onRememberStandingGrant: async (input) => {
+          if (this.customRememberHandler) {
+            return this.customRememberHandler(input)
+          }
+          const saved = await addDesktopStandingGrantViaWorker({
+            configPath: this.configPath,
+            binaryPath: this.binaryPath,
+            project: input.project,
+            origins: input.origins,
+            ...(input.profile !== undefined ? { profile: input.profile } : {}),
+          })
+          // Refresh in-memory desktop policy immediately so subsequent turns
+          // pick up the new standing grant without waiting for supervisor reconcile.
+          try {
+            const refreshed = await loadTargetsConfig(this.configPath, {
+              binaryPath: this.binaryPath,
+            })
+            if (!this.closed && refreshed.desktop) {
+              this.desktopConfig = refreshed.desktop
+            }
+          } catch {
+            // Non-fatal: supervisor reconcile will reload targets.toml on next tick.
+          }
+          return saved
+        },
+        ...(this.pendingRequestNotifier
+          ? { onPendingRequestCreated: this.pendingRequestNotifier }
+          : {}),
       })
       const controlServer = await startDesktopControlIpcServer({
         hub,
@@ -388,13 +460,18 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
     const openAndAttachSession = async (
       allowedOrigins: readonly string[],
       handoffOrigins?: readonly string[] | undefined,
+      personaOverride?: string | undefined,
     ): Promise<readonly string[]> => {
       const broker = await this.ensureBroker()
       const grantId = `dgrant-${input.attemptId}-${randomBytes(4).toString('hex')}`
+      const effectivePersona =
+        personaOverride && personaOverride.trim().length > 0
+          ? personaOverride.trim()
+          : policy.persona
       const session = await broker.openBrowserSession({
         grantId,
         project: input.project,
-        persona: policy.persona,
+        persona: effectivePersona,
         profileRoot: policy.profileRoot,
         scope: {
           surface: 'browser-origin',
@@ -434,7 +511,11 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
       persona: policy.persona,
       extraDeniedOrigins: policy.extraDeniedOrigins,
       heldRenew: input.heldRenew,
-      onExpandApproved: async (addOrigins) => {
+      onExpandApproved: async (
+        addOrigins,
+        _decisionMessageId,
+        overridePersona,
+      ) => {
         const current = hub.getAttemptSessionState(attemptKey)
         if (current.activeGrant && !current.activeGrant.revoked) {
           return current.activeGrant.session.expandOrigins(addOrigins)
@@ -442,6 +523,7 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
         return openAndAttachSession(
           addOrigins,
           policy.standingGrant?.handoffOrigins,
+          overridePersona,
         )
       },
     })

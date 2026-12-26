@@ -34,7 +34,9 @@ import {
   type DesktopLocalDecisionInput,
   type DesktopLocalDecisionResult,
   type DesktopLocalRevokeResult,
+  type DesktopPendingRequestProvisioningState,
   type DesktopPendingRequestSnapshot,
+  type DesktopRememberedStandingGrantSummary,
   type DesktopWaitStatus,
   type GladeDesktopDecisionV1,
   type GladeDesktopGrantEndV1,
@@ -149,6 +151,7 @@ export interface DesktopAttemptRegistration {
     | ((
         addOrigins: readonly string[],
         decisionMessageId: string,
+        overridePersona?: string | undefined,
       ) => Promise<readonly string[]>)
     | undefined
 }
@@ -193,6 +196,7 @@ interface InternalPendingRequest {
   readonly monotonicExpiresAtMs: number
   settled: DesktopRequestSettlement | null
   inFlightDecision: boolean
+  provisioning: DesktopPendingRequestProvisioningState | null
   readonly waiters: Set<(settlement: DesktopRequestSettlement) => void>
 }
 
@@ -206,6 +210,12 @@ interface InternalAttemptRecord {
   pendingRequest: InternalPendingRequest | null
 }
 
+export interface DesktopRememberStandingGrantHandlerInput {
+  readonly project: string
+  readonly origins: readonly string[]
+  readonly profile?: string | undefined
+}
+
 export interface DesktopHandoffControlHubOptions {
   readonly rootDir?: string | undefined
   readonly walPath?: string | undefined
@@ -214,6 +224,29 @@ export interface DesktopHandoffControlHubOptions {
   readonly nowMonotonicMs?: (() => number) | undefined
   readonly nowWallIso?: (() => string) | undefined
   readonly outboxRetryDelayMs?: number | undefined
+  /**
+   * Maximum time `submitLocalDecision()` waits for browser launch or clean-page
+   * rotation before returning `status: "provisioning"` while work completes in
+   * the background. Defaults to 1500ms so local confirmation clicks stay
+   * responsive even during cold Chrome startup.
+   */
+  readonly decisionProvisionWaitMs?: number | undefined
+  /**
+   * Local human-only callback invoked when an `expand` approval includes
+   * `remember: { scope: "project", profile? }`.
+   */
+  readonly onRememberStandingGrant?:
+    | ((
+        input: DesktopRememberStandingGrantHandlerInput,
+      ) => Promise<DesktopRememberedStandingGrantSummary>)
+    | undefined
+  /**
+   * Optional best-effort local notification callback fired once when a new
+   * pending confirmation request enters the inbox.
+   */
+  readonly onPendingRequestCreated?:
+    | ((snapshot: DesktopPendingRequestSnapshot) => void)
+    | undefined
 }
 
 /**
@@ -231,6 +264,15 @@ export class DesktopHandoffControlHub {
   private readonly nowMonotonicMs: () => number
   private readonly nowWallIso: () => string
   private readonly outboxRetryDelayMs: number
+  private readonly decisionProvisionWaitMs: number
+  private readonly onRememberStandingGrant:
+    | ((
+        input: DesktopRememberStandingGrantHandlerInput,
+      ) => Promise<DesktopRememberedStandingGrantSummary>)
+    | undefined
+  private readonly onPendingRequestCreated:
+    | ((snapshot: DesktopPendingRequestSnapshot) => void)
+    | undefined
   private readonly attempts = new Map<string, InternalAttemptRecord>()
   private readonly grantsById = new Map<string, InternalGrantRecord>()
   private readonly requestsByMessageId = new Map<
@@ -254,6 +296,12 @@ export class DesktopHandoffControlHub {
     this.nowMonotonicMs = options.nowMonotonicMs ?? (() => performance.now())
     this.nowWallIso = options.nowWallIso ?? (() => new Date().toISOString())
     this.outboxRetryDelayMs = options.outboxRetryDelayMs ?? 1_500
+    this.decisionProvisionWaitMs = Math.max(
+      0,
+      options.decisionProvisionWaitMs ?? 1_500,
+    )
+    this.onRememberStandingGrant = options.onRememberStandingGrant
+    this.onPendingRequestCreated = options.onPendingRequestCreated
   }
 
   setBoardPoster(poster: DesktopWalBoardPoster | undefined): void {
@@ -610,6 +658,7 @@ export class DesktopHandoffControlHub {
       monotonicExpiresAtMs: nowMono + wallSpanMs,
       settled: null,
       inFlightDecision: false,
+      provisioning: null,
       waiters: new Set(),
     }
 
@@ -617,6 +666,16 @@ export class DesktopHandoffControlHub {
     attempt.pendingRequest = pending
     this.requestsByMessageId.set(input.requestMessageId, pending)
     this.requestsByRequestId.set(req.requestId, pending)
+
+    if (this.onPendingRequestCreated) {
+      try {
+        this.onPendingRequestCreated(
+          this.buildPendingRequestSnapshot(attempt, pending, nowMono),
+        )
+      } catch {
+        // Notification errors must never disrupt request registration.
+      }
+    }
 
     return {
       status: 'pending',
@@ -837,40 +896,9 @@ export class DesktopHandoffControlHub {
 
       const pending = attempt.pendingRequest
       if (pending && pending.settled === null) {
-        const remainingMs = Math.max(
-          0,
-          Math.round(pending.monotonicExpiresAtMs - nowMono),
+        requests.push(
+          this.buildPendingRequestSnapshot(attempt, pending, nowMono),
         )
-        const session = grant && !grant.revoked ? grant.session : null
-        requests.push({
-          requestMessageId: pending.requestMessageId,
-          requestId: pending.requestId,
-          requestDigest: pending.requestDigest,
-          brokerNonce: pending.brokerNonce,
-          threadId: pending.request.threadId,
-          assignmentId: pending.request.assignmentId,
-          attemptId: pending.request.attemptId,
-          leaseEpoch: pending.request.leaseEpoch,
-          kind: pending.request.kind,
-          surface: pending.request.surface,
-          project: reg.project,
-          colleague: reg.colleague,
-          persona: session ? session.persona : reg.persona,
-          originatingPageUrl: session ? session.originatingPageUrl() : null,
-          blockedNavigation: session
-            ? session.lastBlockedMainFrameNavigation()
-            : null,
-          ...(pending.request.addOrigins !== undefined
-            ? { addOrigins: pending.request.addOrigins }
-            : {}),
-          ...(pending.request.postcondition !== undefined
-            ? { postcondition: pending.request.postcondition }
-            : {}),
-          requestedAt: pending.request.requestedAt,
-          expiresAt: pending.request.expiresAt,
-          remainingMs,
-          untrustedAgentReason: pending.request.reason,
-        })
       }
     }
 
@@ -878,6 +906,52 @@ export class DesktopHandoffControlHub {
       narrowingNotice: DESKTOP_SAME_USER_NARROWING_NOTICE,
       grants,
       requests,
+    }
+  }
+
+  private buildPendingRequestSnapshot(
+    attempt: InternalAttemptRecord,
+    pending: InternalPendingRequest,
+    nowMono: number,
+  ): DesktopPendingRequestSnapshot {
+    const reg = attempt.registration
+    const grant = attempt.activeGrant
+    const remainingMs = Math.max(
+      0,
+      Math.round(pending.monotonicExpiresAtMs - nowMono),
+    )
+    const session = grant && !grant.revoked ? grant.session : null
+    return {
+      requestMessageId: pending.requestMessageId,
+      requestId: pending.requestId,
+      requestDigest: pending.requestDigest,
+      brokerNonce: pending.brokerNonce,
+      threadId: pending.request.threadId,
+      assignmentId: pending.request.assignmentId,
+      attemptId: pending.request.attemptId,
+      leaseEpoch: pending.request.leaseEpoch,
+      kind: pending.request.kind,
+      surface: pending.request.surface,
+      project: reg.project,
+      colleague: reg.colleague,
+      persona: session ? session.persona : reg.persona,
+      originatingPageUrl: session ? session.originatingPageUrl() : null,
+      blockedNavigation: session
+        ? session.lastBlockedMainFrameNavigation()
+        : null,
+      ...(pending.request.addOrigins !== undefined
+        ? { addOrigins: pending.request.addOrigins }
+        : {}),
+      ...(pending.request.postcondition !== undefined
+        ? { postcondition: pending.request.postcondition }
+        : {}),
+      requestedAt: pending.request.requestedAt,
+      expiresAt: pending.request.expiresAt,
+      remainingMs,
+      ...(pending.provisioning !== null
+        ? { provisioning: pending.provisioning }
+        : {}),
+      untrustedAgentReason: pending.request.reason,
     }
   }
 
@@ -1014,7 +1088,51 @@ export class DesktopHandoffControlHub {
       )
     }
 
+    // Validate optional local-human-only `remember` instruction.
+    let rememberNormalized:
+      | { readonly scope: 'project'; readonly profile?: string | undefined }
+      | undefined
+    if (input.remember !== undefined) {
+      if (pending.request.kind !== 'expand' || input.decision !== 'approved') {
+        throw new DesktopControlIpcError(
+          400,
+          'remember_not_allowed',
+          'remember is only supported when approving an "expand" request.',
+        )
+      }
+      if (
+        typeof input.remember !== 'object' ||
+        input.remember === null ||
+        input.remember.scope !== 'project'
+      ) {
+        throw new DesktopControlIpcError(
+          400,
+          'invalid_remember_payload',
+          'remember.scope must be "project".',
+        )
+      }
+      let profile: string | undefined
+      if (input.remember.profile !== undefined) {
+        if (typeof input.remember.profile !== 'string') {
+          throw new DesktopControlIpcError(
+            400,
+            'invalid_remember_payload',
+            'remember.profile must be a string when provided.',
+          )
+        }
+        const trimmed = input.remember.profile.trim()
+        if (trimmed.length > 0) {
+          profile = trimmed
+        }
+      }
+      rememberNormalized = {
+        scope: 'project',
+        ...(profile !== undefined ? { profile } : {}),
+      }
+    }
+
     pending.inFlightDecision = true
+    let handedOffToBackground = false
     try {
       // 1. Denied (for either `handoff` or `expand`)
       if (input.decision === 'denied') {
@@ -1133,37 +1251,76 @@ export class DesktopHandoffControlHub {
           this.scheduleOutboxFlush()
         }
 
-        const resumeResult = await grant.session.resumeHandoff(postcondition)
-        if (resumeResult.status === 'unsatisfied') {
-          return {
-            status: 'unsatisfied',
-            requestId: pending.requestId,
-            requestMessageId: pending.requestMessageId,
-            reason: resumeResult.reason,
-            ...(resumeResult.currentOrigin
-              ? { currentOrigin: resumeResult.currentOrigin }
-              : {}),
-          }
+        pending.provisioning = {
+          decision: 'resumed',
+          startedAt: this.nowWallIso(),
         }
 
-        this.settlePendingRequest(pending, {
-          status: 'satisfied',
-          decision: 'resumed',
-          decisionMessageId,
-          landedUrl: resumeResult.landedUrl,
-          landedOrigin: resumeResult.landedOrigin,
-          epoch: resumeResult.epoch,
-        })
+        type ResumeOutcome =
+          | { readonly ok: true; readonly result: DesktopLocalDecisionResult }
+          | { readonly ok: false; readonly error: unknown }
+
+        const resumeWork: Promise<ResumeOutcome> = grant.session
+          .resumeHandoff(postcondition)
+          .then<ResumeOutcome>((resumeResult) => {
+            if (resumeResult.status === 'unsatisfied') {
+              return {
+                ok: true,
+                result: {
+                  status: 'unsatisfied',
+                  requestId: pending.requestId,
+                  requestMessageId: pending.requestMessageId,
+                  reason: resumeResult.reason,
+                  ...(resumeResult.currentOrigin
+                    ? { currentOrigin: resumeResult.currentOrigin }
+                    : {}),
+                },
+              }
+            }
+            if (pending.settled === null) {
+              this.settlePendingRequest(pending, {
+                status: 'satisfied',
+                decision: 'resumed',
+                decisionMessageId,
+                landedUrl: resumeResult.landedUrl,
+                landedOrigin: resumeResult.landedOrigin,
+                epoch: resumeResult.epoch,
+              })
+            }
+            return {
+              ok: true,
+              result: {
+                status: 'satisfied',
+                decision: 'resumed',
+                requestId: pending.requestId,
+                requestMessageId: pending.requestMessageId,
+                decisionMessageId,
+                outboxQueued,
+                landedUrl: resumeResult.landedUrl,
+                landedOrigin: resumeResult.landedOrigin,
+                epoch: resumeResult.epoch,
+              },
+            }
+          })
+          .catch<ResumeOutcome>((error: unknown) => ({ ok: false, error }))
+          .finally(() => {
+            pending.provisioning = null
+            pending.inFlightDecision = false
+          })
+
+        const raced = await this.raceProvisioning(resumeWork)
+        if (raced.completed) {
+          if (!raced.value.ok) throw raced.value.error
+          return raced.value.result
+        }
+        handedOffToBackground = true
         return {
-          status: 'satisfied',
+          status: 'provisioning',
           decision: 'resumed',
           requestId: pending.requestId,
           requestMessageId: pending.requestMessageId,
           decisionMessageId,
           outboxQueued,
-          landedUrl: resumeResult.landedUrl,
-          landedOrigin: resumeResult.landedOrigin,
-          epoch: resumeResult.epoch,
         }
       }
 
@@ -1174,6 +1331,14 @@ export class DesktopHandoffControlHub {
           400,
           'missing_add_origins',
           `Expand request "${pending.requestId}" has no addOrigins.`,
+        )
+      }
+
+      if (rememberNormalized && !this.onRememberStandingGrant) {
+        throw new DesktopControlIpcError(
+          501,
+          'remember_unavailable',
+          'Standing grant persistence is not configured on this desktop control hub.',
         )
       }
 
@@ -1208,15 +1373,36 @@ export class DesktopHandoffControlHub {
         this.scheduleOutboxFlush()
       }
 
-      let updatedOrigins: readonly string[]
-      if (attempt.registration.onExpandApproved) {
-        updatedOrigins = await attempt.registration.onExpandApproved(
-          addOrigins,
-          decisionMessageId ?? walEntry.idempotencyKey,
-        )
-      } else if (attempt.activeGrant && !attempt.activeGrant.revoked) {
-        updatedOrigins = attempt.activeGrant.session.expandOrigins(addOrigins)
-      } else {
+      let remembered: DesktopRememberedStandingGrantSummary | undefined
+      if (rememberNormalized && this.onRememberStandingGrant) {
+        try {
+          remembered = await this.onRememberStandingGrant({
+            project: attempt.registration.project,
+            origins: addOrigins,
+            ...(rememberNormalized.profile !== undefined
+              ? { profile: rememberNormalized.profile }
+              : {}),
+          })
+        } catch (err) {
+          throw new DesktopControlIpcError(
+            422,
+            'remember_failed',
+            `Failed to persist standing grant in targets.toml: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+      }
+
+      const executeExpand = async (): Promise<readonly string[]> => {
+        if (attempt.registration.onExpandApproved) {
+          return attempt.registration.onExpandApproved(
+            addOrigins,
+            decisionMessageId ?? walEntry.idempotencyKey,
+            rememberNormalized?.profile,
+          )
+        }
+        if (attempt.activeGrant && !attempt.activeGrant.revoked) {
+          return attempt.activeGrant.session.expandOrigins(addOrigins)
+        }
         throw new DesktopControlIpcError(
           409,
           'no_active_grant',
@@ -1224,24 +1410,102 @@ export class DesktopHandoffControlHub {
         )
       }
 
-      this.settlePendingRequest(pending, {
-        status: 'satisfied',
+      pending.provisioning = {
         decision: 'approved',
-        decisionMessageId,
-        allowedOrigins: updatedOrigins,
-      })
+        startedAt: this.nowWallIso(),
+      }
+
+      type ExpandOutcome =
+        | { readonly ok: true; readonly result: DesktopLocalDecisionResult }
+        | { readonly ok: false; readonly error: unknown }
+
+      let returnedProvisioning = false
+      const expandWork: Promise<ExpandOutcome> = executeExpand()
+        .then<ExpandOutcome>((updatedOrigins) => {
+          if (pending.settled === null) {
+            this.settlePendingRequest(pending, {
+              status: 'satisfied',
+              decision: 'approved',
+              decisionMessageId,
+              allowedOrigins: updatedOrigins,
+            })
+          }
+          return {
+            ok: true,
+            result: {
+              status: 'satisfied',
+              decision: 'approved',
+              requestId: pending.requestId,
+              requestMessageId: pending.requestMessageId,
+              decisionMessageId,
+              outboxQueued,
+              allowedOrigins: updatedOrigins,
+              ...(remembered !== undefined ? { remembered } : {}),
+            },
+          }
+        })
+        .catch<ExpandOutcome>((error: unknown) => {
+          if (returnedProvisioning && pending.settled === null) {
+            this.settlePendingRequest(pending, {
+              status: 'declined',
+              reason: `Browser provisioning failed: ${error instanceof Error ? error.message : String(error)}`,
+            })
+          }
+          return { ok: false, error }
+        })
+        .finally(() => {
+          pending.provisioning = null
+          pending.inFlightDecision = false
+        })
+
+      const raced = await this.raceProvisioning(expandWork)
+      if (raced.completed) {
+        if (!raced.value.ok) throw raced.value.error
+        return raced.value.result
+      }
+      returnedProvisioning = true
+      handedOffToBackground = true
       return {
-        status: 'satisfied',
+        status: 'provisioning',
         decision: 'approved',
         requestId: pending.requestId,
         requestMessageId: pending.requestMessageId,
         decisionMessageId,
         outboxQueued,
-        allowedOrigins: updatedOrigins,
+        ...(remembered !== undefined ? { remembered } : {}),
       }
     } finally {
-      pending.inFlightDecision = false
+      if (!handedOffToBackground) {
+        pending.provisioning = null
+        pending.inFlightDecision = false
+      }
     }
+  }
+
+  private raceProvisioning<T>(
+    work: Promise<T>,
+  ): Promise<
+    | { readonly completed: true; readonly value: T }
+    | { readonly completed: false }
+  > {
+    if (this.decisionProvisionWaitMs === 0) {
+      return Promise.resolve({ completed: false })
+    }
+    return new Promise((resolve) => {
+      let done = false
+      const timer = setTimeout(() => {
+        if (done) return
+        done = true
+        resolve({ completed: false })
+      }, this.decisionProvisionWaitMs)
+      timer.unref?.()
+      void work.then((value) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve({ completed: true, value })
+      })
+    })
   }
 
   private buildDecisionFrame(
