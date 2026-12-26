@@ -46,7 +46,7 @@ Desktop audit and control frames live exclusively on the owner-only `desktop/con
 
 - Each grant opens a dedicated persistent `--userDataDir` under `[desktop].profile_root` resolved via layered policy: matching `[[desktop.standing_grants]]` `profile` -> most-specific `[[desktop.profile_rules]]` `profile` -> deterministic fallback persona `proj-<slug>-<sha256-8>`.
 - `PersonaLockHandle` acquires an exclusive lock on the persona directory before launch so concurrent attempts cannot corrupt or share a live profile.
-- Branded Chrome (`channel: 'chrome'`) launches over a private Playwright pipe with no loopback CDP port. Mock-keychain flags and `--disable-extensions` are omitted so macOS Touch ID / Keychain passkeys and persona extensions work during human handoffs.
+- Branded Chrome (`channel: 'chrome'`) launches over a private Playwright pipe with no loopback CDP port. Mock-keychain flags and (for headed personas) `--disable-extensions` are omitted so macOS Touch ID / Keychain passkeys and persona extensions (such as 1Password) work during human handoffs, and `--disable-blink-features=AutomationControlled` is passed so interactive Google/SSO human handoffs are not blocked on `navigator.webdriver`.
 
 ### Browser-Level CDP Origin Fence
 

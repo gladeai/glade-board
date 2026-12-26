@@ -171,6 +171,27 @@ export function DesktopHandoffBar({
     [base, fetchInbox, token],
   )
 
+  const focusGrant = useCallback(
+    async (grantId: string) => {
+      try {
+        await fetch(
+          `${location.origin}${base}/desktop/grants/${encodeURIComponent(grantId)}/focus`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-inspect-token': token,
+            },
+            body: '{}',
+          },
+        )
+      } catch {
+        // Best-effort foreground focus.
+      }
+    },
+    [base, token],
+  )
+
   const revokeGrant = useCallback(
     async (grantId: string) => {
       setBusyKey(grantId)
@@ -249,6 +270,11 @@ export function DesktopHandoffBar({
       {inbox.requests.map((req) => {
         const feedback = feedbackByKey[req.requestMessageId]
         const busy = busyKey === req.requestMessageId
+        const matchingGrant = inbox.grants.find(
+          (g) =>
+            g.assignmentId === req.assignmentId &&
+            g.attemptId === req.attemptId,
+        )
         return (
           <article
             key={req.requestMessageId}
@@ -361,17 +387,32 @@ export function DesktopHandoffBar({
 
             <div style={{ display: 'flex', gap: '8px' }}>
               {req.kind === 'handoff' ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  style={{
-                    ...PRIMARY_BUTTON_STYLE,
-                    opacity: busy ? 0.6 : 1,
-                  }}
-                  onClick={() => void submitDecision(req, 'resumed')}
-                >
-                  {busy ? 'Working…' : 'Resume'}
-                </button>
+                <>
+                  {matchingGrant && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      style={{
+                        ...SECONDARY_BUTTON_STYLE,
+                        opacity: busy ? 0.6 : 1,
+                      }}
+                      onClick={() => void focusGrant(matchingGrant.grantId)}
+                    >
+                      Focus Chrome
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    style={{
+                      ...PRIMARY_BUTTON_STYLE,
+                      opacity: busy ? 0.6 : 1,
+                    }}
+                    onClick={() => void submitDecision(req, 'resumed')}
+                  >
+                    {busy ? 'Working…' : 'Resume'}
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"

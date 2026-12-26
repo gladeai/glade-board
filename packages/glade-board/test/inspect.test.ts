@@ -132,6 +132,7 @@ describe('glade-board inspect server', () => {
     })
     t.after(() => hub.close())
 
+    let focusCount = 0
     const allowed = new Set(['https://app.example.com'])
     const mockSession = {
       grantId: 'grant-insp-1',
@@ -153,6 +154,9 @@ describe('glade-board inspect server', () => {
         return [...allowed]
       },
       beginHandoff: async () => {},
+      focusWindow: async () => {
+        focusCount += 1
+      },
       resumeHandoff: async () => ({
         status: 'satisfied' as const,
         landedUrl: 'https://app.example.com/',
@@ -341,6 +345,22 @@ describe('glade-board inspect server', () => {
       postedDecisions[0]?.text ?? '',
       /"confirmationSurface":\s*"inspector-local"/,
     )
+
+    // Direct loopback POST /desktop/grants/:grantId/focus invokes session.focusWindow().
+    const focusRes = await rawLoopbackHttp({
+      port: running.port,
+      method: 'POST',
+      path: '/desktop/grants/grant-insp-1/focus',
+      headers: {
+        host: `127.0.0.1:${String(running.port)}`,
+        origin: running.url,
+        'content-type': 'application/json',
+        'x-inspect-token': token,
+      },
+      body: '{}',
+    })
+    assert.equal(focusRes.status, 200)
+    assert.equal(focusCount, 1)
 
     // Direct loopback POST /desktop/grants/:grantId/revoke tears down grant.
     const revokeRes = await rawLoopbackHttp({
