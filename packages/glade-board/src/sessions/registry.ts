@@ -9,10 +9,17 @@ import {
   GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA,
   GLADE_SESSION_TRIAGE_SCHEMA,
   GLADE_SESSIONS_SCHEMA,
+  gladeSessionsFrameSchema,
+  gladeSessionTranscriptPageSchema,
+  gladeSessionTranscriptRequestSchema,
+  gladeSessionTriageSchema,
+  MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES,
+  MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES,
   redactSessionSummaryForWire,
   SESSIONS_PRESENCE_CHANNEL,
   SESSIONS_RPC_CHANNEL,
   SESSIONS_TRIAGE_CHANNEL,
+  validateTranscriptPage,
   type GladeSessionsV1,
   type GladeSessionTranscriptPageV1,
   type GladeSessionTranscriptRequestV1,
@@ -29,6 +36,7 @@ import {
   type TranscriptTurn,
   type WireSessionSummary,
 } from '@gladeai/glade-board-protocol/sessions'
+import type { ProtocolSchema } from '@gladeai/glade-board-protocol/protocol'
 import { defaultMachineId } from '../presence.ts'
 import { readOwnerChannelRecords, readOwnerThreadReplies } from '../records.ts'
 import { runSubprocess } from '../subprocess.ts'
@@ -40,8 +48,29 @@ export const SESSION_PRESENCE_READ_LIMIT = 200
 export const DEFAULT_SESSION_RPC_TIMEOUT_MS = 10_000
 const MAX_INLINE_PAGE_BYTES = 6 * 1024
 const MAX_BOARD_MESSAGE_CHARS = 9_200
-const MAX_COMPRESSED_ATTACHMENT_BYTES = 2 * 1024 * 1024
+const MAX_COMPRESSED_ATTACHMENT_BYTES = MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES
+const MAX_UNCOMPRESSED_ATTACHMENT_BYTES =
+  MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES
 const MAX_RPC_REQUEST_AGE_MS = 2 * 60_000
+const MAX_FUTURE_CLOCK_SKEW_MS = 60_000
+const MAX_SCRUB_INPUT_BYTES = 256 * 1024
+const TOMBSTONE_PRESENCE_TTL_MS = 1_000
+
+const CANONICAL_SESSION_HOSTS: ReadonlySet<string> = new Set([
+  'antigravity',
+  'claude-code',
+  'codex',
+  'copilot',
+  'vscode-copilot',
+])
+const SAFE_NATIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const SAFE_CODEX_NATIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const SAFE_CURSOR_RE = /^(?:idx|byte):\d{1,20}$/
+
+const answeredRequestTimestamps = new WeakMap<
+  Set<string>,
+  Map<string, number>
+>()
 
 export type LocalSessionProviderName =
   | 'antigravity'
@@ -232,7 +261,7 @@ export async function* watchSessions(
   }
 
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
-  let abortedOrClosedByCaller = false
+  let loopCompleted = false
   try {
     for await (const rawLine of rl) {
       const trimmed = rawLine.trim()
@@ -240,8 +269,8 @@ export async function* watchSessions(
       yield JSON.parse(trimmed) as SessionWatchEvent
       if (options.signal?.aborted) break
     }
+    loopCompleted = true
   } finally {
-    abortedOrClosedByCaller = true
     rl.close()
     options.signal?.removeEventListener('abort', onAbort)
     if (child.exitCode === null && child.signalCode === null) {
@@ -255,7 +284,7 @@ export async function* watchSessions(
 
   const exit = await closePromise
   if (
-    !abortedOrClosedByCaller &&
+    loopCompleted &&
     !options.signal?.aborted &&
     exit.code !== 0 &&
     exit.code !== null
@@ -322,6 +351,7 @@ async function uploadTranscriptAttachment(
 async function downloadTranscriptAttachment(
   raw: VercelBoard,
   id: string,
+  maxBytes: number = MAX_COMPRESSED_ATTACHMENT_BYTES,
 ): Promise<Uint8Array | null> {
   if (typeof raw.download === 'function') {
     const res = await raw.download(id)
@@ -330,7 +360,51 @@ async function downloadTranscriptAttachment(
         `Failed to download transcript attachment "${id}" (HTTP ${String(res.status)}).`,
       )
     }
-    return new Uint8Array(await res.arrayBuffer())
+    const contentLength = res.headers?.get?.('content-length')
+    if (contentLength) {
+      const parsedLen = Number(contentLength)
+      if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+        throw new Error(
+          `Transcript attachment "${id}" exceeds maximum compressed size (${String(maxBytes)} bytes).`,
+        )
+      }
+    }
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader()
+      const chunks: Uint8Array[] = []
+      let total = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!value) continue
+          total += value.byteLength
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined)
+            throw new Error(
+              `Transcript attachment "${id}" exceeds maximum compressed size (${String(maxBytes)} bytes).`,
+            )
+          }
+          chunks.push(value)
+        }
+      } finally {
+        reader.releaseLock()
+      }
+      const out = new Uint8Array(total)
+      let offset = 0
+      for (const chunk of chunks) {
+        out.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      return out
+    }
+    const data = new Uint8Array(await res.arrayBuffer())
+    if (data.byteLength > maxBytes) {
+      throw new Error(
+        `Transcript attachment "${id}" exceeds maximum compressed size (${String(maxBytes)} bytes).`,
+      )
+    }
+    return data
   }
   const legacy = (
     raw as unknown as {
@@ -341,46 +415,166 @@ async function downloadTranscriptAttachment(
   ).attachments
   if (legacy && typeof legacy.download === 'function') {
     const data = await legacy.download(id)
-    return data instanceof Uint8Array ? data : new Uint8Array(data)
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(
+        `Transcript attachment "${id}" exceeds maximum compressed size (${String(maxBytes)} bytes).`,
+      )
+    }
+    return bytes
   }
   return null
 }
 
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----/g,
-  /\b(Authorization:\s*Bearer\s+)[^\s"'`]+/gi,
-  /\b(sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,})\b/g,
-  /\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g,
-  /\b(vck_[A-Za-z0-9_-]{16,})\b/g,
-  /\b(xox[baprs]-[A-Za-z0-9-]{16,})\b/g,
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]{0,16384}?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g
+
+const PREFIX_KEEP_SECRET_PATTERNS: readonly RegExp[] = [
+  /\b(authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)[^\s"'`]+/gi,
+  /\b(Bearer\s+)[A-Za-z0-9._+/=-]{16,}/gi,
+  /\b(aws_secret_access_key["']?\s*[:=]\s*["']?)[A-Za-z0-9/+=]{40,}/gi,
+  /\b(AccountKey=)[A-Za-z0-9+/=]{40,}/gi,
+  /([?&]sig=)[A-Za-z0-9%+/=_-]{20,}/gi,
+  /\b([a-z][a-z0-9+.-]*:\/\/[^\s:/@"'`]+:)[^\s@/"'`]+(?=@)/gi,
 ]
 
+const WHOLE_MATCH_SECRET_PATTERNS: readonly RegExp[] = [
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  /\bya29\.[0-9A-Za-z._-]{20,}/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{40,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bglpat-[A-Za-z0-9_-]{20,}/g,
+  /\bnpm_[A-Za-z0-9]{36}\b/g,
+  /\bhf_[A-Za-z0-9]{30,}/g,
+  /\bvck_[A-Za-z0-9_-]{20,}/g,
+  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}/g,
+  /\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
+  /\bxapp-[A-Za-z0-9-]{10,}/g,
+  /hooks\.slack\.com\/services\/[A-Za-z0-9/_-]{16,}/gi,
+]
+
+const LABELED_GENERIC_SECRET_RE =
+  /\b((?:api[_-]?key|secret|token|passw(?:or)?d)["']?\s*[:=]\s*["']?)([^\s"'`,;})]{12,})/gi
+
 export function scrubSecretsFromText(text: string): string {
+  if (!text) return text
+  let truncated = false
   let out = text
-  for (const re of SECRET_PATTERNS) {
-    out = out.replace(re, (match, prefix?: string) => {
-      if (
-        typeof prefix === 'string' &&
-        prefix.toLowerCase().startsWith('authorization:')
-      ) {
-        return `${prefix}[REDACTED]`
-      }
-      return '[REDACTED]'
+  if (Buffer.byteLength(out, 'utf8') > MAX_SCRUB_INPUT_BYTES) {
+    // Cap before regex scanning so worst-case cost stays linear.
+    out = Buffer.from(out, 'utf8')
+      .subarray(0, MAX_SCRUB_INPUT_BYTES)
+      .toString('utf8')
+    truncated = true
+  }
+
+  out = out.replace(PEM_PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]')
+
+  for (const re of PREFIX_KEEP_SECRET_PATTERNS) {
+    out = out.replace(re, (match, prefix: string) => {
+      if (match.slice(prefix.length) === '[REDACTED]') return match
+      return `${prefix}[REDACTED]`
     })
   }
-  return out
+
+  for (const re of WHOLE_MATCH_SECRET_PATTERNS) {
+    out = out.replace(re, '[REDACTED]')
+  }
+
+  out = out.replace(
+    LABELED_GENERIC_SECRET_RE,
+    (match, prefix: string, value: string) => {
+      if (
+        value === '[REDACTED]' ||
+        value === '[REDACTED_PRIVATE_KEY]' ||
+        value.includes('(') ||
+        value.includes(')')
+      ) {
+        return match
+      }
+      return `${prefix}[REDACTED]`
+    },
+  )
+
+  return truncated ? `${out} [TRUNCATED]` : out
+}
+
+export function scrubWireSessionSummary(
+  summary: WireSessionSummary,
+): WireSessionSummary {
+  return {
+    ...summary,
+    title: scrubSecretsFromText(summary.title),
+    ...(summary.summary !== undefined
+      ? { summary: scrubSecretsFromText(summary.summary) }
+      : {}),
+    ...(summary.statusDetail !== undefined
+      ? { statusDetail: scrubSecretsFromText(summary.statusDetail) }
+      : {}),
+  }
 }
 
 export function scrubTranscriptPage(page: TranscriptPage): TranscriptPage {
   const turns: TranscriptTurn[] = page.turns.map((turn) => ({
     ...turn,
     text: scrubSecretsFromText(turn.text),
+    ...(turn.work
+      ? {
+          work: {
+            ...turn.work,
+            headline: scrubSecretsFromText(turn.work.headline),
+            steps: turn.work.steps.map((step) => ({
+              ...step,
+              label: scrubSecretsFromText(step.label),
+              ...(step.detail !== undefined
+                ? { detail: scrubSecretsFromText(step.detail) }
+                : {}),
+            })),
+            ...(turn.work.checklist
+              ? {
+                  checklist: turn.work.checklist.map((item) => ({
+                    ...item,
+                    title: scrubSecretsFromText(item.title),
+                  })),
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(turn.question
+      ? {
+          question: {
+            ...turn.question,
+            items: turn.question.items.map((item) => ({
+              ...item,
+              question: scrubSecretsFromText(item.question),
+              options: item.options.map((opt) => scrubSecretsFromText(opt)),
+              ...(item.answer !== undefined
+                ? { answer: scrubSecretsFromText(item.answer) }
+                : {}),
+            })),
+          },
+        }
+      : {}),
     ...(turn.segments
       ? {
           segments: turn.segments.map((s) => ({
             ...(s.quote ? { quote: scrubSecretsFromText(s.quote) } : {}),
             text: scrubSecretsFromText(s.text),
           })),
+        }
+      : {}),
+    ...(turn.meta
+      ? {
+          meta: {
+            ...turn.meta,
+            ...(turn.meta.command !== undefined
+              ? { command: scrubSecretsFromText(turn.meta.command) }
+              : {}),
+          },
         }
       : {}),
   }))
@@ -577,6 +771,21 @@ export function createSessionRegistry(
         }
       }
 
+      if (!CANONICAL_SESSION_HOSTS.has(ref.host)) {
+        return { status: 'not_found' }
+      }
+      const idRe =
+        ref.host === 'codex' ? SAFE_CODEX_NATIVE_ID_RE : SAFE_NATIVE_ID_RE
+      if (!idRe.test(ref.nativeId)) {
+        return { status: 'not_found' }
+      }
+      if (opts?.before !== undefined && !SAFE_CURSOR_RE.test(opts.before)) {
+        return { status: 'error', reason: 'invalid_cursor' }
+      }
+      if (opts?.after !== undefined && !SAFE_CURSOR_RE.test(opts.after)) {
+        return { status: 'error', reason: 'invalid_cursor' }
+      }
+
       try {
         const bin = await resolveGladeWorkerBinary({
           explicitPath: options.workerBinaryPath,
@@ -585,12 +794,11 @@ export function createSessionRegistry(
           'sessions',
           'read',
           '--json',
-          ref.host,
-          ref.nativeId,
           ...buildWorkerCommonSessionArgs(machineId, options),
         ]
-        if (opts?.limit !== undefined) {
-          args.push('--limit', String(opts.limit))
+        if (opts?.limit !== undefined && Number.isFinite(opts.limit)) {
+          const clamped = Math.max(1, Math.min(100, Math.floor(opts.limit)))
+          args.push('--limit', String(clamped))
         }
         if (opts?.before) {
           args.push('--before', opts.before)
@@ -601,6 +809,7 @@ export function createSessionRegistry(
         if (opts?.includeActivity) {
           args.push('--include-activity')
         }
+        args.push('--', ref.host, ref.nativeId)
         const res = await runSubprocess(bin, args, { env: process.env })
         if (res.code !== 0) {
           return {
@@ -625,30 +834,159 @@ export function createSessionRegistry(
 // Board-mediated remoting over isolated `sessions/*` channels (RFC 0006)
 // ---------------------------------------------------------------------------
 
-function extractBlockData<T>(
+function extractValidatedBlockData<T>(
   msg: {
     readonly blocks?:
       | readonly {
           readonly schema?: string | undefined
+          readonly version?: number | undefined
           readonly data?: unknown
         }[]
       | undefined
   },
   schemaPrefix: string,
+  schema: ProtocolSchema<T>,
 ): T | null {
   const blocks = Array.isArray(msg.blocks) ? msg.blocks : []
   for (const b of blocks) {
-    if (b.schema === schemaPrefix && b.data && typeof b.data === 'object') {
-      return b.data as T
+    if (b.schema !== schemaPrefix) continue
+    if (b.version !== 1) continue
+    const result = schema['~standard'].validate(b.data)
+    if (result instanceof Promise) continue
+    if (!('issues' in result) || !result.issues) {
+      return result.value
     }
   }
   return null
 }
 
-function isFreshPresence(record: GladeSessionsV1, nowMs: number): boolean {
-  const publishedMs = Date.parse(record.publishedAt)
-  if (!Number.isFinite(publishedMs)) return false
-  return nowMs - publishedMs <= record.ttlMs
+function parseServerTimestampMs(
+  createdAt: string | undefined,
+  nowMs: number,
+): number | null {
+  if (!createdAt) return null
+  const ms = Date.parse(createdAt)
+  if (!Number.isFinite(ms)) return null
+  if (ms > nowMs + MAX_FUTURE_CLOCK_SKEW_MS) return null
+  return ms
+}
+
+function sessionRefEquals(a: SessionRef, b: SessionRef): boolean {
+  return (
+    a.machineId === b.machineId &&
+    a.host === b.host &&
+    a.nativeId === b.nativeId
+  )
+}
+
+function toSafeRpcErrorCode(reason: string): string {
+  const lower = reason.toLowerCase()
+  if (lower.includes('too_large')) return 'too_large'
+  if (lower.includes('invalid_cursor') || lower.includes('cursor')) {
+    return 'invalid_cursor'
+  }
+  if (lower.includes('not_found')) return 'not_found'
+  return 'read_failed'
+}
+
+function pruneAndGetAnsweredMap(
+  answeredRequestIds: Set<string>,
+  nowMs: number,
+): Map<string, number> {
+  let map = answeredRequestTimestamps.get(answeredRequestIds)
+  if (!map) {
+    map = new Map<string, number>()
+    for (const id of answeredRequestIds) {
+      map.set(id, nowMs)
+    }
+    answeredRequestTimestamps.set(answeredRequestIds, map)
+  }
+  for (const [id, recordedAt] of map) {
+    if (nowMs - recordedAt > MAX_RPC_REQUEST_AGE_MS) {
+      map.delete(id)
+      answeredRequestIds.delete(id)
+    }
+  }
+  return map
+}
+
+function trimSingleTurnToFit(
+  page: TranscriptPage,
+  turn: TranscriptTurn,
+  maxBytes: number,
+): TranscriptTurn {
+  const fits = (candidate: TranscriptTurn) =>
+    Buffer.byteLength(
+      JSON.stringify({ ...page, turns: [candidate] }),
+      'utf8',
+    ) <= maxBytes
+
+  let candidate: TranscriptTurn = { ...turn }
+  if (fits(candidate)) return candidate
+
+  // Trim work steps / checklist first while keeping headline.
+  if (candidate.work) {
+    const baseWork = candidate.work
+    const steps = [...baseWork.steps]
+    while (steps.length > 0 && !fits(candidate)) {
+      steps.shift()
+      candidate = {
+        ...candidate,
+        work: {
+          ...baseWork,
+          steps,
+          checklist: undefined,
+        },
+      }
+    }
+    if (!fits(candidate)) {
+      candidate = { ...candidate, work: undefined }
+    }
+  }
+  if (fits(candidate)) return candidate
+
+  // Drop bulky nested segments/question/meta if still oversized.
+  if (candidate.segments || candidate.question || candidate.meta) {
+    candidate = {
+      ...candidate,
+      segments: undefined,
+      question: undefined,
+      meta: undefined,
+    }
+  }
+  if (fits(candidate)) return candidate
+
+  // Truncate turn.text to fit cleanly within maxBytes.
+  let maxText = Math.min(candidate.text.length, 4096)
+  while (maxText > 64) {
+    const clipped: TranscriptTurn = {
+      ...candidate,
+      text: `${candidate.text.slice(0, maxText)}… [truncated]`,
+    }
+    if (fits(clipped)) return clipped
+    maxText = Math.floor(maxText / 2)
+  }
+  return { ...candidate, text: '[truncated]' }
+}
+
+export async function publishSessionPresenceTombstone(
+  raw: VercelBoard,
+  opts: {
+    readonly machineId: string
+    readonly nowMs?: number | undefined
+  },
+): Promise<void> {
+  const nowMs = opts.nowMs ?? Date.now()
+  const payload: GladeSessionsV1 = {
+    machineId: opts.machineId,
+    publishedAt: new Date(nowMs).toISOString(),
+    ttlMs: TOMBSTONE_PRESENCE_TTL_MS,
+    sessions: [],
+  }
+  await raw.post(SESSIONS_PRESENCE_CHANNEL, {
+    text: formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload),
+    noSync: true,
+  })
 }
 
 export async function publishMachineSessionPresence(
@@ -656,6 +994,7 @@ export async function publishMachineSessionPresence(
   opts: {
     readonly machineId: string
     readonly sessions: readonly SessionSummary[]
+    readonly share?: 'summaries' | 'transcripts' | undefined
     readonly ttlMs?: number | undefined
     readonly lastDigest?: string | undefined
     readonly lastPublishedAtMs?: number | undefined
@@ -670,9 +1009,15 @@ export async function publishMachineSessionPresence(
 }> {
   const nowMs = opts.nowMs ?? Date.now()
   const ttlMs = opts.ttlMs ?? DEFAULT_SESSION_PRESENCE_TTL_MS
-  const wireSessions: WireSessionSummary[] = opts.sessions
+  const tier = opts.share ?? 'transcripts'
+  const sorted = [...opts.sessions].sort((a, b) =>
+    b.updatedAt.localeCompare(a.updatedAt),
+  )
+  const wireSessions: WireSessionSummary[] = sorted
     .slice(0, 40)
-    .map(redactSessionSummaryForWire)
+    .map((s) =>
+      scrubWireSessionSummary(redactSessionSummaryForWire(s, { tier })),
+    )
 
   const publishedAtIso = new Date(nowMs).toISOString()
   let payload: GladeSessionsV1 = {
@@ -750,23 +1095,32 @@ export function createBoardSessionBridge(
         SESSIONS_PRESENCE_CHANNEL,
         { limit: SESSION_PRESENCE_READ_LIMIT },
       )
-      const newestByMachine = new Map<string, GladeSessionsV1>()
+      const newestByMachine = new Map<
+        string,
+        { readonly createdMs: number; readonly data: GladeSessionsV1 }
+      >()
       for (const msg of messages) {
-        const data = extractBlockData<GladeSessionsV1>(msg, 'glade.sessions')
-        if (!data || !data.machineId || data.machineId === localMachineId) {
+        const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
+        if (createdMs === null) continue
+        const data = extractValidatedBlockData(
+          msg,
+          'glade.sessions',
+          gladeSessionsFrameSchema,
+        )
+        if (!data || data.machineId === localMachineId) {
           continue
         }
         const existing = newestByMachine.get(data.machineId)
-        if (!existing || data.publishedAt > existing.publishedAt) {
-          newestByMachine.set(data.machineId, data)
+        if (!existing || createdMs > existing.createdMs) {
+          newestByMachine.set(data.machineId, { createdMs, data })
         }
       }
 
       const sessions: SessionSummary[] = []
-      for (const record of newestByMachine.values()) {
-        if (!isFreshPresence(record, nowMs)) continue
-        for (const s of record.sessions) {
-          sessions.push(s)
+      for (const { createdMs, data } of newestByMachine.values()) {
+        if (nowMs - createdMs > data.ttlMs) continue
+        for (const s of data.sessions) {
+          sessions.push(scrubWireSessionSummary(s))
         }
       }
       return { sessions, diagnostics }
@@ -813,9 +1167,10 @@ export function createBoardSessionBridge(
           limit: 20,
         })
         for (const reply of replies) {
-          const data = extractBlockData<GladeSessionTranscriptPageV1>(
+          const data = extractValidatedBlockData(
             reply,
             'glade.session-transcript-page',
+            gladeSessionTranscriptPageSchema,
           )
           if (
             !data ||
@@ -839,17 +1194,36 @@ export function createBoardSessionBridge(
             }
           }
           if (data.page) {
-            return { status: 'ok', page: data.page }
+            if (!sessionRefEquals(data.page.ref, ref)) {
+              return {
+                status: 'error',
+                reason: 'Remote transcript page ref mismatch.',
+              }
+            }
+            const scrubbed = scrubTranscriptPage(data.page)
+            return {
+              status: 'ok',
+              page: data.truncated
+                ? { ...scrubbed, truncated: true }
+                : scrubbed,
+            }
           }
           if (data.attachment) {
             const downloaded = await downloadTranscriptAttachment(
               raw,
               data.attachment.id,
+              MAX_COMPRESSED_ATTACHMENT_BYTES,
             )
             if (!downloaded) {
               return {
                 status: 'error',
                 reason: 'Board client cannot download transcript attachment.',
+              }
+            }
+            if (downloaded.byteLength !== data.attachment.compressedBytes) {
+              return {
+                status: 'error',
+                reason: 'Transcript attachment compressed size mismatch.',
               }
             }
             const buf = Buffer.from(downloaded)
@@ -860,9 +1234,50 @@ export function createBoardSessionBridge(
                 reason: 'Transcript attachment checksum mismatch.',
               }
             }
-            const jsonText = gunzipSync(buf).toString('utf8')
-            const parsed = JSON.parse(jsonText) as TranscriptPage
-            return { status: 'ok', page: parsed }
+            let decompressed: Buffer
+            try {
+              decompressed = gunzipSync(buf, {
+                maxOutputLength: Math.min(
+                  data.attachment.uncompressedBytes,
+                  MAX_UNCOMPRESSED_ATTACHMENT_BYTES,
+                ),
+              })
+            } catch {
+              return {
+                status: 'error',
+                reason:
+                  'Transcript attachment decompression failed or exceeded size limit.',
+              }
+            }
+            if (decompressed.byteLength !== data.attachment.uncompressedBytes) {
+              return {
+                status: 'error',
+                reason: 'Transcript attachment uncompressed size mismatch.',
+              }
+            }
+            let rawParsed: unknown
+            try {
+              rawParsed = JSON.parse(decompressed.toString('utf8'))
+            } catch {
+              return {
+                status: 'error',
+                reason: 'Transcript attachment contains malformed JSON.',
+              }
+            }
+            const validatedPage = validateTranscriptPage(rawParsed)
+            if (!validatedPage || !sessionRefEquals(validatedPage.ref, ref)) {
+              return {
+                status: 'error',
+                reason: 'Transcript attachment failed page schema validation.',
+              }
+            }
+            const scrubbed = scrubTranscriptPage(validatedPage)
+            return {
+              status: 'ok',
+              page: data.truncated
+                ? { ...scrubbed, truncated: true }
+                : scrubbed,
+            }
           }
         }
         await new Promise((r) => setTimeout(r, pollIntervalMs))
@@ -875,25 +1290,36 @@ export function createBoardSessionBridge(
     },
 
     async readTriageMap(opts?: { readonly limit?: number | undefined }) {
+      const nowMs = Date.now()
       const messages = await readOwnerChannelRecords(
         raw,
         SESSIONS_TRIAGE_CHANNEL,
         { limit: opts?.limit ?? 100 },
       )
-      const byKey = new Map<string, GladeSessionTriageV1>()
+      const byKey = new Map<
+        string,
+        { readonly createdMs: number; readonly data: GladeSessionTriageV1 }
+      >()
       for (const msg of messages) {
-        const data = extractBlockData<GladeSessionTriageV1>(
+        const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
+        if (createdMs === null) continue
+        const data = extractValidatedBlockData(
           msg,
           'glade.session-triage',
+          gladeSessionTriageSchema,
         )
-        if (!data?.ref?.host || !data.ref.nativeId) continue
-        const key = `${data.ref.host}:${data.ref.nativeId}`
+        if (!data) continue
+        const key = `${data.ref.machineId}:${data.ref.host}:${data.ref.nativeId}`
         const prev = byKey.get(key)
-        if (!prev || data.recordedAt > prev.recordedAt) {
-          byKey.set(key, data)
+        if (!prev || createdMs > prev.createdMs) {
+          byKey.set(key, { createdMs, data })
         }
       }
-      return byKey
+      const out = new Map<string, GladeSessionTriageV1>()
+      for (const [key, entry] of byKey) {
+        out.set(key, entry.data)
+      }
+      return out
     },
 
     async publishTriage(entry: GladeSessionTriageV1) {
@@ -920,7 +1346,7 @@ export interface ServeSessionRpcOptions {
  *   1. `msg.by.principal === ownerPrincipal` with authenticated `person` principal
  *   2. `msg.by.profile === null` (reject agent profiles)
  *   3. `msg.from === null` (reject externally synced messages)
- *   4. `msg.editedAt === null` and fresh (`<= 2 min`)
+ *   4. `msg.editedAt === null` and fresh (`<= 2 min`, server `createdAt` only)
  */
 export async function handlePendingSessionRpcRequests(
   raw: VercelBoard,
@@ -928,29 +1354,48 @@ export async function handlePendingSessionRpcRequests(
 ): Promise<number> {
   if (opts.share === 'off') return 0
   const nowMs = opts.nowMs ?? Date.now()
+  const answeredMap = pruneAndGetAnsweredMap(opts.answeredRequestIds, nowMs)
   const messages = await readOwnerChannelRecords(raw, SESSIONS_RPC_CHANNEL, {
     limit: 30,
     requirePerson: true,
   })
   let handled = 0
   for (const msg of messages) {
-    const req = extractBlockData<GladeSessionTranscriptRequestV1>(
+    const req = extractValidatedBlockData(
       msg,
       'glade.session-transcript-request',
+      gladeSessionTranscriptRequestSchema,
     )
     if (!req || req.targetMachineId !== opts.machineId) continue
     if (opts.answeredRequestIds.has(req.requestId)) continue
 
-    const createdMs = Date.parse(msg.createdAt ?? req.requestedAt)
-    if (
-      !Number.isFinite(createdMs) ||
-      nowMs - createdMs > MAX_RPC_REQUEST_AGE_MS
-    ) {
+    const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
+    if (createdMs === null || nowMs - createdMs > MAX_RPC_REQUEST_AGE_MS) {
       continue
     }
 
-    opts.answeredRequestIds.add(req.requestId)
-    handled += 1
+    // Board-backed idempotency: skip if this machine already replied on the thread
+    // (protects against duplicate uploads after a supervisor restart).
+    const existingReplies = await readOwnerThreadReplies(raw, msg.id, {
+      limit: 10,
+    })
+    const alreadyAnsweredOnBoard = existingReplies.some((reply) => {
+      const pageFrame = extractValidatedBlockData(
+        reply,
+        'glade.session-transcript-page',
+        gladeSessionTranscriptPageSchema,
+      )
+      return (
+        pageFrame !== null &&
+        pageFrame.requestId === req.requestId &&
+        pageFrame.machineId === opts.machineId
+      )
+    })
+    if (alreadyAnsweredOnBoard) {
+      opts.answeredRequestIds.add(req.requestId)
+      answeredMap.set(req.requestId, nowMs)
+      continue
+    }
 
     let replyPayload: GladeSessionTranscriptPageV1
     let replyAttachments: readonly UploadedAttachmentRef[] | undefined
@@ -984,7 +1429,10 @@ export async function handlePendingSessionRpcRequests(
           requestId: req.requestId,
           machineId: opts.machineId,
           status: res.status === 'refused' ? 'refused' : 'error',
-          error: res.reason,
+          error:
+            res.status === 'refused'
+              ? 'refused'
+              : toSafeRpcErrorCode(res.reason),
           respondedAt: new Date(nowMs).toISOString(),
         }
       } else {
@@ -1001,7 +1449,9 @@ export async function handlePendingSessionRpcRequests(
         } else {
           const compressed = gzipSync(Buffer.from(serialized, 'utf8'))
           const uploaded =
-            compressed.byteLength <= MAX_COMPRESSED_ATTACHMENT_BYTES
+            compressed.byteLength <= MAX_COMPRESSED_ATTACHMENT_BYTES &&
+            Buffer.byteLength(serialized, 'utf8') <=
+              MAX_UNCOMPRESSED_ATTACHMENT_BYTES
               ? await uploadTranscriptAttachment(
                   raw,
                   `${req.requestId}.json.gz`,
@@ -1043,11 +1493,11 @@ export async function handlePendingSessionRpcRequests(
                 'utf8',
               ) > MAX_INLINE_PAGE_BYTES
             ) {
-              const only = trimmedTurns[0]!
-              trimmedTurns[0] = {
-                ...only,
-                text: `${only.text.slice(0, 4096)}… [truncated]`,
-              }
+              trimmedTurns[0] = trimSingleTurnToFit(
+                scrubbed,
+                trimmedTurns[0]!,
+                MAX_INLINE_PAGE_BYTES,
+              )
             }
             replyPayload = {
               requestId: req.requestId,
@@ -1070,6 +1520,9 @@ export async function handlePendingSessionRpcRequests(
       noSync: true,
       ...(replyAttachments ? { attachments: [...replyAttachments] } : {}),
     })
+    opts.answeredRequestIds.add(req.requestId)
+    answeredMap.set(req.requestId, nowMs)
+    handled += 1
   }
   return handled
 }

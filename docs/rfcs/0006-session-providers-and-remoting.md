@@ -1,5 +1,5 @@
 ---
-stage: available
+stage: recommended
 ---
 
 # RFC 0006: Portable Session Providers and Board-Mediated Remoting
@@ -344,20 +344,12 @@ Normalizing heterogeneous transcripts into `TranscriptTurn` records is intention
 
 The outbound-only supervisor loop, TTL-bounded presence snapshots, and owner-account verification carry forward `glade-board`'s worker presence and `glade.fleet-update@1` control model. Wire schemas build on [RFC 0004](0004-board-protocols.md) (`defineProtocol`), oversized transcript pages reuse the Board attachment contract from [RFC 0005](0005-worktree-checkpoints.md), and session-to-delegation nesting connects to `origin.sessionId` in [RFC 0007](0007-read-to-settle-and-delegation-provenance.md).
 
-## Stage 4 Promotion Gates (Remaining Before `recommended`)
+## Unresolved Questions
 
-An independent colleague security audit identified concrete wire-privacy and hardening gates that must land before promoting this RFC from `available` to `recommended`:
-
-| Gate | Requirement |
-| --- | --- |
-| **Rust-side full-surface scrubbing** | Move the canonical scrubber into `glade-worker` before field truncation; fix PKCS#8 (`BEGIN PRIVATE KEY`) and unterminated PEM blocks with bounded spans; add AWS, GCP, Azure, URL basic-auth, JWT, `github_pat_`, Stripe, GitLab/npm/HF, Slack, JSON `authorization`, and labeled-secret patterns; cover `work`, `question`, `meta`, and presence; keep TypeScript send/receive scrubbing as a backstop. |
-| **Tiered presence & tombstone** | At `share = "summaries"`, withhold `summary`, `statusDetail`, and non-`org/repo` directory names; publish an empty tombstone (`sessions: [], ttlMs: 1000`) when `[sessions].share` downgrades to `"off"`. |
-| **Remote schema validation & bounded gunzip** | Validate every consumed `sessions/*` frame with Standard Schema (`version === 1`), order and expire by server `msg.createdAt` (fail closed if absent), verify `s.ref.machineId === record.machineId` and `page.ref === requestedRef`, enforce attachment `compressedBytes` (`<= 2 MiB`), and bound `gunzipSync` with `maxOutputLength` (`<= 16 MiB`, exact `uncompressedBytes`). |
-| **Read-path & argv hardening** | Enforce discovery exclusions (`is_readable`) on `sessions read` so worker, subagent, and archived IDs cannot be fetched by ID; pass `--` before positional args in TypeScript and reject `-`-prefixed positionals in Rust; map RPC errors to fixed codes instead of forwarding stderr; cap full-file `idx:` reads (`<= 64 MiB`). |
-| **Dead-flag & triage hygiene** | Retire the no-op `includeActivity` privacy claim, key `readTriageMap` by full `SessionRef` (`machineId:host:nativeId`), check existing thread replies to bound `answeredRequestIds`, and reconcile local `board:client` `requirePerson` handling. |
+None. All Stage 4 security and wire-privacy gates (Rust parse-time scrubbing before truncation across all fields and extended token/PEM patterns, tiered presence with `off` tombstones, Standard Schema frame validation with server `createdAt` ordering, bounded attachment decompression, `is_readable` read-path parity, `--` argv hardening, fixed RPC error codes, Board-backed RPC idempotency, and full `SessionRef` triage keying) have landed.
 
 ## Future Possibilities
 
-The immediate follow-up is a dedicated RFC for agent-facing MCP session tools (`session_list` and `session_read`), covering local secret scrubbing, untrusted-transcript prompt-injection framing, fixed worker fencing (`GLADE_DESKTOP_SHIM_SOCKET`), and explicit policy for agent-initiated remote reads.
+The immediate follow-up is [RFC 0010](0010-agent-mcp-session-tools.md) for agent-facing MCP session tools (`session_list` and `session_read`), covering explicit `[sessions].agent_reads` opt-in via `raw.as('session-reader')`, untrusted-transcript payload caps and factual taint provenance, and multi-signal delegated-worker fencing.
 
 Longer term, dynamic host membership can replace static provider precedence using Board as a rendezvous bus with human-in-the-loop conflict surfacing, safe harness write protocols can layer `reply` and `approvals` onto this read-only base, and `sessions/rpc` can adopt automatic TTL expiry or owner-initiated pruning as soon as `@vercel/board` exposes retention controls.

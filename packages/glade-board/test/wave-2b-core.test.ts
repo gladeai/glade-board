@@ -670,7 +670,10 @@ describe('Wave 2B Core: strict owner-only board/records verification', () => {
         ['mac:remote-owner'],
       )
       const triage = await bridge.readTriageMap!()
-      assert.deepEqual([...triage.keys()], ['codex:owner-triage'])
+      assert.deepEqual(
+        [...triage.keys()],
+        ['mac:remote-owner:codex:owner-triage'],
+      )
     } finally {
       await srv.close()
     }
