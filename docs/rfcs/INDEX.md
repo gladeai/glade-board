@@ -4,16 +4,13 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 1 | 0 | 2 | 5 | 0 |
-
-## Proposals (Stage 1)
-
-- [0010: Agent-Facing MCP Session Tools](0010-agent-mcp-session-tools.md)
+| 2 | 0 | 0 | 3 | 5 | 0 |
 
 ## Available (Stage 3)
 
 - [0008: Lease-Bound Desktop Grants and Human Handoff](0008-lease-bound-desktop-grants-and-human-handoff.md)
 - [0009: Host-Session and Local Resource Lifecycle](0009-host-session-and-local-resource-lifecycle.md)
+- [0010: Agent-Facing MCP Session Tools](0010-agent-mcp-session-tools.md)
 
 ## Ideas (Stage 0)
 

@@ -319,10 +319,36 @@ export const GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA =
   'glade.session-transcript-page@1' as const
 export const GLADE_SESSION_TRIAGE_SCHEMA = 'glade.session-triage@1' as const
 
+export type SessionShareMode = 'off' | 'summaries' | 'transcripts'
+
+export const SESSION_READER_PROFILE = 'session-reader' as const
+
+const SESSION_SHARE_ORDER: Readonly<Record<SessionShareMode, number>> = {
+  off: 0,
+  summaries: 1,
+  transcripts: 2,
+}
+
+export function minSessionShareMode(
+  a: SessionShareMode,
+  b: SessionShareMode,
+): SessionShareMode {
+  return SESSION_SHARE_ORDER[a] <= SESSION_SHARE_ORDER[b] ? a : b
+}
+
+export interface SessionTranscriptRequesterV1 {
+  readonly kind: 'agent'
+  readonly host?: string | undefined
+  readonly machineId?: string | undefined
+  readonly sessionId?: string | undefined
+}
+
 export interface GladeSessionsV1 {
   readonly machineId: string
   readonly publishedAt: string
   readonly ttlMs: number
+  /** Effective remote agent policy (`min(share, agentReads)`). Absent -> 'off'. */
+  readonly agentReads?: SessionShareMode | undefined
   readonly sessions: readonly WireSessionSummary[]
 }
 
@@ -335,6 +361,8 @@ export interface GladeSessionTranscriptRequestV1 {
   readonly before?: string | undefined
   readonly after?: string | undefined
   readonly includeActivity?: boolean | undefined
+  /** Self-asserted, audit-only metadata stamped by `session-reader` MCP clients. */
+  readonly requestedBy?: SessionTranscriptRequesterV1 | undefined
   readonly requestedAt: string
 }
 
@@ -718,6 +746,10 @@ export const gladeSessionsFrameSchema = makeSchema<GladeSessionsV1>(
         minimum: MIN_SESSION_PRESENCE_TTL_MS,
         maximum: MAX_SESSION_PRESENCE_TTL_MS,
       },
+      agentReads: {
+        type: 'string',
+        enum: ['off', 'summaries', 'transcripts'],
+      },
       sessions: {
         type: 'array',
         maxItems: MAX_SESSION_PRESENCE_ITEMS,
@@ -740,6 +772,17 @@ export const gladeSessionsFrameSchema = makeSchema<GladeSessionsV1>(
       ttlMs > MAX_SESSION_PRESENCE_TTL_MS
     ) {
       return `ttlMs must be an integer between ${MIN_SESSION_PRESENCE_TTL_MS} and ${MAX_SESSION_PRESENCE_TTL_MS}.`
+    }
+    let agentReads: SessionShareMode | undefined
+    if (o.agentReads !== undefined) {
+      if (
+        o.agentReads !== 'off' &&
+        o.agentReads !== 'summaries' &&
+        o.agentReads !== 'transcripts'
+      ) {
+        return 'agentReads must be "off", "summaries", or "transcripts".'
+      }
+      agentReads = o.agentReads
     }
     if (
       !Array.isArray(o.sessions) ||
@@ -784,6 +827,7 @@ export const gladeSessionsFrameSchema = makeSchema<GladeSessionsV1>(
       machineId,
       publishedAt,
       ttlMs,
+      ...(agentReads !== undefined ? { agentReads } : {}),
       sessions: cleanSessions,
     }
   },
@@ -811,6 +855,17 @@ export const gladeSessionTranscriptRequestSchema =
         before: { type: 'string', maxLength: 128 },
         after: { type: 'string', maxLength: 128 },
         includeActivity: { type: 'boolean' },
+        requestedBy: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['kind'],
+          properties: {
+            kind: { type: 'string', enum: ['agent'] },
+            host: { type: 'string', minLength: 1, maxLength: 64 },
+            machineId: { type: 'string', minLength: 1, maxLength: 128 },
+            sessionId: { type: 'string', minLength: 1, maxLength: 128 },
+          },
+        },
         requestedAt: { type: 'string', minLength: 10, maxLength: 64 },
       },
     },
@@ -858,6 +913,38 @@ export const gladeSessionTranscriptRequestSchema =
       ) {
         return 'includeActivity must be a boolean.'
       }
+      let requestedBy: SessionTranscriptRequesterV1 | undefined
+      if (o.requestedBy !== undefined) {
+        const rb = asObj(o.requestedBy)
+        if (!rb || rb.kind !== 'agent') {
+          return 'requestedBy must be an object with kind "agent".'
+        }
+        const rbHost =
+          rb.host !== undefined ? reqBoundedStr(rb, 'host', 1, 64) : undefined
+        if (rb.host !== undefined && !rbHost) {
+          return 'requestedBy.host must be 1..64 chars.'
+        }
+        const rbMachine =
+          rb.machineId !== undefined
+            ? reqBoundedStr(rb, 'machineId', 1, 128)
+            : undefined
+        if (rb.machineId !== undefined && !rbMachine) {
+          return 'requestedBy.machineId must be 1..128 chars.'
+        }
+        const rbSession =
+          rb.sessionId !== undefined
+            ? reqBoundedStr(rb, 'sessionId', 1, 128)
+            : undefined
+        if (rb.sessionId !== undefined && !rbSession) {
+          return 'requestedBy.sessionId must be 1..128 chars.'
+        }
+        requestedBy = {
+          kind: 'agent',
+          ...(rbHost ? { host: rbHost } : {}),
+          ...(rbMachine ? { machineId: rbMachine } : {}),
+          ...(rbSession ? { sessionId: rbSession } : {}),
+        }
+      }
       return {
         requestId,
         targetMachineId,
@@ -869,6 +956,7 @@ export const gladeSessionTranscriptRequestSchema =
         ...(typeof o.includeActivity === 'boolean'
           ? { includeActivity: o.includeActivity }
           : {}),
+        ...(requestedBy ? { requestedBy } : {}),
         requestedAt,
       }
     },

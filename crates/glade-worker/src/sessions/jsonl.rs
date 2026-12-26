@@ -2,7 +2,7 @@ use super::{
     scrub::{scrub_transcript_page, scrub_transcript_turn},
     types::{
         DEFAULT_READ_LIMIT, LocalTranscriptPage, ReadTranscriptOptions, TranscriptResult,
-        TranscriptTurn, epoch_ms_to_iso, now_ms, system_time_to_ms,
+        TranscriptTurn, TranscriptTurnRole, epoch_ms_to_iso, now_ms, system_time_to_ms,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,26 @@ fn format_read_error(context: &str, err: io::Error) -> String {
     } else {
         format!("{context}: {err}")
     }
+}
+
+fn filter_indexed_turns(indexed: Vec<IndexedTurn>, omit_work: bool) -> Vec<IndexedTurn> {
+    if !omit_work {
+        return indexed;
+    }
+    indexed
+        .into_iter()
+        .filter(|item| {
+            !matches!(
+                item.turn.role,
+                TranscriptTurnRole::Work | TranscriptTurnRole::Activity
+            )
+        })
+        .map(|mut item| {
+            item.turn.work = None;
+            item.turn.meta = None;
+            item
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -493,11 +513,12 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             };
         }
 
+        let omit_work = options.omit_work;
         let (mut window_start_byte, mut end_byte, mut indexed) = match self.cache.get(path) {
             Some(entry) => (
                 entry.window_start_byte,
                 entry.end_byte,
-                self.parser.snapshot(&entry.state, is_running),
+                filter_indexed_turns(self.parser.snapshot(&entry.state, is_running), omit_work),
             ),
             None => return TranscriptResult::NotFound,
         };
@@ -533,7 +554,8 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             if let Some(entry) = self.cache.get(path) {
                 window_start_byte = entry.window_start_byte;
                 end_byte = entry.end_byte;
-                indexed = self.parser.snapshot(&entry.state, is_running);
+                indexed =
+                    filter_indexed_turns(self.parser.snapshot(&entry.state, is_running), omit_work);
             }
 
             if before_cursor.is_none()
@@ -549,7 +571,10 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
                 if let Some(entry) = self.cache.get(path) {
                     window_start_byte = entry.window_start_byte;
                     end_byte = entry.end_byte;
-                    indexed = self.parser.snapshot(&entry.state, is_running);
+                    indexed = filter_indexed_turns(
+                        self.parser.snapshot(&entry.state, is_running),
+                        omit_work,
+                    );
                 }
             }
         }

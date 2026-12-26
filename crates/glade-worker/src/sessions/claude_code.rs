@@ -1764,8 +1764,9 @@ mod tests {
         assert_eq!(listed[0].model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(listed[0].title, "Refactor session discovery");
 
-        let res = provider.read_transcript("sess-ask-1", &ReadTranscriptOptions::default());
-        let TranscriptResult::Ok { page } = res else {
+        let TranscriptResult::Ok { page } =
+            provider.read_transcript("sess-ask-1", &ReadTranscriptOptions::default())
+        else {
             panic!("expected ok");
         };
         assert_eq!(page.turns.len(), 4);
@@ -1774,6 +1775,23 @@ mod tests {
         assert_eq!(page.turns[2].role, TranscriptTurnRole::Work);
         assert_eq!(page.turns[3].role, TranscriptTurnRole::Question);
         assert!(page.turns[3].question.as_ref().unwrap().pending);
+
+        // RFC 0010: omit_work drops work turns BEFORE applying limit
+        let TranscriptResult::Ok { page: no_work } = provider.read_transcript(
+            "sess-ask-1",
+            &ReadTranscriptOptions {
+                limit: Some(3),
+                omit_work: true,
+                ..Default::default()
+            },
+        ) else {
+            panic!("expected ok with omit_work");
+        };
+        assert_eq!(no_work.turns.len(), 3);
+        assert!(no_work.turns.iter().all(|t| t.role != TranscriptTurnRole::Work));
+        assert_eq!(no_work.turns[0].text, "Refactor session discovery");
+        assert_eq!(no_work.turns[1].text, "Checking files.");
+        assert_eq!(no_work.turns[2].role, TranscriptTurnRole::Question);
 
         // Traversal blocked
         assert_eq!(

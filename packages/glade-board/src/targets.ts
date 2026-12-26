@@ -73,6 +73,7 @@ export interface BoardConnectionConfig {
 
 export interface SessionSharingConfig {
   readonly share: 'off' | 'summaries' | 'transcripts'
+  readonly agentReads?: 'off' | 'summaries' | 'transcripts' | undefined
 }
 
 export type DesktopMode = 'off' | 'browser' | 'desktop'

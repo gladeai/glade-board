@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { cancellationOrigin } from './cancel.ts'
 import {
   CANONICAL_HOST_IDS,
@@ -5,12 +9,21 @@ import {
   resolveDelegationProvenance,
   resolveInspectConsumer,
 } from './provenance.ts'
-import { MAX_CANCEL_REASON } from '@gladeai/glade-board-protocol/collaboration'
-import type {
-  ProviderDiagnostic,
-  SessionRegistry,
+import {
+  MAX_CANCEL_REASON,
+  MAX_TAINT_SOURCES,
+  type TranscriptTaintV1,
+} from '@gladeai/glade-board-protocol/collaboration'
+import {
+  redactSessionSummaryForWire,
+  SESSION_READER_PROFILE,
+  type ProviderDiagnostic,
+  type SessionRef,
+  type SessionRegistry,
+  type SessionTranscriptRequesterV1,
+  type TranscriptPage,
+  type TranscriptTurn,
 } from '@gladeai/glade-board-protocol/sessions'
-import { createInterface } from 'node:readline'
 import {
   createBoardCoordinator,
   type BoardCoordinatorOptions,
@@ -20,12 +33,70 @@ import { defaultMachineId } from './presence.ts'
 import {
   createBoardSessionBridge,
   createSessionRegistry,
+  scrubTranscriptPage,
+  scrubWireSessionSummary,
 } from './sessions/registry.ts'
+
+export const MAX_MCP_TURN_CHARS = 4_000
+export const MAX_MCP_RESPONSE_CHARS = 32_000
+
+const MCP_SAFE_NATIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const MCP_SAFE_CODEX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const MCP_SAFE_CURSOR_RE = /^(?:idx|byte):\d{1,20}$/
+
+export class McpSessionTaintTracker {
+  private readonly sources: SessionRef[] = []
+  private readonly seen = new Set<string>()
+  private omitted = 0
+
+  record(
+    source: SessionRef,
+    self?: {
+      readonly machineId: string
+      readonly host?: string | undefined
+      readonly sessionId?: string | undefined
+    },
+  ): void {
+    if (
+      self?.host &&
+      self.sessionId &&
+      self.machineId === source.machineId &&
+      self.host.toLowerCase() === source.host.toLowerCase() &&
+      self.sessionId === source.nativeId
+    ) {
+      return
+    }
+    const key = `${source.machineId}:${source.host}:${source.nativeId}`
+    if (this.seen.has(key)) return
+    this.seen.add(key)
+    if (this.sources.length < MAX_TAINT_SOURCES) {
+      this.sources.push({
+        machineId: source.machineId,
+        host: source.host,
+        nativeId: source.nativeId,
+      })
+    } else {
+      this.omitted += 1
+    }
+  }
+
+  snapshot(): TranscriptTaintV1 | undefined {
+    if (this.sources.length === 0) return undefined
+    return {
+      ingestedForeignTranscript: true,
+      sources: [...this.sources],
+      ...(this.omitted > 0 ? { omittedSources: this.omitted } : {}),
+    }
+  }
+}
 
 export interface BoardMcpOptions extends BoardCoordinatorOptions {
   readonly sessionRegistry?: SessionRegistry | undefined
   readonly allowSessionTools?: boolean | undefined
   readonly env?: NodeJS.ProcessEnv | undefined
+  readonly cwd?: string | undefined
+  readonly hasGladeWorkerAncestor?: boolean | undefined
+  readonly taintTracker?: McpSessionTaintTracker | undefined
   readonly machineId?: string | undefined
 }
 
@@ -39,11 +110,119 @@ export function isDelegatedWorkerEnv(
   )
 }
 
+function normalizePathForFence(rawPath: string): string {
+  let resolved: string
+  try {
+    resolved = realpathSync(rawPath)
+  } catch {
+    resolved = resolve(rawPath)
+  }
+  const normalized = resolved.replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+export function isDelegatedWorkerCwd(
+  cwd: string = process.cwd(),
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  rootDir?: string | undefined,
+): boolean {
+  const normCwd = normalizePathForFence(cwd)
+  const lower = normCwd.toLowerCase()
+  if (
+    lower.includes('/glade-board/worktrees/') ||
+    lower.endsWith('/glade-board/worktrees') ||
+    lower.includes('/glade-board/runs/') ||
+    lower.endsWith('/glade-board/runs') ||
+    lower.includes('/gbw/') ||
+    lower.endsWith('/gbw')
+  ) {
+    return true
+  }
+  const home = rootDir?.trim() || env.GLADE_BOARD_HOME?.trim()
+  if (home) {
+    const normHome = normalizePathForFence(home)
+    for (const sub of ['worktrees', 'runs']) {
+      const prefix = `${normHome}/${sub}`
+      if (normCwd === prefix || normCwd.startsWith(`${prefix}/`)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+let cachedGladeWorkerAncestor: boolean | undefined
+
+function detectGladeWorkerAncestorProcess(): boolean {
+  if (cachedGladeWorkerAncestor !== undefined) {
+    return cachedGladeWorkerAncestor
+  }
+  if (process.platform === 'win32') {
+    cachedGladeWorkerAncestor = false
+    return false
+  }
+  try {
+    let pid = process.ppid
+    const visited = new Set<number>()
+    for (let depth = 0; depth < 12 && pid > 1 && !visited.has(pid); depth++) {
+      visited.add(pid)
+      const out = execFileSync('ps', ['-o', 'ppid=,comm=', '-p', String(pid)], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 250,
+      }).trim()
+      if (!out) break
+      const m = out.match(/^(\d+)\s+(.+)$/)
+      if (!m) break
+      const nextPpid = Number(m[1])
+      const comm = m[2]!.trim().toLowerCase()
+      if (comm.includes('glade-worker')) {
+        cachedGladeWorkerAncestor = true
+        return true
+      }
+      pid = Number.isFinite(nextPpid) ? nextPpid : 0
+    }
+  } catch {
+    // Best-effort OS process inspection: return false if unavailable.
+  }
+  cachedGladeWorkerAncestor = false
+  return false
+}
+
+export interface DelegatedWorkerFenceResult {
+  readonly fenced: boolean
+  readonly signals: readonly ('env' | 'cwd' | 'ancestor')[]
+}
+
+export function detectDelegatedWorkerFence(
+  options: Pick<
+    BoardMcpOptions,
+    'env' | 'cwd' | 'rootDir' | 'hasGladeWorkerAncestor'
+  > = {},
+): DelegatedWorkerFenceResult {
+  const env = options.env ?? process.env
+  const signals: ('env' | 'cwd' | 'ancestor')[] = []
+  if (isDelegatedWorkerEnv(env)) {
+    signals.push('env')
+  }
+  if (
+    isDelegatedWorkerCwd(options.cwd ?? process.cwd(), env, options.rootDir)
+  ) {
+    signals.push('cwd')
+  }
+  const hasAncestor =
+    options.hasGladeWorkerAncestor ?? detectGladeWorkerAncestorProcess()
+  if (hasAncestor) {
+    signals.push('ancestor')
+  }
+  return { fenced: signals.length > 0, signals }
+}
+
 function canExposeSessionTools(options: BoardMcpOptions): boolean {
-  return (
-    options.allowSessionTools ??
-    !isDelegatedWorkerEnv(options.env ?? process.env)
-  )
+  if (options.allowSessionTools !== undefined) {
+    return options.allowSessionTools
+  }
+  return !detectDelegatedWorkerFence(options).fenced
 }
 
 interface JsonRpcRequest {
@@ -366,11 +545,6 @@ const SESSION_TOOL_DEFINITIONS = [
           description:
             'Optional pagination cursor from a previous session_read response.',
         },
-        after: {
-          type: 'string',
-          description:
-            'Optional forward pagination cursor from a previous session_read response.',
-        },
         includeActivity: {
           type: 'boolean',
           description:
@@ -385,6 +559,167 @@ export function listBoardMcpTools(options: BoardMcpOptions = {}) {
   return canExposeSessionTools(options)
     ? [...TOOL_DEFINITIONS, ...SESSION_TOOL_DEFINITIONS]
     : [...TOOL_DEFINITIONS]
+}
+
+function clipText(
+  text: string,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } {
+  if (text.length <= maxChars) return { text, truncated: false }
+  const suffix = '… [truncated]'
+  const keep = Math.max(0, maxChars - suffix.length)
+  return { text: `${text.slice(0, keep)}${suffix}`, truncated: true }
+}
+
+function capMcpTranscriptTurn(
+  turn: TranscriptTurn,
+  maxTurnChars: number,
+): { readonly turn: TranscriptTurn; readonly truncated: boolean } {
+  let truncated = false
+  const clippedText = clipText(turn.text, maxTurnChars)
+  if (clippedText.truncated) truncated = true
+
+  let segments = turn.segments
+  if (segments) {
+    let remaining = maxTurnChars
+    segments = segments.map((seg) => {
+      const budget = Math.max(64, Math.min(remaining, maxTurnChars))
+      const t = clipText(seg.text, budget)
+      if (t.truncated) truncated = true
+      remaining = Math.max(0, remaining - t.text.length)
+      if (seg.quote !== undefined) {
+        const q = clipText(seg.quote, Math.max(64, Math.min(budget, 1000)))
+        if (q.truncated) truncated = true
+        return { quote: q.text, text: t.text }
+      }
+      return { text: t.text }
+    })
+  }
+
+  let work = turn.work
+  if (work) {
+    const headline = clipText(work.headline, 240)
+    if (headline.truncated) truncated = true
+    let detailBudget = Math.max(512, Math.floor(maxTurnChars / 2))
+    const steps = work.steps.map((step) => {
+      const label = clipText(step.label, 240)
+      if (label.truncated) truncated = true
+      if (step.detail !== undefined) {
+        const d = clipText(step.detail, Math.min(400, detailBudget))
+        if (d.truncated) truncated = true
+        detailBudget = Math.max(64, detailBudget - d.text.length)
+        return { ...step, label: label.text, detail: d.text }
+      }
+      return { ...step, label: label.text }
+    })
+    work = { ...work, headline: headline.text, steps }
+  }
+
+  return {
+    turn: {
+      ...turn,
+      text: clippedText.text,
+      ...(segments ? { segments } : {}),
+      ...(work ? { work } : {}),
+    },
+    truncated,
+  }
+}
+
+export function hardenMcpTranscriptPage(
+  page: TranscriptPage,
+  includeActivity: boolean,
+): {
+  readonly status: 'ok'
+  readonly untrusted: true
+  readonly source: SessionRef
+  readonly includeActivity: boolean
+  readonly truncated: boolean
+  readonly turns: readonly TranscriptTurn[]
+  readonly totalTurns?: number | undefined
+  readonly hasMore: boolean
+  readonly nextCursor?: string | undefined
+  readonly updatedAt: string
+} {
+  const scrubbed = scrubTranscriptPage(page)
+  const filteredTurns = includeActivity
+    ? scrubbed.turns
+    : scrubbed.turns
+        .filter((t) => t.role !== 'work' && t.role !== 'activity')
+        .map((t) => {
+          const { work: _w, meta: _m, ...rest } = t
+          return rest
+        })
+
+  let truncated = Boolean(scrubbed.truncated)
+  const cappedTurns: TranscriptTurn[] = filteredTurns.map((t) => {
+    const res = capMcpTranscriptTurn(t, MAX_MCP_TURN_CHARS)
+    if (res.truncated) truncated = true
+    return res.turn
+  })
+
+  // Enforce MAX_MCP_RESPONSE_CHARS across serialized turns (drop oldest first, keep newest).
+  const kept = [...cappedTurns]
+  while (
+    kept.length > 1 &&
+    JSON.stringify(kept).length > MAX_MCP_RESPONSE_CHARS
+  ) {
+    kept.shift()
+    truncated = true
+  }
+  if (
+    kept.length === 1 &&
+    JSON.stringify(kept).length > MAX_MCP_RESPONSE_CHARS
+  ) {
+    const newest = kept[0]!
+    const clipped = clipText(
+      newest.text,
+      Math.floor(MAX_MCP_RESPONSE_CHARS / 2),
+    )
+    kept[0] = {
+      id: newest.id,
+      role: newest.role,
+      author: newest.author,
+      at: newest.at,
+      text: clipped.text,
+    }
+    truncated = true
+  }
+
+  return {
+    status: 'ok',
+    untrusted: true,
+    source: {
+      machineId: scrubbed.ref.machineId,
+      host: scrubbed.ref.host,
+      nativeId: scrubbed.ref.nativeId,
+    },
+    includeActivity,
+    truncated,
+    turns: kept,
+    ...(scrubbed.totalTurns !== undefined
+      ? { totalTurns: scrubbed.totalTurns }
+      : {}),
+    hasMore: scrubbed.hasMore,
+    ...(scrubbed.nextCursor !== undefined
+      ? { nextCursor: scrubbed.nextCursor }
+      : {}),
+    updatedAt: scrubbed.updatedAt,
+  }
+}
+
+function resolveMcpRequester(
+  localMachineId: string,
+  env: Readonly<Record<string, string | undefined>>,
+): SessionTranscriptRequesterV1 {
+  const host = normalizeOriginHost(env.GLADE_ORIGIN_HOST)
+  const sessionId = env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
+  return {
+    kind: 'agent',
+    machineId: localMachineId,
+    ...(host ? { host } : {}),
+    ...(sessionId ? { sessionId } : {}),
+  }
 }
 
 async function resolveMcpSessionRegistry(
@@ -404,6 +739,7 @@ async function resolveMcpSessionRegistry(
     }
   }
 
+  const env = options.env ?? process.env
   const diagnostics: ProviderDiagnostic[] = []
   let remoteBridge: ReturnType<typeof createBoardSessionBridge> | undefined
   if (!localOnly) {
@@ -414,7 +750,10 @@ async function resolveMcpSessionRegistry(
       })
       if (status.url) {
         const { raw } = connectBoardAtUrl(status.url)
-        remoteBridge = createBoardSessionBridge(raw)
+        remoteBridge = createBoardSessionBridge(raw, {
+          requestProfile: SESSION_READER_PROFILE,
+          requestedBy: resolveMcpRequester(localMachineId, env),
+        })
       }
     } catch (err) {
       diagnostics.push({
@@ -439,6 +778,8 @@ export async function handleBoardMcpToolCall(
   args: Record<string, unknown>,
   options: BoardMcpOptions = {},
 ): Promise<unknown> {
+  const env = options.env ?? process.env
+
   if (name === 'session_list' || name === 'session_read') {
     if (!canExposeSessionTools(options)) {
       return {
@@ -518,6 +859,9 @@ export async function handleBoardMcpToolCall(
           return true
         })
         .slice(0, limit)
+        // RFC 0010 (C8 / B3): omit local filesystem paths after internal project
+        // matching and scrub every summary field as a defense-in-depth backstop.
+        .map((s) => scrubWireSessionSummary(redactSessionSummaryForWire(s)))
       return {
         localMachineId,
         count: filtered.length,
@@ -526,15 +870,24 @@ export async function handleBoardMcpToolCall(
       }
     }
 
+    if ('after' in args && args.after !== undefined) {
+      return {
+        status: 'refused',
+        code: 'invalid_arguments',
+        message:
+          'The "after" forward cursor is not supported by session_read; use "before" for backward pagination.',
+      }
+    }
     const host =
       typeof args.host === 'string' ? normalizeOriginHost(args.host) : undefined
     const nativeId =
       typeof args.nativeId === 'string' ? args.nativeId.trim() : ''
-    if (!host || !nativeId) {
+    const idRe = host === 'codex' ? MCP_SAFE_CODEX_ID_RE : MCP_SAFE_NATIVE_ID_RE
+    if (!host || !nativeId || !idRe.test(nativeId)) {
       return {
         status: 'refused',
         code: 'invalid_arguments',
-        message: 'session_read requires non-empty host and nativeId.',
+        message: 'session_read requires a valid host and nativeId.',
       }
     }
     const requestedMachineId =
@@ -549,25 +902,75 @@ export async function handleBoardMcpToolCall(
       typeof args.before === 'string' && args.before.trim().length > 0
         ? args.before.trim()
         : undefined
-    const after =
-      typeof args.after === 'string' && args.after.trim().length > 0
-        ? args.after.trim()
-        : undefined
+    if (before !== undefined && !MCP_SAFE_CURSOR_RE.test(before)) {
+      return {
+        status: 'refused',
+        code: 'invalid_arguments',
+        message: 'session_read received a malformed "before" cursor.',
+      }
+    }
     const includeActivity = args.includeActivity === true
 
     const localMachineId = options.machineId ?? defaultMachineId()
     const targetMachineId = requestedMachineId ?? localMachineId
     const localOnly = targetMachineId === localMachineId
     const { registry } = await resolveMcpSessionRegistry(options, localOnly)
-    return registry.readTranscript(
+    const res = await registry.readTranscript(
       { machineId: targetMachineId, host, nativeId },
       {
         limit,
         ...(before ? { before } : {}),
-        ...(after ? { after } : {}),
         includeActivity,
       },
     )
+
+    if (res.status === 'ok') {
+      const envelope = hardenMcpTranscriptPage(res.page, includeActivity)
+      options.taintTracker?.record(envelope.source, {
+        machineId: localMachineId,
+        host: normalizeOriginHost(env.GLADE_ORIGIN_HOST),
+        sessionId: env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined,
+      })
+      return envelope
+    }
+    if (res.status === 'not_found') {
+      return {
+        status: 'not_found',
+        code: 'not_found',
+        message: 'Session not found or excluded from session reads.',
+      }
+    }
+    if (res.status === 'offline') {
+      return {
+        status: 'offline',
+        code: 'offline',
+        message: res.reason,
+      }
+    }
+    if (res.status === 'refused') {
+      const code =
+        res.reason === 'agent_reads_disabled' || res.reason === 'rate_limited'
+          ? res.reason
+          : 'refused'
+      return {
+        status: 'refused',
+        code,
+        message:
+          code === 'agent_reads_disabled'
+            ? 'Remote agent reads are disabled on the target machine (set [sessions].agent_reads = "transcripts" in targets.toml to opt in).'
+            : code === 'rate_limited'
+              ? 'Target machine rate-limited agent session_read requests; retry shortly.'
+              : res.reason,
+      }
+    }
+    return {
+      status: 'error',
+      code:
+        res.reason === 'invalid_cursor' || res.reason === 'too_large'
+          ? res.reason
+          : 'read_failed',
+      message: 'Failed to read session transcript.',
+    }
   }
 
   const coordinator = createBoardCoordinator(options)
@@ -636,12 +1039,14 @@ export async function handleBoardMcpToolCall(
           remediation: provenance.remediation,
         }
       }
+      const transcriptTaint = options.taintTracker?.snapshot()
       return coordinator.delegate({
         project: String(args.project ?? ''),
         colleague: String(args.colleague ?? ''),
         summary: String(args.summary ?? ''),
         origin: provenance.origin,
         reviewer: provenance.reviewer,
+        ...(transcriptTaint ? { transcriptTaint } : {}),
         workspace:
           typeof args.workspace === 'string' ? args.workspace : undefined,
         workspaceMode,
@@ -717,6 +1122,7 @@ export async function handleBoardMcpToolCall(
         typeof args.originSessionId === 'string' && args.originSessionId.trim()
           ? args.originSessionId.trim()
           : process.env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
+      const transcriptTaint = options.taintTracker?.snapshot()
       return coordinator.review({
         threadId: String(args.threadId ?? ''),
         verdictMessageId: String(args.verdictMessageId ?? ''),
@@ -725,6 +1131,7 @@ export async function handleBoardMcpToolCall(
           | 'rejected'
           | 'needs_followup',
         notes: String(args.notes ?? ''),
+        ...(transcriptTaint ? { transcriptTaint } : {}),
         followUpSummary:
           typeof args.followUpSummary === 'string'
             ? args.followUpSummary
@@ -763,6 +1170,10 @@ export async function handleBoardMcpToolCall(
 export async function runBoardMcpServer(
   options: BoardMcpOptions = {},
 ): Promise<void> {
+  const effectiveOptions: BoardMcpOptions = {
+    ...options,
+    taintTracker: options.taintTracker ?? new McpSessionTaintTracker(),
+  }
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
   const send = (payload: Record<string, unknown>) => {
     process.stdout.write(`${JSON.stringify(payload)}\n`)
@@ -798,7 +1209,7 @@ export async function runBoardMcpServer(
         send({
           jsonrpc: '2.0',
           id: req.id,
-          result: { tools: listBoardMcpTools(options) },
+          result: { tools: listBoardMcpTools(effectiveOptions) },
         })
       } else if (req.method === 'tools/call') {
         const params = req.params ?? {}
@@ -807,7 +1218,11 @@ export async function runBoardMcpServer(
           typeof params.arguments === 'object' && params.arguments !== null
             ? (params.arguments as Record<string, unknown>)
             : {}
-        const result = await handleBoardMcpToolCall(toolName, toolArgs, options)
+        const result = await handleBoardMcpToolCall(
+          toolName,
+          toolArgs,
+          effectiveOptions,
+        )
         send({
           jsonrpc: '2.0',
           id: req.id,

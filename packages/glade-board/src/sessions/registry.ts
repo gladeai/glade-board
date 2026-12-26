@@ -15,7 +15,9 @@ import {
   gladeSessionTriageSchema,
   MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES,
   MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES,
+  minSessionShareMode,
   redactSessionSummaryForWire,
+  SESSION_READER_PROFILE,
   SESSIONS_PRESENCE_CHANNEL,
   SESSIONS_RPC_CHANNEL,
   SESSIONS_TRIAGE_CHANNEL,
@@ -30,7 +32,9 @@ import {
   type SessionProvider,
   type SessionRef,
   type SessionRegistry,
+  type SessionShareMode,
   type SessionSummary,
+  type SessionTranscriptRequesterV1,
   type TranscriptPage,
   type TranscriptResult,
   type TranscriptTurn,
@@ -38,7 +42,11 @@ import {
 } from '@gladeai/glade-board-protocol/sessions'
 import type { ProtocolSchema } from '@gladeai/glade-board-protocol/protocol'
 import { defaultMachineId } from '../presence.ts'
-import { readOwnerChannelRecords, readOwnerThreadReplies } from '../records.ts'
+import {
+  readOwnerAndProfileChannelRecords,
+  readOwnerChannelRecords,
+  readOwnerThreadReplies,
+} from '../records.ts'
 import { runSubprocess } from '../subprocess.ts'
 import { resolveGladeWorkerBinary } from '../worker-bin.ts'
 
@@ -46,6 +54,8 @@ export const DEFAULT_SESSION_PRESENCE_TTL_MS = 5 * 60_000
 export const DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS = 15_000
 export const SESSION_PRESENCE_READ_LIMIT = 200
 export const DEFAULT_SESSION_RPC_TIMEOUT_MS = 10_000
+export const DEFAULT_AGENT_READ_RATE_LIMIT = 20
+export const DEFAULT_AGENT_READ_RATE_WINDOW_MS = 60_000
 const MAX_INLINE_PAGE_BYTES = 6 * 1024
 const MAX_BOARD_MESSAGE_CHARS = 9_200
 const MAX_COMPRESSED_ATTACHMENT_BYTES = MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES
@@ -71,6 +81,7 @@ const answeredRequestTimestamps = new WeakMap<
   Set<string>,
   Map<string, number>
 >()
+const agentReadRateTimestamps = new WeakMap<Set<string>, number[]>()
 
 export type LocalSessionProviderName =
   | 'antigravity'
@@ -806,7 +817,9 @@ export function createSessionRegistry(
         if (opts?.after) {
           args.push('--after', opts.after)
         }
-        if (opts?.includeActivity) {
+        if (opts?.includeActivity === false) {
+          args.push('--omit-work')
+        } else if (opts?.includeActivity === true) {
           args.push('--include-activity')
         }
         args.push('--', ref.host, ref.nativeId)
@@ -995,6 +1008,7 @@ export async function publishMachineSessionPresence(
     readonly machineId: string
     readonly sessions: readonly SessionSummary[]
     readonly share?: 'summaries' | 'transcripts' | undefined
+    readonly agentReads?: SessionShareMode | undefined
     readonly ttlMs?: number | undefined
     readonly lastDigest?: string | undefined
     readonly lastPublishedAtMs?: number | undefined
@@ -1010,6 +1024,10 @@ export async function publishMachineSessionPresence(
   const nowMs = opts.nowMs ?? Date.now()
   const ttlMs = opts.ttlMs ?? DEFAULT_SESSION_PRESENCE_TTL_MS
   const tier = opts.share ?? 'transcripts'
+  const effectiveAgentReads = minSessionShareMode(
+    tier,
+    opts.agentReads ?? 'off',
+  )
   const sorted = [...opts.sessions].sort((a, b) =>
     b.updatedAt.localeCompare(a.updatedAt),
   )
@@ -1024,6 +1042,7 @@ export async function publishMachineSessionPresence(
     machineId: opts.machineId,
     publishedAt: publishedAtIso,
     ttlMs,
+    agentReads: effectiveAgentReads,
     sessions: wireSessions,
   }
   let block = formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload)
@@ -1033,13 +1052,14 @@ export async function publishMachineSessionPresence(
       machineId: opts.machineId,
       publishedAt: publishedAtIso,
       ttlMs,
+      agentReads: effectiveAgentReads,
       sessions: wireSessions,
     }
     block = formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload)
   }
 
   const digest = createHash('sha256')
-    .update(JSON.stringify(wireSessions))
+    .update(JSON.stringify({ agentReads: effectiveAgentReads, wireSessions }))
     .digest('hex')
 
   const ttlNearExpiry =
@@ -1076,6 +1096,14 @@ export async function publishMachineSessionPresence(
 export interface BoardSessionBridgeOptions {
   readonly rpcTimeoutMs?: number | undefined
   readonly pollIntervalMs?: number | undefined
+  /**
+   * When set (e.g. `'session-reader'` for `glade-board mcp`), posts RPC
+   * requests via `raw.as(requestProfile)` and hides remote peers whose
+   * `agentReads` presence tag is `'off'` or absent.
+   */
+  readonly requestProfile?: string | undefined
+  /** Self-asserted, audit-only metadata stamped onto agent RPC requests. */
+  readonly requestedBy?: SessionTranscriptRequesterV1 | undefined
 }
 
 export function createBoardSessionBridge(
@@ -1084,6 +1112,9 @@ export function createBoardSessionBridge(
 ): RemoteSessionBridge {
   const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_SESSION_RPC_TIMEOUT_MS
   const pollIntervalMs = options.pollIntervalMs ?? 350
+  const requestProfile = options.requestProfile
+  const isAgentReader = Boolean(requestProfile)
+  const requestedBy = options.requestedBy
 
   return {
     async listRemoteSessions(listOpts) {
@@ -1119,6 +1150,18 @@ export function createBoardSessionBridge(
       const sessions: SessionSummary[] = []
       for (const { createdMs, data } of newestByMachine.values()) {
         if (nowMs - createdMs > data.ttlMs) continue
+        if (isAgentReader) {
+          const peerAgentReads = data.agentReads ?? 'off'
+          if (peerAgentReads === 'off') continue
+          for (const s of data.sessions) {
+            const tiered =
+              peerAgentReads === 'summaries'
+                ? redactSessionSummaryForWire(s, { tier: 'summaries' })
+                : s
+            sessions.push(scrubWireSessionSummary(tiered))
+          }
+          continue
+        }
         for (const s of data.sessions) {
           sessions.push(scrubWireSessionSummary(s))
         }
@@ -1142,9 +1185,14 @@ export function createBoardSessionBridge(
         ...(readOpts?.includeActivity !== undefined
           ? { includeActivity: readOpts.includeActivity }
           : {}),
+        ...(requestedBy ? { requestedBy } : {}),
         requestedAt: new Date().toISOString(),
       }
-      const posted = await raw.post(SESSIONS_RPC_CHANNEL, {
+      const postClient =
+        requestProfile && typeof raw.as === 'function'
+          ? raw.as(requestProfile)
+          : raw
+      const posted = await postClient.post(SESSIONS_RPC_CHANNEL, {
         text: formatBoardBlock(
           GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA,
           reqPayload,
@@ -1333,18 +1381,48 @@ export function createBoardSessionBridge(
 
 export interface ServeSessionRpcOptions {
   readonly machineId: string
-  readonly share: 'off' | 'summaries' | 'transcripts'
+  readonly share: SessionShareMode
+  /** Remote MCP agent read policy (`'off'` by default; capped at `min(share, agentReads)`). */
+  readonly agentReads?: SessionShareMode | undefined
+  /** Max `session-reader` requests per window (default 20). */
+  readonly agentReadRateLimit?: number | undefined
+  /** Sliding window duration in ms for `session-reader` rate limiting (default 60s). */
+  readonly agentReadRateWindowMs?: number | undefined
   readonly registry: SessionRegistry
   readonly answeredRequestIds: Set<string>
   readonly nowMs?: number | undefined
 }
 
+function consumeAgentReadRateSlot(
+  answeredRequestIds: Set<string>,
+  nowMs: number,
+  limit: number,
+  windowMs: number,
+): boolean {
+  let slots = agentReadRateTimestamps.get(answeredRequestIds)
+  if (!slots) {
+    slots = []
+    agentReadRateTimestamps.set(answeredRequestIds, slots)
+  }
+  const cutoff = nowMs - windowMs
+  while (slots.length > 0 && slots[0]! <= cutoff) {
+    slots.shift()
+  }
+  if (slots.length >= limit) {
+    return false
+  }
+  slots.push(nowMs)
+  return true
+}
+
 /**
  * Poll `sessions/rpc` once and answer any fresh, owner-authenticated transcript
- * requests targeting `opts.machineId`, enforcing the four RFC 0006 / fleet-update
+ * requests targeting `opts.machineId`, enforcing the RFC 0006 & RFC 0010
  * invariants:
  *   1. `msg.by.principal === ownerPrincipal` with authenticated `person` principal
- *   2. `msg.by.profile === null` (reject agent profiles)
+ *   2. Either `msg.by.profile === null` (human owner UI) or
+ *      `msg.by.profile === 'session-reader'` (MCP agent reader gated by
+ *      `min(share, agentReads) === 'transcripts'` and sliding-window rate limit)
  *   3. `msg.from === null` (reject externally synced messages)
  *   4. `msg.editedAt === null` and fresh (`<= 2 min`, server `createdAt` only)
  */
@@ -1354,13 +1432,26 @@ export async function handlePendingSessionRpcRequests(
 ): Promise<number> {
   if (opts.share === 'off') return 0
   const nowMs = opts.nowMs ?? Date.now()
+  const effectiveAgentReads = minSessionShareMode(
+    opts.share,
+    opts.agentReads ?? 'off',
+  )
+  const agentRateLimit =
+    opts.agentReadRateLimit ?? DEFAULT_AGENT_READ_RATE_LIMIT
+  const agentRateWindowMs =
+    opts.agentReadRateWindowMs ?? DEFAULT_AGENT_READ_RATE_WINDOW_MS
   const answeredMap = pruneAndGetAnsweredMap(opts.answeredRequestIds, nowMs)
-  const messages = await readOwnerChannelRecords(raw, SESSIONS_RPC_CHANNEL, {
-    limit: 30,
-    requirePerson: true,
-  })
+  const records = await readOwnerAndProfileChannelRecords(
+    raw,
+    SESSIONS_RPC_CHANNEL,
+    SESSION_READER_PROFILE,
+    {
+      limit: 30,
+      requirePerson: true,
+    },
+  )
   let handled = 0
-  for (const msg of messages) {
+  for (const { msg, kind } of records) {
     const req = extractValidatedBlockData(
       msg,
       'glade.session-transcript-request',
@@ -1399,7 +1490,31 @@ export async function handlePendingSessionRpcRequests(
 
     let replyPayload: GladeSessionTranscriptPageV1
     let replyAttachments: readonly UploadedAttachmentRef[] | undefined
-    if (opts.share !== 'transcripts') {
+    if (kind === 'profile' && effectiveAgentReads !== 'transcripts') {
+      replyPayload = {
+        requestId: req.requestId,
+        machineId: opts.machineId,
+        status: 'refused',
+        error: 'agent_reads_disabled',
+        respondedAt: new Date(nowMs).toISOString(),
+      }
+    } else if (
+      kind === 'profile' &&
+      !consumeAgentReadRateSlot(
+        opts.answeredRequestIds,
+        nowMs,
+        agentRateLimit,
+        agentRateWindowMs,
+      )
+    ) {
+      replyPayload = {
+        requestId: req.requestId,
+        machineId: opts.machineId,
+        status: 'refused',
+        error: 'rate_limited',
+        respondedAt: new Date(nowMs).toISOString(),
+      }
+    } else if (opts.share !== 'transcripts') {
       replyPayload = {
         requestId: req.requestId,
         machineId: opts.machineId,
@@ -1414,7 +1529,9 @@ export async function handlePendingSessionRpcRequests(
           limit: req.limit,
           before: req.before,
           after: req.after,
-          includeActivity: req.includeActivity ?? false,
+          ...(req.includeActivity !== undefined
+            ? { includeActivity: req.includeActivity }
+            : {}),
         },
       )
       if (res.status === 'not_found') {

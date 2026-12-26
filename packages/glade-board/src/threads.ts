@@ -3,6 +3,7 @@ import type {
   AssignmentOrigin,
   AssignmentReviewer,
   ReviewDecision,
+  TranscriptTaintV1,
 } from '@gladeai/glade-board-protocol/collaboration'
 
 export type BoardThreadDisposition =
@@ -28,6 +29,7 @@ export interface BoardThreadSummary {
   readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
   readonly origin?: AssignmentOrigin | undefined
   readonly reviewer?: AssignmentReviewer | undefined
+  readonly transcriptTaint?: TranscriptTaintV1 | undefined
   readonly predecessorThreadId?: string | undefined
   readonly latestDecision?: ReviewDecision | undefined
   readonly disposition: BoardThreadDisposition
@@ -79,6 +81,7 @@ function extractAssignmentMeta(msg: {
   readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
   readonly origin?: AssignmentOrigin | undefined
   readonly reviewer?: AssignmentReviewer | undefined
+  readonly transcriptTaint?: TranscriptTaintV1 | undefined
   readonly predecessorThreadId?: string | undefined
 } {
   const blocks = Array.isArray(msg.blocks)
@@ -101,6 +104,11 @@ function extractAssignmentMeta(msg: {
           readonly label?: unknown
         }
         readonly reviewer?: unknown
+        readonly transcriptTaint?: {
+          readonly ingestedForeignTranscript?: unknown
+          readonly sources?: unknown
+          readonly omittedSources?: unknown
+        }
         readonly project?: {
           readonly name?: unknown
           readonly workspace?: unknown
@@ -135,6 +143,37 @@ function extractAssignmentMeta(msg: {
         data.reviewer === 'human' || data.reviewer === 'coordinator'
           ? data.reviewer
           : undefined
+      let transcriptTaint: TranscriptTaintV1 | undefined
+      if (
+        data.transcriptTaint?.ingestedForeignTranscript === true &&
+        Array.isArray(data.transcriptTaint.sources)
+      ) {
+        const sources = data.transcriptTaint.sources
+          .filter(
+            (s): s is { machineId: string; host: string; nativeId: string } =>
+              typeof s === 'object' &&
+              s !== null &&
+              typeof (s as { machineId?: unknown }).machineId === 'string' &&
+              typeof (s as { host?: unknown }).host === 'string' &&
+              typeof (s as { nativeId?: unknown }).nativeId === 'string',
+          )
+          .map((s) => ({
+            machineId: s.machineId,
+            host: s.host,
+            nativeId: s.nativeId,
+          }))
+        const omittedSources =
+          typeof data.transcriptTaint.omittedSources === 'number' &&
+          Number.isInteger(data.transcriptTaint.omittedSources) &&
+          data.transcriptTaint.omittedSources > 0
+            ? data.transcriptTaint.omittedSources
+            : undefined
+        transcriptTaint = {
+          ingestedForeignTranscript: true,
+          sources,
+          ...(omittedSources !== undefined ? { omittedSources } : {}),
+        }
+      }
       const colleague =
         typeof data.target?.profile === 'string' && data.target.profile.trim()
           ? data.target.profile.trim()
@@ -168,6 +207,7 @@ function extractAssignmentMeta(msg: {
             : undefined,
         ...(origin ? { origin } : {}),
         ...(reviewer ? { reviewer } : {}),
+        ...(transcriptTaint ? { transcriptTaint } : {}),
         ...(predecessorThreadId ? { predecessorThreadId } : {}),
       }
     }
@@ -594,6 +634,9 @@ export async function listBoardThreads(
         ...(meta.workspaceMode ? { workspaceMode: meta.workspaceMode } : {}),
         ...(meta.origin ? { origin: meta.origin } : {}),
         ...(meta.reviewer ? { reviewer: meta.reviewer } : {}),
+        ...(meta.transcriptTaint
+          ? { transcriptTaint: meta.transcriptTaint }
+          : {}),
         ...(meta.predecessorThreadId
           ? { predecessorThreadId: meta.predecessorThreadId }
           : {}),

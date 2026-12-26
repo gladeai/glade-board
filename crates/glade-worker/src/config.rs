@@ -192,9 +192,10 @@ pub struct ProjectPolicy {
     pub allowed_colleagues: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionShareMode {
+    #[default]
     Off,
     Summaries,
     Transcripts,
@@ -215,6 +216,8 @@ impl SessionShareMode {
 #[serde(rename_all = "camelCase")]
 pub struct SessionSharingConfig {
     pub share: SessionShareMode,
+    #[serde(default)]
+    pub agent_reads: SessionShareMode,
 }
 
 pub const DEFAULT_DESKTOP_GRANT_TTL_SECONDS: u64 = 900;
@@ -638,7 +641,21 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
                     "Invalid [sessions].share \"{share_raw}\": expected \"off\", \"summaries\", or \"transcripts\"."
                 ));
             };
-            Some(SessionSharingConfig { share })
+            let agent_reads = match sessions_table.get("agent_reads") {
+                Some(raw_val) => {
+                    let raw_str = raw_val.as_str().map(str::trim).unwrap_or("");
+                    match SessionShareMode::parse(raw_str) {
+                        Some(mode) => mode,
+                        None => {
+                            return Err(format!(
+                                "Invalid [sessions].agent_reads \"{raw_str}\": expected \"off\", \"summaries\", or \"transcripts\"."
+                            ));
+                        }
+                    }
+                }
+                None => SessionShareMode::Off,
+            };
+            Some(SessionSharingConfig { share, agent_reads })
         }
         None => None,
     };

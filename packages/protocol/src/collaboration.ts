@@ -59,10 +59,25 @@ export interface AssignmentOrigin {
 
 export type AssignmentReviewer = 'human' | 'coordinator'
 
+export const MAX_TAINT_SOURCES = 8
+
+export interface TranscriptTaintSourceV1 {
+  readonly machineId: string
+  readonly host: string
+  readonly nativeId: string
+}
+
+export interface TranscriptTaintV1 {
+  readonly ingestedForeignTranscript: true
+  readonly sources: readonly TranscriptTaintSourceV1[]
+  readonly omittedSources?: number | undefined
+}
+
 export interface GladeAssignmentV1 {
   readonly assignmentId: string
   readonly origin?: AssignmentOrigin | undefined
   readonly reviewer?: AssignmentReviewer | undefined
+  readonly transcriptTaint?: TranscriptTaintV1 | undefined
   readonly project: {
     readonly name: string
     readonly workspace?: string | undefined
@@ -181,6 +196,7 @@ export interface GladeReviewV1 {
   readonly decision: ReviewDecision
   readonly notes: string
   readonly successorAssignmentId?: string | undefined
+  readonly transcriptTaint?: TranscriptTaintV1 | undefined
 }
 
 export interface GladeCancelV1 {
@@ -213,10 +229,16 @@ type FieldSpec =
       readonly maxLength?: number | undefined
     }
   | { readonly type: 'boolean' }
+  | { readonly type: 'literalTrue' }
   | { readonly type: 'positiveInteger' }
   | { readonly type: 'enum'; readonly values: readonly string[] }
   | { readonly type: 'cancelReason' }
   | { readonly type: 'stringArray' }
+  | {
+      readonly type: 'array'
+      readonly maxItems?: number | undefined
+      readonly item: FieldSpec
+    }
   | {
       readonly type: 'object'
       readonly required?: readonly string[] | undefined
@@ -249,6 +271,8 @@ function toJsonSchema(spec: FieldSpec): Record<string, unknown> {
       }
     case 'boolean':
       return { type: 'boolean' }
+    case 'literalTrue':
+      return { type: 'boolean', const: true }
     case 'positiveInteger':
       return { type: 'integer', minimum: 1 }
     case 'enum':
@@ -257,6 +281,12 @@ function toJsonSchema(spec: FieldSpec): Record<string, unknown> {
       return { type: 'string', minLength: 1, maxLength: MAX_CANCEL_REASON }
     case 'stringArray':
       return { type: 'array', items: { type: 'string' } }
+    case 'array':
+      return {
+        type: 'array',
+        ...(spec.maxItems !== undefined ? { maxItems: spec.maxItems } : {}),
+        items: toJsonSchema(spec.item),
+      }
     case 'object': {
       const properties: Record<string, unknown> = {}
       for (const [key, prop] of Object.entries(spec.properties)) {
@@ -303,6 +333,11 @@ function validateSpec(
         issues.push({ message: 'Expected a boolean.', path })
       }
       return
+    case 'literalTrue':
+      if (value !== true) {
+        issues.push({ message: 'Expected boolean true.', path })
+      }
+      return
     case 'positiveInteger':
       if (
         typeof value !== 'number' ||
@@ -339,6 +374,21 @@ function validateSpec(
         !value.every((item) => typeof item === 'string')
       ) {
         issues.push({ message: 'Expected an array of strings.', path })
+      }
+      return
+    case 'array':
+      if (!Array.isArray(value)) {
+        issues.push({ message: 'Expected an array.', path })
+        return
+      }
+      if (spec.maxItems !== undefined && value.length > spec.maxItems) {
+        issues.push({
+          message: `Expected array of length <= ${spec.maxItems}.`,
+          path,
+        })
+      }
+      for (let i = 0; i < value.length; i++) {
+        validateSpec(spec.item, value[i], [...path, String(i)], issues)
       }
       return
     case 'object': {
@@ -418,6 +468,28 @@ const checkpointRefSpec: FieldSpec = {
   },
 }
 
+const transcriptTaintSpec: FieldSpec = {
+  type: 'object',
+  required: ['ingestedForeignTranscript', 'sources'],
+  properties: {
+    ingestedForeignTranscript: { type: 'literalTrue' },
+    sources: {
+      type: 'array',
+      maxItems: MAX_TAINT_SOURCES,
+      item: {
+        type: 'object',
+        required: ['machineId', 'host', 'nativeId'],
+        properties: {
+          machineId: { type: 'string', minLength: 1, maxLength: 128 },
+          host: { type: 'string', minLength: 1, maxLength: 64 },
+          nativeId: { type: 'string', minLength: 1, maxLength: 128 },
+        },
+      },
+    },
+    omittedSources: { type: 'positiveInteger' },
+  },
+}
+
 const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
   type: 'object',
   required: [
@@ -444,6 +516,7 @@ const assignmentBuilt = createBlockSchema<GladeAssignmentV1>({
       type: 'enum',
       values: ['human', 'coordinator'],
     },
+    transcriptTaint: transcriptTaintSpec,
     project: {
       type: 'object',
       required: ['name'],
@@ -660,6 +733,7 @@ const reviewBuilt = createBlockSchema<GladeReviewV1>({
     },
     notes: anyString,
     successorAssignmentId: nonEmptyString,
+    transcriptTaint: transcriptTaintSpec,
   },
 })
 
