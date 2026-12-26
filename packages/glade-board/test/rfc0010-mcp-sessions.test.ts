@@ -25,6 +25,7 @@ import {
   handleBoardMcpToolCall,
   hardenMcpTranscriptPage,
   isDelegatedWorkerCwd,
+  isDelegatedWorkerProcessLine,
   listBoardMcpTools,
   MAX_MCP_RESPONSE_CHARS,
   MAX_MCP_TURN_CHARS,
@@ -509,6 +510,9 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
     assert.equal(readRes.untrusted, true)
     assert.equal(readRes.includeActivity, false)
     assert.equal(readRes.truncated, true)
+    // Dropping older turns for MAX_MCP_RESPONSE_CHARS must mark hasMore=true and omit stale nextCursor
+    assert.equal(readRes.hasMore, true)
+    assert.equal(readRes.nextCursor, undefined)
     assert.deepEqual(readRes.source, {
       machineId: 'mac:Local',
       host: 'claude-code',
@@ -520,6 +524,42 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
     const newest = readRes.turns.at(-1)!
     assert.doesNotMatch(newest.text, /ghp_123456/)
     assert.match(newest.text, /\[REDACTED\]/)
+
+    // Question turns and work checklist titles are also bounded within MAX_MCP_TURN_CHARS
+    const oversizedQuestion = hardenMcpTranscriptPage(
+      {
+        ref: {
+          machineId: 'mac:Local',
+          host: 'claude-code',
+          nativeId: 'sess-q',
+        },
+        turns: [
+          {
+            id: 'q1',
+            role: 'question',
+            author: 'Agent',
+            at: nowIso,
+            text: 'Pick one',
+            question: {
+              pending: false,
+              items: Array.from({ length: 10 }, (_, idx) => ({
+                question: `Q${idx}: ${'q'.repeat(1500)}`,
+                options: ['a'.repeat(500), 'b'.repeat(500)],
+                answer: 'c'.repeat(1500),
+              })),
+            },
+          },
+        ],
+        hasMore: false,
+        updatedAt: nowIso,
+      },
+      false,
+    )
+    assert.equal(oversizedQuestion.truncated, true)
+    assert.ok(
+      JSON.stringify(oversizedQuestion.turns[0]!.question).length <=
+        MAX_MCP_TURN_CHARS + 1024,
+    )
 
     // Taint tracker recorded foreign session (and caps at MAX_TAINT_SOURCES)
     for (let i = 0; i < MAX_TAINT_SOURCES + 3; i++) {
@@ -568,6 +608,20 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
       reviewPolicy: 'independent_review',
     })
     assert.ok(!('issues' in assignCheck) || !assignCheck.issues)
+
+    // Empty transcriptTaint.sources must fail schema validation (minItems: 1)
+    const emptyTaintCheck = gladeAssignmentV1Schema['~standard'].validate({
+      assignmentId: 'assign-taint-empty',
+      origin: { kind: 'agent', host: 'codex', label: 'Fix build' },
+      reviewer: 'coordinator',
+      transcriptTaint: { ingestedForeignTranscript: true, sources: [] },
+      project: { name: 'example/app' },
+      target: { profile: 'worker-a', constraints: {} },
+      guidance: { artifactDigest: 'local', revision: 'v1' },
+      brief: { promptHash: 'sha256:abc', summary: 'Fix build' },
+      reviewPolicy: 'independent_review',
+    })
+    assert.ok('issues' in emptyTaintCheck && emptyTaintCheck.issues?.length)
 
     const reviewCheck = gladeReviewV1Schema['~standard'].validate({
       assignmentId: 'assign-taint-1',
@@ -674,6 +728,13 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
       }).some((t) => t.name === 'session_read'),
     )
 
+    // Ancestor process line matching covers both glade-worker and managed glade-board runner subcommands
+    assert.equal(isDelegatedWorkerProcessLine('/opt/bin/glade-worker codex run'), true)
+    assert.equal(isDelegatedWorkerProcessLine('/opt/bin/glade-board codex run --task t.md'), true)
+    assert.equal(isDelegatedWorkerProcessLine('/opt/bin/glade-board claude run --task t.md'), true)
+    assert.equal(isDelegatedWorkerProcessLine('/opt/bin/glade-board mcp'), false)
+    assert.equal(isDelegatedWorkerProcessLine('node /app/server.js'), false)
+
     // Ancestor process signal (even when both env and cwd are neutral)
     const ancestorFenced = detectDelegatedWorkerFence({
       env: {},
@@ -694,5 +755,26 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
     )) as { status: string; code: string }
     assert.equal(refused.status, 'refused')
     assert.equal(refused.code, 'delegated_worker_fenced')
+
+    // Fail-closed when requestProfile is configured on a Board client lacking raw.as()
+    const noAsBridge = createBoardSessionBridge({
+      raw: {
+        async post() {
+          throw new Error('must not post on unprofiled raw owner handle')
+        },
+        async read() {
+          return { messages: [] }
+        },
+      } as unknown as VercelBoard,
+      localMachineId: 'mac:Lead',
+      requestProfile: SESSION_READER_PROFILE,
+    })
+    const noAsRes = await noAsBridge.readRemoteTranscript({
+      machineId: 'win:Desktop',
+      host: 'claude-code',
+      nativeId: 'sess-1',
+    })
+    assert.equal(noAsRes.status, 'error')
+    assert.match(noAsRes.reason, /scoped profile/)
   })
 })

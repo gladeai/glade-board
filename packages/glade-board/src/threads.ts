@@ -1,9 +1,10 @@
 import type { Board as VercelBoard } from '@vercel/board'
-import type {
-  AssignmentOrigin,
-  AssignmentReviewer,
-  ReviewDecision,
-  TranscriptTaintV1,
+import {
+  MAX_TAINT_SOURCES,
+  type AssignmentOrigin,
+  type AssignmentReviewer,
+  type ReviewDecision,
+  type TranscriptTaintV1,
 } from '@gladeai/glade-board-protocol/collaboration'
 
 export type BoardThreadDisposition =
@@ -148,7 +149,7 @@ function extractAssignmentMeta(msg: {
         data.transcriptTaint?.ingestedForeignTranscript === true &&
         Array.isArray(data.transcriptTaint.sources)
       ) {
-        const sources = data.transcriptTaint.sources
+        const validSources = data.transcriptTaint.sources
           .filter(
             (s): s is { machineId: string; host: string; nativeId: string } =>
               typeof s === 'object' &&
@@ -158,20 +159,34 @@ function extractAssignmentMeta(msg: {
               typeof (s as { nativeId?: unknown }).nativeId === 'string',
           )
           .map((s) => ({
-            machineId: s.machineId,
-            host: s.host,
-            nativeId: s.nativeId,
+            machineId: s.machineId.trim(),
+            host: s.host.trim(),
+            nativeId: s.nativeId.trim(),
           }))
-        const omittedSources =
+          .filter(
+            (s) =>
+              s.machineId.length > 0 &&
+              s.host.length > 0 &&
+              s.nativeId.length > 0,
+          )
+        const sources = validSources.slice(0, MAX_TAINT_SOURCES)
+        const extraOmitted = Math.max(
+          0,
+          validSources.length - MAX_TAINT_SOURCES,
+        )
+        const baseOmitted =
           typeof data.transcriptTaint.omittedSources === 'number' &&
           Number.isInteger(data.transcriptTaint.omittedSources) &&
           data.transcriptTaint.omittedSources > 0
             ? data.transcriptTaint.omittedSources
-            : undefined
-        transcriptTaint = {
-          ingestedForeignTranscript: true,
-          sources,
-          ...(omittedSources !== undefined ? { omittedSources } : {}),
+            : 0
+        const omittedSources = baseOmitted + extraOmitted
+        if (sources.length > 0) {
+          transcriptTaint = {
+            ingestedForeignTranscript: true,
+            sources,
+            ...(omittedSources > 0 ? { omittedSources } : {}),
+          }
         }
       }
       const colleague =

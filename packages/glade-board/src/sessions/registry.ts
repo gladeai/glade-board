@@ -1188,10 +1188,13 @@ export function createBoardSessionBridge(
         ...(requestedBy ? { requestedBy } : {}),
         requestedAt: new Date().toISOString(),
       }
-      const postClient =
-        requestProfile && typeof raw.as === 'function'
-          ? raw.as(requestProfile)
-          : raw
+      if (requestProfile && typeof raw.as !== 'function') {
+        return {
+          status: 'error',
+          reason: 'Board client does not support scoped profile requests.',
+        }
+      }
+      const postClient = requestProfile ? raw.as!(requestProfile) : raw
       const posted = await postClient.post(SESSIONS_RPC_CHANNEL, {
         text: formatBoardBlock(
           GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA,

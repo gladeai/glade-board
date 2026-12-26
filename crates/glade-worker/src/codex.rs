@@ -203,6 +203,12 @@ pub fn run(
     // `-a never` and `-c` are top-level codex flags (preceding `exec`), and passing the
     // prompt over stdin (`-`) avoids Windows `.cmd` newline mangling and non-TTY hangs.
     cmd.args(["-a", "never"]);
+    for override_kv in codex_delegated_mcp_env_overrides(
+        &effective_home,
+        desktop_mcp.as_ref().map(|m| m.server_name.as_str()),
+    ) {
+        cmd.arg("-c").arg(override_kv);
+    }
     if let Some(mcp) = &desktop_mcp {
         for override_kv in mcp.codex_config_overrides() {
             cmd.arg("-c").arg(override_kv);
@@ -918,8 +924,8 @@ fn dispose_codex_session(
     codex_bin: &str,
     dry_run: bool,
 ) -> Result<Value, String> {
-    let parsed_uuid =
-        Uuid::parse_str(thread_id).map_err(|_| format!("invalid Codex thread UUID: {thread_id}"))?;
+    let parsed_uuid = Uuid::parse_str(thread_id)
+        .map_err(|_| format!("invalid Codex thread UUID: {thread_id}"))?;
     let canonical_id = parsed_uuid.to_string();
 
     let receipt_path = run_dir.join(".disposed.json");
@@ -1093,6 +1099,69 @@ fn dispose_codex_session(
     }))
 }
 
+/// Emit `-c mcp_servers.<name>.env_vars=[..., "GLADE_DELEGATED_WORKER"]`
+/// overrides for every existing stdio MCP server in `codex_home/config.toml`
+/// (skipping any server managed by `desktop_mcp`). Because Codex only forwards
+/// env vars explicitly listed in `env_vars` to stdio MCP servers, this ensures
+/// `GLADE_DELEGATED_WORKER=1` reaches user-configured `glade-board mcp`
+/// servers during delegated worker turns without defining nonexistent tables.
+pub(crate) fn codex_delegated_mcp_env_overrides(
+    codex_home: &Path,
+    skip_server: Option<&str>,
+) -> Vec<String> {
+    let config_path = codex_home.join("config.toml");
+    let raw = match fs::read_to_string(&config_path) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let parsed: toml::Value = match toml::from_str(&raw) {
+        Ok(val) => val,
+        Err(_) => return Vec::new(),
+    };
+    let Some(servers) = parsed.get("mcp_servers").and_then(|v| v.as_table()) else {
+        return Vec::new();
+    };
+    let mut overrides = Vec::new();
+    for (name, val) in servers {
+        if skip_server.is_some_and(|s| s == name) {
+            continue;
+        }
+        let Some(table) = val.as_table() else {
+            continue;
+        };
+        // Only stdio MCP servers (those with `command`) accept `env_vars`.
+        if table.get("command").is_none() {
+            continue;
+        }
+        let mut vars: Vec<String> = table
+            .get("env_vars")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !vars.iter().any(|v| v == "GLADE_DELEGATED_WORKER") {
+            vars.push("GLADE_DELEGATED_WORKER".into());
+        }
+        let key_segment = if !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            name.clone()
+        } else {
+            crate::desktop_mcp::toml_basic_string(name)
+        };
+        overrides.push(format!(
+            "mcp_servers.{key_segment}.env_vars={}",
+            crate::desktop_mcp::toml_string_array(&vars)
+        ));
+    }
+    overrides
+}
+
 #[cfg(test)]
 mod dispose_tests {
     use super::*;
@@ -1186,5 +1255,36 @@ mod dispose_tests {
         assert_eq!(repeat["outcome"], "disposed");
         assert_eq!(repeat["code"], "already_disposed");
         assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn codex_delegated_mcp_env_overrides_forwards_marker_to_stdio_servers_only() {
+        let tmp = tempdir().unwrap();
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[mcp_servers.glade-board]
+command = "glade-board"
+args = ["mcp"]
+env_vars = ["EXISTING_VAR"]
+
+[mcp_servers.remote-http]
+url = "https://example.invalid/mcp"
+
+[mcp_servers.glade-desktop]
+command = "glade-board"
+args = ["desktop-shim"]
+"#,
+        )
+        .unwrap();
+
+        let overrides = codex_delegated_mcp_env_overrides(tmp.path(), Some("glade-desktop"));
+        assert_eq!(
+            overrides,
+            vec![
+                r#"mcp_servers.glade-board.env_vars=["EXISTING_VAR","GLADE_DELEGATED_WORKER"]"#
+                    .to_string()
+            ]
+        );
     }
 }

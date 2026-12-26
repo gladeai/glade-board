@@ -153,6 +153,19 @@ export function isDelegatedWorkerCwd(
 
 let cachedGladeWorkerAncestor: boolean | undefined
 
+const GLADE_WORKER_BIN_RE = /(?:^|[/\\])glade-worker(?:\.exe)?(?:\s|$)/i
+const GLADE_BOARD_WORKER_SUBCMD_RE =
+  /(?:^|[/\\])glade-board(?:\.exe)?\s+(?:codex|claude|google|ahp|action|worker)\b/i
+
+export function isDelegatedWorkerProcessLine(cmdLine: string): boolean {
+  const trimmed = cmdLine.trim()
+  if (!trimmed) return false
+  return (
+    GLADE_WORKER_BIN_RE.test(trimmed) ||
+    GLADE_BOARD_WORKER_SUBCMD_RE.test(trimmed)
+  )
+}
+
 function detectGladeWorkerAncestorProcess(): boolean {
   if (cachedGladeWorkerAncestor !== undefined) {
     return cachedGladeWorkerAncestor
@@ -166,7 +179,7 @@ function detectGladeWorkerAncestorProcess(): boolean {
     const visited = new Set<number>()
     for (let depth = 0; depth < 12 && pid > 1 && !visited.has(pid); depth++) {
       visited.add(pid)
-      const out = execFileSync('ps', ['-o', 'ppid=,comm=', '-p', String(pid)], {
+      const out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 250,
@@ -175,8 +188,8 @@ function detectGladeWorkerAncestorProcess(): boolean {
       const m = out.match(/^(\d+)\s+(.+)$/)
       if (!m) break
       const nextPpid = Number(m[1])
-      const comm = m[2]!.trim().toLowerCase()
-      if (comm.includes('glade-worker')) {
+      const args = m[2]!.trim()
+      if (isDelegatedWorkerProcessLine(args)) {
         cachedGladeWorkerAncestor = true
         return true
       }
@@ -579,40 +592,125 @@ function capMcpTranscriptTurn(
   const clippedText = clipText(turn.text, maxTurnChars)
   if (clippedText.truncated) truncated = true
 
+  // Shared turn-wide budget for structured secondary fields (`segments`, `work`, `question`).
+  let remaining = maxTurnChars
+  const consume = (
+    text: string,
+    perFieldCap: number,
+  ): { readonly text: string; readonly kept: boolean } => {
+    const budget = Math.min(remaining, perFieldCap)
+    if (budget <= 0) {
+      if (text.length > 0) truncated = true
+      return { text: '', kept: false }
+    }
+    const res = clipText(text, budget)
+    if (res.truncated) truncated = true
+    remaining = Math.max(0, remaining - res.text.length)
+    return { text: res.text, kept: true }
+  }
+
   let segments = turn.segments
   if (segments) {
-    let remaining = maxTurnChars
-    segments = segments.map((seg) => {
-      const budget = Math.max(64, Math.min(remaining, maxTurnChars))
-      const t = clipText(seg.text, budget)
-      if (t.truncated) truncated = true
-      remaining = Math.max(0, remaining - t.text.length)
-      if (seg.quote !== undefined) {
-        const q = clipText(seg.quote, Math.max(64, Math.min(budget, 1000)))
-        if (q.truncated) truncated = true
-        return { quote: q.text, text: t.text }
+    const cappedSegments: NonNullable<TranscriptTurn['segments']>[number][] = []
+    for (const seg of segments) {
+      if (remaining <= 0) {
+        truncated = true
+        break
       }
-      return { text: t.text }
-    })
+      const quoteRes =
+        seg.quote !== undefined
+          ? consume(seg.quote, Math.min(1000, maxTurnChars))
+          : undefined
+      const textRes = consume(seg.text, maxTurnChars)
+      cappedSegments.push(
+        quoteRes && quoteRes.kept
+          ? { quote: quoteRes.text, text: textRes.text }
+          : { text: textRes.text },
+      )
+    }
+    segments = cappedSegments
   }
 
   let work = turn.work
   if (work) {
-    const headline = clipText(work.headline, 240)
-    if (headline.truncated) truncated = true
-    let detailBudget = Math.max(512, Math.floor(maxTurnChars / 2))
-    const steps = work.steps.map((step) => {
-      const label = clipText(step.label, 240)
-      if (label.truncated) truncated = true
-      if (step.detail !== undefined) {
-        const d = clipText(step.detail, Math.min(400, detailBudget))
-        if (d.truncated) truncated = true
-        detailBudget = Math.max(64, detailBudget - d.text.length)
-        return { ...step, label: label.text, detail: d.text }
+    const headline = consume(work.headline, 240)
+    const steps: NonNullable<TranscriptTurn['work']>['steps'][number][] = []
+    for (const step of work.steps) {
+      if (remaining <= 0) {
+        truncated = true
+        break
       }
-      return { ...step, label: label.text }
-    })
-    work = { ...work, headline: headline.text, steps }
+      const label = consume(step.label, 240)
+      if (step.detail !== undefined && remaining > 0) {
+        const d = consume(step.detail, 400)
+        steps.push({ ...step, label: label.text, detail: d.text })
+      } else {
+        if (step.detail !== undefined && step.detail.length > 0) {
+          truncated = true
+        }
+        const { detail: _omittedDetail, ...restStep } = step
+        steps.push({ ...restStep, label: label.text })
+      }
+    }
+    let checklist = work.checklist
+    if (checklist) {
+      const cappedChecklist: NonNullable<
+        NonNullable<TranscriptTurn['work']>['checklist']
+      >[number][] = []
+      for (const item of checklist) {
+        if (remaining <= 0) {
+          truncated = true
+          break
+        }
+        const title = consume(item.title, 240)
+        cappedChecklist.push({ ...item, title: title.text })
+      }
+      checklist = cappedChecklist
+    }
+    work = {
+      ...work,
+      headline: headline.text,
+      steps,
+      ...(checklist ? { checklist } : {}),
+    }
+  }
+
+  let question = turn.question
+  if (question) {
+    const cappedItems: NonNullable<
+      TranscriptTurn['question']
+    >['items'][number][] = []
+    for (const item of question.items) {
+      if (remaining <= 0) {
+        truncated = true
+        break
+      }
+      const q = consume(item.question, 1000)
+      const options: string[] = []
+      for (const opt of item.options) {
+        if (remaining <= 0) {
+          truncated = true
+          break
+        }
+        const clippedOpt = consume(opt, 240)
+        options.push(clippedOpt.text)
+      }
+      let answer: string | undefined
+      if (item.answer !== undefined) {
+        if (remaining > 0) {
+          answer = consume(item.answer, 1000).text
+        } else if (item.answer.length > 0) {
+          truncated = true
+        }
+      }
+      cappedItems.push({
+        ...item,
+        question: q.text,
+        options,
+        ...(answer !== undefined ? { answer } : {}),
+      })
+    }
+    question = { ...question, items: cappedItems }
   }
 
   return {
@@ -621,6 +719,7 @@ function capMcpTranscriptTurn(
       text: clippedText.text,
       ...(segments ? { segments } : {}),
       ...(work ? { work } : {}),
+      ...(question ? { question } : {}),
     },
     truncated,
   }
@@ -660,11 +759,13 @@ export function hardenMcpTranscriptPage(
 
   // Enforce MAX_MCP_RESPONSE_CHARS across serialized turns (drop oldest first, keep newest).
   const kept = [...cappedTurns]
+  let droppedOlderTurns = false
   while (
     kept.length > 1 &&
     JSON.stringify(kept).length > MAX_MCP_RESPONSE_CHARS
   ) {
     kept.shift()
+    droppedOlderTurns = true
     truncated = true
   }
   if (
@@ -686,6 +787,12 @@ export function hardenMcpTranscriptPage(
     truncated = true
   }
 
+  // If older turns were shifted out to fit MAX_MCP_RESPONSE_CHARS, scrubbed.nextCursor
+  // points before the pre-drop oldest turn and would silently skip those dropped turns.
+  // Mark hasMore = true and omit the stale cursor so callers re-read with a smaller limit.
+  const hasMore = droppedOlderTurns ? true : scrubbed.hasMore
+  const nextCursor = droppedOlderTurns ? undefined : scrubbed.nextCursor
+
   return {
     status: 'ok',
     untrusted: true,
@@ -700,10 +807,8 @@ export function hardenMcpTranscriptPage(
     ...(scrubbed.totalTurns !== undefined
       ? { totalTurns: scrubbed.totalTurns }
       : {}),
-    hasMore: scrubbed.hasMore,
-    ...(scrubbed.nextCursor !== undefined
-      ? { nextCursor: scrubbed.nextCursor }
-      : {}),
+    hasMore,
+    ...(nextCursor !== undefined ? { nextCursor } : {}),
     updatedAt: scrubbed.updatedAt,
   }
 }
@@ -712,11 +817,15 @@ function resolveMcpRequester(
   localMachineId: string,
   env: Readonly<Record<string, string | undefined>>,
 ): SessionTranscriptRequesterV1 {
-  const host = normalizeOriginHost(env.GLADE_ORIGIN_HOST)
-  const sessionId = env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
+  const rawHost = normalizeOriginHost(env.GLADE_ORIGIN_HOST)
+  const host = rawHost ? rawHost.slice(0, 64) : undefined
+  const trimmedMachine = localMachineId.trim().slice(0, 128)
+  const machineId = trimmedMachine || 'local'
+  const rawSession = env.GLADE_ORIGIN_SESSION_ID?.trim()
+  const sessionId = rawSession ? rawSession.slice(0, 128) : undefined
   return {
     kind: 'agent',
-    machineId: localMachineId,
+    machineId,
     ...(host ? { host } : {}),
     ...(sessionId ? { sessionId } : {}),
   }

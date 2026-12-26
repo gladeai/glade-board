@@ -236,6 +236,7 @@ type FieldSpec =
   | { readonly type: 'stringArray' }
   | {
       readonly type: 'array'
+      readonly minItems?: number | undefined
       readonly maxItems?: number | undefined
       readonly item: FieldSpec
     }
@@ -284,6 +285,7 @@ function toJsonSchema(spec: FieldSpec): Record<string, unknown> {
     case 'array':
       return {
         type: 'array',
+        ...(spec.minItems !== undefined ? { minItems: spec.minItems } : {}),
         ...(spec.maxItems !== undefined ? { maxItems: spec.maxItems } : {}),
         items: toJsonSchema(spec.item),
       }
@@ -381,6 +383,12 @@ function validateSpec(
         issues.push({ message: 'Expected an array.', path })
         return
       }
+      if (spec.minItems !== undefined && value.length < spec.minItems) {
+        issues.push({
+          message: `Expected array of length >= ${spec.minItems}.`,
+          path,
+        })
+      }
       if (spec.maxItems !== undefined && value.length > spec.maxItems) {
         issues.push({
           message: `Expected array of length <= ${spec.maxItems}.`,
@@ -475,6 +483,7 @@ const transcriptTaintSpec: FieldSpec = {
     ingestedForeignTranscript: { type: 'literalTrue' },
     sources: {
       type: 'array',
+      minItems: 1,
       maxItems: MAX_TAINT_SOURCES,
       item: {
         type: 'object',
