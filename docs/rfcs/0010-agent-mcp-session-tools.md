@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: available
 ---
 
 # RFC 0010: Agent-Facing MCP Session Tools

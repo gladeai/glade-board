@@ -81,6 +81,7 @@ pub(crate) fn scrub_command(cmd: &mut Command) -> Vec<String> {
         }
     }
     cmd.env("GLADE_ORIGIN_KIND", "agent");
+    cmd.env("GLADE_DELEGATED_WORKER", "1");
     stripped.sort();
     stripped
 }
@@ -107,6 +108,7 @@ where
         }
     }
     kept.insert("GLADE_ORIGIN_KIND".to_string(), "agent".to_string());
+    kept.insert("GLADE_DELEGATED_WORKER".to_string(), "1".to_string());
     stripped.sort();
     (kept, stripped)
 }
@@ -180,7 +182,11 @@ mod tests {
             kept.get("GLADE_ORIGIN_KIND").map(String::as_str),
             Some("agent")
         );
-        assert_eq!(kept.len(), 3);
+        assert_eq!(
+            kept.get("GLADE_DELEGATED_WORKER").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(kept.len(), 4);
         assert_eq!(
             stripped,
             vec!["AGY_LLM_GATEWAY_URL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]

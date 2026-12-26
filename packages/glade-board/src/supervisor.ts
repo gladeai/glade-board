@@ -95,6 +95,7 @@ export interface ActiveWorkerHandle {
 export interface ReconcileSupervisorState {
   machineName?: string | undefined
   sessionShare: SessionSharingConfig['share']
+  sessionAgentReads: NonNullable<SessionSharingConfig['agentReads']>
   doctorTargets: DoctorTargetHealth[]
   doctorDesktop?: DoctorDesktopHealth | undefined
   doctorVersion: string | undefined
@@ -218,6 +219,7 @@ export async function runSupervisedWorkers(
   const lastReadyHealth = new Map<string, DoctorTargetHealth>()
   const state: ReconcileSupervisorState = {
     sessionShare: 'off',
+    sessionAgentReads: 'off',
     doctorTargets: [],
     doctorDesktop: undefined,
     doctorVersion: undefined,
@@ -521,7 +523,9 @@ export async function runSupervisedWorkers(
       if (isShuttingDown()) return
       state.machineName = config.board?.name
       const prevSessionShare = state.sessionShare
+      const prevAgentReads = state.sessionAgentReads
       state.sessionShare = config.sessions?.share ?? 'off'
+      state.sessionAgentReads = config.sessions?.agentReads ?? 'off'
       if (state.sessionShare === 'off') {
         stopSessionPresenceWatcher()
         stopSessionRpcEvents()
@@ -540,7 +544,10 @@ export async function runSupervisedWorkers(
             })
         }
       } else {
-        if (prevSessionShare !== state.sessionShare) {
+        if (
+          prevSessionShare !== state.sessionShare ||
+          prevAgentReads !== state.sessionAgentReads
+        ) {
           lastSessionDigest = undefined
         }
         startSessionPresenceWatcher()
@@ -780,6 +787,7 @@ export async function runSupervisedWorkers(
           sessions: [...watchedSessions.values()],
           share:
             state.sessionShare === 'summaries' ? 'summaries' : 'transcripts',
+          agentReads: state.sessionAgentReads,
           lastDigest: lastSessionDigest,
           lastPublishedAtMs: lastSessionPublishedAtMs,
           minPublishIntervalMs:
@@ -922,6 +930,7 @@ export async function runSupervisedWorkers(
         machineId,
         sessions,
         share: state.sessionShare === 'summaries' ? 'summaries' : 'transcripts',
+        agentReads: state.sessionAgentReads,
         lastDigest: lastSessionDigest,
         lastPublishedAtMs: lastSessionPublishedAtMs,
       })
@@ -963,6 +972,7 @@ export async function runSupervisedWorkers(
         await handlePendingSessionRpcRequests(raw, {
           machineId,
           share: state.sessionShare,
+          agentReads: state.sessionAgentReads,
           registry: sessionRegistry,
           answeredRequestIds: answeredSessionRequests,
         })

@@ -400,6 +400,7 @@ pub struct ReadTranscriptOptions {
     pub before: Option<String>,
     pub after: Option<String>,
     pub include_activity: bool,
+    pub omit_work: bool,
 }
 
 pub fn now_ms() -> i64 {

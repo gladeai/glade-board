@@ -128,6 +128,85 @@ export function isOwnerRecord(
 }
 
 /**
+ * Verify that a raw Board message was posted under the owner's authenticated
+ * principal with an explicit named agent profile (e.g. `raw.as('session-reader')`).
+ *
+ * Checking `by.principal === owner.principal && by.profile === expectedProfile`
+ * is required because `@vercel/board` qualifies `by.actor` when posting via
+ * `.as(profile)` while preserving `by.principal` and stamping `by.profile`.
+ * Unlike `isOwnerRecord()`, this helper is only used on channels that explicitly
+ * accept a dedicated non-null agent profile (such as `sessions/rpc` agent reads).
+ */
+export function isOwnerProfileRecord(
+  msg: RawBoardRecordMessage,
+  owner: RecordOwner,
+  expectedProfile: string,
+  opts: VerifyOwnerRecordOptions = {},
+): boolean {
+  if (!owner.principal || owner.principal === 'unknown') return false
+  if (!expectedProfile) return false
+  if (msg.deleted) return false
+  if ((opts.rootOnly ?? true) && msg.re !== null && msg.re !== undefined) {
+    return false
+  }
+  if (
+    !(opts.allowEdited ?? false) &&
+    msg.editedAt !== null &&
+    msg.editedAt !== undefined
+  ) {
+    return false
+  }
+  if (msg.from !== null && msg.from !== undefined) return false
+  return (
+    msg.by?.principal === owner.principal && msg.by?.profile === expectedProfile
+  )
+}
+
+export interface ClassifiedOwnerChannelRecord {
+  readonly msg: RawBoardRecordMessage
+  readonly kind: 'owner' | 'profile'
+}
+
+/**
+ * Read root records authored either directly by the human owner (`profile: null`)
+ * or by one explicitly allowlisted owner profile (e.g. `'session-reader'`).
+ */
+export async function readOwnerAndProfileChannelRecords(
+  board: VercelBoard,
+  channel: string,
+  expectedProfile: string,
+  opts: ReadOwnerRecordsOptions = {},
+): Promise<readonly ClassifiedOwnerChannelRecord[]> {
+  const owner = await resolveRecordOwner(board, {
+    requirePerson: opts.requirePerson,
+  })
+  if (!owner) return []
+  try {
+    const page = await board
+      .channel(channel)
+      .messages(opts.limit !== undefined ? { limit: opts.limit } : undefined)
+    const messages = (page.messages ?? []) as readonly RawBoardRecordMessage[]
+    const out: ClassifiedOwnerChannelRecord[] = []
+    for (const msg of messages) {
+      const verifyOpts = {
+        rootOnly: opts.rootOnly ?? true,
+        allowEdited: opts.allowEdited ?? false,
+      }
+      if (isOwnerRecord(msg, owner.actor, verifyOpts)) {
+        out.push({ msg, kind: 'owner' })
+      } else if (
+        isOwnerProfileRecord(msg, owner, expectedProfile, verifyOpts)
+      ) {
+        out.push({ msg, kind: 'profile' })
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+/**
  * Read owner-verified root records from a Board channel. Returns an empty list
  * if owner resolution fails or the channel cannot be read.
  */
