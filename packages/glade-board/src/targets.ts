@@ -272,6 +272,62 @@ export async function resolveColleagueViaWorker(opts: {
   }
 }
 
+export interface AddDesktopStandingGrantResult {
+  readonly path: string
+  readonly id: string
+  readonly project: string
+  readonly profile?: string | undefined
+  readonly allowedOrigins: readonly string[]
+  readonly created: boolean
+}
+
+/**
+ * Authoritatively persist canonical `browser-origin` allowed origins for a
+ * project in `targets.toml` via `glade-worker config desktop-allow --json`.
+ * Invoked only on explicit local human confirmation ("Approve & remember").
+ */
+export async function addDesktopStandingGrantViaWorker(opts: {
+  readonly configPath?: string | undefined
+  readonly project: string
+  readonly origins: readonly string[]
+  readonly profile?: string | undefined
+  readonly id?: string | undefined
+  readonly binaryPath?: string | undefined
+  readonly binaryOptions?: ResolveGladeWorkerBinaryOptions | undefined
+}): Promise<AddDesktopStandingGrantResult> {
+  const path = resolveTargetsTomlPath(opts.configPath)
+  const workerBin = await resolveAuthoritativeWorkerBinary({
+    binaryPath: opts.binaryPath,
+    binaryOptions: opts.binaryOptions,
+  })
+  const args = [
+    'config',
+    'desktop-allow',
+    '--config',
+    path,
+    '--project',
+    opts.project,
+  ]
+  for (const origin of opts.origins) {
+    args.push('--origin', origin)
+  }
+  if (opts.profile && opts.profile.trim().length > 0) {
+    args.push('--profile', opts.profile.trim())
+  }
+  if (opts.id && opts.id.trim().length > 0) {
+    args.push('--id', opts.id.trim())
+  }
+  args.push('--json')
+  try {
+    const { stdout } = await execFileAsync(workerBin, args, {
+      windowsHide: true,
+    })
+    return JSON.parse(stdout) as AddDesktopStandingGrantResult
+  } catch (err) {
+    rethrowWorkerConfigError(err, 'desktop-allow')
+  }
+}
+
 export async function loadTargetsToml(
   explicitPath?: string,
   opts?: LoadTargetsConfigOptions,
