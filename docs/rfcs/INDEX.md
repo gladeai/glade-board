@@ -4,7 +4,11 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 0 | 0 | 3 | 5 | 0 |
+| 2 | 1 | 0 | 3 | 5 | 0 |
+
+## Proposals (Stage 1)
+
+- [0011: Plans and Local Automations](0011-plans-and-local-automations.md)
 
 ## Available (Stage 3)
 
