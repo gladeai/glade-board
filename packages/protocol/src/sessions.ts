@@ -16,6 +16,33 @@ export interface SessionRef {
 
 export type SessionStatus = 'running' | 'awaiting_input' | 'failed' | 'idle'
 
+export type SessionOriginKind =
+  | 'interactive'
+  | 'side_chat'
+  | 'delegated_worker'
+  | 'subagent'
+  | 'probe'
+
+export type SessionForkKind = 'side_chat' | 'bootstrap' | 'subagent' | 'delegate'
+
+export interface LocalSessionRef {
+  readonly host: string
+  readonly nativeId: string
+  readonly machineId?: string | undefined
+}
+
+export interface LocalSessionLineage {
+  readonly parentRef?: LocalSessionRef | undefined
+  readonly continuedFromRef?: LocalSessionRef | undefined
+  readonly forkKind?: SessionForkKind | undefined
+}
+
+export interface SessionLineage {
+  readonly parentRef?: SessionRef | undefined
+  readonly continuedFromRef?: SessionRef | undefined
+  readonly forkKind?: SessionForkKind | undefined
+}
+
 export interface SessionCapabilities {
   readonly transcript: boolean
   readonly stream: boolean
@@ -43,15 +70,25 @@ export interface LocalSessionSummary {
   readonly model?: string | undefined
   readonly summary?: string | undefined
   readonly capabilities: SessionCapabilities
+  /** Explicit origin classification to suppress non-interactive worker/subagent noise. */
+  readonly originKind?: SessionOriginKind | undefined
+  readonly nonInteractive?: boolean | undefined
+  /** Cross-harness continuation and fork lineage (sideChat, /bootstrap-*, subagent). */
+  readonly lineage?: LocalSessionLineage | undefined
+  /** Duration in ms of the most recent completed assistant turn (when observable). */
+  readonly lastTurnDurationMs?: number | undefined
+  /** Consecutive error/retry count since the latest user prompt (when observable). */
+  readonly errorRetryCount?: number | undefined
   /** Strictly machine-local; must be stripped before publishing onto Board. */
   readonly local?: LocalSessionMetadata | undefined
 }
 
 export interface SessionSummary extends Omit<
   LocalSessionSummary,
-  'host' | 'nativeId'
+  'host' | 'nativeId' | 'lineage'
 > {
   readonly ref: SessionRef
+  readonly lineage?: SessionLineage | undefined
 }
 
 export type WireSessionSummary = Omit<SessionSummary, 'local'>
@@ -434,6 +471,21 @@ const VALID_SESSION_STATUSES = new Set<SessionStatus>([
   'idle',
 ])
 
+const VALID_ORIGIN_KINDS = new Set<SessionOriginKind>([
+  'interactive',
+  'side_chat',
+  'delegated_worker',
+  'subagent',
+  'probe',
+])
+
+const VALID_FORK_KINDS = new Set<SessionForkKind>([
+  'side_chat',
+  'bootstrap',
+  'subagent',
+  'delegate',
+])
+
 const VALID_TURN_ROLES = new Set<TranscriptTurnRole>([
   'user',
   'assistant',
@@ -526,6 +578,55 @@ function isValidWireSessionSummary(
   if (
     so.model !== undefined &&
     (typeof so.model !== 'string' || so.model.length > 128)
+  ) {
+    return false
+  }
+  if (
+    so.originKind !== undefined &&
+    (typeof so.originKind !== 'string' ||
+      !VALID_ORIGIN_KINDS.has(so.originKind as SessionOriginKind))
+  ) {
+    return false
+  }
+  if (
+    so.nonInteractive !== undefined &&
+    typeof so.nonInteractive !== 'boolean'
+  ) {
+    return false
+  }
+  if (so.lineage !== undefined) {
+    const lin = asObj(so.lineage)
+    if (!lin) return false
+    if (lin.parentRef !== undefined && !isValidSessionRef(lin.parentRef)) {
+      return false
+    }
+    if (
+      lin.continuedFromRef !== undefined &&
+      !isValidSessionRef(lin.continuedFromRef)
+    ) {
+      return false
+    }
+    if (
+      lin.forkKind !== undefined &&
+      (typeof lin.forkKind !== 'string' ||
+        !VALID_FORK_KINDS.has(lin.forkKind as SessionForkKind))
+    ) {
+      return false
+    }
+  }
+  if (
+    so.lastTurnDurationMs !== undefined &&
+    (typeof so.lastTurnDurationMs !== 'number' ||
+      !Number.isFinite(so.lastTurnDurationMs) ||
+      so.lastTurnDurationMs < 0)
+  ) {
+    return false
+  }
+  if (
+    so.errorRetryCount !== undefined &&
+    (typeof so.errorRetryCount !== 'number' ||
+      !Number.isInteger(so.errorRetryCount) ||
+      so.errorRetryCount < 0)
   ) {
     return false
   }
@@ -821,6 +922,43 @@ export const gladeSessionsFrameSchema = makeSchema<GladeSessionsV1>(
             ? { archive: s.capabilities.archive }
             : {}),
         },
+        ...(s.originKind !== undefined ? { originKind: s.originKind } : {}),
+        ...(s.nonInteractive !== undefined
+          ? { nonInteractive: s.nonInteractive }
+          : {}),
+        ...(s.lineage !== undefined
+          ? {
+              lineage: {
+                ...(s.lineage.parentRef !== undefined
+                  ? {
+                      parentRef: {
+                        machineId: s.lineage.parentRef.machineId,
+                        host: s.lineage.parentRef.host,
+                        nativeId: s.lineage.parentRef.nativeId,
+                      },
+                    }
+                  : {}),
+                ...(s.lineage.continuedFromRef !== undefined
+                  ? {
+                      continuedFromRef: {
+                        machineId: s.lineage.continuedFromRef.machineId,
+                        host: s.lineage.continuedFromRef.host,
+                        nativeId: s.lineage.continuedFromRef.nativeId,
+                      },
+                    }
+                  : {}),
+                ...(s.lineage.forkKind !== undefined
+                  ? { forkKind: s.lineage.forkKind }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(s.lastTurnDurationMs !== undefined
+          ? { lastTurnDurationMs: s.lastTurnDurationMs }
+          : {}),
+        ...(s.errorRetryCount !== undefined
+          ? { errorRetryCount: s.errorRetryCount }
+          : {}),
       })
     }
     return {

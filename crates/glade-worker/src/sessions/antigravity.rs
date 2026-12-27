@@ -1387,6 +1387,11 @@ impl AntigravityProvider {
             model: None,
             summary: None,
             capabilities: SessionCapabilities::READ_ONLY_LOCAL,
+            origin_kind: Some(super::types::SessionOriginKind::Interactive),
+            non_interactive: Some(false),
+            lineage: None,
+            last_turn_duration_ms: None,
+            error_retry_count: None,
             local: Some(LocalSessionMetadata {
                 cwd,
                 workspace_paths: (!workspace_paths.is_empty()).then_some(workspace_paths),

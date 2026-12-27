@@ -144,4 +144,85 @@ describe('protocol/sessions', () => {
     })
     assert.equal('issues' in okTriage, false)
   })
+
+  it('validates and preserves additive Stage 1 originKind, lineage, and turn metrics on glade.sessions@1', () => {
+    const ok = gladeSessionsFrameSchema['~standard'].validate({
+      machineId: 'mac:Studio',
+      publishedAt: '2026-12-27T00:00:00.000Z',
+      ttlMs: 60_000,
+      sessions: [
+        {
+          ref: {
+            machineId: 'mac:Studio',
+            host: 'vscode-copilot',
+            nativeId: 'sdk-side-1',
+          },
+          hostLabel: 'VS Code Copilot',
+          title: 'Side chat investigation',
+          project: 'gladeai/glade-board',
+          status: 'idle',
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          capabilities: {
+            transcript: true,
+            stream: false,
+            reply: false,
+            approvals: false,
+          },
+          originKind: 'side_chat',
+          nonInteractive: false,
+          lineage: {
+            parentRef: {
+              machineId: 'mac:Studio',
+              host: 'vscode-copilot',
+              nativeId: 'sdk-main-1',
+            },
+            continuedFromRef: {
+              machineId: 'mac:Studio',
+              host: 'antigravity',
+              nativeId: '67bfa42a-ef4a-4c12-bc26-142395ec23b7',
+            },
+            forkKind: 'side_chat',
+          },
+          lastTurnDurationMs: 4250,
+          errorRetryCount: 1,
+        },
+      ],
+    })
+    assert.equal('issues' in ok, false)
+    if (!('value' in ok)) throw new Error('expected value')
+    const s = ok.value.sessions[0]!
+    assert.equal(s.originKind, 'side_chat')
+    assert.equal(s.nonInteractive, false)
+    assert.equal(s.lineage?.parentRef?.nativeId, 'sdk-main-1')
+    assert.equal(
+      s.lineage?.continuedFromRef?.nativeId,
+      '67bfa42a-ef4a-4c12-bc26-142395ec23b7',
+    )
+    assert.equal(s.lineage?.forkKind, 'side_chat')
+    assert.equal(s.lastTurnDurationMs, 4250)
+    assert.equal(s.errorRetryCount, 1)
+
+    const badOrigin = gladeSessionsFrameSchema['~standard'].validate({
+      machineId: 'mac:Studio',
+      publishedAt: '2026-12-27T00:00:00.000Z',
+      ttlMs: 60_000,
+      sessions: [
+        {
+          ref: { machineId: 'mac:Studio', host: 'codex', nativeId: 'c1' },
+          hostLabel: 'Codex',
+          title: 'Test',
+          status: 'idle',
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          capabilities: {
+            transcript: true,
+            stream: false,
+            reply: false,
+            approvals: false,
+          },
+          originKind: 'bogus_kind',
+        },
+      ],
+    })
+    assert.ok('issues' in badOrigin && badOrigin.issues && badOrigin.issues.length > 0)
+  })
 })
