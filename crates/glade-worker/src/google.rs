@@ -122,6 +122,7 @@ struct TurnSummary {
     id: String,
     response: String,
     tool_failed: bool,
+    recovered_tool_errors: Vec<Value>,
 }
 
 fn read_turn(events_path: &Path, model: &str, previous_id: Option<&str>) -> Result<TurnSummary, String> {
@@ -132,6 +133,7 @@ fn read_turn(events_path: &Path, model: &str, previous_id: Option<&str>) -> Resu
     let mut result_response: Option<String> = None;
     let mut observed_input = false;
     let mut tool_failed = false;
+    let mut recovered_tool_errors = Vec::new();
 
     for line in reader.lines() {
         let line = line.map_err(|e| format!("failed reading events.jsonl: {e}"))?;
@@ -173,8 +175,16 @@ fn read_turn(events_path: &Path, model: &str, previous_id: Option<&str>) -> Resu
                     }
                     observed_input = true;
                 }
-                if !step["tool_info"]["error"].is_null() || !matches!(state, "ACTIVE" | "DONE") {
+                let error = &step["tool_info"]["error"];
+                if !matches!(state, "ACTIVE" | "DONE") {
                     tool_failed = true;
+                } else if !error.is_null() {
+                    // The agent observed this tool error; only the terminal
+                    // result below decides whether the turn completed.
+                    let diagnostic = json!({ "stepType": step["step_type"], "error": error });
+                    if recovered_tool_errors.last() != Some(&diagnostic) {
+                        recovered_tool_errors.push(diagnostic);
+                    }
                 }
             }
             Some("result") => {
@@ -208,6 +218,7 @@ fn read_turn(events_path: &Path, model: &str, previous_id: Option<&str>) -> Resu
         id,
         response,
         tool_failed,
+        recovered_tool_errors,
     })
 }
 
@@ -580,6 +591,8 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
             .cloned()
             .collect();
         let has_diagnostics = fs::metadata(&stderr_path).map(|m| m.len() > 0).unwrap_or(false);
+        // read_turn only returns a SUCCESS terminal result, so tool errors the
+        // agent recovered from are diagnostics, not failures.
         let ok = missing.is_empty() && !has_diagnostics && !turn.tool_failed;
 
         let mut receipt = base.clone();
@@ -592,6 +605,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
         receipt["reviewStatus"] = json!("pending");
         receipt["hasDiagnostics"] = json!(has_diagnostics);
         receipt["toolFailed"] = json!(turn.tool_failed);
+        receipt["recoveredToolErrors"] = json!(turn.recovered_tool_errors);
         receipt["missing"] = json!(missing);
         receipt["final"] = json!("final.txt");
         write_json_exclusive(&dir, "completion.json", &receipt)?;
@@ -860,6 +874,46 @@ mod tests {
         assert_eq!(summary.id, conv);
         assert_eq!(summary.response, "Reviewed cleanly.");
         assert!(!summary.tool_failed);
+        assert!(summary.recovered_tool_errors.is_empty());
+    }
+
+    #[test]
+    fn recovered_tool_errors_do_not_fail_a_completed_turn() {
+        let dir = tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let conv = "12345678-1234-1234-1234-123456789abc";
+        let tool_step = |state: &str| {
+            json!({"event":"step_update","step_update":{"conversation_id":conv,
+                "step_type":"run_command","state":state,
+                "tool_info":{"error":"exit status 1"}}})
+        };
+        let write = |steps: &[Value], result: &str| {
+            let mut lines = vec![
+                json!({"event":"init","conversation_id":conv,"init":{"model":"gemini-4-neon","permission_mode":"request-review"}}),
+                json!({"event":"step_update","step_update":{"conversation_id":conv,"step_type":"user_input","state":"DONE"}}),
+            ];
+            lines.extend_from_slice(steps);
+            lines.push(json!({"event":"result","result":{"conversation_id":conv,"status":result,"response":"Done."}}));
+            let body: Vec<_> = lines.iter().map(Value::to_string).collect();
+            fs::write(&events, body.join("\n")).unwrap();
+        };
+
+        // ACTIVE then DONE updates for one failed tool step yield one diagnostic.
+        write(&[tool_step("ACTIVE"), tool_step("DONE")], "SUCCESS");
+        let summary = read_turn(&events, "gemini-4-neon", None).unwrap();
+        assert!(!summary.tool_failed);
+        assert_eq!(
+            summary.recovered_tool_errors,
+            [json!({"stepType": "run_command", "error": "exit status 1"})]
+        );
+
+        // Abnormal step states still fail the turn.
+        write(&[tool_step("CANCELED")], "SUCCESS");
+        assert!(read_turn(&events, "gemini-4-neon", None).unwrap().tool_failed);
+
+        // Without a successful terminal result nothing is forgiven.
+        write(&[tool_step("DONE")], "ERROR");
+        assert!(read_turn(&events, "gemini-4-neon", None).is_err());
     }
 
     #[test]
