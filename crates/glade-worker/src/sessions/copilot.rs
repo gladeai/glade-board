@@ -15,14 +15,16 @@ use super::{
     },
     types::{
         DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, DiagnosticCode, ListSessionsOptions,
-        LocalSessionMetadata, LocalSessionSummary, LocalTranscriptPage, ProviderDiagnostic,
-        ReadTranscriptOptions, SessionCapabilities, SessionStatus, TranscriptResult,
-        TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta, WorkStepKind,
-        WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
-        system_time_to_ms, truncate_chars,
+        LocalSessionLineage, LocalSessionMetadata, LocalSessionRef, LocalSessionSummary,
+        LocalTranscriptPage, ProviderDiagnostic, ReadTranscriptOptions, SessionCapabilities,
+        SessionForkKind, SessionOriginKind, SessionStatus, TranscriptResult, TranscriptTurn,
+        TranscriptTurnRole, TurnStatus, WorkBlockMeta, WorkStepKind, WorkStepSummary,
+        epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms, system_time_to_ms,
+        truncate_chars,
     },
 };
 use crate::service::user_home_dir;
+use chrono::DateTime;
 use rusqlite::params;
 use serde_json::Value;
 use std::{
@@ -35,6 +37,7 @@ const AHP_SCAN_TTL_MS: i64 = 60_000;
 const AGENT_HOST_DB_TTL_MS: i64 = 15_000;
 const AHP_HEADER_READ_BYTES: u64 = 4096;
 const RUNNING_FRESHNESS_MS: i64 = 5 * 60_000;
+const TAIL_SCAN_MAX_BYTES: u64 = 262_144;
 
 #[derive(Debug, Clone)]
 struct AgentHostChatMeta {
@@ -42,6 +45,7 @@ struct AgentHostChatMeta {
     origin_kind: Option<String>,
     archived: bool,
     native_href: Option<String>,
+    parent_sdk_id: Option<String>,
 }
 
 fn default_vscode_agent_host_db_path() -> PathBuf {
@@ -86,7 +90,7 @@ fn default_vscode_agent_host_db_path() -> PathBuf {
     }
 }
 
-fn extract_owner_session_href(owner_session_uri: &str) -> Option<String> {
+fn extract_owner_session_id(owner_session_uri: &str) -> Option<String> {
     let trimmed = owner_session_uri.trim();
     let id = trimmed
         .strip_prefix("copilotcli:/")
@@ -96,6 +100,11 @@ fn extract_owner_session_href(owner_session_uri: &str) -> Option<String> {
     if !is_safe_id(id, false) {
         return None;
     }
+    Some(id.to_string())
+}
+
+fn extract_owner_session_href(owner_session_uri: &str) -> Option<String> {
+    let id = extract_owner_session_id(owner_session_uri)?;
     Some(format!("agent-host-copilotcli:/{id}"))
 }
 
@@ -103,14 +112,61 @@ fn is_raw_side_chat_summary(raw: &str) -> bool {
     raw.trim_start().starts_with("<side-chat-context>")
 }
 
+fn is_hex_uuid(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if *b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_bootstrap_antigravity_uuid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let rest = trimmed.strip_prefix("/bootstrap-antigravity-chat")?;
+    let first_ch = rest.chars().next()?;
+    if !first_ch.is_whitespace() {
+        return None;
+    }
+    let after = rest.trim_start();
+    let token = after.split_whitespace().next()?;
+    let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    if is_hex_uuid(cleaned) {
+        Some(cleaned.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 fn clean_copilot_fallback_title(raw: &str) -> String {
     let trimmed = raw.trim();
+    if is_raw_side_chat_summary(trimmed) {
+        return "Side chat".to_string();
+    }
     if let Some(rest) = trimmed.strip_prefix('/') {
-        // Strip leading slash-command token (e.g. `/bootstrap-antigravity-chat ...`)
+        // Strip leading slash-command token (e.g. `/bootstrap-antigravity-chat <uuid> ...`)
         // when meaningful trailing context exists; otherwise keep the command name.
         if let Some(space_idx) = rest.find(char::is_whitespace) {
             let after = rest[space_idx..].trim();
             if !after.is_empty() {
+                // If the first argument is a bare UUID (e.g. `/bootstrap-antigravity-chat <uuid> task`),
+                // strip it when descriptive trailing prompt text follows.
+                if let Some((first, tail)) = after.split_once(char::is_whitespace) {
+                    let tail = tail.trim();
+                    if is_hex_uuid(first.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+                        && !tail.is_empty()
+                    {
+                        return normalize_whitespace(tail);
+                    }
+                }
                 return normalize_whitespace(after);
             }
         }
@@ -456,18 +512,39 @@ impl IncrementalParser for CopilotParser {
     }
 }
 
-pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStatus, Option<String>) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopilotTailInspection {
+    pub status: SessionStatus,
+    pub status_detail: Option<String>,
+    pub last_turn_duration_ms: Option<u64>,
+    pub error_retry_count: Option<u32>,
+}
+
+fn parse_event_timestamp_ms(ev: &Value) -> Option<i64> {
+    let raw = ev.get("timestamp").and_then(Value::as_str)?;
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+pub fn inspect_copilot_tail(events_path: &Path, now: i64) -> CopilotTailInspection {
+    let idle = CopilotTailInspection {
+        status: SessionStatus::Idle,
+        status_detail: None,
+        last_turn_duration_ms: None,
+        error_retry_count: None,
+    };
     let Ok(meta) = fs::metadata(events_path) else {
-        return (SessionStatus::Idle, None);
+        return idle;
     };
     if !meta.is_file() || meta.len() == 0 {
-        return (SessionStatus::Idle, None);
+        return idle;
     }
     let size = meta.len();
     let mtime_ms = meta.modified().map(system_time_to_ms).unwrap_or(0);
-    let chunk_len = size.min(131_072);
+    let chunk_len = size.min(TAIL_SCAN_MAX_BYTES);
     let Ok(buf) = read_byte_range(events_path, size - chunk_len, chunk_len) else {
-        return (SessionStatus::Idle, None);
+        return idle;
     };
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.split('\n');
@@ -481,6 +558,9 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
     let mut in_turn = false;
     let mut shut_down = false;
     let mut last_error = false;
+    let mut turn_start_ms: Option<i64> = None;
+    let mut last_turn_duration_ms: Option<u64> = None;
+    let mut error_retry_count: u32 = 0;
 
     for raw in lines {
         let line = raw.trim();
@@ -492,12 +572,15 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
         };
         let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
         let data = ev.get("data").and_then(Value::as_object);
+        let ts_ms = parse_event_timestamp_ms(&ev);
         match ty {
             "user.message" => {
                 pending_questions.clear();
                 in_turn = true;
                 shut_down = false;
                 last_error = false;
+                error_retry_count = 0;
+                turn_start_ms = ts_ms;
             }
             "permission.requested" => {
                 let req_id = data
@@ -581,10 +664,27 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
                 in_turn = true;
                 shut_down = false;
                 last_error = false;
+                if turn_start_ms.is_none() {
+                    turn_start_ms = ts_ms;
+                }
             }
             "assistant.turn_end" => {
                 in_turn = false;
                 open_tools.clear();
+                // An orphaned ask_user cannot remain pending once the turn ended.
+                pending_questions.clear();
+                if let (Some(start), Some(end)) = (turn_start_ms.take(), ts_ms)
+                    && end >= start
+                {
+                    last_turn_duration_ms = Some((end - start) as u64);
+                }
+            }
+            "abort" => {
+                in_turn = false;
+                open_tools.clear();
+                pending_permissions.clear();
+                pending_questions.clear();
+                turn_start_ms = None;
             }
             "session.shutdown" => {
                 shut_down = true;
@@ -592,14 +692,25 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
                 open_tools.clear();
                 pending_permissions.clear();
                 pending_questions.clear();
+                turn_start_ms = None;
             }
-            "session.error" => last_error = true,
+            "session.error" => {
+                last_error = true;
+                error_retry_count = error_retry_count.saturating_add(1);
+            }
             _ => {}
         }
     }
 
+    let retry_opt = (error_retry_count > 0).then_some(error_retry_count);
+
     if let Some((_, first_q)) = pending_questions.first() {
-        return (SessionStatus::AwaitingInput, Some(first_q.clone()));
+        return CopilotTailInspection {
+            status: SessionStatus::AwaitingInput,
+            status_detail: Some(first_q.clone()),
+            last_turn_duration_ms,
+            error_retry_count: retry_opt,
+        };
     }
     if let Some((_, first_tool)) = pending_permissions.first() {
         let detail = if first_tool.is_empty() {
@@ -607,15 +718,40 @@ pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStat
         } else {
             format!("Waiting to approve {first_tool}")
         };
-        return (SessionStatus::AwaitingInput, Some(detail));
+        return CopilotTailInspection {
+            status: SessionStatus::AwaitingInput,
+            status_detail: Some(detail),
+            last_turn_duration_ms,
+            error_retry_count: retry_opt,
+        };
     }
     if last_error && !in_turn {
-        return (SessionStatus::Failed, None);
+        return CopilotTailInspection {
+            status: SessionStatus::Failed,
+            status_detail: None,
+            last_turn_duration_ms,
+            error_retry_count: retry_opt,
+        };
     }
     if (in_turn || !open_tools.is_empty()) && !shut_down && now - mtime_ms < RUNNING_FRESHNESS_MS {
-        return (SessionStatus::Running, None);
+        return CopilotTailInspection {
+            status: SessionStatus::Running,
+            status_detail: None,
+            last_turn_duration_ms,
+            error_retry_count: retry_opt,
+        };
     }
-    (SessionStatus::Idle, None)
+    CopilotTailInspection {
+        status: SessionStatus::Idle,
+        status_detail: None,
+        last_turn_duration_ms,
+        error_retry_count: retry_opt,
+    }
+}
+
+pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStatus, Option<String>) {
+    let inspected = inspect_copilot_tail(events_path, now);
+    (inspected.status, inspected.status_detail)
 }
 
 /// Resolve the local Copilot `events.jsonl` path for an AHP session URI
@@ -918,7 +1054,17 @@ impl CopilotProvider {
             return;
         };
 
-        let mut map = HashMap::new();
+        struct ParsedAgentHostRow {
+            sdk_id: String,
+            owner_uri: Option<String>,
+            origin_kind: Option<String>,
+            title: Option<String>,
+            archived: bool,
+        }
+
+        let mut parsed_rows: Vec<ParsedAgentHostRow> = Vec::new();
+        let mut owner_uri_to_primary_sdk: HashMap<String, String> = HashMap::new();
+
         for item in rows.flatten() {
             let (owner_uri, origin_json, archived_int, provider_data_json, metadata_json) = item;
             let Some(pd_str) = provider_data_json else {
@@ -955,14 +1101,50 @@ impl CopilotProvider {
                         .map(str::to_string)
                 })
             });
-            let native_href = owner_uri.as_deref().and_then(extract_owner_session_href);
+            let archived = archived_int.unwrap_or(0) != 0;
+            if !matches!(origin_kind.as_deref(), Some("sideChat" | "tool"))
+                && let Some(uri) = owner_uri.as_deref()
+            {
+                owner_uri_to_primary_sdk
+                    .entry(uri.to_string())
+                    .or_insert_with(|| sdk_id.to_string());
+            }
+            parsed_rows.push(ParsedAgentHostRow {
+                sdk_id: sdk_id.to_string(),
+                owner_uri,
+                origin_kind,
+                title,
+                archived,
+            });
+        }
+
+        let mut map = HashMap::new();
+        for row in parsed_rows {
+            let native_href = row
+                .owner_uri
+                .as_deref()
+                .and_then(extract_owner_session_href);
+            let parent_sdk_id = if row.origin_kind.as_deref() == Some("sideChat") {
+                row.owner_uri
+                    .as_deref()
+                    .and_then(|uri| {
+                        owner_uri_to_primary_sdk
+                            .get(uri)
+                            .cloned()
+                            .or_else(|| extract_owner_session_id(uri))
+                    })
+                    .filter(|parent| parent != &row.sdk_id)
+            } else {
+                None
+            };
             map.insert(
-                sdk_id.to_string(),
+                row.sdk_id,
                 AgentHostChatMeta {
-                    title,
-                    origin_kind,
-                    archived: archived_int.unwrap_or(0) != 0,
+                    title: row.title,
+                    origin_kind: row.origin_kind,
+                    archived: row.archived,
                     native_href,
+                    parent_sdk_id,
                 },
             );
         }
@@ -1222,15 +1404,22 @@ impl CopilotProvider {
         }
 
         let ah_meta = self.agent_host_meta.get(native_id);
-        if let Some(meta) = ah_meta {
-            if meta.archived
-                || matches!(meta.origin_kind.as_deref(), Some("sideChat" | "tool"))
-            {
-                return None;
-            }
+        if let Some(meta) = ah_meta
+            && (meta.archived || meta.origin_kind.as_deref() == Some("tool"))
+        {
+            return None;
         }
-        if let Some(summary) = row.summary.as_deref()
-            && is_raw_side_chat_summary(summary)
+
+        let is_side_chat = ah_meta
+            .and_then(|m| m.origin_kind.as_deref())
+            .is_some_and(|k| k == "sideChat");
+        // Drop orphaned raw `<side-chat-context>` rows that lack an agent-host.db
+        // record (no parent linkage or human title).
+        if !is_side_chat
+            && row
+                .summary
+                .as_deref()
+                .is_some_and(is_raw_side_chat_summary)
         {
             return None;
         }
@@ -1252,6 +1441,54 @@ impl CopilotProvider {
             .or_else(|| row.cwd.as_deref().map(path_basename))
             .unwrap_or_else(|| host_label.to_string());
 
+        // Extract cross-harness `/bootstrap-antigravity-chat <uuid>` lineage
+        // BEFORE title normalization strips leading slash tokens.
+        let continued_from_ag = row
+            .summary
+            .as_deref()
+            .and_then(extract_bootstrap_antigravity_uuid);
+
+        let parent_ref = if is_side_chat {
+            ah_meta
+                .and_then(|m| m.parent_sdk_id.as_ref())
+                .map(|parent_id| LocalSessionRef {
+                    host: host.to_string(),
+                    native_id: parent_id.clone(),
+                    machine_id: None,
+                })
+        } else {
+            None
+        };
+
+        let continued_from_ref = continued_from_ag.map(|uuid| LocalSessionRef {
+            host: "antigravity".to_string(),
+            native_id: uuid,
+            machine_id: None,
+        });
+
+        let lineage = if parent_ref.is_some() || continued_from_ref.is_some() || is_side_chat {
+            let fork_kind = if is_side_chat {
+                Some(SessionForkKind::SideChat)
+            } else if continued_from_ref.is_some() {
+                Some(SessionForkKind::Bootstrap)
+            } else {
+                None
+            };
+            Some(LocalSessionLineage {
+                parent_ref,
+                continued_from_ref,
+                fork_kind,
+            })
+        } else {
+            None
+        };
+
+        let origin_kind = if is_side_chat {
+            SessionOriginKind::SideChat
+        } else {
+            SessionOriginKind::Interactive
+        };
+
         let cleaned_title = ah_meta
             .and_then(|m| m.title.as_deref())
             .map(normalize_whitespace)
@@ -1266,7 +1503,7 @@ impl CopilotProvider {
         let title = scrub_and_truncate_with_ellipsis(&cleaned_title, 82);
 
         let events_path = self.state_dir.join(native_id).join("events.jsonl");
-        let (status, status_detail) = inspect_copilot_tail_status(&events_path, now);
+        let tail = inspect_copilot_tail(&events_path, now);
         let native_href = ah_meta.and_then(|m| m.native_href.clone());
 
         let local = if row.cwd.is_some() || native_href.is_some() {
@@ -1285,13 +1522,18 @@ impl CopilotProvider {
             host_label: host_label.to_string(),
             title,
             project: Some(project),
-            status,
-            status_detail,
+            status: tail.status,
+            status_detail: tail.status_detail,
             updated_at: row.updated_at.clone(),
             created_at: row.created_at.clone(),
             model: None,
             summary: None,
             capabilities: SessionCapabilities::READ_ONLY_LOCAL,
+            origin_kind: Some(origin_kind),
+            non_interactive: Some(false),
+            lineage,
+            last_turn_duration_ms: tail.last_turn_duration_ms,
+            error_retry_count: tail.error_retry_count,
             local,
         })
     }
@@ -1412,17 +1654,21 @@ impl CopilotProvider {
         if self.exclude_ids.contains(native_id) || self.delegated_session_ids.contains(native_id) {
             return false;
         }
-        if let Some(meta) = self.agent_host_meta.get(native_id)
-            && (meta.archived
-                || matches!(meta.origin_kind.as_deref(), Some("sideChat" | "tool")))
+        let ah_meta = self.agent_host_meta.get(native_id);
+        if let Some(meta) = ah_meta
+            && (meta.archived || meta.origin_kind.as_deref() == Some("tool"))
         {
             return false;
         }
+        let is_mapped_side_chat = ah_meta
+            .and_then(|m| m.origin_kind.as_deref())
+            .is_some_and(|k| k == "sideChat");
         if let Some(row) = self.row_cache.get(native_id) {
             if self.is_noise_row(row) {
                 return false;
             }
-            if let Some(summary) = row.summary.as_deref()
+            if !is_mapped_side_chat
+                && let Some(summary) = row.summary.as_deref()
                 && is_raw_side_chat_summary(summary)
             {
                 return false;
@@ -1451,7 +1697,8 @@ impl CopilotProvider {
         if self.is_noise_row(&row) {
             return false;
         }
-        if let Some(summary) = row.summary.as_deref()
+        if !is_mapped_side_chat
+            && let Some(summary) = row.summary.as_deref()
             && is_raw_side_chat_summary(summary)
         {
             return false;
@@ -1809,7 +2056,7 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO sessions VALUES ('sdk-unmapped-slash', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', '/bootstrap-antigravity-chat Clean trailing task', ?1, ?1)",
+            "INSERT INTO sessions VALUES ('sdk-unmapped-slash', '/srv/demo/glade-board', 'gladeai/glade-board', 'github', 'main', '/bootstrap-antigravity-chat 67bfa42a-ef4a-4c12-bc26-142395ec23b7 Clean trailing task', ?1, ?1)",
             params![now_iso],
         )
         .unwrap();
@@ -1864,14 +2111,30 @@ mod tests {
         )
         .with_agent_host_db_path(ah_db_path);
         let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
-        assert_eq!(listed.len(), 2, "sideChat, tool, archived, and raw side-chat-context rows must be filtered");
+        assert_eq!(
+            listed.len(),
+            3,
+            "mapped sideChat is preserved with parent lineage; tool, archived, and unmapped raw side-chat rows must be filtered"
+        );
 
         let main_sess = listed.iter().find(|s| s.native_id == "sdk-main").unwrap();
         assert_eq!(main_sess.host, "vscode-copilot");
         assert_eq!(main_sess.title, "VS Code Mode 1 and Workbench trust fixes");
+        assert_eq!(main_sess.origin_kind, Some(SessionOriginKind::Interactive));
         assert_eq!(
             main_sess.local.as_ref().and_then(|l| l.native_href.as_deref()),
             Some("agent-host-copilotcli:/owner-uuid-1")
+        );
+
+        let side_sess = listed.iter().find(|s| s.native_id == "sdk-side").unwrap();
+        assert_eq!(side_sess.host, "vscode-copilot");
+        assert_eq!(side_sess.title, "Polish VS Code extension");
+        assert_eq!(side_sess.origin_kind, Some(SessionOriginKind::SideChat));
+        let side_lineage = side_sess.lineage.as_ref().expect("side chat lineage");
+        assert_eq!(side_lineage.fork_kind, Some(SessionForkKind::SideChat));
+        assert_eq!(
+            side_lineage.parent_ref.as_ref().map(|r| (r.host.as_str(), r.native_id.as_str())),
+            Some(("vscode-copilot", "sdk-main"))
         );
 
         let slash_sess = listed
@@ -1879,9 +2142,37 @@ mod tests {
             .find(|s| s.native_id == "sdk-unmapped-slash")
             .unwrap();
         assert_eq!(slash_sess.title, "Clean trailing task");
+        let boot_lineage = slash_sess.lineage.as_ref().expect("bootstrap lineage");
+        assert_eq!(boot_lineage.fork_kind, Some(SessionForkKind::Bootstrap));
+        assert_eq!(
+            boot_lineage
+                .continued_from_ref
+                .as_ref()
+                .map(|r| (r.host.as_str(), r.native_id.as_str())),
+            Some(("antigravity", "67bfa42a-ef4a-4c12-bc26-142395ec23b7"))
+        );
 
-        // A10: sideChat, tool, and archived sessions cannot be read directly even when events.jsonl exists
-        for hidden_id in ["sdk-side", "sdk-tool", "sdk-archived"] {
+        // Mapped sideChat transcripts are readable for nested inspection.
+        let side_state = provider.state_dir.join("sdk-side");
+        fs::create_dir_all(&side_state).unwrap();
+        fs::write(
+            side_state.join("events.jsonl"),
+            json!({
+                "type": "user.message",
+                "timestamp": now_iso,
+                "data": { "content": "side chat message" }
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            provider.read_transcript("vscode-copilot", "sdk-side", &ReadTranscriptOptions::default()),
+            TranscriptResult::Ok { .. }
+        ));
+
+        // A10: tool, archived, and unmapped raw side-chat sessions cannot be read directly even when events.jsonl exists
+        for hidden_id in ["sdk-tool", "sdk-archived", "sdk-unmapped-side"] {
             let state = provider.state_dir.join(hidden_id);
             fs::create_dir_all(&state).unwrap();
             fs::write(
@@ -1901,6 +2192,63 @@ mod tests {
                 "{hidden_id} must not be readable"
             );
         }
+    }
+
+    #[test]
+    fn clears_ghost_ask_user_on_abort_and_turn_end_and_tracks_turn_metrics() {
+        let dir = tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let t0 = chrono::Utc::now() - chrono::Duration::seconds(10);
+        let t1 = t0 + chrono::Duration::milliseconds(4_250);
+        let now = now_ms();
+
+        // 1. Aborted ask_user without tool.execution_complete must resolve to Idle.
+        fs::write(
+            &events,
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"type": "user.message", "timestamp": t0.to_rfc3339(), "data": {"content": "Help"}}),
+                json!({"type": "tool.execution_start", "timestamp": t0.to_rfc3339(), "data": {"toolCallId": "call-ask-1", "toolName": "ask_user", "arguments": {"message": "Proceed?"}}}),
+                json!({"type": "abort", "timestamp": t1.to_rfc3339(), "data": {"reason": "user_initiated"}}),
+                json!({"type": "assistant.turn_end", "timestamp": t1.to_rfc3339(), "data": {}})
+            ),
+        )
+        .unwrap();
+        let res = inspect_copilot_tail(&events, now);
+        assert_eq!(res.status, SessionStatus::Idle);
+        assert_eq!(res.status_detail, None);
+
+        // 2. Orphaned ask_user followed by assistant.turn_end clears pending_questions and records turn duration.
+        fs::write(
+            &events,
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"type": "user.message", "timestamp": t0.to_rfc3339(), "data": {"content": "Run check"}}),
+                json!({"type": "session.error", "timestamp": t0.to_rfc3339(), "data": {"message": "transient retry"}}),
+                json!({"type": "tool.execution_start", "timestamp": t0.to_rfc3339(), "data": {"toolCallId": "call-ask-2", "toolName": "ask_user", "arguments": {"message": "Still there?"}}}),
+                json!({"type": "assistant.turn_end", "timestamp": t1.to_rfc3339(), "data": {}})
+            ),
+        )
+        .unwrap();
+        let res = inspect_copilot_tail(&events, now);
+        assert_eq!(res.status, SessionStatus::Idle);
+        assert_eq!(res.status_detail, None);
+        assert_eq!(res.last_turn_duration_ms, Some(4_250));
+        assert_eq!(res.error_retry_count, Some(1));
+
+        // 3. Genuine live ask_user without abort or turn_end remains AwaitingInput.
+        fs::write(
+            &events,
+            format!(
+                "{}\n{}\n",
+                json!({"type": "assistant.turn_start", "timestamp": t0.to_rfc3339(), "data": {}}),
+                json!({"type": "tool.execution_start", "timestamp": t1.to_rfc3339(), "data": {"toolCallId": "call-ask-3", "toolName": "ask_user", "arguments": {"message": "Pick a color?"}}})
+            ),
+        )
+        .unwrap();
+        let res = inspect_copilot_tail(&events, now);
+        assert_eq!(res.status, SessionStatus::AwaitingInput);
+        assert_eq!(res.status_detail.as_deref(), Some("Pick a color?"));
     }
 
     #[test]

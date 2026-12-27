@@ -47,6 +47,82 @@ impl SessionCapabilities {
     };
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOriginKind {
+    Interactive,
+    SideChat,
+    DelegatedWorker,
+    Subagent,
+    Probe,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionForkKind {
+    SideChat,
+    Bootstrap,
+    Subagent,
+    Delegate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSessionRef {
+    pub host: String,
+    pub native_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+}
+
+impl LocalSessionRef {
+    pub fn into_session_ref(self, default_machine_id: &str) -> SessionRef {
+        SessionRef {
+            machine_id: self
+                .machine_id
+                .unwrap_or_else(|| default_machine_id.to_string()),
+            host: self.host,
+            native_id: self.native_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSessionLineage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_ref: Option<LocalSessionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continued_from_ref: Option<LocalSessionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_kind: Option<SessionForkKind>,
+}
+
+impl LocalSessionLineage {
+    pub fn into_session_lineage(self, default_machine_id: &str) -> SessionLineage {
+        SessionLineage {
+            parent_ref: self
+                .parent_ref
+                .map(|r| r.into_session_ref(default_machine_id)),
+            continued_from_ref: self
+                .continued_from_ref
+                .map(|r| r.into_session_ref(default_machine_id)),
+            fork_kind: self.fork_kind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLineage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_ref: Option<SessionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continued_from_ref: Option<SessionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_kind: Option<SessionForkKind>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSessionMetadata {
@@ -79,6 +155,16 @@ pub struct LocalSessionSummary {
     pub summary: Option<String>,
     pub capabilities: SessionCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<SessionOriginKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_interactive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<LocalSessionLineage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_turn_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_retry_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalSessionMetadata>,
 }
 
@@ -100,6 +186,13 @@ impl LocalSessionSummary {
             model: self.model,
             summary: self.summary,
             capabilities: self.capabilities,
+            origin_kind: self.origin_kind,
+            non_interactive: self.non_interactive,
+            lineage: self
+                .lineage
+                .map(|lin| lin.into_session_lineage(machine_id)),
+            last_turn_duration_ms: self.last_turn_duration_ms,
+            error_retry_count: self.error_retry_count,
             local: self.local,
         }
     }
@@ -125,6 +218,16 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub capabilities: SessionCapabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<SessionOriginKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_interactive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<SessionLineage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_turn_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_retry_count: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalSessionMetadata>,
 }

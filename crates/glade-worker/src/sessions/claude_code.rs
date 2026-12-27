@@ -1602,6 +1602,11 @@ impl ClaudeCodeProvider {
                 model: meta.model,
                 summary: clean_summary,
                 capabilities: SessionCapabilities::READ_ONLY_LOCAL,
+                origin_kind: Some(super::types::SessionOriginKind::Interactive),
+                non_interactive: Some(false),
+                lineage: None,
+                last_turn_duration_ms: None,
+                error_retry_count: None,
                 local: meta.cwd.map(|c| LocalSessionMetadata {
                     cwd: Some(c.clone()),
                     workspace_paths: Some(vec![c]),

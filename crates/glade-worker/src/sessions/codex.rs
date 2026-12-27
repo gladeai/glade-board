@@ -573,6 +573,11 @@ impl CodexProvider {
             model: None,
             summary: None,
             capabilities: SessionCapabilities::READ_ONLY_LOCAL,
+            origin_kind: Some(super::types::SessionOriginKind::Interactive),
+            non_interactive: Some(false),
+            lineage: None,
+            last_turn_duration_ms: None,
+            error_retry_count: None,
             local: Some(LocalSessionMetadata {
                 cwd: row.cwd.clone(),
                 workspace_paths: row.cwd.as_ref().map(|c| vec![c.clone()]),
