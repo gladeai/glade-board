@@ -814,12 +814,14 @@ export class DesktopHandoffControlHub {
   }
 
   /**
-   * Bounded long-poll backing `desktop_wait`.
+   * Bounded long-poll backing `desktop_wait` and `desktop_request`'s optional
+   * initial wait slice.
    */
   async waitForRequest(
     attemptKey: string,
     requestId: string,
     waitMs?: number,
+    options?: { readonly minWaitMs?: number | undefined },
   ): Promise<
     | { readonly status: 'pending'; readonly retryAfterMs: number }
     | DesktopRequestSettlement
@@ -836,8 +838,15 @@ export class DesktopHandoffControlHub {
       return pending.settled
     }
 
+    const minWaitMs = Math.max(
+      1,
+      Math.min(
+        DESKTOP_MAX_WAIT_SLICE_MS,
+        options?.minWaitMs ?? DESKTOP_MIN_WAIT_SLICE_MS,
+      ),
+    )
     const clampedWait = Math.max(
-      DESKTOP_MIN_WAIT_SLICE_MS,
+      minWaitMs,
       Math.min(DESKTOP_MAX_WAIT_SLICE_MS, waitMs ?? DESKTOP_MAX_WAIT_SLICE_MS),
     )
     const remainingMs = Math.max(

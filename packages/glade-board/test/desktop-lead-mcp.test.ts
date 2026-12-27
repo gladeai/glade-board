@@ -318,6 +318,7 @@ describe('direct lead-session glade-desktop MCP', () => {
         kind: 'expand',
         addOrigins: ['https://example.com'],
         reason: 'Inspect example.com directly from my chat',
+        waitSeconds: 0,
       },
     })
     const reqBody = parseToolText(reqRes)
@@ -480,6 +481,7 @@ describe('direct lead-session glade-desktop MCP', () => {
         kind: 'expand',
         addOrigins: ['https://example.com'],
         reason: 'Reopen browser after manual stop',
+        waitSeconds: 0,
       },
     })
     assert.equal(parseToolText(reopenReq).status, 'pending')
@@ -565,5 +567,109 @@ describe('direct lead-session glade-desktop MCP', () => {
     clientAlive = false
     assert.equal(await host.reapDeadLeadSessions(), 1)
     assert.equal(await host.reapDeadLeadSessions(), 0)
+  })
+
+  it('waits inline during desktop_request when waitSeconds > 0 and returns pending when slice elapses', async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-lead-inline-wait-'))
+    t.after(async () => {
+      await rm(dir, { recursive: true, force: true })
+    })
+
+    const fake = createFakeBroker()
+    const host = new DesktopRuntimeHost({
+      rootDir: dir,
+      loadBroker: async () => fake.broker,
+      notifyOnPendingRequest: false,
+      sweepIntervalMs: 0,
+      leadPidCheckIntervalMs: 0,
+    })
+    t.after(async () => {
+      await host.close()
+    })
+
+    await host.syncState({
+      config: {
+        mode: 'browser',
+        confirmation: 'local-only',
+        defaultGrantTtlSeconds: 900,
+        profileRoot: 'desktop-profiles',
+        extraDeniedOrigins: [],
+        profileRules: [],
+        standingGrants: [],
+      },
+    })
+
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const serverPromise = runDesktopLeadMcpServer({
+      rootDir: dir,
+      controlSocketPath: host.controlSocket!,
+      project: 'gladeai/glade-board',
+      originHost: 'vscode-copilot',
+      originSessionId: 'chat-inline-wait',
+      stdin,
+      stdout,
+      attachSignalHandlers: false,
+    })
+
+    const rpc = createJsonRpcHarness(stdin, stdout)
+    await rpc.call('initialize', { protocolVersion: '2024-11-05' })
+    const control = createDesktopControlIpcClient({
+      socketPath: host.controlSocket!,
+    })
+
+    // 1. Short waitSeconds elapses before approval -> returns pending with requestId + retryAfterMs.
+    const timedOutWaitRes = await rpc.call('tools/call', {
+      name: 'desktop_request',
+      arguments: {
+        kind: 'expand',
+        addOrigins: ['https://example.com'],
+        reason: 'Wait briefly and return pending',
+        waitSeconds: 0.08,
+      },
+    })
+    const pendingBody = parseToolText(timedOutWaitRes)
+    assert.equal(pendingBody.status, 'pending')
+    assert.equal(typeof pendingBody.requestId, 'string')
+    assert.equal(typeof pendingBody.retryAfterMs, 'number')
+
+    // Cancel that first request so we can issue a fresh inline-satisfied request.
+    await rpc.call('tools/call', {
+      name: 'desktop_cancel',
+      arguments: { requestId: pendingBody.requestId },
+    })
+
+    // 2. Approval arrives mid-wait -> desktop_request returns satisfied directly in one call.
+    const fastReqPromise = rpc.call('tools/call', {
+      name: 'desktop_request',
+      arguments: {
+        kind: 'expand',
+        addOrigins: ['https://example.com'],
+        reason: 'Approve immediately in one tool call',
+        waitSeconds: 5,
+      },
+    })
+
+    let pendingReq = (await control.getInbox()).requests[0]
+    for (let i = 0; i < 40 && !pendingReq; i += 1) {
+      await new Promise((r) => setTimeout(r, 25))
+      pendingReq = (await control.getInbox()).requests[0]
+    }
+    assert.ok(pendingReq, 'expected pending request in inbox')
+    const decision = await control.submitDecision({
+      requestMessageId: pendingReq.requestMessageId,
+      requestDigest: pendingReq.requestDigest,
+      brokerNonce: pendingReq.brokerNonce,
+      decision: 'approved',
+      confirmationSurface: 'workbench-local',
+    })
+    assert.equal(decision.status, 'satisfied')
+
+    const fastBody = parseToolText(await fastReqPromise)
+    assert.equal(fastBody.status, 'satisfied')
+    assert.equal(fastBody.requestId, pendingReq.requestId)
+
+    rpc.close()
+    await serverPromise
   })
 })

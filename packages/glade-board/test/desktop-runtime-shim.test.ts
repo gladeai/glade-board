@@ -494,6 +494,7 @@ describe('RFC 0008 Slice 5 — desktop MCP stdio shim and broker bridge', () => 
       kind: 'expand',
       reason: 'Inspect staging dashboard',
       addOrigins: ['https://app.example'],
+      waitSeconds: 0,
     })
     assert.equal(expandReq.isError, false)
     assert.equal(expandReq.parsed?.status, 'pending')
@@ -534,6 +535,7 @@ describe('RFC 0008 Slice 5 — desktop MCP stdio shim and broker bridge', () => 
         type: 'origin_matches',
         origin: 'https://app.example',
       },
+      waitSeconds: 0,
     })
     assert.equal(handoffReq.isError, false)
     const handoffId = handoffReq.parsed?.requestId as string
