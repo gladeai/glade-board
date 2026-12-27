@@ -543,7 +543,12 @@ fn check_ahp_target(
     }
 }
 
-const VERCEL_EXTENSION_STORAGE_IDS: &[&str] = &["vercel.vercel", "wycats.vscode-vercel"];
+const VERCEL_EXTENSION_STORAGE_IDS: &[&str] = &[
+    "vercel.vercel-for-vscode",
+    "vercel.vercel-for-vscode-internal",
+    "vercel.vercel",
+    "wycats.vscode-vercel",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReadyVercelProviderStatus {
@@ -610,7 +615,8 @@ fn select_vercel_status_candidate(candidates: &[PathBuf]) -> Option<(PathBuf, Op
 
     // Prefer readable schemaVersion == 2 over older/unreadable files, then readable JSON over
     // corrupt JSON, then newest valid RFC 3339 updatedAt, breaking ties deterministically in
-    // candidate order (`vercel.vercel` before `wycats.vscode-vercel`).
+    // candidate order (`vercel.vercel-for-vscode` -> `vercel.vercel-for-vscode-internal` ->
+    // `vercel.vercel` -> `wycats.vscode-vercel`).
     existing.sort_by(|a, b| {
         let a_is_v2 = a
             .2
@@ -2667,7 +2673,10 @@ allowed_origins = ["https://1password.com"]
         .unwrap_err();
         assert_eq!(missing.status, "unknown");
         assert_eq!(missing.reason.as_deref(), Some("provider_status_missing"));
-        assert_eq!(missing.details["statusPaths"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            missing.details["statusPaths"].as_array().map(Vec::len),
+            Some(VERCEL_EXTENSION_STORAGE_IDS.len())
+        );
 
         // Legacy wycats.vscode-vercel only, v2 ready
         let legacy_path = write_vercel_status(
@@ -2824,6 +2833,57 @@ allowed_origins = ["https://1password.com"]
         .unwrap();
         assert_eq!(after_tie.status_path, marketplace_path);
         assert_eq!(after_tie.ai_gateway_team_id, "team_tie_marketplace");
+
+        // Internal preview (`vercel.vercel-for-vscode-internal`) and Marketplace
+        // (`vercel.vercel-for-vscode`) both take priority over legacy IDs on equal updatedAt,
+        // with Marketplace beating Internal on equal updatedAt.
+        let internal_path = write_vercel_status(
+            dir.path(),
+            "vercel.vercel-for-vscode-internal",
+            &json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_internal_preview",
+                "selection": "explicit",
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+        );
+        let after_internal = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap();
+        assert_eq!(after_internal.status_path, internal_path);
+        assert_eq!(after_internal.ai_gateway_team_id, "team_internal_preview");
+
+        let official_marketplace_path = write_vercel_status(
+            dir.path(),
+            "vercel.vercel-for-vscode",
+            &json!({
+                "schemaVersion": 2,
+                "accountState": "active",
+                "ready": true,
+                "aiGatewayTeamId": "team_official_marketplace",
+                "selection": "explicit",
+                "requiredAction": null,
+                "updatedAt": "2026-12-24T12:00:00Z"
+            }),
+        );
+        let after_official = check_vercel_provider_status(
+            "t",
+            None,
+            Some("vercel/anthropic/claude-opus-4.6"),
+            "inst-1",
+            Some(user_data),
+        )
+        .unwrap();
+        assert_eq!(after_official.status_path, official_marketplace_path);
+        assert_eq!(after_official.ai_gateway_team_id, "team_official_marketplace");
     }
 
     #[test]
