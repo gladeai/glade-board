@@ -38,6 +38,7 @@ import {
   type DesktopPendingRequestProvisioningState,
   type DesktopPendingRequestSnapshot,
   type DesktopRememberedStandingGrantSummary,
+  type DesktopSessionKind,
   type DesktopWaitStatus,
   type GladeDesktopDecisionV1,
   type GladeDesktopGrantEndV1,
@@ -140,7 +141,34 @@ export interface DesktopAttemptRegistration {
   readonly project: string
   readonly colleague: string
   readonly persona: string
+  readonly sessionKind?: DesktopSessionKind | undefined
+  readonly originHost?: string | undefined
+  readonly originSessionId?: string | undefined
+  readonly originLabel?: string | undefined
   readonly extraDeniedOrigins?: readonly string[] | undefined
+  /**
+   * When true (interactive lead sessions), human `Revoke` closes Chrome and
+   * suppresses silent standing-grant auto-open, while allowing a subsequent
+   * explicit `desktop_request(kind: "expand")` approved by the human later in
+   * the same conversation. Delegated worker attempts leave this false so
+   * `human_revoked` latches for the remainder of the attempt.
+   */
+  readonly allowReRequestAfterRevoke?: boolean | undefined
+  /** Optional per-attempt request cap override (default 8 for delegated turns). */
+  readonly maxRequests?: number | undefined
+  /**
+   * Optional sliding idle TTL (ms) extended on tool activity up to
+   * `hardMaxTtlMs` (used by connection-bound interactive lead sessions).
+   */
+  readonly slidingIdleTtlMs?: number | undefined
+  /** Optional hard upper bound (ms) on grant lifetime from grant start. */
+  readonly hardMaxTtlMs?: number | undefined
+  /**
+   * Optional lazy standing-grant activation invoked on first `browser_*` tool
+   * call when no grant is open yet and standing-grant auto-open has not been
+   * suppressed by a human revoke.
+   */
+  readonly onLazyStandingGrant?: (() => Promise<boolean>) | undefined
   /**
    * Verify and renew the active Board lease before unfreezing a handoff or
    * expanding origins. Rejecting triggers fail-closed `lease_lost` revocation.
@@ -164,6 +192,7 @@ export interface DesktopAttachedGrant {
   readonly session: DesktopBrokerSession
   readonly issuedAt?: string | undefined
   readonly ttlMs?: number | undefined
+  readonly hardMaxTtlMs?: number | undefined
   readonly grantFrame?: GladeDesktopGrantV1 | undefined
 }
 
@@ -173,7 +202,9 @@ interface InternalGrantRecord {
   readonly session: DesktopBrokerSession
   readonly issuedAt: string
   readonly ttlMs: number
-  readonly monotonicExpiresAtMs: number
+  readonly slidingIdleTtlMs: number | null
+  readonly monotonicHardExpiresAtMs: number
+  monotonicExpiresAtMs: number
   revoked: boolean
 }
 
@@ -208,6 +239,8 @@ interface InternalAttemptRecord {
   readonly registration: DesktopAttemptRegistration
   totalRequestCount: number
   humanRevoked: boolean
+  standingGrantSuppressed: boolean
+  lazyStandingGrantPromise: Promise<boolean> | null
   fencedReason: DesktopGrantEndReason | null
   activeGrant: InternalGrantRecord | null
   pendingRequest: InternalPendingRequest | null
@@ -227,6 +260,11 @@ export interface DesktopHandoffControlHubOptions {
   readonly nowMonotonicMs?: (() => number) | undefined
   readonly nowWallIso?: (() => string) | undefined
   readonly outboxRetryDelayMs?: number | undefined
+  /**
+   * Background monotonic TTL sweep cadence in ms (default 15_000; pass `0` to
+   * disable periodic sweeps in deterministic unit tests).
+   */
+  readonly sweepIntervalMs?: number | undefined
   /**
    * Maximum time `submitLocalDecision()` waits for browser launch or clean-page
    * rotation before returning `status: "provisioning"` while work completes in
@@ -291,6 +329,7 @@ export class DesktopHandoffControlHub {
     readonly monotonicRecordedAtMs: number
   }[] = []
   private outboxTimer: ReturnType<typeof setTimeout> | null = null
+  private sweepTimer: ReturnType<typeof setInterval> | null = null
   private closed = false
 
   constructor(options: DesktopHandoffControlHubOptions = {}) {
@@ -309,6 +348,14 @@ export class DesktopHandoffControlHub {
     )
     this.onRememberStandingGrant = options.onRememberStandingGrant
     this.onPendingRequestCreated = options.onPendingRequestCreated
+
+    const sweepIntervalMs = options.sweepIntervalMs ?? 15_000
+    if (sweepIntervalMs > 0) {
+      this.sweepTimer = setInterval(() => {
+        if (!this.closed) this.sweepExpired()
+      }, sweepIntervalMs)
+      this.sweepTimer.unref?.()
+    }
   }
 
   setBoardPoster(poster: DesktopWalBoardPoster | undefined): void {
@@ -363,11 +410,70 @@ export class DesktopHandoffControlHub {
       registration,
       totalRequestCount: 0,
       humanRevoked: false,
+      standingGrantSuppressed: false,
+      lazyStandingGrantPromise: null,
       fencedReason: null,
       activeGrant: null,
       pendingRequest: null,
     })
     return key
+  }
+
+  /**
+   * Extend a sliding-idle grant's expiration on active tool usage, clamped to
+   * its monotonic hard cap. No-op for fixed-TTL grants.
+   */
+  touchAttemptActivity(attemptKey: string): void {
+    this.sweepExpired()
+    const attempt = this.attempts.get(attemptKey)
+    const grant = attempt?.activeGrant
+    if (!grant || grant.revoked || grant.slidingIdleTtlMs === null) return
+    const now = this.nowMonotonicMs()
+    if (now >= grant.monotonicHardExpiresAtMs) {
+      grant.monotonicExpiresAtMs = grant.monotonicHardExpiresAtMs
+      this.sweepExpired()
+      return
+    }
+    const nextExpiry = Math.min(
+      now + grant.slidingIdleTtlMs,
+      grant.monotonicHardExpiresAtMs,
+    )
+    if (nextExpiry > grant.monotonicExpiresAtMs) {
+      grant.monotonicExpiresAtMs = nextExpiry
+    }
+  }
+
+  /**
+   * Lazily activate a project's standing grant on the first `browser_*` tool
+   * call for interactive lead sessions. Serialized per attempt and suppressed
+   * once the human clicks Stop/Revoke so Chrome never silently re-opens.
+   */
+  async ensureLazyStandingGrant(attemptKey: string): Promise<boolean> {
+    this.sweepExpired()
+    const attempt = this.attempts.get(attemptKey)
+    if (
+      !attempt ||
+      attempt.fencedReason !== null ||
+      attempt.humanRevoked ||
+      attempt.standingGrantSuppressed
+    ) {
+      return false
+    }
+    if (attempt.activeGrant && !attempt.activeGrant.revoked) {
+      return true
+    }
+    const activator = attempt.registration.onLazyStandingGrant
+    if (!activator) return false
+    if (attempt.lazyStandingGrantPromise) {
+      return attempt.lazyStandingGrantPromise
+    }
+    const work = activator().finally(() => {
+      if (attempt.lazyStandingGrantPromise === work) {
+        attempt.lazyStandingGrantPromise = null
+      }
+    })
+    attempt.lazyStandingGrantPromise = work
+    return work
   }
 
   isAttemptHumanRevoked(assignmentId: string, attemptId: string): boolean {
@@ -463,7 +569,18 @@ export class DesktopHandoffControlHub {
       )
     }
 
-    const ttlMs = grant.ttlMs ?? DESKTOP_DEFAULT_GRANT_TTL_MS
+    const nowMono = this.nowMonotonicMs()
+    const slidingIdleTtlMs =
+      attempt.registration.slidingIdleTtlMs !== undefined &&
+      attempt.registration.slidingIdleTtlMs > 0
+        ? attempt.registration.slidingIdleTtlMs
+        : null
+    const ttlMs =
+      grant.ttlMs ?? slidingIdleTtlMs ?? DESKTOP_DEFAULT_GRANT_TTL_MS
+    const hardMaxTtlMs = Math.max(
+      ttlMs,
+      grant.hardMaxTtlMs ?? attempt.registration.hardMaxTtlMs ?? ttlMs,
+    )
     const issuedAt = grant.issuedAt ?? this.nowWallIso()
     const record: InternalGrantRecord = {
       grantId: grant.grantId,
@@ -471,7 +588,9 @@ export class DesktopHandoffControlHub {
       session: grant.session,
       issuedAt,
       ttlMs,
-      monotonicExpiresAtMs: this.nowMonotonicMs() + ttlMs,
+      slidingIdleTtlMs,
+      monotonicHardExpiresAtMs: nowMono + hardMaxTtlMs,
+      monotonicExpiresAtMs: nowMono + ttlMs,
       revoked: false,
     }
     attempt.activeGrant = record
@@ -595,10 +714,12 @@ export class DesktopHandoffControlHub {
     }
 
     // Per-attempt request budgets (RFC 0008 anti-prompt-fatigue limits)
-    if (attempt.totalRequestCount >= DESKTOP_MAX_TOTAL_REQUESTS_PER_ATTEMPT) {
+    const maxRequests =
+      attempt.registration.maxRequests ?? DESKTOP_MAX_TOTAL_REQUESTS_PER_ATTEMPT
+    if (attempt.totalRequestCount >= maxRequests) {
       return {
         status: 'declined',
-        reason: `Attempt exceeded maximum of ${String(DESKTOP_MAX_TOTAL_REQUESTS_PER_ATTEMPT)} desktop requests.`,
+        reason: `Attempt exceeded maximum of ${String(maxRequests)} desktop requests.`,
       }
     }
     if (
@@ -887,6 +1008,18 @@ export class DesktopHandoffControlHub {
           leaseEpoch: reg.leaseEpoch,
           project: reg.project,
           colleague: reg.colleague,
+          ...(reg.sessionKind !== undefined
+            ? { sessionKind: reg.sessionKind }
+            : {}),
+          ...(reg.originHost !== undefined
+            ? { originHost: reg.originHost }
+            : {}),
+          ...(reg.originSessionId !== undefined
+            ? { originSessionId: reg.originSessionId }
+            : {}),
+          ...(reg.originLabel !== undefined
+            ? { originLabel: reg.originLabel }
+            : {}),
           persona: grant.session.persona,
           surface: 'browser-origin',
           profileTier: 'dedicated',
@@ -971,6 +1104,16 @@ export class DesktopHandoffControlHub {
       surface: pending.request.surface,
       project: reg.project,
       colleague: reg.colleague,
+      ...(reg.sessionKind !== undefined
+        ? { sessionKind: reg.sessionKind }
+        : {}),
+      ...(reg.originHost !== undefined ? { originHost: reg.originHost } : {}),
+      ...(reg.originSessionId !== undefined
+        ? { originSessionId: reg.originSessionId }
+        : {}),
+      ...(reg.originLabel !== undefined
+        ? { originLabel: reg.originLabel }
+        : {}),
       persona: session ? session.persona : reg.persona,
       originatingPageUrl: session ? session.originatingPageUrl() : null,
       blockedNavigation: session
@@ -1497,6 +1640,18 @@ export class DesktopHandoffControlHub {
               attemptId: attempt.registration.attemptId,
               project: attempt.registration.project,
               colleague: attempt.registration.colleague,
+              ...(attempt.registration.sessionKind !== undefined
+                ? { sessionKind: attempt.registration.sessionKind }
+                : {}),
+              ...(attempt.registration.originHost !== undefined
+                ? { originHost: attempt.registration.originHost }
+                : {}),
+              ...(attempt.registration.originSessionId !== undefined
+                ? { originSessionId: attempt.registration.originSessionId }
+                : {}),
+              ...(attempt.registration.originLabel !== undefined
+                ? { originLabel: attempt.registration.originLabel }
+                : {}),
               persona:
                 rememberNormalized?.profile ?? attempt.registration.persona,
               allowedOrigins: [...addOrigins],
@@ -1664,8 +1819,17 @@ export class DesktopHandoffControlHub {
     const personaSnapshot = grant.session.persona
     const attempt = this.attempts.get(grant.attemptKey)
     if (attempt) {
+      if (
+        attempt.activeGrant === grant &&
+        attempt.registration.allowReRequestAfterRevoke
+      ) {
+        attempt.activeGrant = null
+      }
       if (endReason === 'human_revoked') {
-        attempt.humanRevoked = true
+        attempt.standingGrantSuppressed = true
+        if (!attempt.registration.allowReRequestAfterRevoke) {
+          attempt.humanRevoked = true
+        }
       }
       if (attempt.pendingRequest && attempt.pendingRequest.settled === null) {
         this.settlePendingRequest(attempt.pendingRequest, {
@@ -1682,8 +1846,11 @@ export class DesktopHandoffControlHub {
     let outboxQueued = false
 
     if (reg) {
-      const totalActions = Object.values(auditSummary.actionCounts).reduce(
-        (sum, n) => sum + (Number.isFinite(n) ? n : 0),
+      const totalActions = Object.entries(auditSummary.actionCounts).reduce(
+        (sum, [action, n]) =>
+          action === 'grant_start' || action === 'grant_end'
+            ? sum
+            : sum + (Number.isFinite(n) ? n : 0),
         0,
       )
       this.recordReceipt({
@@ -1695,6 +1862,16 @@ export class DesktopHandoffControlHub {
         attemptId: reg.attemptId,
         project: reg.project,
         colleague: reg.colleague,
+        ...(reg.sessionKind !== undefined
+          ? { sessionKind: reg.sessionKind }
+          : {}),
+        ...(reg.originHost !== undefined ? { originHost: reg.originHost } : {}),
+        ...(reg.originSessionId !== undefined
+          ? { originSessionId: reg.originSessionId }
+          : {}),
+        ...(reg.originLabel !== undefined
+          ? { originLabel: reg.originLabel }
+          : {}),
         persona: personaSnapshot,
         allowedOrigins: allowedOriginsSnapshot,
         endReason,
@@ -1738,6 +1915,10 @@ export class DesktopHandoffControlHub {
     if (this.outboxTimer !== null) {
       clearTimeout(this.outboxTimer)
       this.outboxTimer = null
+    }
+    if (this.sweepTimer !== null) {
+      clearInterval(this.sweepTimer)
+      this.sweepTimer = null
     }
   }
 }
@@ -1795,6 +1976,34 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload))
 }
 
+export interface DesktopLeadSessionRegisterInput {
+  readonly project: string
+  readonly originHost?: string | undefined
+  readonly originSessionId?: string | undefined
+  readonly originLabel?: string | undefined
+  readonly clientPid?: number | undefined
+  readonly idleTtlMs?: number | undefined
+  readonly hardMaxTtlMs?: number | undefined
+}
+
+export interface DesktopLeadSessionRegisterResult {
+  readonly leadSessionId: string
+  readonly attemptKey: string
+  readonly attemptToken: string
+  readonly shimSocketPath: string
+  readonly project: string
+  readonly persona: string
+  readonly idleTtlMs: number
+  readonly hardMaxTtlMs: number
+  readonly hasStandingGrant: boolean
+}
+
+export interface DesktopLeadSessionCloseResult {
+  readonly ok: true
+  readonly leadSessionId: string
+  readonly closed: boolean
+}
+
 export interface RunningDesktopControlIpcServer {
   readonly socketPath: string
   close(): Promise<void>
@@ -1804,6 +2013,17 @@ export async function startDesktopControlIpcServer(options: {
   readonly hub: DesktopHandoffControlHub
   readonly rootDir?: string | undefined
   readonly socketPath?: string | undefined
+  readonly onRegisterLeadSession?:
+    | ((
+        input: DesktopLeadSessionRegisterInput,
+      ) => Promise<DesktopLeadSessionRegisterResult>)
+    | undefined
+  readonly onCloseLeadSession?:
+    | ((
+        leadSessionId: string,
+        reason?: DesktopGrantEndReason | undefined,
+      ) => Promise<DesktopLeadSessionCloseResult>)
+    | undefined
 }): Promise<RunningDesktopControlIpcServer> {
   const socketPath = resolveDesktopControlSocketPath({
     rootDir: options.rootDir,
@@ -1874,6 +2094,87 @@ export async function startDesktopControlIpcServer(options: {
       if (req.method === 'POST' && focusMatch) {
         const grantId = decodeURIComponent(focusMatch[1]!)
         const result = await options.hub.focusGrant(grantId)
+        sendJson(res, 200, result)
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/lead-sessions') {
+        if (!options.onRegisterLeadSession) {
+          sendJson(res, 501, {
+            error: {
+              code: 'lead_sessions_unavailable',
+              message:
+                'Direct lead desktop sessions are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const body = (await readJsonBody(
+          req,
+        )) as Partial<DesktopLeadSessionRegisterInput>
+        const project =
+          typeof body.project === 'string' ? body.project.trim() : ''
+        if (!project) {
+          throw new DesktopControlIpcError(
+            400,
+            'invalid_lead_session',
+            'Lead session registration requires a non-empty project.',
+          )
+        }
+        const result = await options.onRegisterLeadSession({
+          project,
+          ...(typeof body.originHost === 'string' && body.originHost.trim()
+            ? { originHost: body.originHost.trim() }
+            : {}),
+          ...(typeof body.originSessionId === 'string' &&
+          body.originSessionId.trim()
+            ? { originSessionId: body.originSessionId.trim() }
+            : {}),
+          ...(typeof body.originLabel === 'string' && body.originLabel.trim()
+            ? { originLabel: body.originLabel.trim() }
+            : {}),
+          ...(typeof body.clientPid === 'number' &&
+          Number.isInteger(body.clientPid) &&
+          body.clientPid > 0
+            ? { clientPid: body.clientPid }
+            : {}),
+          ...(typeof body.idleTtlMs === 'number' &&
+          Number.isFinite(body.idleTtlMs) &&
+          body.idleTtlMs > 0
+            ? { idleTtlMs: body.idleTtlMs }
+            : {}),
+          ...(typeof body.hardMaxTtlMs === 'number' &&
+          Number.isFinite(body.hardMaxTtlMs) &&
+          body.hardMaxTtlMs > 0
+            ? { hardMaxTtlMs: body.hardMaxTtlMs }
+            : {}),
+        })
+        sendJson(res, 200, result)
+        return
+      }
+
+      const closeLeadMatch = /^\/v1\/lead-sessions\/([^/]+)\/close$/.exec(
+        url.pathname,
+      )
+      if (req.method === 'POST' && closeLeadMatch) {
+        if (!options.onCloseLeadSession) {
+          sendJson(res, 501, {
+            error: {
+              code: 'lead_sessions_unavailable',
+              message:
+                'Direct lead desktop sessions are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const leadSessionId = decodeURIComponent(closeLeadMatch[1]!)
+        const body = (await readJsonBody(req)) as {
+          readonly reason?: DesktopGrantEndReason | undefined
+        }
+        const result = await options.onCloseLeadSession(
+          leadSessionId,
+          body.reason,
+        )
         sendJson(res, 200, result)
         return
       }
@@ -1952,6 +2253,13 @@ export interface DesktopControlIpcClient {
     readonly activated: boolean
     readonly detail?: string | undefined
   }>
+  registerLeadSession(
+    input: DesktopLeadSessionRegisterInput,
+  ): Promise<DesktopLeadSessionRegisterResult>
+  closeLeadSession(
+    leadSessionId: string,
+    reason?: DesktopGrantEndReason | undefined,
+  ): Promise<DesktopLeadSessionCloseResult>
 }
 
 function sendIpcJsonRequest<T>(
@@ -2107,6 +2415,24 @@ export function createDesktopControlIpcClient(options?: {
         'POST',
         `/v1/grants/${encodeURIComponent(grantId)}/focus`,
         {},
+        timeoutMs,
+      )
+    },
+    registerLeadSession(input) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        '/v1/lead-sessions',
+        input,
+        timeoutMs,
+      )
+    },
+    closeLeadSession(leadSessionId, reason) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        `/v1/lead-sessions/${encodeURIComponent(leadSessionId)}/close`,
+        reason ? { reason } : {},
         timeoutMs,
       )
     },

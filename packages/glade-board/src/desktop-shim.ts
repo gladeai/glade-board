@@ -872,9 +872,11 @@ export async function startDesktopAttemptBridgeServer(
     args: Record<string, unknown>,
   ): Promise<DesktopMcpToolResult> => {
     if (name === 'desktop_request') {
+      options.hub.touchAttemptActivity(binding.attemptKey)
       return handleDesktopRequest(binding, args)
     }
     if (name === 'desktop_wait') {
+      options.hub.touchAttemptActivity(binding.attemptKey)
       return handleDesktopWait(binding, args)
     }
     if (name === 'desktop_cancel') {
@@ -891,7 +893,7 @@ export async function startDesktopAttemptBridgeServer(
       )
     }
 
-    const state = options.hub.getAttemptSessionState(binding.attemptKey)
+    let state = options.hub.getAttemptSessionState(binding.attemptKey)
     const fenced = binding.fencedReason ?? state.fencedReason
     if (fenced) {
       return toolJsonResult(
@@ -913,6 +915,24 @@ export async function startDesktopAttemptBridgeServer(
         },
         true,
       )
+    }
+    if (!state.activeGrant) {
+      try {
+        const opened = await options.hub.ensureLazyStandingGrant(
+          binding.attemptKey,
+        )
+        if (opened) {
+          state = options.hub.getAttemptSessionState(binding.attemptKey)
+        }
+      } catch (err) {
+        return toolJsonResult(
+          {
+            error: 'browser_launch_failed',
+            message: err instanceof Error ? err.message : String(err),
+          },
+          true,
+        )
+      }
     }
     if (!state.activeGrant) {
       return toolJsonResult(
@@ -943,6 +963,8 @@ export async function startDesktopAttemptBridgeServer(
         true,
       )
     }
+
+    options.hub.touchAttemptActivity(binding.attemptKey)
 
     try {
       return await state.activeGrant.session.callTool(name, args)
@@ -1089,7 +1111,7 @@ interface JsonRpcRequest {
   readonly params?: Record<string, unknown> | undefined
 }
 
-function shimIpcRequest<T>(opts: {
+export function shimIpcRequest<T>(opts: {
   readonly socketPath: string
   readonly attemptToken: string
   readonly method: 'GET' | 'POST'

@@ -25,6 +25,7 @@ export type CliHelpTopic =
   | 'handoff'
   | 'gc'
   | 'desktop-shim'
+  | 'desktop-mcp'
   | 'mcp'
 
 interface CommandHelpSpec {
@@ -322,6 +323,29 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
     valueFlags: new Set(),
     showInGlobalHelp: false,
   },
+  'desktop-mcp': {
+    usage:
+      'desktop-mcp [--project <org/repo>] [--origin-host <host>] [--origin-session <id>] [--origin-label <text>] [--dir <home>]',
+    summary:
+      'Run the stdio MCP server for direct interactive lead-chat browser sessions (backed by the local desktop broker)',
+    options: [
+      'Options:',
+      '  --project <org/repo>   Project identifier for policy/persona lookup (defaults to Git origin or cwd)',
+      '  --origin-host <host>   Calling harness host ID (auto-detected from env / MCP clientInfo)',
+      '  --origin-session <id>  Calling chat/session ID for Workbench lineage attachment',
+      '  --origin-label <text>  Optional short label shown in local confirmation UIs',
+      '  --dir <home>           Managed glade-board home directory override',
+      '  -h, --help             Show this help message',
+    ],
+    valueFlags: new Set([
+      '--dir',
+      '--project',
+      '--origin-host',
+      '--origin-session',
+      '--origin-label',
+    ]),
+    showInGlobalHelp: true,
+  },
   mcp: {
     usage: 'mcp [--dir <home>] [--config <path>]',
     summary: 'Run the stdio MCP server for Board delegation callers',
@@ -352,6 +376,7 @@ const GLOBAL_HELP_TOPICS: readonly CliHelpTopic[] = [
   'publish',
   'handoff',
   'gc',
+  'desktop-mcp',
   'mcp',
 ]
 

@@ -16,6 +16,7 @@ import {
 } from './cli-args.ts'
 import { cancellationOrigin } from './cancel.ts'
 import { createBoardCoordinator } from './coordinator.ts'
+import { runDesktopLeadMcpServer } from './desktop-lead.ts'
 import { runDesktopMcpShim } from './desktop-shim.ts'
 import { runAgentDelegationDoctor } from './executor.ts'
 import {
@@ -1521,6 +1522,16 @@ async function main(): Promise<void> {
     }
     case 'desktop-shim': {
       await runDesktopMcpShim()
+      break
+    }
+    case 'desktop-mcp': {
+      await runDesktopLeadMcpServer({
+        rootDir,
+        project: flagValue(args, '--project'),
+        originHost: flagValue(args, '--origin-host'),
+        originSessionId: flagValue(args, '--origin-session'),
+        originLabel: flagValue(args, '--origin-label'),
+      })
       break
     }
     case 'mcp': {

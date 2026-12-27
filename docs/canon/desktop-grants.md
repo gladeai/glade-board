@@ -145,7 +145,18 @@ Presence snapshots (`delegation/workers`) publish only the redacted `toWorkerDes
 
 ---
 
-## 7. Durable macOS Code Signing
+## 7. Direct Interactive Lead-Session MCP (`glade-board desktop-mcp`)
+
+Interactive human chats (VS Code Copilot, Antigravity, Claude Code, Codex) can connect directly to the local supervisor's desktop broker over stdio via `glade-board desktop-mcp [--project <org/repo>] [--origin-host <host>] [--origin-session <id>] [--origin-label <text>]` without going through a Board delegation worker:
+
+- **Same narrowed tool surface & confirmation boundary:** Exposes the exact same 16 allowlisted browser tools + `desktop_request` / `desktop_wait` / `desktop_cancel`, confirmed exclusively through the local mode-`0600` `control.sock` (Workbench, CLI `glade-board handoff`, or loopback inspector).
+- **Connection-bound stdio lease:** Registers lazily on the first `tools/call` (idle editor windows never launch Chrome or clutter Workbench). Standing grants open lazily on the first `browser_*` call. Grants use a **15-minute sliding idle TTL** clamped by a **60-minute hard cap**, tear down immediately on `stdin` EOF / `SIGINT` / `SIGTERM`, and are reaped automatically if the client PID exits abruptly (`SIGKILL`).
+- **Human Revoke semantics:** Clicking Stop/Revoke in Workbench closes Chrome immediately and suppresses silent standing-grant auto-open for the rest of the connection, while still allowing a subsequent explicit human-approved `desktop_request(kind: "expand")` later in the same interactive conversation.
+- **Lineage provenance:** Active grants, pending requests, and `recentlyEnded` receipts carry `sessionKind: "lead"` alongside `originHost`, `originSessionId`, and `originLabel` so Workbench can attach browser approvals and receipts directly to their owning interactive chat.
+
+---
+
+## 8. Durable macOS Code Signing
 
 On macOS, `cargo build` emits an ad-hoc linker-signed Mach-O binary whose embedded identifier (`glade_board-<hash>`) and CDHash change on every rebuild. Because macOS TCC keys ad-hoc binaries by CDHash, rebuilds would otherwise create duplicate `glade-board` entries whenever macOS attributes a permission check to the LaunchAgent binary.
 

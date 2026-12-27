@@ -3,14 +3,21 @@ import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DESKTOP_DEFAULT_GRANT_TTL_MS,
+  DESKTOP_LEAD_IDLE_TTL_MS,
+  DESKTOP_LEAD_MAX_REQUESTS,
+  DESKTOP_LEAD_MAX_TTL_MS,
   type DesktopBroker,
   type DesktopGrantEndReason,
   type DesktopPendingRequestSnapshot,
   type DesktopRememberedStandingGrantSummary,
 } from '@gladeai/glade-board-protocol/desktop'
 import {
+  DesktopControlIpcError,
   DesktopHandoffControlHub,
   startDesktopControlIpcServer,
+  type DesktopLeadSessionCloseResult,
+  type DesktopLeadSessionRegisterInput,
+  type DesktopLeadSessionRegisterResult,
   type DesktopRememberStandingGrantHandlerInput,
   type RunningDesktopControlIpcServer,
 } from './desktop-ipc.ts'
@@ -36,6 +43,18 @@ import {
 } from './targets.ts'
 
 const DESKTOP_BROKER_SPECIFIER = '@gladeai/glade-board-desktop'
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    // EPERM means the process exists under another UID; ESRCH means it is gone.
+    return code === 'EPERM'
+  }
+}
 
 export interface DesktopMcpInjection {
   readonly serverName: typeof DESKTOP_MCP_SERVER_NAME
@@ -233,6 +252,11 @@ export interface DesktopRuntimeHostOptions {
   readonly headless?: boolean | undefined
   readonly executablePath?: string | undefined
   readonly decisionProvisionWaitMs?: number | undefined
+  readonly nowMonotonicMs?: (() => number) | undefined
+  readonly nowWallIso?: (() => string) | undefined
+  readonly sweepIntervalMs?: number | undefined
+  readonly leadPidCheckIntervalMs?: number | undefined
+  readonly isPidAlive?: ((pid: number) => boolean) | undefined
   readonly onRememberStandingGrant?:
     | ((
         input: DesktopRememberStandingGrantHandlerInput,
@@ -267,6 +291,11 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
   private readonly headless: boolean | undefined
   private readonly executablePath: string | undefined
   private readonly decisionProvisionWaitMs: number | undefined
+  private readonly nowMonotonicMs: (() => number) | undefined
+  private readonly nowWallIso: (() => string) | undefined
+  private readonly sweepIntervalMs: number | undefined
+  private readonly leadPidCheckIntervalMs: number
+  private readonly isPidAlive: (pid: number) => boolean
   private readonly customRememberHandler:
     | ((
         input: DesktopRememberStandingGrantHandlerInput,
@@ -282,6 +311,16 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
   private hub: DesktopHandoffControlHub | null = null
   private controlServer: RunningDesktopControlIpcServer | null = null
   private bridgeServer: DesktopAttemptBridgeServer | null = null
+  private readonly leadSessions = new Map<
+    string,
+    {
+      readonly leadSessionId: string
+      readonly attemptKey: string
+      readonly clientPid: number | undefined
+      readonly close: (reason: DesktopGrantEndReason) => Promise<void>
+    }
+  >()
+  private leadPidTimer: ReturnType<typeof setInterval> | null = null
   private startPromise: Promise<void> | null = null
   private closed = false
 
@@ -297,6 +336,11 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
     this.headless = options.headless
     this.executablePath = options.executablePath
     this.decisionProvisionWaitMs = options.decisionProvisionWaitMs
+    this.nowMonotonicMs = options.nowMonotonicMs
+    this.nowWallIso = options.nowWallIso
+    this.sweepIntervalMs = options.sweepIntervalMs
+    this.leadPidCheckIntervalMs = options.leadPidCheckIntervalMs ?? 15_000
+    this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
     this.customRememberHandler = options.onRememberStandingGrant
     if (typeof options.notifyOnPendingRequest === 'function') {
       this.pendingRequestNotifier = options.notifyOnPendingRequest
@@ -359,6 +403,11 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
         rootDir: this.rootDir,
         wal,
         poster: this.boardPoster,
+        ...(this.nowMonotonicMs ? { nowMonotonicMs: this.nowMonotonicMs } : {}),
+        ...(this.nowWallIso ? { nowWallIso: this.nowWallIso } : {}),
+        ...(this.sweepIntervalMs !== undefined
+          ? { sweepIntervalMs: this.sweepIntervalMs }
+          : {}),
         ...(this.decisionProvisionWaitMs !== undefined
           ? { decisionProvisionWaitMs: this.decisionProvisionWaitMs }
           : {}),
@@ -395,6 +444,9 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
         hub,
         rootDir: this.rootDir,
         socketPath: this.controlSocketPath,
+        onRegisterLeadSession: (input) => this.registerLeadSession(input),
+        onCloseLeadSession: (leadSessionId, reason) =>
+          this.closeLeadSession(leadSessionId, reason),
       })
       try {
         const bridgeServer = await startDesktopAttemptBridgeServer({
@@ -405,6 +457,12 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
         this.hub = hub
         this.controlServer = controlServer
         this.bridgeServer = bridgeServer
+        if (this.leadPidCheckIntervalMs > 0 && this.leadPidTimer === null) {
+          this.leadPidTimer = setInterval(() => {
+            void this.reapDeadLeadSessions().catch(() => undefined)
+          }, this.leadPidCheckIntervalMs)
+          this.leadPidTimer.unref?.()
+        }
       } catch (err) {
         await controlServer.close().catch(() => undefined)
         hub.close()
@@ -600,11 +658,305 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
     }
   }
 
+  /**
+   * Register a connection-bound local interactive lead-chat MCP lease
+   * (`glade-board desktop-mcp`) against the supervisor's live broker,
+   * confirmation hub, and audit WAL.
+   *
+   * Unlike delegated worker attempts:
+   * - Never launches Chrome eagerly at registration time; standing grants open
+   *   lazily on the first `browser_*` tool call.
+   * - Uses a sliding idle TTL (default 15m) clamped by a hard cap (default 60m).
+   * - Closes immediately when the stdio MCP client exits (`closeLeadSession`)
+   *   or when the client PID disappears (`reapDeadLeadSessions`).
+   * - Human Revoke closes Chrome immediately and suppresses silent standing
+   *   grant auto-open, while allowing a later explicit human-approved `expand`.
+   */
+  async registerLeadSession(
+    input: DesktopLeadSessionRegisterInput,
+  ): Promise<DesktopLeadSessionRegisterResult> {
+    if (this.closed) {
+      throw new DesktopControlIpcError(
+        503,
+        'broker_closed',
+        'Desktop runtime host is shutting down.',
+      )
+    }
+    const cfg = this.desktopConfig
+    if (!cfg || cfg.mode === 'off') {
+      throw new DesktopControlIpcError(
+        503,
+        'desktop_disabled',
+        'Desktop brokerage is disabled in targets.toml ([desktop].mode = "off"). Set mode = "browser" to enable direct browser sessions.',
+      )
+    }
+    if (this.doctorHealth && !this.doctorHealth.ready) {
+      const detail = this.doctorHealth.reason ?? 'desktop feature probe failed'
+      const remediation = this.doctorHealth.remediation
+        ? ` (${this.doctorHealth.remediation})`
+        : ''
+      throw new DesktopControlIpcError(
+        503,
+        'desktop_not_ready',
+        `Desktop broker is not ready on this machine: ${detail}${remediation}`,
+      )
+    }
+
+    await this.ensureStarted()
+    const hub = this.hub!
+    const bridge = this.bridgeServer!
+
+    const project = input.project.trim()
+    const policy = resolveProjectDesktopPolicy({
+      config: cfg,
+      projectName: project,
+      rootDir: this.rootDir,
+    })
+
+    const leadSessionId = `lead-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`
+    const originHost = input.originHost?.trim() || undefined
+    const originSessionId = input.originSessionId?.trim() || undefined
+    const originLabel = input.originLabel?.trim() || undefined
+    const threadId = originSessionId
+      ? `lead:${originHost ?? 'local'}:${originSessionId}`
+      : `lead:${leadSessionId}`
+    const assignmentId = `lead-${leadSessionId}`
+    const attemptId = `sess-${leadSessionId}`
+    const colleague = originHost ? `lead:${originHost}` : 'lead'
+
+    const idleTtlMs = Math.max(
+      1_000,
+      Math.min(
+        DESKTOP_LEAD_MAX_TTL_MS,
+        input.idleTtlMs ?? DESKTOP_LEAD_IDLE_TTL_MS,
+      ),
+    )
+    const hardMaxTtlMs = Math.max(
+      idleTtlMs,
+      Math.min(86_400_000, input.hardMaxTtlMs ?? DESKTOP_LEAD_MAX_TTL_MS),
+    )
+
+    let closedSession = false
+
+    const openAndAttachSession = async (
+      allowedOrigins: readonly string[],
+      handoffOrigins?: readonly string[] | undefined,
+      personaOverride?: string | undefined,
+    ): Promise<readonly string[]> => {
+      const currentCfg = this.desktopConfig ?? cfg
+      const latestPolicy = resolveProjectDesktopPolicy({
+        config: currentCfg,
+        projectName: project,
+        rootDir: this.rootDir,
+      })
+      const broker = await this.ensureBroker()
+      const grantId = `dgrant-${leadSessionId}-${randomBytes(4).toString('hex')}`
+      const effectivePersona =
+        personaOverride && personaOverride.trim().length > 0
+          ? personaOverride.trim()
+          : latestPolicy.persona
+      const session = await broker.openBrowserSession({
+        grantId,
+        project,
+        persona: effectivePersona,
+        profileRoot: latestPolicy.profileRoot,
+        scope: {
+          surface: 'browser-origin',
+          profileTier: 'dedicated',
+          allowedOrigins: [...allowedOrigins],
+          ...(latestPolicy.standingGrant?.downloadPolicy
+            ? { downloadPolicy: latestPolicy.standingGrant.downloadPolicy }
+            : {}),
+        },
+        ...(handoffOrigins && handoffOrigins.length > 0
+          ? { handoffOrigins }
+          : {}),
+        extraDeniedOrigins: latestPolicy.extraDeniedOrigins,
+        ...(this.headless !== undefined ? { headless: this.headless } : {}),
+        ...(this.executablePath ? { executablePath: this.executablePath } : {}),
+      })
+      try {
+        await hub.attachGrant(attemptKey, {
+          grantId,
+          session,
+          ttlMs: idleTtlMs,
+          hardMaxTtlMs,
+        })
+      } catch (err) {
+        await session.revoke('worker_aborted').catch(() => undefined)
+        throw err
+      }
+      return session.allowedOrigins()
+    }
+
+    const attemptKey = hub.registerAttempt({
+      threadId,
+      assignmentId,
+      attemptId,
+      leaseEpoch: 1,
+      project,
+      colleague,
+      persona: policy.persona,
+      sessionKind: 'lead',
+      ...(originHost ? { originHost } : {}),
+      ...(originSessionId ? { originSessionId } : {}),
+      ...(originLabel ? { originLabel } : {}),
+      extraDeniedOrigins: policy.extraDeniedOrigins,
+      allowReRequestAfterRevoke: true,
+      maxRequests: DESKTOP_LEAD_MAX_REQUESTS,
+      slidingIdleTtlMs: idleTtlMs,
+      hardMaxTtlMs,
+      heldRenew: async () => {
+        if (closedSession || !this.leadSessions.has(leadSessionId)) {
+          throw new Error(`Lead desktop session "${leadSessionId}" is closed.`)
+        }
+        if (
+          input.clientPid !== undefined &&
+          !this.isPidAlive(input.clientPid)
+        ) {
+          throw new Error(
+            `Lead desktop MCP client PID ${String(input.clientPid)} exited.`,
+          )
+        }
+      },
+      onLazyStandingGrant: async () => {
+        const currentCfg = this.desktopConfig ?? cfg
+        const latestPolicy = resolveProjectDesktopPolicy({
+          config: currentCfg,
+          projectName: project,
+          rootDir: this.rootDir,
+        })
+        if (
+          !latestPolicy.standingGrant ||
+          latestPolicy.standingGrant.surface !== 'browser-origin' ||
+          latestPolicy.standingGrant.allowedOrigins.length === 0
+        ) {
+          return false
+        }
+        await openAndAttachSession(
+          latestPolicy.standingGrant.allowedOrigins,
+          latestPolicy.standingGrant.handoffOrigins,
+        )
+        return true
+      },
+      onExpandApproved: async (
+        addOrigins,
+        _decisionMessageId,
+        overridePersona,
+      ) => {
+        const current = hub.getAttemptSessionState(attemptKey)
+        if (current.activeGrant && !current.activeGrant.revoked) {
+          return current.activeGrant.session.expandOrigins(addOrigins)
+        }
+        const currentCfg = this.desktopConfig ?? cfg
+        const latestPolicy = resolveProjectDesktopPolicy({
+          config: currentCfg,
+          projectName: project,
+          rootDir: this.rootDir,
+        })
+        return openAndAttachSession(
+          addOrigins,
+          latestPolicy.standingGrant?.handoffOrigins,
+          overridePersona,
+        )
+      },
+    })
+
+    const lease = bridge.registerAttemptBinding({
+      threadId,
+      assignmentId,
+      attemptId,
+      leaseEpoch: 1,
+      project,
+      colleague,
+      ...(this.boardPoster
+        ? {
+            postRequestFrame: (frame) =>
+              this.boardPoster!.postControlFrame(frame),
+          }
+        : {}),
+    })
+
+    let closePromise: Promise<void> | null = null
+    const closeSession = (reason: DesktopGrantEndReason): Promise<void> => {
+      if (closePromise) return closePromise
+      closedSession = true
+      this.leadSessions.delete(leadSessionId)
+      lease.fenceSync(reason)
+      closePromise = (async () => {
+        try {
+          await hub.endAttempt(attemptKey, reason)
+        } finally {
+          lease.unregister()
+          hub.unregisterAttempt(attemptKey)
+        }
+      })()
+      return closePromise
+    }
+
+    this.leadSessions.set(leadSessionId, {
+      leadSessionId,
+      attemptKey,
+      clientPid: input.clientPid,
+      close: closeSession,
+    })
+
+    return {
+      leadSessionId,
+      attemptKey,
+      attemptToken: lease.attemptToken,
+      shimSocketPath: lease.socketPath,
+      project,
+      persona: policy.persona,
+      idleTtlMs,
+      hardMaxTtlMs,
+      hasStandingGrant: Boolean(
+        policy.standingGrant &&
+        policy.standingGrant.surface === 'browser-origin' &&
+        policy.standingGrant.allowedOrigins.length > 0,
+      ),
+    }
+  }
+
+  async closeLeadSession(
+    leadSessionId: string,
+    reason: DesktopGrantEndReason = 'turn_ended',
+  ): Promise<DesktopLeadSessionCloseResult> {
+    const entry = this.leadSessions.get(leadSessionId)
+    if (!entry) {
+      return { ok: true, leadSessionId, closed: false }
+    }
+    await entry.close(reason)
+    return { ok: true, leadSessionId, closed: true }
+  }
+
+  async reapDeadLeadSessions(): Promise<number> {
+    let reaped = 0
+    const snapshot = [...this.leadSessions.values()]
+    for (const entry of snapshot) {
+      if (entry.clientPid !== undefined && !this.isPidAlive(entry.clientPid)) {
+        await entry.close('worker_aborted').catch(() => undefined)
+        reaped += 1
+      }
+    }
+    return reaped
+  }
+
   async close(): Promise<void> {
     this.closed = true
+    if (this.leadPidTimer !== null) {
+      clearInterval(this.leadPidTimer)
+      this.leadPidTimer = null
+    }
     if (this.startPromise) {
       await this.startPromise.catch(() => undefined)
     }
+    const activeLeads = [...this.leadSessions.values()]
+    await Promise.all(
+      activeLeads.map((entry) =>
+        entry.close('worker_aborted').catch(() => undefined),
+      ),
+    )
     const bridge = this.bridgeServer
     const control = this.controlServer
     const hub = this.hub
