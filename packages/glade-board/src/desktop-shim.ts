@@ -288,7 +288,7 @@ export const DESKTOP_CONTROL_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition
     {
       name: 'desktop_request',
       description:
-        'Request local human confirmation for a browser origin expansion (`kind: "expand"`) or blind human handoff (`kind: "handoff"`, e.g. SSO, MFA, passkey, or Touch ID). Returns a `requestId` to poll with `desktop_wait`.',
+        'Request local human confirmation in Workbench (or `glade-board handoff`) for browser origin access (`kind: "expand"`) or a blind human handoff (`kind: "handoff"`, e.g. SSO, MFA, passkey, or Touch ID). Waits up to `waitSeconds` (default 25s, max 30s) so quick approvals return `{ status: "satisfied", requestId }` in one call. If it returns `{ status: "pending", requestId }`, immediately call `desktop_wait(requestId, timeoutSeconds: 30)` in a loop until a terminal status arrives — do not end your turn asking the user to reply in chat.',
       inputSchema: {
         type: 'object',
         required: ['kind', 'reason'],
@@ -297,12 +297,12 @@ export const DESKTOP_CONTROL_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition
             type: 'string',
             enum: ['handoff', 'expand'],
             description:
-              '"expand" requests additional canonical origins; "handoff" freezes agent browser tools so the human can complete authentication locally.',
+              '"expand" requests initial or additional canonical origins; "handoff" freezes agent browser tools so the human can sign in locally and click Resume.',
           },
           reason: {
             type: 'string',
             description:
-              'Short human-readable explanation (labeled as untrusted agent text in local approval UI).',
+              'Short, clear explanation of why browser access or sign-in is needed (shown as an unverified agent note in the confirmation UI).',
           },
           addOrigins: {
             type: 'array',
@@ -333,6 +333,11 @@ export const DESKTOP_CONTROL_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition
             description:
               'Optional request TTL in seconds (capped at 300 seconds / 5 minutes).',
           },
+          waitSeconds: {
+            type: 'number',
+            description:
+              'Optional initial bounded wait in seconds before returning (default 25, clamped to 0–30; pass 0 to return immediately without waiting).',
+          },
         },
         additionalProperties: false,
       },
@@ -340,7 +345,7 @@ export const DESKTOP_CONTROL_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition
     {
       name: 'desktop_wait',
       description:
-        'Poll a pending `desktop_request` in bounded slices (5–30 seconds). Returns only `{ status }` without exposing intermediate browser state during a handoff.',
+        'Continue waiting on a pending `desktop_request` in bounded 5–30 second slices. Keep calling in a loop while `{ status: "pending" }` until a terminal status (`satisfied`, `declined`, `revoked`, `timeout`, `lease_lost`) arrives — do not yield your turn waiting for a chat reply. Returns only `{ status }` (plus `retryAfterMs` while pending) without exposing intermediate browser state during a handoff.',
       inputSchema: {
         type: 'object',
         required: ['requestId'],
@@ -349,7 +354,7 @@ export const DESKTOP_CONTROL_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition
           timeoutSeconds: {
             type: 'number',
             description:
-              'Bounded long-poll slice duration in seconds (clamped to 5–30s).',
+              'Bounded long-poll slice duration in seconds (default 30, clamped to 5–30s).',
           },
         },
         additionalProperties: false,
@@ -358,7 +363,7 @@ export const DESKTOP_CONTROL_TOOL_DEFINITIONS: readonly DesktopMcpToolDefinition
     {
       name: 'desktop_cancel',
       description:
-        'Cancel a pending `desktop_request` by `requestId`, or terminate the attempt\'s active desktop grant (`scope: "grant"` or `grantId`).',
+        'Cancel a pending `desktop_request` by `requestId`, or close the active browser grant (`scope: "grant"` or `grantId`). Interactive chats should call `desktop_cancel({ scope: "grant" })` once a browser task is finished so Chrome closes cleanly.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -788,6 +793,45 @@ export async function startDesktopAttemptBridgeServer(
           true,
         )
       }
+    }
+
+    const DEFAULT_REQUEST_WAIT_MS = 25_000
+    const rawWaitSeconds =
+      typeof args.waitSeconds === 'number' && Number.isFinite(args.waitSeconds)
+        ? args.waitSeconds
+        : DEFAULT_REQUEST_WAIT_MS / 1000
+    const waitMs =
+      rawWaitSeconds <= 0
+        ? 0
+        : Math.min(DESKTOP_MAX_WAIT_SLICE_MS, Math.floor(rawWaitSeconds * 1000))
+
+    if (waitMs > 0) {
+      const waitResult = await options.hub.waitForRequest(
+        binding.attemptKey,
+        submitted.requestId,
+        waitMs,
+        { minWaitMs: 50 },
+      )
+      if (waitResult.status === 'pending') {
+        return toolJsonResult({
+          status: 'pending',
+          requestId: submitted.requestId,
+          retryAfterMs: waitResult.retryAfterMs,
+          narrowingNotice: DESKTOP_SAME_USER_NARROWING_NOTICE,
+        })
+      }
+      // Preserve RFC 0008 blind handoff invariant: never include page state.
+      if (kind === 'handoff') {
+        return toolJsonResult({
+          status: waitResult.status,
+          requestId: submitted.requestId,
+        })
+      }
+      return toolJsonResult({
+        status: waitResult.status,
+        requestId: submitted.requestId,
+        narrowingNotice: DESKTOP_SAME_USER_NARROWING_NOTICE,
+      })
     }
 
     return toolJsonResult({
