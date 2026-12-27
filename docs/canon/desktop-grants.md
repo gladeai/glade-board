@@ -142,3 +142,14 @@ Presence snapshots (`delegation/workers`) publish only the redacted `toWorkerDes
 - **Terminal CLI (`glade-board handoff`):** `list [--json]` renders broker-derived facts ahead of `[UNTRUSTED AGENT REASON]`; `approve <requestId>`, `deny <requestId>`, `resume <requestId>`, and `revoke <grantId>` require an interactive TTY (`isInteractiveTty`).
 - **Projected Web Inspector (`inspect.ts`):** Exposes `/desktop/inbox`, `POST /desktop/decisions`, and `POST /desktop/grants/:id/revoke` exclusively to direct non-forwarded loopback requests (`127.0.0.1` / `localhost`) carrying a valid per-server inspector token and matching loopback `Origin`.
 - **Audit WAL & Outbox (`desktop-wal.ts`):** Every decision and grant termination is appended and fsynced to a mode-`0600` local WAL before returning; if `@vercel/board` is temporarily unreachable, frames remain queued in the durable outbox and flush automatically on reconnect.
+
+---
+
+## 7. Durable macOS Code Signing
+
+On macOS, `cargo build` emits an ad-hoc linker-signed Mach-O binary whose embedded identifier (`glade_board-<hash>`) and CDHash change on every rebuild. Because macOS TCC keys ad-hoc binaries by CDHash, rebuilds would otherwise create duplicate `glade-board` entries whenever macOS attributes a permission check to the LaunchAgent binary.
+
+- **Fixed identifier:** All macOS builds are signed with `--identifier com.gladeai.glade-board`. Bundled `runtime/node` is left untouched so Node.js Foundation's official Developer ID signature and V8 JIT entitlements stay intact.
+- **Local-dev installs (`scripts/install-local.ts`):** Run `pnpm macos:setup-dev-cert` once to provision and trust a self-signed Code Signing certificate (`glade-board Local Dev`) in the login keychain. Subsequent `pnpm install:local` runs automatically sign `bin/glade-board` with that identity (`--options runtime --timestamp=none`) so the Designated Requirement remains stable across rebuilds. Override with `--sign-identity <id>` or `GLADE_MACOS_SIGN_IDENTITY`, or skip with `--no-sign`.
+- **GitHub Releases (`.github/workflows/release.yml`):** When `MACOS_SIGN_P12_BASE64`, `MACOS_SIGN_P12_PASSWORD`, and `MACOS_SIGN_IDENTITY` are configured, macOS release binaries are signed with Developer ID (`--options runtime --timestamp`) and optionally notarized via `xcrun notarytool` when `MACOS_NOTARY_KEY_BASE64`, `MACOS_NOTARY_KEY_ID`, and `MACOS_NOTARY_ISSUER_ID` are also set. Without those secrets, release builds still stamp the fixed `com.gladeai.glade-board` identifier ad-hoc.
+

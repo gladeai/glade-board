@@ -34,6 +34,11 @@ import {
 import { restartBoardService } from '../packages/glade-board/src/service.ts'
 import { releasePlatformKey } from '../packages/glade-board/src/worker-bin.ts'
 import { PLATFORMS, stageBundleTree } from './build-release-archive.ts'
+import {
+  MACOS_BUNDLE_IDENTIFIER,
+  type SignMacOsBinaryResult,
+  signMacOsBinary,
+} from './macos-codesign.ts'
 
 function flagValue(args: readonly string[], name: string): string | undefined {
   const idx = args.indexOf(name)
@@ -45,11 +50,7 @@ function flagValue(args: readonly string[], name: string): string | undefined {
   return next
 }
 
-function runInherited(
-  cmd: string,
-  args: readonly string[],
-  cwd: string,
-): void {
+function runInherited(cmd: string, args: readonly string[], cwd: string): void {
   const res = spawnSync(cmd, args, {
     cwd,
     stdio: 'inherit',
@@ -63,11 +64,7 @@ function runInherited(
   }
 }
 
-function runCapture(
-  cmd: string,
-  args: readonly string[],
-  cwd: string,
-): string {
+function runCapture(cmd: string, args: readonly string[], cwd: string): string {
   const res = spawnSync(cmd, args, {
     cwd,
     encoding: 'utf8',
@@ -164,7 +161,7 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2)
   if (args.includes('--help') || args.includes('-h')) {
     console.log(
-      'Usage: pnpm install:local [--release | --debug] [--no-build] [--no-service] [--dir <home>] [--launcher-dir <dir>]',
+      'Usage: pnpm install:local [--release | --debug] [--no-build] [--no-service] [--no-sign] [--sign-identity <id>] [--dir <home>] [--launcher-dir <dir>]',
     )
     return
   }
@@ -173,6 +170,8 @@ async function main(): Promise<void> {
   const profile: 'debug' | 'release' = useDebug ? 'debug' : 'release'
   const skipBuild = args.includes('--no-build')
   const skipService = args.includes('--no-service')
+  const skipSign = args.includes('--no-sign')
+  const signIdentityArg = flagValue(args, '--sign-identity')
   const rootDirArg = flagValue(args, '--dir')
   const launcherDirArg = flagValue(args, '--launcher-dir')
 
@@ -194,7 +193,8 @@ async function main(): Promise<void> {
   const baseVersion = (boardPkg.version ?? '0.0.0').replace(/^v/, '')
   const fullSha = runCapture('git', ['rev-parse', 'HEAD'], repoRoot)
   const shortSha = fullSha ? fullSha.slice(0, 7) : 'local'
-  const dirty = runCapture('git', ['status', '--porcelain'], repoRoot).length > 0
+  const dirty =
+    runCapture('git', ['status', '--porcelain'], repoRoot).length > 0
   const devVersion = `${baseVersion}-dev.${shortSha}${dirty ? '.dirty' : ''}`
 
   if (!skipBuild) {
@@ -250,6 +250,19 @@ async function main(): Promise<void> {
       nodeBinaryPath,
     })
 
+    // On macOS, sign `bin/glade-board` with a stable `com.gladeai.glade-board`
+    // identifier (using the local dev certificate when provisioned) so macOS
+    // TCC / LaunchAgent attribution stays durable across rebuilds. `runtime/node`
+    // is left untouched to preserve Node.js Foundation's official Developer ID
+    // signature and V8 JIT entitlements.
+    let signingResult: SignMacOsBinaryResult | null = null
+    if (process.platform === 'darwin' && !skipSign) {
+      signingResult = signMacOsBinary(staged.binaryPath, {
+        identity: signIdentityArg,
+        identifier: MACOS_BUNDLE_IDENTIFIER,
+      })
+    }
+
     // Smoke-check staged binary before flipping current.json
     const verCheck = spawnSync(staged.binaryPath, ['--version'], {
       encoding: 'utf8',
@@ -274,8 +287,7 @@ async function main(): Promise<void> {
       schemaVersion: MANAGED_STATE_SCHEMA_VERSION,
       version: devVersion,
       origin: 'local-dev' as const,
-      upgradeHint:
-        'run `glade-board update` to return to the release channel',
+      upgradeHint: 'run `glade-board update` to return to the release channel',
       binaryPath: finalBin,
       nodePath: finalNode,
       cliPath: finalCli,
@@ -283,7 +295,10 @@ async function main(): Promise<void> {
       ...(fullSha ? { sourceSha: fullSha } : {}),
       sourceDirty: dirty,
     }
-    await writeFileAtomic(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`)
+    await writeFileAtomic(
+      paths.stateFile,
+      `${JSON.stringify(state, null, 2)}\n`,
+    )
     await installLauncherPointer(paths.launcherPath, finalBin, spec.isWindows)
     const pruned = await prunePriorDevVersions(paths.versionsDir, devVersion)
 
@@ -292,6 +307,20 @@ async function main(): Promise<void> {
     )
     console.log(`  State:    ${displayPath(paths.stateFile, homedir())}`)
     console.log(`  Launcher: ${displayPath(paths.launcherPath, homedir())}`)
+    if (signingResult) {
+      const id = signingResult.signature.identifier ?? MACOS_BUNDLE_IDENTIFIER
+      if (signingResult.selected.mode === 'certificate') {
+        console.log(
+          `  Signing:  ${id} (${signingResult.selected.label}, durable)`,
+        )
+      } else if (signingResult.selected.mode === 'adhoc-explicit') {
+        console.log(`  Signing:  ${id} (ad-hoc, explicit)`)
+      } else {
+        console.log(
+          `  Signing:  ${id} (ad-hoc fallback — run \`pnpm macos:setup-dev-cert\` once for durable macOS identity across rebuilds)`,
+        )
+      }
+    }
     if (pruned.length > 0) {
       console.log(`  Pruned:   ${pruned.join(', ')}`)
     }
@@ -316,7 +345,9 @@ async function main(): Promise<void> {
       `\nNote: local-dev is temporary. Run \`glade-board update\` anytime to return to the release channel (or cut a newer release and run \`glade-board fleet update\`).`,
     )
   } catch (err) {
-    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+    await rm(stagingDir, { recursive: true, force: true }).catch(
+      () => undefined,
+    )
     throw err
   }
 }
