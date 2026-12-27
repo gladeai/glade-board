@@ -67,7 +67,10 @@ export function createMacOsDesktopNotifier(options?: {
   return {
     notify(request: DesktopPendingRequestSnapshot): void {
       if (platform !== 'darwin') return
+      // Opt-in while Workbench is the primary local confirmation surface:
+      // osascript banners attribute to Script Editor and cannot deep-link.
       if (
+        env.GLADE_DESKTOP_NOTIFICATIONS !== '1' ||
         env.GLADE_DISABLE_DESKTOP_NOTIFICATIONS === '1' ||
         env.CI === 'true' ||
         env.CI === '1' ||

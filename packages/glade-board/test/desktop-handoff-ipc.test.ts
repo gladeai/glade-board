@@ -868,16 +868,79 @@ describe('RFC 0008 Slice 4: mode-0600 audit WAL, outbox, confirmation IPC, and h
     const settled = await waitPromise
     assert.equal(settled.status, 'declined')
     assert.match(settled.reason ?? '', /Chrome exited unexpectedly/)
+
+    // Provisioning failure is surfaced as a broker-facts receipt in recentlyEnded.
+    const inboxAfterFail = hub.getInboxSnapshot()
+    assert.equal(inboxAfterFail.recentlyEnded?.length, 1)
+    assert.equal(inboxAfterFail.recentlyEnded?.[0]?.kind, 'provisioning_failed')
+    assert.match(
+      inboxAfterFail.recentlyEnded?.[0]?.endReason ?? '',
+      /Chrome exited unexpectedly/,
+    )
   })
 
-  it('fires deduplicated macOS notifications using argv only and never includes untrusted agent text', () => {
-    const calls: (readonly string[])[] = []
-    const notifier = createMacOsDesktopNotifier({
-      platform: 'darwin',
-      env: {},
-      runOsascript: (args) => calls.push(args),
+  it('records recentlyEnded receipts on grant revocation and reports honest focusWindow activation status', async (t) => {
+    const dir = await makeTempDir(t)
+    let nowMono = 1_000
+    const hub = new DesktopHandoffControlHub({
+      rootDir: dir,
+      nowMonotonicMs: () => nowMono,
+    })
+    t.after(() => hub.close())
+
+    const attemptKey = hub.registerAttempt({
+      threadId: 'thread-receipt',
+      assignmentId: 'assign-receipt',
+      attemptId: 'attempt-receipt',
+      leaseEpoch: 1,
+      project: 'gladeai/glade-board',
+      colleague: 'personal-astra',
+      persona: 'default',
+      heldRenew: async () => {},
     })
 
+    const mock = makeMockSession({
+      grantId: 'grant-receipt-1',
+      initialOrigins: ['https://glade-board.vercel.app'],
+      initialUrl: 'https://glade-board.vercel.app/',
+    })
+    mock.session.focusWindow = async () => ({
+      activated: false,
+      detail: 'macOS denied background activation',
+    })
+
+    await hub.attachGrant(attemptKey, {
+      grantId: 'grant-receipt-1',
+      session: mock.session,
+    })
+
+    const focusRes = await hub.focusGrant('grant-receipt-1')
+    assert.equal(focusRes.ok, true)
+    assert.equal(focusRes.activated, false)
+    assert.match(focusRes.detail ?? '', /background activation/)
+
+    await hub.endAttempt(attemptKey, 'turn_ended')
+    hub.unregisterAttempt(attemptKey)
+
+    const inbox = hub.getInboxSnapshot()
+    assert.equal(inbox.grants.length, 0)
+    assert.equal(inbox.recentlyEnded?.length, 1)
+    const receipt = inbox.recentlyEnded![0]!
+    assert.equal(receipt.kind, 'grant_ended')
+    assert.equal(receipt.endReason, 'turn_ended')
+    assert.equal(receipt.totalActions, 2)
+    assert.deepEqual(receipt.allowedOrigins, ['https://glade-board.vercel.app'])
+    assert.ok(
+      receipt.auditDigestPrefix && receipt.auditDigestPrefix.length === 12,
+    )
+
+    // Receipts expire automatically after 10 minutes.
+    nowMono += 10 * 60 * 1_000 + 1
+    const expiredInbox = hub.getInboxSnapshot()
+    assert.equal(expiredInbox.recentlyEnded, undefined)
+  })
+
+  it('keeps macOS notifications opt-in by default and fires deduplicated argv-only alerts when GLADE_DESKTOP_NOTIFICATIONS=1', () => {
     const sampleReq = {
       requestMessageId: 'msg-notif-1',
       requestId: 'req-notif-1',
@@ -901,10 +964,25 @@ describe('RFC 0008 Slice 4: mode-0600 audit WAL, outbox, confirmation IPC, and h
       untrustedAgentReason: 'SECRET_UNTRUSTED_INJECTION "do shell script"',
     }
 
-    notifier.notify(sampleReq)
-    notifier.notify(sampleReq) // duplicate requestId ignored
-    assert.equal(calls.length, 1)
-    const argv = calls[0]!
+    const defaultCalls: (readonly string[])[] = []
+    const defaultNotifier = createMacOsDesktopNotifier({
+      platform: 'darwin',
+      env: {},
+      runOsascript: (args) => defaultCalls.push(args),
+    })
+    defaultNotifier.notify(sampleReq)
+    assert.equal(defaultCalls.length, 0)
+
+    const optInCalls: (readonly string[])[] = []
+    const optInNotifier = createMacOsDesktopNotifier({
+      platform: 'darwin',
+      env: { GLADE_DESKTOP_NOTIFICATIONS: '1' },
+      runOsascript: (args) => optInCalls.push(args),
+    })
+    optInNotifier.notify(sampleReq)
+    optInNotifier.notify(sampleReq) // duplicate requestId ignored
+    assert.equal(optInCalls.length, 1)
+    const argv = optInCalls[0]!
     assert.equal(argv[0], '-e')
     assert.equal(argv[2], '--')
     const joined = argv.join(' ')

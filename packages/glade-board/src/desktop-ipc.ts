@@ -28,6 +28,7 @@ import {
   type DesktopBrokerSession,
   type DesktopConfirmationSurface,
   type DesktopDecisionOutcome,
+  type DesktopEndedGrantReceipt,
   type DesktopGrantAuditSummary,
   type DesktopGrantEndReason,
   type DesktopHandoffInboxSnapshot,
@@ -51,6 +52,8 @@ import {
 import { resolveLocalBoardPaths } from './local.ts'
 
 const MAX_IPC_BODY_BYTES = 256 * 1024
+const MAX_RECENT_RECEIPTS = 12
+const RECENT_RECEIPT_TTL_MS = 10 * 60 * 1_000
 const VALID_CONFIRMATION_SURFACES = new Set<DesktopConfirmationSurface>([
   'workbench-local',
   'inspector-local',
@@ -283,6 +286,10 @@ export class DesktopHandoffControlHub {
     string,
     InternalPendingRequest
   >()
+  private readonly recentReceipts: {
+    readonly receipt: DesktopEndedGrantReceipt
+    readonly monotonicRecordedAtMs: number
+  }[] = []
   private outboxTimer: ReturnType<typeof setTimeout> | null = null
   private closed = false
 
@@ -902,11 +909,41 @@ export class DesktopHandoffControlHub {
       }
     }
 
+    const recentlyEnded = this.getRecentReceipts(nowMono)
+
     return {
       narrowingNotice: DESKTOP_SAME_USER_NARROWING_NOTICE,
       grants,
       requests,
+      ...(recentlyEnded.length > 0 ? { recentlyEnded } : {}),
     }
+  }
+
+  private recordReceipt(receipt: DesktopEndedGrantReceipt): void {
+    const nowMono = this.nowMonotonicMs()
+    this.recentReceipts.unshift({
+      receipt,
+      monotonicRecordedAtMs: nowMono,
+    })
+    while (this.recentReceipts.length > MAX_RECENT_RECEIPTS) {
+      this.recentReceipts.pop()
+    }
+  }
+
+  private getRecentReceipts(
+    nowMono: number,
+  ): readonly DesktopEndedGrantReceipt[] {
+    const cutoff = nowMono - RECENT_RECEIPT_TTL_MS
+    while (
+      this.recentReceipts.length > 0 &&
+      this.recentReceipts[this.recentReceipts.length - 1]!
+        .monotonicRecordedAtMs < cutoff
+    ) {
+      this.recentReceipts.pop()
+    }
+    return this.recentReceipts
+      .filter((entry) => entry.monotonicRecordedAtMs >= cutoff)
+      .map((entry) => entry.receipt)
   }
 
   private buildPendingRequestSnapshot(
@@ -1445,10 +1482,31 @@ export class DesktopHandoffControlHub {
           }
         })
         .catch<ExpandOutcome>((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error)
           if (returnedProvisioning && pending.settled === null) {
             this.settlePendingRequest(pending, {
               status: 'declined',
-              reason: `Browser provisioning failed: ${error instanceof Error ? error.message : String(error)}`,
+              reason: `Browser provisioning failed: ${message}`,
+            })
+            this.recordReceipt({
+              id: `receipt-prov-${pending.requestId}`,
+              kind: 'provisioning_failed',
+              requestId: pending.requestId,
+              threadId: attempt.registration.threadId,
+              assignmentId: attempt.registration.assignmentId,
+              attemptId: attempt.registration.attemptId,
+              project: attempt.registration.project,
+              colleague: attempt.registration.colleague,
+              persona:
+                rememberNormalized?.profile ?? attempt.registration.persona,
+              allowedOrigins: [...addOrigins],
+              endReason: message,
+              endedAt: this.nowWallIso(),
+              totalActions: 0,
+              actionCounts: {},
+              ...(remembered !== undefined
+                ? { rememberedProject: remembered.project }
+                : {}),
             })
           }
           return { ok: false, error }
@@ -1555,9 +1613,12 @@ export class DesktopHandoffControlHub {
    * local human operator (e.g. from the loopback inspector "Focus Chrome"
    * button during a suspended handoff).
    */
-  async focusGrant(
-    grantId: string,
-  ): Promise<{ readonly ok: true; readonly grantId: string }> {
+  async focusGrant(grantId: string): Promise<{
+    readonly ok: true
+    readonly grantId: string
+    readonly activated: boolean
+    readonly detail?: string | undefined
+  }> {
     this.sweepExpired()
     const grant = this.grantsById.get(grantId)
     if (!grant || grant.revoked) {
@@ -1568,9 +1629,23 @@ export class DesktopHandoffControlHub {
       )
     }
     if (typeof grant.session.focusWindow === 'function') {
-      await grant.session.focusWindow()
+      const outcome = await grant.session.focusWindow()
+      if (outcome && typeof outcome === 'object' && 'activated' in outcome) {
+        return {
+          ok: true,
+          grantId,
+          activated: outcome.activated,
+          ...(outcome.detail !== undefined ? { detail: outcome.detail } : {}),
+        }
+      }
+      return { ok: true, grantId, activated: true }
     }
-    return { ok: true, grantId }
+    return {
+      ok: true,
+      grantId,
+      activated: false,
+      detail: 'Browser session does not support window focus.',
+    }
   }
 
   private async revokeGrantInternal(
@@ -1585,6 +1660,8 @@ export class DesktopHandoffControlHub {
     if (!grant || grant.revoked) return null
     grant.revoked = true
 
+    const allowedOriginsSnapshot = [...grant.session.allowedOrigins()]
+    const personaSnapshot = grant.session.persona
     const attempt = this.attempts.get(grant.attemptKey)
     if (attempt) {
       if (endReason === 'human_revoked') {
@@ -1605,6 +1682,28 @@ export class DesktopHandoffControlHub {
     let outboxQueued = false
 
     if (reg) {
+      const totalActions = Object.values(auditSummary.actionCounts).reduce(
+        (sum, n) => sum + (Number.isFinite(n) ? n : 0),
+        0,
+      )
+      this.recordReceipt({
+        id: `receipt-grant-${grant.grantId}`,
+        kind: 'grant_ended',
+        grantId: grant.grantId,
+        threadId: reg.threadId,
+        assignmentId: reg.assignmentId,
+        attemptId: reg.attemptId,
+        project: reg.project,
+        colleague: reg.colleague,
+        persona: personaSnapshot,
+        allowedOrigins: allowedOriginsSnapshot,
+        endReason,
+        endedAt,
+        totalActions,
+        actionCounts: { ...auditSummary.actionCounts },
+        auditDigestPrefix: auditSummary.auditDigest.slice(0, 12),
+      })
+
       // Flush any buffered decisions ahead of `grant-end` so audit order stays intact.
       if (this.poster) {
         await this.wal.flushPending(this.poster).catch(() => {})
@@ -1847,9 +1946,12 @@ export interface DesktopControlIpcClient {
     input: DesktopLocalDecisionInput,
   ): Promise<DesktopLocalDecisionResult>
   revokeGrant(grantId: string): Promise<DesktopLocalRevokeResult>
-  focusGrant(
-    grantId: string,
-  ): Promise<{ readonly ok: true; readonly grantId: string }>
+  focusGrant(grantId: string): Promise<{
+    readonly ok: true
+    readonly grantId: string
+    readonly activated: boolean
+    readonly detail?: string | undefined
+  }>
 }
 
 function sendIpcJsonRequest<T>(

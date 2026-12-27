@@ -2069,6 +2069,11 @@ export interface DesktopBrokerOpenBrowserSessionOptions {
   readonly downloadsDir?: string | undefined
 }
 
+export interface DesktopFocusWindowResult {
+  readonly activated: boolean
+  readonly detail?: string | undefined
+}
+
 export interface DesktopBrokerSession {
   readonly grantId: string
   readonly persona: string
@@ -2087,7 +2092,7 @@ export interface DesktopBrokerSession {
   beginHandoff(options?: {
     readonly autoNavigateUrl?: string | undefined
   }): Promise<void>
-  focusWindow?(): Promise<void>
+  focusWindow?(): Promise<void | DesktopFocusWindowResult>
   resumeHandoff(
     postcondition: HandoffPostcondition,
     options?: { readonly rotatePage?: boolean | undefined },
@@ -2175,10 +2180,31 @@ export interface DesktopPendingRequestSnapshot {
   readonly untrustedAgentReason: string
 }
 
+export interface DesktopEndedGrantReceipt {
+  readonly id: string
+  readonly kind: 'grant_ended' | 'request_declined' | 'provisioning_failed'
+  readonly grantId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly threadId: string
+  readonly assignmentId: string
+  readonly attemptId: string
+  readonly project: string
+  readonly colleague: string
+  readonly persona: string
+  readonly allowedOrigins: readonly string[]
+  readonly endReason: string
+  readonly endedAt: string
+  readonly totalActions: number
+  readonly actionCounts: Readonly<Record<string, number>>
+  readonly auditDigestPrefix?: string | undefined
+  readonly rememberedProject?: string | undefined
+}
+
 export interface DesktopHandoffInboxSnapshot {
   readonly narrowingNotice: string
   readonly grants: readonly DesktopActiveGrantSnapshot[]
   readonly requests: readonly DesktopPendingRequestSnapshot[]
+  readonly recentlyEnded?: readonly DesktopEndedGrantReceipt[] | undefined
 }
 
 /**

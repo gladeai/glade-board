@@ -16,6 +16,7 @@ import {
   type DesktopBrokerOpenBrowserSessionOptions,
   type DesktopBrokerSession,
   type DesktopBrokerSessionState,
+  type DesktopFocusWindowResult,
   type DesktopGrantAuditSummary,
   type DesktopGrantEndReason,
   type DesktopMcpToolDefinition,
@@ -82,9 +83,81 @@ async function findDedicatedChromePid(
   return null
 }
 
-async function activateMacOsPid(pid: number): Promise<void> {
-  const script = `tell application "System Events" to set frontmost of first process whose unix id is ${String(pid)} to true`
-  await execFileAsync('osascript', ['-e', script], { timeout: 2_000 })
+const JXA_ACTIVATE_PID_SCRIPT = [
+  'ObjC.import("AppKit");',
+  'function run(argv) {',
+  '  var pid = parseInt(argv[0], 10);',
+  '  if (!pid || pid <= 0) return "invalid_pid";',
+  '  var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);',
+  '  if (!app || app.isNil()) return "not_found";',
+  '  var ok = app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);',
+  '  return ok ? "activated" : "rejected";',
+  '}',
+].join('\n')
+
+async function activateMacOsPid(
+  pid: number,
+): Promise<DesktopFocusWindowResult> {
+  try {
+    const { stdout } = await execFileAsync(
+      'osascript',
+      ['-l', 'JavaScript', '-e', JXA_ACTIVATE_PID_SCRIPT, '--', String(pid)],
+      { timeout: 2_000 },
+    )
+    const outcome = stdout.trim()
+    if (outcome === 'activated') {
+      return { activated: true }
+    }
+    return {
+      activated: false,
+      detail: `macOS AppKit activation returned "${outcome || 'unknown'}" for pid ${String(pid)}.`,
+    }
+  } catch (err) {
+    return {
+      activated: false,
+      detail: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
+/**
+ * Core Playwright Chromium disabled features preserved across both launch
+ * branches so appending macOS-specific switches never clobbers Playwright's
+ * own `--disable-features` list (Chromium applies last-wins semantics).
+ */
+const PLAYWRIGHT_BASE_DISABLED_FEATURES: readonly string[] = Object.freeze([
+  'AvoidUnnecessaryBeforeUnloadCheckSync',
+  'DestroyProfileOnBrowserClose',
+  'HttpsUpgrades',
+  'HttpsFirstBalancedModeAutoEnable',
+  'LensOverlay',
+  'MediaRouter',
+  'PaintHolding',
+  'SuppressFullscreenFromUnfocusedView',
+  'ThirdPartyStoragePartitioning',
+  'AvoidCorsURLLoaderRestartOnRedirect',
+  'OptimizationHints',
+  'NetworkTimeServiceQuerying',
+  'AimEnabled',
+  'PreconnectToSearch',
+])
+
+/**
+ * On macOS, branded Chrome's `CodeSignCloneManager` hard-links
+ * `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` into
+ * `$DARWIN_USER_TEMP_DIR/../X/` on startup so Keystone updates won't invalidate
+ * a long-running process's code signature. When Chrome is spawned by a
+ * LaunchAgent-hosted broker, macOS TCC attributes that `file-link` to
+ * `glade-board` and pops an App Management (`kTCCServiceSystemPolicyAppBundles`)
+ * block alert. Broker grants are short-lived and turn/session-scoped, so
+ * disabling `MacAppCodeSignClone` eliminates the TCC denial cleanly.
+ */
+function buildDisabledFeaturesArg(platform: NodeJS.Platform): string {
+  const features =
+    platform === 'darwin'
+      ? [...PLAYWRIGHT_BASE_DISABLED_FEATURES, 'MacAppCodeSignClone']
+      : [...PLAYWRIGHT_BASE_DISABLED_FEATURES]
+  return `--disable-features=${features.join(',')}`
 }
 
 /**
@@ -144,7 +217,10 @@ export function buildChromeLaunchOptions(input: {
   readonly downloadPolicy: 'isolated-dir' | 'disabled'
   readonly downloadsDir?: string | undefined
   readonly executablePath?: string | undefined
+  readonly platform?: NodeJS.Platform | undefined
 }): BuiltChromeLaunchOptions {
+  const platform = input.platform ?? process.platform
+  const disabledFeaturesArg = buildDisabledFeaturesArg(platform)
   const zeroFocusWindowViaCdp = !input.headless && input.zeroFocusStartup
   const baseOptions: Record<string, unknown> = {
     headless: input.headless,
@@ -163,6 +239,7 @@ export function buildChromeLaunchOptions(input: {
   if (zeroFocusWindowViaCdp) {
     const args = [
       ...AUDITED_ZERO_FOCUS_CHROME_ARGS,
+      disabledFeaturesArg,
       ...(input.allowExtensions ? [] : ['--disable-extensions']),
       `--user-data-dir=${input.userDataDir}`,
       '--remote-debugging-pipe',
@@ -188,7 +265,10 @@ export function buildChromeLaunchOptions(input: {
     playwrightOptions: {
       ...baseOptions,
       ignoreDefaultArgs,
-      args: ['--disable-blink-features=AutomationControlled'],
+      args: [
+        '--disable-blink-features=AutomationControlled',
+        ...(platform === 'darwin' ? [disabledFeaturesArg] : []),
+      ],
     } as Parameters<typeof chromium.launchPersistentContext>[1],
   }
 }
@@ -703,9 +783,19 @@ class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
     await this.focusWindow().catch(() => {})
   }
 
-  async focusWindow(): Promise<void> {
-    if (this.headless || this.sessionState === 'revoked') return
-    const page = this.activePage()
+  async focusWindow(): Promise<DesktopFocusWindowResult> {
+    if (this.headless || this.sessionState === 'revoked') {
+      return {
+        activated: false,
+        detail: this.headless
+          ? 'Browser session is running headless.'
+          : 'Desktop grant is already revoked.',
+      }
+    }
+    const page =
+      this.originatingPage && !this.originatingPage.isClosed()
+        ? this.originatingPage
+        : this.activePage()
     if (page && !page.isClosed()) {
       await page.bringToFront().catch(() => {})
       try {
@@ -713,13 +803,14 @@ class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
         if (browser) {
           const cdp = await browser.newBrowserCDPSession()
           try {
-            const { targets } = (await cdp.send('Target.getTargets')) as {
-              targets?: { targetId: string; type: string; url?: string }[]
+            const { targetInfos } = (await cdp.send('Target.getTargets')) as {
+              targetInfos?: { targetId: string; type: string; url?: string }[]
             }
             const pageUrl = page.url()
             const target =
-              targets?.find((t) => t.type === 'page' && t.url === pageUrl) ??
-              targets?.find((t) => t.type === 'page')
+              targetInfos?.find(
+                (t) => t.type === 'page' && t.url === pageUrl,
+              ) ?? targetInfos?.find((t) => t.type === 'page')
             if (target) {
               const { windowId } = (await cdp.send(
                 'Browser.getWindowForTarget',
@@ -744,10 +835,15 @@ class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
     }
     if (process.platform === 'darwin') {
       const pid = await findDedicatedChromePid(this.userDataDir)
-      if (pid !== null) {
-        await activateMacOsPid(pid).catch(() => {})
+      if (pid === null) {
+        return {
+          activated: false,
+          detail: 'Could not locate the dedicated Chrome process to activate.',
+        }
       }
+      return activateMacOsPid(pid)
     }
+    return { activated: true }
   }
 
   async resumeHandoff(
