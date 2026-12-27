@@ -49,8 +49,59 @@ fn run_json(args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).expect("valid JSON output")
 }
 
+fn assert_detached_worktree(attempt: &Path, expected_head: &str) {
+    assert!(attempt.join(".git").is_dir());
+    assert_eq!(git(attempt, &["rev-parse", "HEAD"]), expected_head);
+    let symbolic = Command::new("git")
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .current_dir(attempt)
+        .output()
+        .unwrap();
+    assert!(!symbolic.status.success(), "HEAD must be detached");
+}
+
+fn assert_standalone_worktree(attempt: &Path, expected_head: &str, bare: &Path) {
+    assert_detached_worktree(attempt, expected_head);
+    assert_eq!(git(attempt, &["remote"]), "");
+    assert!(!attempt.join(".git/objects/info/alternates").exists());
+    assert!(!attempt.join(".git/commondir").exists());
+    assert_eq!(
+        git(attempt, &["config", "--local", "--get", "core.hooksPath"]),
+        if cfg!(windows) { "NUL" } else { "/dev/null" }
+    );
+    for (key, value) in [
+        ("core.fsmonitor", "false"),
+        ("core.longpaths", "true"),
+        ("core.autocrlf", "false"),
+    ] {
+        assert_eq!(git(attempt, &["config", "--local", "--get", key]), value);
+    }
+    let config = fs::read_to_string(attempt.join(".git/config")).unwrap();
+    assert!(
+        !config.contains(bare.to_str().unwrap()),
+        "config must not point into cache"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut directories = vec![attempt.join(".git")];
+        while let Some(dir) = directories.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                if metadata.is_dir() {
+                    directories.push(entry.path());
+                } else {
+                    assert!(metadata.is_file(), "unexpected link at {:?}", entry.path());
+                    assert_eq!(metadata.nlink(), 1, "shared inode at {:?}", entry.path());
+                }
+            }
+        }
+    }
+}
+
 #[test]
-fn materialize_produces_hookless_git_free_worktree_and_handles_empty_diff() {
+fn worktree_materialize_produces_standalone_hookless_repository_and_handles_empty_diff() {
     let dir = tempdir().unwrap();
     let repo = dir.path().join("source");
     let cache = dir.path().join("cache");
@@ -95,11 +146,21 @@ fn materialize_produces_hookless_git_free_worktree_and_handles_empty_diff() {
 
     assert_eq!(mat["baseOid"], base_oid);
     assert_eq!(mat["worktreeDir"], attempt_dir.to_str().unwrap());
-    // Security invariant: NO `.git` directory or `.git` file inside attempt_dir.
-    assert!(
-        !attempt_dir.join(".git").exists(),
-        "attempt_dir must not contain .git directory or file"
+    assert_standalone_worktree(
+        &attempt_dir,
+        &base_oid,
+        Path::new(mat["bareDir"].as_str().unwrap()),
     );
+    assert_eq!(
+        git(&attempt_dir, &["rev-parse", "--is-shallow-repository"]),
+        "false"
+    );
+    assert_eq!(
+        git(&attempt_dir, &["ls-files"]),
+        "README.md\nhello.txt\nsrc/delete_me.txt"
+    );
+    assert_eq!(git(&attempt_dir, &["diff", "--stat"]), "");
+    assert_eq!(git(&attempt_dir, &["status", "--porcelain"]), "");
     assert!(!hook_marker.exists(), "git hooks must not execute");
     assert_eq!(
         fs::read_to_string(attempt_dir.join("hello.txt")).unwrap(),
@@ -170,7 +231,7 @@ fn export_handles_modify_add_delete_nested_and_chains_into_target_branch() {
         "--json",
     ]);
     assert_eq!(mat1["baseOid"], base_oid);
-    assert!(!attempt1.join(".git").exists());
+    assert_detached_worktree(&attempt1, &base_oid);
 
     fs::write(attempt1.join("hello.txt"), "line 1\nround 1 edit\n").unwrap();
     fs::create_dir_all(attempt1.join("nested/dir")).unwrap();
@@ -249,7 +310,7 @@ fn export_handles_modify_add_delete_nested_and_chains_into_target_branch() {
         "--json",
     ]);
     assert_eq!(mat2["baseOid"], snap1);
-    assert!(!attempt2.join(".git").exists());
+    assert_detached_worktree(&attempt2, &snap1);
     assert_eq!(
         fs::read_to_string(attempt2.join("hello.txt")).unwrap(),
         "line 1\nround 1 edit\n"
@@ -872,9 +933,7 @@ fn snapshot_blocks_secret_files_and_oversized_bundles() {
         .output()
         .unwrap();
     assert!(!small_out.status.success());
-    assert!(
-        String::from_utf8_lossy(&small_out.stderr).contains("exceeds v1 4 MB attachment limit")
-    );
+    assert!(String::from_utf8_lossy(&small_out.stderr).contains("exceeds v1 4 MB attachment limit"));
     assert!(!small_bundle.exists());
 }
 
@@ -923,7 +982,10 @@ fn materialize_uses_collision_free_attempt_dirs_and_refuses_to_clobber_occupied_
 
     let dir1 = mat1["worktreeDir"].as_str().unwrap();
     let dir2 = mat2["worktreeDir"].as_str().unwrap();
-    assert_ne!(dir1, dir2, "distinct attempts must get distinct worktree dirs");
+    assert_ne!(
+        dir1, dir2,
+        "distinct attempts must get distinct worktree dirs"
+    );
     assert!(Path::new(dir1).join("hello.txt").is_file());
     assert!(Path::new(dir2).join("hello.txt").is_file());
 
@@ -1006,7 +1068,7 @@ fn concurrent_materialize_on_shared_cold_and_warm_cache_avoids_index_and_clone_r
                 "--json",
             ]);
             assert_eq!(mat["baseOid"], rev);
-            assert!(!attempt_dir.join(".git").exists());
+            assert_detached_worktree(&attempt_dir, &rev);
             assert_eq!(
                 fs::read_to_string(attempt_dir.join("hello.txt")).unwrap(),
                 "line 1\n"
@@ -1059,7 +1121,7 @@ fn concurrent_materialize_on_shared_cold_and_warm_cache_avoids_index_and_clone_r
                 "--json",
             ]);
             assert_eq!(mat["baseOid"], rev);
-            assert!(!attempt_dir.join(".git").exists());
+            assert_detached_worktree(&attempt_dir, &rev);
             assert_eq!(
                 fs::read_to_string(attempt_dir.join("hello.txt")).unwrap(),
                 expected
@@ -1130,6 +1192,7 @@ fn multi_hop_bundle_chain_hydrates_empty_cache_pins_survive_gc_and_verify_tree_d
         "--json",
     ]);
     assert_eq!(mat1["baseOid"], dirty_oid);
+    assert_detached_worktree(&wt1, &dirty_oid);
     assert_eq!(mat1["pinnedRef"], pin_ref);
     let mat1_tree = mat1["treeOid"].as_str().unwrap().to_owned();
 
@@ -1147,7 +1210,11 @@ fn multi_hop_bundle_chain_hydrates_empty_cache_pins_survive_gc_and_verify_tree_d
     ]);
     assert_eq!(verified_ok["matches"], true);
 
-    fs::write(wt1.join("hello.txt"), "line 1\ndirty inbound\nround 1 edit\n").unwrap();
+    fs::write(
+        wt1.join("hello.txt"),
+        "line 1\ndirty inbound\nround 1 edit\n",
+    )
+    .unwrap();
     let verified_drift = run_json(&[
         "worktree",
         "verify-tree",
@@ -1188,7 +1255,13 @@ fn multi_hop_bundle_chain_hydrates_empty_cache_pins_survive_gc_and_verify_tree_d
         .unwrap();
     assert!(gc_out.status.success());
     let cat_out = Command::new("git")
-        .args(["--git-dir", bare1.to_str().unwrap(), "cat-file", "-t", &r1_oid])
+        .args([
+            "--git-dir",
+            bare1.to_str().unwrap(),
+            "cat-file",
+            "-t",
+            &r1_oid,
+        ])
         .output()
         .unwrap();
     assert!(cat_out.status.success());
@@ -1291,6 +1364,7 @@ fn multi_hop_bundle_chain_hydrates_empty_cache_pins_survive_gc_and_verify_tree_d
         "--json",
     ]);
     assert_eq!(mat3["baseOid"], r2_oid);
+    assert_detached_worktree(&wt3, &r2_oid);
     assert_eq!(
         fs::read_to_string(wt3.join("hello.txt")).unwrap(),
         "line 1\ndirty inbound\nround 1 edit\nround 2 edit\n"
@@ -1299,4 +1373,190 @@ fn multi_hop_bundle_chain_hydrates_empty_cache_pins_survive_gc_and_verify_tree_d
         fs::read_to_string(wt3.join("r2.txt")).unwrap(),
         "round 2 file\n"
     );
+}
+
+#[test]
+fn worktree_export_squashes_local_commits_and_uncommitted_changes() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("source");
+    let cache = dir.path().join("cache");
+    let attempt = dir.path().join("attempt");
+    let bundle = dir.path().join("out.bundle");
+    let base = create_sample_repo(&repo);
+    run_json(&[
+        "worktree",
+        "materialize",
+        "--project",
+        "example-org/squash",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base,
+        "--attempt-dir",
+        attempt.to_str().unwrap(),
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--json",
+    ]);
+    fs::write(attempt.join("committed.txt"), "committed locally\n").unwrap();
+    fs::write(attempt.join("temporary.txt"), "removed before export\n").unwrap();
+    git(&attempt, &["add", "committed.txt", "temporary.txt"]);
+    git(&attempt, &["commit", "-m", "local worker commit"]);
+    let local_commit = git(&attempt, &["rev-parse", "HEAD"]);
+    git(&attempt, &["rm", "temporary.txt"]);
+    let excludes = dir.path().join("worker-excludes");
+    fs::write(&excludes, "untracked.txt\n").unwrap();
+    git(
+        &attempt,
+        &[
+            "config",
+            "--local",
+            "core.excludesFile",
+            excludes.to_str().unwrap(),
+        ],
+    );
+    fs::write(attempt.join("hello.txt"), "uncommitted edit\n").unwrap();
+    fs::write(attempt.join("untracked.txt"), "untracked edit\n").unwrap();
+    assert_eq!(git(&attempt, &["diff", "--name-only"]), "hello.txt");
+    let status = git(
+        &attempt,
+        &["status", "--porcelain", "--untracked-files=all"],
+    );
+    assert!(status.contains("M hello.txt"));
+    assert!(!status.contains("untracked.txt"));
+    let result = run_json(&[
+        "worktree",
+        "export",
+        "--project",
+        "example-org/squash",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base,
+        "--attempt-dir",
+        attempt.to_str().unwrap(),
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--bundle-out",
+        bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(result["changed"], true);
+    let snapshot = result["commitOid"].as_str().unwrap();
+    assert_ne!(snapshot, local_commit);
+    git(&repo, &["fetch", bundle.to_str().unwrap(), snapshot]);
+    assert_eq!(git(&repo, &["rev-parse", &format!("{snapshot}^")]), base);
+    assert_eq!(
+        git(
+            &repo,
+            &["rev-list", "--count", &format!("{base}..{snapshot}")]
+        ),
+        "1"
+    );
+    assert_eq!(
+        git(&repo, &["show", &format!("{snapshot}:committed.txt")]),
+        "committed locally"
+    );
+    assert_eq!(
+        git(&repo, &["show", &format!("{snapshot}:hello.txt")]),
+        "uncommitted edit"
+    );
+    assert_eq!(
+        git(&repo, &["show", &format!("{snapshot}:untracked.txt")]),
+        "untracked edit"
+    );
+    let paths = git(&repo, &["ls-tree", "-r", "--name-only", snapshot]);
+    assert!(!paths.lines().any(|path| path == "temporary.txt"));
+    assert!(
+        !paths
+            .lines()
+            .any(|path| path == ".git" || path.starts_with(".git/"))
+    );
+}
+
+#[test]
+fn worktree_export_rejects_new_gitlinks_and_accepts_existing_gitlinks() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("source");
+    let cache = dir.path().join("cache");
+    let attempt = dir.path().join("attempt");
+    let bundle = dir.path().join("out.bundle");
+    let initial = create_sample_repo(&repo);
+    // An existing gitlink is part of the base tree, even if its checkout is absent.
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{initial},existing-submodule"),
+        ],
+    );
+    git(&repo, &["commit", "-m", "add existing gitlink"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    run_json(&[
+        "worktree",
+        "materialize",
+        "--project",
+        "example-org/gitlinks",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base,
+        "--attempt-dir",
+        attempt.to_str().unwrap(),
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--json",
+    ]);
+    fs::write(attempt.join("hello.txt"), "ordinary change\n").unwrap();
+    let export_args = [
+        "worktree",
+        "export",
+        "--project",
+        "example-org/gitlinks",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base-commit",
+        &base,
+        "--attempt-dir",
+        attempt.to_str().unwrap(),
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--bundle-out",
+        bundle.to_str().unwrap(),
+        "--json",
+    ];
+    let existing = attempt.join("existing-submodule");
+    fs::create_dir_all(&existing).unwrap();
+    git(&existing, &["init"]);
+    fs::write(existing.join("file.txt"), "updated submodule\n").unwrap();
+    git(&existing, &["add", "file.txt"]);
+    git(&existing, &["commit", "-m", "updated submodule"]);
+    let updated_submodule = git(&existing, &["rev-parse", "HEAD"]);
+    let accepted = run_json(&export_args);
+    assert_eq!(accepted["changed"], true);
+    let snapshot = accepted["commitOid"].as_str().unwrap();
+    git(&repo, &["fetch", bundle.to_str().unwrap(), snapshot]);
+    assert_eq!(
+        git(&repo, &["ls-tree", snapshot, "existing-submodule"]),
+        format!("160000 commit {updated_submodule}\texisting-submodule")
+    );
+    fs::remove_file(&bundle).unwrap();
+
+    let nested = attempt.join("new-nested-repo");
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init"]);
+    fs::write(nested.join("file.txt"), "nested\n").unwrap();
+    git(&nested, &["add", "file.txt"]);
+    git(&nested, &["commit", "-m", "nested"]);
+    let rejected = cli().args(export_args).output().unwrap();
+    assert!(!rejected.status.success(), "a new gitlink must be rejected");
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("Refusing to export unexpected gitlink"),
+        "{error}"
+    );
+    assert!(error.contains("new-nested-repo"), "{error}");
+    assert!(!bundle.exists(), "failed export must not create a bundle");
 }
