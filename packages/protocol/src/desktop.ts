@@ -21,9 +21,12 @@ export const GLADE_DESKTOP_GRANT_END_SCHEMA =
 
 export const DESKTOP_MAX_PENDING_REQUESTS_PER_ATTEMPT = 1
 export const DESKTOP_MAX_TOTAL_REQUESTS_PER_ATTEMPT = 8
+export const DESKTOP_LEAD_MAX_REQUESTS = 64
 export const DESKTOP_REQUEST_TTL_MS = 5 * 60 * 1000
 export const DESKTOP_DECISION_FRESHNESS_MS = 2 * 60 * 1000
 export const DESKTOP_DEFAULT_GRANT_TTL_MS = 15 * 60 * 1000
+export const DESKTOP_LEAD_IDLE_TTL_MS = 15 * 60 * 1000
+export const DESKTOP_LEAD_MAX_TTL_MS = 60 * 60 * 1000
 export const DESKTOP_MIN_WAIT_SLICE_MS = 100
 export const DESKTOP_MAX_WAIT_SLICE_MS = 25_000
 
@@ -2116,6 +2119,8 @@ export interface DesktopBroker {
 export const DESKTOP_SAME_USER_NARROWING_NOTICE =
   'Same-user narrowed browser session (not an OS sandbox).' as const
 
+export type DesktopSessionKind = 'delegated' | 'lead'
+
 export interface DesktopActiveGrantSnapshot {
   readonly grantId: string
   readonly threadId: string
@@ -2124,6 +2129,10 @@ export interface DesktopActiveGrantSnapshot {
   readonly leaseEpoch: number
   readonly project: string
   readonly colleague: string
+  readonly sessionKind?: DesktopSessionKind | undefined
+  readonly originHost?: string | undefined
+  readonly originSessionId?: string | undefined
+  readonly originLabel?: string | undefined
   readonly persona: string
   readonly surface: DesktopSurface
   readonly profileTier: BrowserProfileTier
@@ -2159,6 +2168,10 @@ export interface DesktopPendingRequestSnapshot {
   readonly surface: DesktopSurface
   readonly project: string
   readonly colleague: string
+  readonly sessionKind?: DesktopSessionKind | undefined
+  readonly originHost?: string | undefined
+  readonly originSessionId?: string | undefined
+  readonly originLabel?: string | undefined
   readonly persona: string
   readonly originatingPageUrl: string | null
   readonly blockedNavigation: DesktopBlockedNavigationProvenance | null
@@ -2190,6 +2203,10 @@ export interface DesktopEndedGrantReceipt {
   readonly attemptId: string
   readonly project: string
   readonly colleague: string
+  readonly sessionKind?: DesktopSessionKind | undefined
+  readonly originHost?: string | undefined
+  readonly originSessionId?: string | undefined
+  readonly originLabel?: string | undefined
   readonly persona: string
   readonly allowedOrigins: readonly string[]
   readonly endReason: string
