@@ -223,6 +223,8 @@ describe('protocol/sessions', () => {
         },
       ],
     })
-    assert.ok('issues' in badOrigin && badOrigin.issues && badOrigin.issues.length > 0)
+    assert.ok(
+      'issues' in badOrigin && badOrigin.issues && badOrigin.issues.length > 0,
+    )
   })
 })

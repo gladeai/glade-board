@@ -23,7 +23,11 @@ export type SessionOriginKind =
   | 'subagent'
   | 'probe'
 
-export type SessionForkKind = 'side_chat' | 'bootstrap' | 'subagent' | 'delegate'
+export type SessionForkKind =
+  | 'side_chat'
+  | 'bootstrap'
+  | 'subagent'
+  | 'delegate'
 
 export interface LocalSessionRef {
   readonly host: string

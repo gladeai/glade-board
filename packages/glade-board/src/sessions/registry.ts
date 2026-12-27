@@ -655,9 +655,38 @@ export function createSessionRegistry(
             const dedupeKey = `${machineId}:${item.host}:${item.nativeId}`
             if (seen.has(dedupeKey)) continue
             seen.add(dedupeKey)
-            const { host, nativeId, ...rest } = item
+            const { host, nativeId, lineage, ...rest } = item
             sessions.push({
               ...rest,
+              ...(lineage !== undefined
+                ? {
+                    lineage: {
+                      ...(lineage.parentRef !== undefined
+                        ? {
+                            parentRef: {
+                              machineId:
+                                lineage.parentRef.machineId ?? machineId,
+                              host: lineage.parentRef.host,
+                              nativeId: lineage.parentRef.nativeId,
+                            },
+                          }
+                        : {}),
+                      ...(lineage.continuedFromRef !== undefined
+                        ? {
+                            continuedFromRef: {
+                              machineId:
+                                lineage.continuedFromRef.machineId ?? machineId,
+                              host: lineage.continuedFromRef.host,
+                              nativeId: lineage.continuedFromRef.nativeId,
+                            },
+                          }
+                        : {}),
+                      ...(lineage.forkKind !== undefined
+                        ? { forkKind: lineage.forkKind }
+                        : {}),
+                    },
+                  }
+                : {}),
               ref: { machineId, host, nativeId },
             })
           }
