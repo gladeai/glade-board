@@ -15,8 +15,15 @@ import {
   type TranscriptTaintV1,
 } from '@gladeai/glade-board-protocol/collaboration'
 import {
+  MAX_SESSION_INSPECT_MAX_CHARS,
+  MAX_SESSION_SEARCH_LIMIT,
+  MAX_SESSION_SEARCH_MAX_AGE_HOURS,
+  MAX_SESSION_SEARCH_QUERY_CHARS,
+  MIN_SESSION_INSPECT_MAX_CHARS,
   redactSessionSummaryForWire,
   SESSION_READER_PROFILE,
+  validateSessionInspectOp,
+  type InspectIncludeActivity,
   type ProviderDiagnostic,
   type SessionRef,
   type SessionRegistry,
@@ -33,6 +40,7 @@ import { defaultMachineId } from './presence.ts'
 import {
   createBoardSessionBridge,
   createSessionRegistry,
+  scrubSessionInspectPayload,
   scrubTranscriptPage,
   scrubWireSessionSummary,
 } from './sessions/registry.ts'
@@ -42,7 +50,6 @@ export const MAX_MCP_RESPONSE_CHARS = 32_000
 
 const MCP_SAFE_NATIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const MCP_SAFE_CODEX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
-const MCP_SAFE_CURSOR_RE = /^(?:idx|byte):\d{1,20}$/
 
 export class McpSessionTaintTracker {
   private readonly sources: SessionRef[] = []
@@ -544,7 +551,7 @@ const SESSION_TOOL_DEFINITIONS = [
   {
     name: 'session_read',
     description:
-      'Read bounded transcript turns from any local or remote session discovered via session_list (including remote Mac/Windows peers over RFC 0006 sessions/rpc). Read-only; available to owner interactive lead sessions only.',
+      'Inspect a local or remote session discovered via session_list (over RFC 0012 sessions/rpc). A bare call (host, nativeId) defaults to orient mode: compact stats, landmarks (prompts, editedFiles, errors, checkpoints, refs, sidecars, binary asset metadata), recent tail turns with one-line tool rollups, and lazy handles. Follow up with turns ("42" or "42..55"), before (backward cursor), or handle (dereference an opaque h:... token with optional offsetChars). Read-only; owner interactive lead sessions only.',
     inputSchema: {
       type: 'object',
       required: ['host', 'nativeId'],
@@ -562,22 +569,108 @@ const SESSION_TOOL_DEFINITIONS = [
           description:
             'Optional target machineId from session_list (defaults to the local machine).',
         },
+        turns: {
+          type: 'string',
+          description:
+            'Optional 1-based conversational turn index or inclusive range ("42" or "42..55", max span 100). Mutually exclusive with before and handle.',
+        },
+        before: {
+          type: 'string',
+          description:
+            'Optional backward pagination cursor (e.g. "turn:42") from a previous session_read response. Mutually exclusive with turns and handle.',
+        },
+        handle: {
+          type: 'string',
+          description:
+            'Optional opaque lazy handle ("h:turn:...", "h:tool:...", "h:step:...", or "h:sidecar:...") returned by a prior session_read or session_search call. Mutually exclusive with turns and before.',
+        },
         limit: {
           type: 'integer',
           minimum: 1,
           maximum: 100,
           description:
-            'Maximum number of turns to return (default 20, max 100).',
+            'Optional turn count for orient tail (default 4) or before page (default 20). Cannot be combined with turns or handle.',
         },
-        before: {
-          type: 'string',
+        offsetChars: {
+          type: 'integer',
+          minimum: 0,
           description:
-            'Optional pagination cursor from a previous session_read response.',
+            'Optional character offset into a dereferenced handle (valid only with handle).',
         },
         includeActivity: {
+          type: 'string',
+          enum: ['summary', 'full', 'none'],
+          description:
+            'Tool activity verbosity on orient tail and turn slices: "summary" (default, deterministic one-line tool rollups), "full" (scrubbed structured tool activity), or "none" (conversational turns only).',
+        },
+        maxChars: {
+          type: 'integer',
+          minimum: MIN_SESSION_INSPECT_MAX_CHARS,
+          maximum: MAX_SESSION_INSPECT_MAX_CHARS,
+          description:
+            'Hard character budget on the serialized response (default 16000, range 4000..32000).',
+        },
+      },
+    },
+  },
+  {
+    name: 'session_search',
+    description:
+      'Search scrubbed transcript content on a single machine (defaults to the local machine; pass machineId to target one remote peer — never fans out fleet-wide). Literal case-insensitive match by default; pass regex: true for linear-time Rust regex search. Read-only; owner interactive lead sessions only.',
+    inputSchema: {
+      type: 'object',
+      required: ['query'],
+      properties: {
+        query: {
+          type: 'string',
+          minLength: 1,
+          maxLength: MAX_SESSION_SEARCH_QUERY_CHARS,
+          description: 'Required search pattern (max 256 characters).',
+        },
+        regex: {
           type: 'boolean',
           description:
-            'When true, include tool work blocks alongside user/assistant turns (default false).',
+            'When true, interpret query as a linear-time regular expression (default false).',
+        },
+        machineId: {
+          type: 'string',
+          description:
+            'Optional single target machineId (defaults to the local machine).',
+        },
+        host: {
+          type: 'string',
+          description: `Optional canonical host filter (${CANONICAL_HOST_IDS.map((h) => `"${h}"`).join(', ')}).`,
+        },
+        nativeId: {
+          type: 'string',
+          description:
+            'Optional session ID filter to search within one session (pass host as well if ambiguous across harnesses).',
+        },
+        scope: {
+          type: 'string',
+          enum: ['prose', 'tools', 'errors', 'all'],
+          description:
+            'Which scrubbed transcript fields to search: "prose" (default), "tools", "errors", or "all".',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_SESSION_SEARCH_LIMIT,
+          description: 'Maximum number of hits to return (default 15, max 50).',
+        },
+        maxAgeHours: {
+          type: 'number',
+          minimum: 1,
+          maximum: MAX_SESSION_SEARCH_MAX_AGE_HOURS,
+          description:
+            'Maximum session age in hours when nativeId is omitted (default 72, max 8760).',
+        },
+        maxChars: {
+          type: 'integer',
+          minimum: MIN_SESSION_INSPECT_MAX_CHARS,
+          maximum: MAX_SESSION_INSPECT_MAX_CHARS,
+          description:
+            'Hard character budget on the serialized response (default 16000, range 4000..32000).',
         },
       },
     },
@@ -905,7 +998,11 @@ export async function handleBoardMcpToolCall(
 ): Promise<unknown> {
   const env = options.env ?? process.env
 
-  if (name === 'session_list' || name === 'session_read') {
+  if (
+    name === 'session_list' ||
+    name === 'session_read' ||
+    name === 'session_search'
+  ) {
     if (!canExposeSessionTools(options)) {
       return {
         status: 'refused',
@@ -995,12 +1092,140 @@ export async function handleBoardMcpToolCall(
       }
     }
 
+    const localMachineId = options.machineId ?? defaultMachineId()
+    const selfIdentity = {
+      machineId: localMachineId,
+      host: normalizeOriginHost(env.GLADE_ORIGIN_HOST),
+      sessionId: env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined,
+    }
+
+    if (name === 'session_search') {
+      const requestedMachineId =
+        typeof args.machineId === 'string' && args.machineId.trim().length > 0
+          ? args.machineId.trim()
+          : undefined
+      let host: string | undefined
+      if (args.host !== undefined) {
+        if (typeof args.host !== 'string' || args.host.trim().length === 0) {
+          return {
+            status: 'refused',
+            code: 'invalid_arguments',
+            message: 'session_search "host" must be a non-empty string.',
+          }
+        }
+        host = normalizeOriginHost(args.host)
+        if (!host) {
+          return {
+            status: 'refused',
+            code: 'invalid_arguments',
+            message: 'session_search received an unknown host.',
+          }
+        }
+      }
+      let nativeId: string | undefined
+      if (args.nativeId !== undefined) {
+        if (
+          typeof args.nativeId !== 'string' ||
+          args.nativeId.trim().length === 0
+        ) {
+          return {
+            status: 'refused',
+            code: 'invalid_arguments',
+            message: 'session_search "nativeId" must be a non-empty string.',
+          }
+        }
+        nativeId = args.nativeId.trim()
+        const idRe =
+          host === undefined || host === 'codex'
+            ? MCP_SAFE_CODEX_ID_RE
+            : MCP_SAFE_NATIVE_ID_RE
+        if (!idRe.test(nativeId)) {
+          return {
+            status: 'refused',
+            code: 'invalid_arguments',
+            message: 'session_search received an invalid nativeId.',
+          }
+        }
+      }
+      const validated = validateSessionInspectOp({
+        kind: 'search',
+        query: args.query,
+        ...(args.regex !== undefined ? { regex: args.regex } : {}),
+        ...(host ? { host } : {}),
+        ...(nativeId ? { nativeId } : {}),
+        ...(args.scope !== undefined ? { scope: args.scope } : {}),
+        ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        ...(args.maxAgeHours !== undefined
+          ? { maxAgeHours: args.maxAgeHours }
+          : {}),
+        ...(args.maxChars !== undefined ? { maxChars: args.maxChars } : {}),
+      })
+      if (typeof validated === 'string' || validated.kind !== 'search') {
+        return {
+          status: 'refused',
+          code: 'invalid_arguments',
+          message:
+            typeof validated === 'string'
+              ? validated
+              : 'Invalid session_search arguments.',
+        }
+      }
+
+      const targetMachineId = requestedMachineId ?? localMachineId
+      const localOnly = targetMachineId === localMachineId
+      const { registry } = await resolveMcpSessionRegistry(options, localOnly)
+      if (!registry.searchSessions) {
+        return {
+          status: 'error',
+          code: 'read_failed',
+          message: 'Session search is not supported by this session registry.',
+        }
+      }
+      const res = await registry.searchSessions({
+        query: validated.query,
+        regex: validated.regex === true,
+        machineId: targetMachineId,
+        ...(validated.host ? { host: validated.host } : {}),
+        ...(validated.nativeId ? { nativeId: validated.nativeId } : {}),
+        ...(validated.scope ? { scope: validated.scope } : {}),
+        ...(validated.limit !== undefined ? { limit: validated.limit } : {}),
+        ...(validated.maxAgeHours !== undefined
+          ? { maxAgeHours: validated.maxAgeHours }
+          : {}),
+        ...(validated.maxChars !== undefined
+          ? { maxChars: validated.maxChars }
+          : {}),
+      })
+      if (res.status === 'ok') {
+        for (const hit of res.hits) {
+          if (
+            hit.source.machineId !== targetMachineId ||
+            (host !== undefined && hit.source.host !== host) ||
+            (nativeId !== undefined && hit.source.nativeId !== nativeId)
+          ) {
+            return {
+              status: 'error',
+              code: 'read_failed',
+              message: 'Search hit violated target source constraints.',
+            }
+          }
+        }
+        const scrubbed = scrubSessionInspectPayload(res)
+        for (const hit of scrubbed.hits) {
+          options.taintTracker?.record(hit.source, selfIdentity)
+        }
+        return scrubbed
+      }
+      return formatInspectFailure(res, 'session_search')
+    }
+
+    // session_read (RFC 0012)
     if ('after' in args && args.after !== undefined) {
       return {
         status: 'refused',
         code: 'invalid_arguments',
         message:
-          'The "after" forward cursor is not supported by session_read; use "before" for backward pagination.',
+          'The "after" forward cursor is not supported by session_read; use "turns" or "before".',
       }
     }
     const host =
@@ -1019,43 +1244,194 @@ export async function handleBoardMcpToolCall(
       typeof args.machineId === 'string' && args.machineId.trim().length > 0
         ? args.machineId.trim()
         : undefined
-    const limit =
-      typeof args.limit === 'number' && Number.isFinite(args.limit)
-        ? Math.max(1, Math.min(100, Math.floor(args.limit)))
-        : 20
-    const before =
-      typeof args.before === 'string' && args.before.trim().length > 0
-        ? args.before.trim()
-        : undefined
-    if (before !== undefined && !MCP_SAFE_CURSOR_RE.test(before)) {
+    const modeCount =
+      (args.turns !== undefined ? 1 : 0) +
+      (args.before !== undefined ? 1 : 0) +
+      (args.handle !== undefined ? 1 : 0)
+    if (modeCount > 1) {
       return {
         status: 'refused',
         code: 'invalid_arguments',
-        message: 'session_read received a malformed "before" cursor.',
+        message:
+          'session_read accepts at most one of "turns", "before", or "handle".',
       }
     }
-    const includeActivity = args.includeActivity === true
+    if (args.offsetChars !== undefined && args.handle === undefined) {
+      return {
+        status: 'refused',
+        code: 'invalid_arguments',
+        message:
+          'session_read "offsetChars" is only valid when reading a "handle".',
+      }
+    }
+    if (
+      args.limit !== undefined &&
+      (args.turns !== undefined || args.handle !== undefined)
+    ) {
+      return {
+        status: 'refused',
+        code: 'invalid_arguments',
+        message:
+          'session_read "limit" cannot be combined with "turns" or "handle".',
+      }
+    }
 
-    const localMachineId = options.machineId ?? defaultMachineId()
+    // Transitional alias for legacy RFC 0010 boolean includeActivity callers:
+    // true -> 'full', false -> 'none', omitted -> 'summary'.
+    let includeActivity: InspectIncludeActivity | undefined
+    if (args.includeActivity !== undefined) {
+      includeActivity =
+        typeof args.includeActivity === 'boolean'
+          ? args.includeActivity
+            ? 'full'
+            : 'none'
+          : (args.includeActivity as InspectIncludeActivity)
+    }
+
+    const rawOp =
+      args.handle !== undefined
+        ? {
+            kind: 'handle',
+            host,
+            nativeId,
+            handle:
+              typeof args.handle === 'string'
+                ? args.handle.trim()
+                : args.handle,
+            ...(args.offsetChars !== undefined
+              ? { offsetChars: args.offsetChars }
+              : {}),
+            ...(args.maxChars !== undefined ? { maxChars: args.maxChars } : {}),
+          }
+        : args.turns !== undefined
+          ? {
+              kind: 'turns',
+              host,
+              nativeId,
+              turns: args.turns,
+              ...(includeActivity !== undefined ? { includeActivity } : {}),
+              ...(args.maxChars !== undefined
+                ? { maxChars: args.maxChars }
+                : {}),
+            }
+          : args.before !== undefined
+            ? {
+                kind: 'page',
+                host,
+                nativeId,
+                before:
+                  typeof args.before === 'string'
+                    ? args.before.trim()
+                    : args.before,
+                ...(args.limit !== undefined ? { limit: args.limit } : {}),
+                ...(includeActivity !== undefined ? { includeActivity } : {}),
+                ...(args.maxChars !== undefined
+                  ? { maxChars: args.maxChars }
+                  : {}),
+              }
+            : {
+                kind: 'orient',
+                host,
+                nativeId,
+                ...(args.limit !== undefined ? { limit: args.limit } : {}),
+                ...(includeActivity !== undefined ? { includeActivity } : {}),
+                ...(args.maxChars !== undefined
+                  ? { maxChars: args.maxChars }
+                  : {}),
+              }
+    const validated = validateSessionInspectOp(rawOp)
+    if (typeof validated === 'string' || validated.kind === 'search') {
+      return {
+        status: 'refused',
+        code: 'invalid_arguments',
+        message:
+          typeof validated === 'string'
+            ? validated
+            : 'Invalid session_read arguments.',
+      }
+    }
+
     const targetMachineId = requestedMachineId ?? localMachineId
     const localOnly = targetMachineId === localMachineId
     const { registry } = await resolveMcpSessionRegistry(options, localOnly)
+
+    if (registry.inspectSession) {
+      const res = await registry.inspectSession(
+        { machineId: targetMachineId, host, nativeId },
+        validated.kind === 'orient'
+          ? {
+              ...(validated.limit !== undefined
+                ? { limit: validated.limit }
+                : {}),
+              ...(validated.includeActivity !== undefined
+                ? { includeActivity: validated.includeActivity }
+                : {}),
+              ...(validated.maxChars !== undefined
+                ? { maxChars: validated.maxChars }
+                : {}),
+            }
+          : validated.kind === 'turns'
+            ? {
+                turns: validated.turns,
+                ...(validated.includeActivity !== undefined
+                  ? { includeActivity: validated.includeActivity }
+                  : {}),
+                ...(validated.maxChars !== undefined
+                  ? { maxChars: validated.maxChars }
+                  : {}),
+              }
+            : validated.kind === 'page'
+              ? {
+                  before: validated.before,
+                  ...(validated.limit !== undefined
+                    ? { limit: validated.limit }
+                    : {}),
+                  ...(validated.includeActivity !== undefined
+                    ? { includeActivity: validated.includeActivity }
+                    : {}),
+                  ...(validated.maxChars !== undefined
+                    ? { maxChars: validated.maxChars }
+                    : {}),
+                }
+              : {
+                  handle: validated.handle,
+                  ...(validated.offsetChars !== undefined
+                    ? { offsetChars: validated.offsetChars }
+                    : {}),
+                  ...(validated.maxChars !== undefined
+                    ? { maxChars: validated.maxChars }
+                    : {}),
+                },
+      )
+      if (res.status === 'ok') {
+        const scrubbed = scrubSessionInspectPayload(res)
+        options.taintTracker?.record(scrubbed.source, selfIdentity)
+        return scrubbed
+      }
+      return formatInspectFailure(res, 'session_read')
+    }
+
+    // Fallback for legacy custom SessionRegistry test doubles that only implement readTranscript.
+    if (validated.kind === 'turns' || validated.kind === 'handle') {
+      return {
+        status: 'error',
+        code: 'read_failed',
+        message:
+          'Session inspection is not supported by this session registry.',
+      }
+    }
+    const legacyIncludeActivity = validated.includeActivity === 'full'
     const res = await registry.readTranscript(
       { machineId: targetMachineId, host, nativeId },
       {
-        limit,
-        ...(before ? { before } : {}),
-        includeActivity,
+        limit: validated.limit ?? 20,
+        ...(validated.kind === 'page' ? { before: validated.before } : {}),
+        includeActivity: legacyIncludeActivity,
       },
     )
-
     if (res.status === 'ok') {
-      const envelope = hardenMcpTranscriptPage(res.page, includeActivity)
-      options.taintTracker?.record(envelope.source, {
-        machineId: localMachineId,
-        host: normalizeOriginHost(env.GLADE_ORIGIN_HOST),
-        sessionId: env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined,
-      })
+      const envelope = hardenMcpTranscriptPage(res.page, legacyIncludeActivity)
+      options.taintTracker?.record(envelope.source, selfIdentity)
       return envelope
     }
     if (res.status === 'not_found') {
@@ -1288,9 +1664,80 @@ export async function handleBoardMcpToolCall(
   }
 }
 
+function formatInspectFailure(
+  res: {
+    readonly status: 'not_found' | 'refused' | 'offline' | 'error'
+    readonly code: string
+    readonly message?: string | undefined
+  },
+  toolName: 'session_read' | 'session_search',
+): {
+  readonly status: 'not_found' | 'refused' | 'offline' | 'error'
+  readonly code: string
+  readonly message: string
+} {
+  if (res.status === 'not_found') {
+    return {
+      status: 'not_found',
+      code: 'not_found',
+      message: 'Session or handle not found or excluded from session reads.',
+    }
+  }
+  if (res.status === 'offline') {
+    return {
+      status: 'offline',
+      code: 'offline',
+      message: res.message ?? 'Remote machine is offline or did not respond.',
+    }
+  }
+  if (res.status === 'refused') {
+    const code =
+      res.code === 'agent_reads_disabled' ||
+      res.code === 'rate_limited' ||
+      res.code === 'invalid_arguments'
+        ? res.code
+        : 'refused'
+    return {
+      status: 'refused',
+      code,
+      message:
+        code === 'agent_reads_disabled'
+          ? 'Remote agent reads are disabled on the target machine (set [sessions].agent_reads = "transcripts" in targets.toml to opt in).'
+          : code === 'rate_limited'
+            ? `Target machine rate-limited agent ${toolName} requests; retry shortly.`
+            : (res.message ?? `Target machine refused ${toolName} request.`),
+    }
+  }
+  return {
+    status: 'error',
+    code: 'read_failed',
+    message:
+      toolName === 'session_search'
+        ? 'Failed to search sessions.'
+        : 'Failed to inspect session.',
+  }
+}
+
 /**
- * Run a minimal stdio JSON-RPC 2.0 MCP server exposing the six Board
- * delegation tools to Antigravity, Codex, VS Code, or any MCP host.
+ * Serialize MCP tool results for stdio JSON-RPC delivery.
+ * RFC 0012 session_read and session_search payloads use compact JSON to avoid
+ * the ~21-38% pretty-print byte overhead that pushes 16,000-char responses
+ * over MCP host inline spill cliffs.
+ */
+export function serializeMcpToolResult(
+  toolName: string,
+  result: unknown,
+): string {
+  if (toolName === 'session_read' || toolName === 'session_search') {
+    return JSON.stringify(result)
+  }
+  return JSON.stringify(result, null, 2)
+}
+
+/**
+ * Run a minimal stdio JSON-RPC 2.0 MCP server exposing the Board delegation
+ * and read-only session inspection tools to Antigravity, Codex, VS Code, or
+ * any MCP host.
  */
 export async function runBoardMcpServer(
   options: BoardMcpOptions = {},
@@ -1352,7 +1799,12 @@ export async function runBoardMcpServer(
           jsonrpc: '2.0',
           id: req.id,
           result: {
-            content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+            content: [
+              {
+                type: 'text',
+                text: serializeMcpToolResult(toolName, result),
+              },
+            ],
           },
         })
       } else {
