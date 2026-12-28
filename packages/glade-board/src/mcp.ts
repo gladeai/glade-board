@@ -28,6 +28,7 @@ import {
   createBoardCoordinator,
   type BoardCoordinatorOptions,
 } from './coordinator.ts'
+import { detectStaleMcpVersion, readRuntimeVersion } from './install.ts'
 import { connectBoardAtUrl, localBoardStatus } from './local.ts'
 import { defaultMachineId } from './presence.ts'
 import {
@@ -872,12 +873,19 @@ async function resolveMcpSessionRegistry(
       const status = await localBoardStatus({
         rootDir: options.rootDir,
         configPath: options.configPath,
+        binaryPath: options.binaryPath,
       })
-      if (status.url) {
+      if (status.running) {
         const { raw } = connectBoardAtUrl(status.url)
         remoteBridge = createBoardSessionBridge(raw, {
           requestProfile: SESSION_READER_PROFILE,
           requestedBy: resolveMcpRequester(localMachineId, env),
+        })
+      } else if (status.error) {
+        diagnostics.push({
+          source: 'remote:board',
+          code: 'unavailable',
+          message: status.error,
         })
       }
     } catch (err) {
@@ -1106,7 +1114,11 @@ export async function handleBoardMcpToolCall(
         typeof args.project === 'string' && args.project.trim().length > 0
           ? args.project.trim()
           : undefined
-      return coordinator.discover({ project })
+      const [directory, staleMcpVersion] = await Promise.all([
+        coordinator.discover({ project }),
+        detectStaleMcpVersion({ rootDir: options.rootDir }),
+      ])
+      return staleMcpVersion ? { ...directory, staleMcpVersion } : directory
     }
 
     case 'board_list_threads': {
@@ -1299,6 +1311,7 @@ export async function runBoardMcpServer(
     ...options,
     taintTracker: options.taintTracker ?? new McpSessionTaintTracker(),
   }
+  const serverVersion = (await readRuntimeVersion()) ?? '0.7.0'
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
   const send = (payload: Record<string, unknown>) => {
     process.stdout.write(`${JSON.stringify(payload)}\n`)
@@ -1326,7 +1339,7 @@ export async function runBoardMcpServer(
             capabilities: { tools: {} },
             serverInfo: {
               name: '@gladeai/glade-board',
-              version: '0.8.0',
+              version: serverVersion,
             },
           },
         })

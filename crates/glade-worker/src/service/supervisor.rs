@@ -135,6 +135,8 @@ fn build_child_command(opts: &RunSupervisorOptions) -> Command {
     cmd.current_dir(&opts.root_dir);
     cmd.env("GLADE_BOARD_HOME", &opts.root_dir);
     cmd.env("GLADE_BOARD_HEADLESS", "1");
+    cmd.env_remove("GLADE_BOARD_DISPATCHED");
+    cmd.env_remove("GLADE_LAUNCHER_WORKER_BIN");
     if let Some(launcher) = opts.launcher_path.as_deref().filter(|s| !s.is_empty()) {
         cmd.env("GLADE_BOARD_LAUNCHER", launcher);
     }
@@ -195,6 +197,7 @@ pub fn run_supervisor_with_stop(
     opts: &RunSupervisorOptions,
     stop: Arc<AtomicBool>,
 ) -> Result<i32, String> {
+    let _version_lease = crate::install::acquire_current_version_lease();
     fs::create_dir_all(&opts.root_dir)
         .map_err(|e| format!("failed to create {}: {e}", opts.root_dir.display()))?;
     if let Some(parent) = opts.log_file.parent() {

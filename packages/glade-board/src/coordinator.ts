@@ -45,6 +45,7 @@ export type {
 } from './cancel.ts'
 import { runAgentDelegationDoctor, type DoctorReport } from './executor.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
+import type { StaleMcpVersionNotice } from './install.ts'
 import {
   connectBoardAtUrl,
   localBoardStatus,
@@ -55,6 +56,7 @@ import {
 import { mergeProjectPolicies, readBoardProjectPolicies } from './policies.ts'
 import { readWorkerPresence, type WorkerPresenceRecord } from './presence.ts'
 import {
+  isMissingTargetsConfigError,
   loadTargetsConfig,
   resolveColleagueViaWorker,
   resolveProjectPolicy,
@@ -91,6 +93,7 @@ export interface ColleagueDirectory {
   readonly activeOnProject?: readonly BoardThreadSummary[] | undefined
   readonly configError: string | undefined
   readonly remediation?: string | undefined
+  readonly staleMcpVersion?: StaleMcpVersionNotice | undefined
 }
 
 export interface ThreadDirectory {
@@ -371,11 +374,13 @@ export function createBoardCoordinator(
       const configPath = resolveTargetsTomlPath(options.configPath)
       let config: TargetsConfig = { targets: [], aliases: [], projects: [] }
       let configError: string | undefined
+      let configMissing = false
       try {
         config = await loadTargetsConfig(configPath, {
           binaryPath: options.binaryPath,
         })
       } catch (err) {
+        configMissing = isMissingTargetsConfigError(err)
         configError = err instanceof Error ? err.message : String(err)
       }
 
@@ -433,10 +438,10 @@ export function createBoardCoordinator(
         workers,
         ...(projectFilter ? { activeOnProject } : {}),
         configError,
-        ...(configError
+        ...(configMissing
           ? {
               remediation:
-                'Initialize glade-board in one command: npx -y @gladeai/glade-board setup',
+                'Initialize glade-board in one command: glade-board setup',
             }
           : {}),
       }

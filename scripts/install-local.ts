@@ -16,7 +16,6 @@ import {
   chmod,
   copyFile,
   mkdir,
-  readdir,
   readFile,
   rename,
   rm,
@@ -137,24 +136,43 @@ async function installLauncherPointer(
   await rename(tmp, launcherPath)
 }
 
-async function prunePriorDevVersions(
-  versionsDir: string,
-  keepVersion: string,
-): Promise<string[]> {
-  const pruned: string[] = []
-  if (!existsSync(versionsDir)) return pruned
-  for (const entry of await readdir(versionsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    if (entry.name === keepVersion) continue
-    if (entry.name.includes('-dev.')) {
-      await rm(join(versionsDir, entry.name), {
-        recursive: true,
-        force: true,
-      }).catch(() => undefined)
-      pruned.push(entry.name)
-    }
+function pruneWithNativeBinary(
+  binaryPath: string,
+  rootDir: string,
+  activeVersion: string,
+): { readonly pruned: readonly string[]; readonly retainedInUse: readonly string[] } {
+  const res = spawnSync(
+    binaryPath,
+    [
+      'install',
+      'prune',
+      '--dir',
+      rootDir,
+      '--active-version',
+      activeVersion,
+      '--json',
+    ],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, GLADE_BOARD_DISPATCHED: '1' },
+      windowsHide: true,
+    },
+  )
+  if (res.status !== 0) {
+    return { pruned: [], retainedInUse: [] }
   }
-  return pruned
+  try {
+    const parsed = JSON.parse(res.stdout) as {
+      readonly pruned?: readonly string[]
+      readonly retainedInUse?: readonly string[]
+    }
+    return {
+      pruned: parsed.pruned ?? [],
+      retainedInUse: parsed.retainedInUse ?? [],
+    }
+  } catch {
+    return { pruned: [], retainedInUse: [] }
+  }
 }
 
 async function main(): Promise<void> {
@@ -195,7 +213,8 @@ async function main(): Promise<void> {
   const shortSha = fullSha ? fullSha.slice(0, 7) : 'local'
   const dirty =
     runCapture('git', ['status', '--porcelain'], repoRoot).length > 0
-  const devVersion = `${baseVersion}-dev.${shortSha}${dirty ? '.dirty' : ''}`
+  const buildEpoch = Math.floor(Date.now() / 1000)
+  const devVersion = `${baseVersion}-dev.${shortSha}${dirty ? '.dirty' : ''}.${String(buildEpoch)}`
 
   if (!skipBuild) {
     console.log(`==> Building TypeScript packages (pnpm build)...`)
@@ -300,7 +319,6 @@ async function main(): Promise<void> {
       `${JSON.stringify(state, null, 2)}\n`,
     )
     await installLauncherPointer(paths.launcherPath, finalBin, spec.isWindows)
-    const pruned = await prunePriorDevVersions(paths.versionsDir, devVersion)
 
     console.log(
       `\n==> Activated temporary local-dev install: ${devVersion} (${profile}, ${String(staged.depCount)} prod deps)`,
@@ -321,9 +339,6 @@ async function main(): Promise<void> {
         )
       }
     }
-    if (pruned.length > 0) {
-      console.log(`  Pruned:   ${pruned.join(', ')}`)
-    }
 
     if (!skipService) {
       const restarted = await restartBoardService({
@@ -338,6 +353,19 @@ async function main(): Promise<void> {
         restarted.restarted
           ? `  Service:  restarted (${restarted.detail})`
           : `  Service:  ${restarted.detail}`,
+      )
+    }
+
+    // Prune after service restart so the previous supervisor has released its
+    // version lease; any IDE-hosted MCP servers still holding older versions
+    // remain protected on disk until they exit.
+    const pruneReport = pruneWithNativeBinary(finalBin, paths.rootDir, devVersion)
+    if (pruneReport.pruned.length > 0) {
+      console.log(`  Pruned:   ${pruneReport.pruned.join(', ')}`)
+    }
+    if (pruneReport.retainedInUse.length > 0) {
+      console.log(
+        `  Retained (in use): ${pruneReport.retainedInUse.join(', ')}`,
       )
     }
 

@@ -1,6 +1,8 @@
+import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { resolveLocalBoardPaths } from './local.ts'
 import { runSubprocess } from './subprocess.ts'
 import { resolveGladeWorkerBinary } from './worker-bin.ts'
@@ -44,6 +46,7 @@ export interface ManagedInstallStatus {
   readonly upgradeHint?: string | undefined
   readonly active: ManagedInstallState | null
   readonly installedVersions: readonly string[]
+  readonly inUseVersions?: readonly string[] | undefined
 }
 
 export interface UpgradeManagedBoardResult {
@@ -61,6 +64,32 @@ export interface UpgradeManagedBoardResult {
   readonly nodePath?: string | undefined
   readonly cliPath?: string | undefined
   readonly pruned: readonly string[]
+  readonly retainedInUse?: readonly string[] | undefined
+}
+
+export interface InstallPruneResult {
+  readonly pruned: readonly string[]
+  readonly retainedInUse: readonly string[]
+}
+
+export interface ManagedRuntimeLocation {
+  readonly managedRoot: string
+  readonly versionsDir: string
+  readonly version: string
+  readonly versionDir: string
+}
+
+export interface RuntimeVersionLease {
+  readonly version: string
+  readonly versionsDir: string
+  readonly active: boolean
+  readonly release: () => void
+}
+
+export interface StaleMcpVersionNotice {
+  readonly runningVersion: string
+  readonly installedVersion: string
+  readonly hint: string
 }
 
 export interface EnsureManagedInstallResult {
@@ -329,6 +358,7 @@ interface WorkerUpgradeJson {
   readonly nodePath?: string | undefined
   readonly cliPath?: string | undefined
   readonly pruned: readonly string[]
+  readonly retainedInUse?: readonly string[] | undefined
 }
 
 export async function upgradeManagedBoard(
@@ -380,6 +410,242 @@ export async function upgradeManagedBoard(
     nodePath: res.nodePath,
     cliPath: res.cliPath,
     pruned: res.pruned,
+    ...(res.retainedInUse && res.retainedInUse.length > 0
+      ? { retainedInUse: res.retainedInUse }
+      : {}),
+  }
+}
+
+export async function pruneManagedVersions(
+  opts: {
+    readonly rootDir?: string | undefined
+    readonly versionsDir?: string | undefined
+    readonly activeVersion?: string | undefined
+    readonly keep?: number | undefined
+    readonly workerBin?: string | undefined
+    readonly env?: NodeJS.ProcessEnv | undefined
+  } = {},
+): Promise<InstallPruneResult> {
+  const args = ['prune']
+  if (opts.rootDir) args.push('--dir', resolve(opts.rootDir))
+  if (opts.versionsDir) args.push('--versions-dir', resolve(opts.versionsDir))
+  if (opts.activeVersion) args.push('--active-version', opts.activeVersion)
+  if (opts.keep !== undefined) args.push('--keep', String(opts.keep))
+  const res = await runInstallWorkerJson<{
+    readonly pruned?: readonly string[]
+    readonly retainedInUse?: readonly string[]
+  }>(args, opts)
+  return {
+    pruned: res.pruned ?? [],
+    retainedInUse: res.retainedInUse ?? [],
+  }
+}
+
+/**
+ * If `entryPath` lives inside a managed install `<root>/versions/<ver>/runtime/...`,
+ * return its managed install location and version directory name.
+ */
+export function detectManagedRuntimeVersion(
+  entryPath: string | URL = import.meta.url,
+): ManagedRuntimeLocation | null {
+  let filePath: string
+  try {
+    filePath =
+      entryPath instanceof URL || entryPath.startsWith('file://')
+        ? fileURLToPath(entryPath)
+        : resolve(entryPath)
+  } catch {
+    return null
+  }
+  let dir = dirname(filePath)
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (basename(dir) === 'runtime') {
+      const versionDir = dirname(dir)
+      const versionsDir = dirname(versionDir)
+      const managedRoot = dirname(versionsDir)
+      const version = basename(versionDir)
+      if (
+        basename(versionsDir) === 'versions' &&
+        version.length > 0 &&
+        !version.startsWith('.') &&
+        managedRoot !== versionsDir
+      ) {
+        return { managedRoot, versionsDir, version, versionDir }
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return null
+}
+
+/**
+ * Read the booted `@gladeai/glade-board` runtime version from the managed
+ * `versions/<ver>` path or adjacent `package.json` (never hardcoded).
+ */
+export async function readRuntimeVersion(
+  resolveFrom: string | URL = import.meta.url,
+): Promise<string | undefined> {
+  const managed = detectManagedRuntimeVersion(resolveFrom)
+  if (managed) return managed.version
+  try {
+    const baseFile =
+      resolveFrom instanceof URL || resolveFrom.startsWith('file://')
+        ? fileURLToPath(resolveFrom)
+        : resolve(resolveFrom)
+    const dir = dirname(baseFile)
+    for (const rel of [join('..', 'package.json'), 'package.json']) {
+      try {
+        const parsed = JSON.parse(await readFile(join(dir, rel), 'utf8')) as {
+          readonly version?: unknown
+        }
+        if (typeof parsed.version === 'string' && parsed.version.length > 0) {
+          return parsed.version
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return undefined
+}
+
+/**
+ * Detect whether a long-lived MCP server is still running from an older
+ * managed version after `current.json` moved to a newer install.
+ */
+export async function detectStaleMcpVersion(
+  opts: {
+    readonly rootDir?: string | undefined
+    readonly resolveFrom?: string | URL | undefined
+    readonly runningVersion?: string | undefined
+  } = {},
+): Promise<StaleMcpVersionNotice | undefined> {
+  const managed = detectManagedRuntimeVersion(
+    opts.resolveFrom ?? import.meta.url,
+  )
+  const runningVersion = opts.runningVersion ?? managed?.version
+  if (!runningVersion) return undefined
+  const paths = resolveManagedInstallPaths(opts.rootDir ?? managed?.managedRoot)
+  const state = await readManagedInstallState(paths)
+  if (!state?.version || state.version === runningVersion) {
+    return undefined
+  }
+  return {
+    runningVersion,
+    installedVersion: state.version,
+    hint: `MCP server is running ${runningVersion} while ${state.version} is active; reconnect or restart your IDE MCP server to pick up the update.`,
+  }
+}
+
+/**
+ * Acquire a shared OS lease on the booted managed `versions/<ver>` directory
+ * via a tiny stdin-bound native `install hold-lease` helper so `glade-board
+ * update` and `install:local` never prune a live long-lived Node process's
+ * runtime directory out from under it.
+ *
+ * Returns `null` outside managed `versions/<ver>/runtime/` installs (e.g.
+ * local repo checkouts or unit tests). Non-fatal if the helper cannot start.
+ */
+export async function acquireRuntimeVersionLease(
+  opts: {
+    readonly entryPath?: string | URL | undefined
+    readonly workerBin?: string | undefined
+    readonly env?: NodeJS.ProcessEnv | undefined
+    readonly readyTimeoutMs?: number | undefined
+  } = {},
+): Promise<RuntimeVersionLease | null> {
+  const loc = detectManagedRuntimeVersion(opts.entryPath ?? import.meta.url)
+  if (!loc) return null
+
+  let bin: string
+  try {
+    bin = await resolveGladeWorkerBinary({
+      explicitPath: opts.workerBin,
+      env: opts.env,
+      resolveFrom: opts.entryPath ?? import.meta.url,
+    })
+  } catch {
+    return null
+  }
+
+  const child = spawn(
+    bin,
+    [
+      'install',
+      'hold-lease',
+      '--versions-dir',
+      loc.versionsDir,
+      '--version',
+      loc.version,
+    ],
+    {
+      env: opts.env ?? process.env,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    },
+  )
+
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    try {
+      child.stdin.end()
+    } catch {
+      // ignore
+    }
+    try {
+      child.kill()
+    } catch {
+      // ignore
+    }
+  }
+
+  const active = await new Promise<boolean>((resolveReady) => {
+    let settled = false
+    let buf = ''
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      child.stdout.removeAllListeners('data')
+      child.removeListener('error', onError)
+      child.removeListener('exit', onExit)
+      resolveReady(ok)
+    }
+    const onError = () => finish(false)
+    const onExit = () => finish(false)
+    const timer = setTimeout(() => finish(false), opts.readyTimeoutMs ?? 2000)
+    timer.unref()
+
+    child.on('error', onError)
+    child.on('exit', onExit)
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      buf += chunk
+      const nl = buf.indexOf('\n')
+      if (nl !== -1) {
+        const line = buf.slice(0, nl).trim()
+        finish(line === 'ok')
+      }
+    })
+  })
+
+  if (!active) {
+    release()
+  } else {
+    child.unref()
+  }
+
+  return {
+    version: loc.version,
+    versionsDir: loc.versionsDir,
+    active,
+    release,
   }
 }
 

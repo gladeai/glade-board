@@ -298,13 +298,21 @@ export function findWorkerBinarySync(
       : null
   }
 
-  // 2. Sibling binary in self-contained release archive or active managed install
+  // 2. Sibling binary in self-contained release archive
   const resolveFrom = opts.resolveFrom ?? import.meta.url
   for (const candidate of siblingBinaryCandidates(resolveFrom, platform)) {
     if (isExecutableFileSync(candidate, platform)) {
       return candidate
     }
   }
+
+  // 3. Soft launcher hint from the Rust outer launcher (falls through if pruned)
+  const launcherHint = env.GLADE_LAUNCHER_WORKER_BIN?.trim()
+  if (launcherHint && isExecutableFileSync(launcherHint, platform)) {
+    return launcherHint
+  }
+
+  // 4. Active managed install (`current.json`) and outer launcher pointer
   const managedRoot = resolveManagedRootFromEnv(env, platform, opts.managedRoot)
   if (managedRoot) {
     for (const candidate of readManagedInstallCandidatesSync(
@@ -316,8 +324,12 @@ export function findWorkerBinarySync(
       }
     }
   }
+  const outerLauncher = env.GLADE_BOARD_LAUNCHER?.trim()
+  if (outerLauncher && isExecutableFileSync(outerLauncher, platform)) {
+    return outerLauncher
+  }
 
-  // 3. Local dev Cargo build fallback
+  // 5. Local dev Cargo build fallback
   const cargoTargetDirs: string[] = []
   const envCargoTarget = env.CARGO_TARGET_DIR?.trim()
   if (envCargoTarget) cargoTargetDirs.push(resolve(envCargoTarget))
@@ -357,14 +369,16 @@ export function findWorkerBinarySync(
  *
  * Resolution order:
  * 1. Explicit override argument (`explicitPath`) or env `GLADE_WORKER_BIN`
- *    (with legacy fallback `AGENT_DELEGATION_BIN`).
+ *    (with legacy fallback `AGENT_DELEGATION_BIN`) — strictly fail-closed.
  * 2. Sibling native binary in a self-contained release archive
- *    (`../bin/glade-board(.exe)` / `../../bin/glade-board(.exe)`) or active
- *    managed install (`current.json`).
- * 3. Local dev Cargo build fallback (`CARGO_TARGET_DIR`,
+ *    (`../bin/glade-board(.exe)` / `../../bin/glade-board(.exe)`).
+ * 3. Soft launcher hint `GLADE_LAUNCHER_WORKER_BIN` set by the Rust outer
+ *    launcher (falls through cleanly if that version was pruned).
+ * 4. Active managed install (`current.json`) and `GLADE_BOARD_LAUNCHER`.
+ * 5. Local dev Cargo build fallback (`CARGO_TARGET_DIR`,
  *    `<repoRoot>/.cargo/config.toml`, `~/.cargo/config.toml`, or
  *    `<repoRoot>/target/{release,debug}/{glade-board,glade-worker}`).
- * 4. Optional `PATH` lookup for `glade-board`, `glade-worker`, or legacy
+ * 6. Optional `PATH` lookup for `glade-board`, `glade-worker`, or legacy
  *    `agent-delegation`.
  */
 export async function resolveGladeWorkerBinary(
@@ -390,7 +404,7 @@ export async function resolveGladeWorkerBinary(
     )
   }
 
-  // 2. Sibling binary in self-contained archive or active managed install
+  // 2. Sibling binary in self-contained archive
   const resolveFrom = options.resolveFrom ?? import.meta.url
   for (const candidate of siblingBinaryCandidates(resolveFrom, platform)) {
     checked.push(candidate)
@@ -398,6 +412,17 @@ export async function resolveGladeWorkerBinary(
       return candidate
     }
   }
+
+  // 3. Soft launcher hint from the Rust outer launcher (falls through if pruned)
+  const launcherHint = env.GLADE_LAUNCHER_WORKER_BIN?.trim()
+  if (launcherHint) {
+    checked.push(launcherHint)
+    if (await isExecutableFile(launcherHint, platform)) {
+      return launcherHint
+    }
+  }
+
+  // 4. Active managed install (`current.json`) and outer launcher pointer
   const managedRoot = resolveManagedRootFromEnv(
     env,
     platform,
@@ -415,8 +440,15 @@ export async function resolveGladeWorkerBinary(
       }
     }
   }
+  const outerLauncher = env.GLADE_BOARD_LAUNCHER?.trim()
+  if (outerLauncher) {
+    checked.push(outerLauncher)
+    if (await isExecutableFile(outerLauncher, platform)) {
+      return outerLauncher
+    }
+  }
 
-  // 3. Local dev Cargo build fallback
+  // 5. Local dev Cargo build fallback
   const cargoTargetDirs: string[] = []
   const envCargoTarget = env.CARGO_TARGET_DIR?.trim()
   if (envCargoTarget) {

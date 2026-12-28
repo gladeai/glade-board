@@ -6,6 +6,7 @@ import {
 import { resolveCheckpointChain } from './checkpoint-chain.ts'
 import { runSubprocess } from './subprocess.ts'
 import {
+  isMissingTargetsConfigError,
   loadTargetsConfig,
   resolveProjectPolicy,
   type TargetsConfig,
@@ -54,8 +55,10 @@ async function resolveTargetRepoAndPolicy(opts: {
   if (!cfg && opts.configPath) {
     try {
       cfg = await loadTargetsConfig(opts.configPath)
-    } catch {
-      // ignore missing config when caller passed explicit --repo
+    } catch (err) {
+      if (!isMissingTargetsConfigError(err)) {
+        throw err
+      }
     }
   }
   const policy = cfg ? resolveProjectPolicy(cfg, opts.projectName) : undefined

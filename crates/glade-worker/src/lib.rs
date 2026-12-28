@@ -636,13 +636,22 @@ async fn run_native_cli(args: Vec<String>, brand: BinaryBrand) {
             }
         },
         Invocation::Sessions { args } => {
+            let _version_lease = if args.first().map(String::as_str) == Some("watch") {
+                install::acquire_current_version_lease()
+            } else {
+                None
+            };
             if let Err(error) = sessions::run(&args) {
                 eprintln!("{error}");
                 std::process::exit(1);
             }
         }
         Invocation::Install { args } => match install::run(&args) {
-            Ok(output) => println!("{output}"),
+            Ok(output) => {
+                if !output.is_empty() {
+                    println!("{output}");
+                }
+            }
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -690,7 +699,7 @@ async fn run_native_cli(args: Vec<String>, brand: BinaryBrand) {
 fn print_help(topic: HelpTopic) {
     match topic {
         HelpTopic::General => println!(
-            "glade-worker --version\nglade-worker capabilities --json\nglade-worker [--config PATH] config <load|resolve|resolve-desktop|project-add|init|set-board|align> [options]\nglade-worker worktree <ensure-cache|materialize|export|snapshot|import|inspect-head> [options]\nglade-worker service <install|uninstall|status|restart|render-plist|run-supervisor> [options]\nglade-worker sessions <list|read|watch> [options]\nglade-worker install <status|upgrade|ensure|latest> [options]\nglade-worker [--config PATH] doctor [--target NAME] [--json]\nglade-worker [--config PATH] targets\nglade-worker [--config PATH] --target NAME <command> [arguments]\nglade-worker <ahp|claude|google|codex> <command> [arguments]\nglade-worker action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nglade-worker claude --help\nglade-worker google --help\nglade-worker codex --help"
+            "glade-worker --version\nglade-worker capabilities --json\nglade-worker [--config PATH] config <load|resolve|resolve-desktop|project-add|init|set-board|align> [options]\nglade-worker worktree <ensure-cache|materialize|export|snapshot|import|inspect-head> [options]\nglade-worker service <install|uninstall|status|restart|render-plist|run-supervisor> [options]\nglade-worker sessions <list|read|watch> [options]\nglade-worker install <status|upgrade|ensure|latest|prune|hold-lease> [options]\nglade-worker [--config PATH] doctor [--target NAME] [--json]\nglade-worker [--config PATH] targets\nglade-worker [--config PATH] --target NAME <command> [arguments]\nglade-worker <ahp|claude|google|codex> <command> [arguments]\nglade-worker action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nglade-worker claude --help\nglade-worker google --help\nglade-worker codex --help"
         ),
         HelpTopic::Ahp => println!("{USAGE}"),
         HelpTopic::NamedAhp { assignments } => {

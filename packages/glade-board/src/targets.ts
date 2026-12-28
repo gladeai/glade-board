@@ -193,6 +193,14 @@ async function resolveAuthoritativeWorkerBinary(
   }
 }
 
+export function isMissingTargetsConfigError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as NodeJS.ErrnoException).code === 'ENOENT'
+  )
+}
+
 function rethrowWorkerConfigError(err: unknown, action: string): never {
   const stderr =
     typeof (err as { readonly stderr?: unknown } | null)?.stderr === 'string'

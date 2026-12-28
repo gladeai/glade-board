@@ -10,13 +10,14 @@ import {
   readBoardProjectPolicies,
 } from './policies.ts'
 import {
+  isMissingTargetsConfigError,
   matchesProjectPattern,
   resolveTargetsTomlPath,
   type BillingDomain,
   type ProjectPolicy,
   type PublishPolicy,
 } from './targets.ts'
-import { findWorkerBinarySync } from './worker-bin.ts'
+import { resolveGladeWorkerBinary } from './worker-bin.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -514,8 +515,20 @@ prefer_domain = "personal"
 async function runWorkerConfig(
   args: readonly string[],
 ): Promise<string | null> {
-  const workerBin = findWorkerBinarySync()
-  if (!workerBin) return null
+  let workerBin: string
+  try {
+    workerBin = await resolveGladeWorkerBinary()
+  } catch (err) {
+    // Explicit override failures (broken GLADE_WORKER_BIN / AGENT_DELEGATION_BIN)
+    // must fail closed rather than silently dropping to the TS fallback writer.
+    if (
+      process.env.GLADE_WORKER_BIN?.trim() ||
+      process.env.AGENT_DELEGATION_BIN?.trim()
+    ) {
+      throw err
+    }
+    return null
+  }
   try {
     const { stdout } = await execFileAsync(workerBin, ['config', ...args], {
       windowsHide: true,
@@ -529,7 +542,8 @@ async function runWorkerConfig(
     if (stderr.length > 0) {
       throw new Error(stderr)
     }
-    return null
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`glade-worker config ${args[0] ?? ''} failed: ${detail}`)
   }
 }
 
@@ -555,8 +569,10 @@ export async function initTargetsToml(opts: {
     try {
       await readFile(path, 'utf8')
       return { path, created: false }
-    } catch {
-      // does not exist yet
+    } catch (err) {
+      if (!isMissingTargetsConfigError(err)) {
+        throw err
+      }
     }
   }
   await writeAtomic(path, starterTargetsToml())
@@ -581,7 +597,10 @@ export async function setBoardConnection(opts: {
   let raw = ''
   try {
     raw = await readFile(path, 'utf8')
-  } catch {
+  } catch (err) {
+    if (!isMissingTargetsConfigError(err)) {
+      throw err
+    }
     raw = starterTargetsToml()
   }
   const parsed = parseToml(raw) as Record<string, unknown>
@@ -756,7 +775,10 @@ export async function addProjectPolicy(opts: {
   let raw = ''
   try {
     raw = await readFile(path, 'utf8')
-  } catch {
+  } catch (err) {
+    if (!isMissingTargetsConfigError(err)) {
+      throw err
+    }
     raw = starterTargetsToml()
   }
 
