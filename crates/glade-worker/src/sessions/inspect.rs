@@ -3499,9 +3499,13 @@ mod tests {
             [],
         )
         .unwrap();
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let workspace_uri = url::Url::from_file_path(&repo_dir).unwrap().to_string();
+        let workspace_uris_json = serde_json::to_string(&[workspace_uri]).unwrap();
         conn.execute(
-            "INSERT INTO conversation_summaries VALUES (?1, 'Test Session', 'Preview', 'CASCADE_RUN_STATUS_IDLE', '[\"file:///srv/demo/repo\"]', '2026-12-27T12:00:00Z', '', '', 0, 0, 'CORTEX_TRAJECTORY_SOURCE_IDE')",
-            [conv_id],
+            "INSERT INTO conversation_summaries VALUES (?1, 'Test Session', 'Preview', 'CASCADE_RUN_STATUS_IDLE', ?2, '2026-12-27T12:00:00Z', '', '', 0, 0, 'CORTEX_TRAJECTORY_SOURCE_IDE')",
+            rusqlite::params![conv_id, workspace_uris_json],
         )
         .unwrap();
         fs::write(
@@ -3546,9 +3550,27 @@ mod tests {
     fn orient_folds_tools_sanitizes_paths_and_resolves_sidecar_and_step_handles() {
         let tmp = tempdir().unwrap();
         let conv_id = "11111111-2222-3333-4444-555555555555";
+        let linker_path = tmp
+            .path()
+            .join("repo")
+            .join("src")
+            .join("build")
+            .join("linker.ts");
+        let quoted_linker =
+            serde_json::to_string(&linker_path.to_string_lossy().to_string()).unwrap();
+        let step2 = serde_json::json!({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-27T10:00:05Z",
+            "tool_calls": [
+                { "name": "edit_file", "args": { "Path": quoted_linker } },
+                { "name": "run_command", "args": { "CommandLine": "\"cargo test\"", "toolSummary": "\"Run tests\"" } }
+            ]
+        })
+        .to_string();
         let compact = [
             r#"{"step_index":1,"type":"USER_INPUT","created_at":"2026-12-27T10:00:00Z","content":"Fix linker failure in #67"}"#,
-            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T10:00:05Z","tool_calls":[{"name":"edit_file","args":{"Path":"\"/srv/demo/repo/src/build/linker.ts\""}},{"name":"run_command","args":{"CommandLine":"\"cargo test\"","toolSummary":"\"Run tests\""}}]}"#,
+            step2.as_str(),
             r#"{"step_index":3,"type":"GENERIC","status":"DONE","exit_code":101,"created_at":"2026-12-27T10:00:08Z","content":"error[E0425]: undefined symbol using token ghp_1234567890abcdef1234567890abcdef1234"}"#,
             r#"{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T10:00:12Z","content":"Patched linker.ts and verified PR gladeai/glade-board#67."}"#,
             r#"{"step_index":5,"type":"CHECKPOINT","created_at":"2026-12-27T10:00:20Z","content":"Summary truncated...","truncated_fields":["content"]}"#,
