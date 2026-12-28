@@ -1143,6 +1143,50 @@ impl AntigravityProvider {
         authorized.is_file().then_some(authorized)
     }
 
+    pub fn full_transcript_path(&self, native_id: &str) -> Option<PathBuf> {
+        if !self.is_readable(native_id) {
+            return None;
+        }
+        let candidate = self
+            .brain_dir
+            .join(native_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript_full.jsonl");
+        let authorized = is_inside_root(&self.brain_dir, &candidate)?;
+        authorized.is_file().then_some(authorized)
+    }
+
+    pub fn sidecar_dir(&self, native_id: &str) -> Option<(PathBuf, PathBuf)> {
+        if !self.is_readable(native_id) {
+            return None;
+        }
+        Some((self.brain_dir.clone(), self.brain_dir.join(native_id)))
+    }
+
+    pub fn resolve_readable_session(&self, native_id: &str) -> Option<(PathBuf, Option<String>)> {
+        let authorized = self.transcript_path(native_id)?;
+        let repo_root = self
+            .row_cache
+            .get(native_id)
+            .and_then(|row| parse_antigravity_workspace_uris(&row.workspace_uris).into_iter().next())
+            .or_else(|| {
+                if !self.db_path.is_file() {
+                    return None;
+                }
+                let conn = open_readonly(&self.db_path).ok()?;
+                let raw: String = conn
+                    .query_row(
+                        "SELECT COALESCE(workspace_uris, '') FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+                        params![native_id],
+                        |row| row.get(0),
+                    )
+                    .ok()?;
+                parse_antigravity_workspace_uris(&raw).into_iter().next()
+            });
+        Some((authorized, repo_root))
+    }
+
     fn lookup_running_state(&self, native_id: &str) -> bool {
         if let Some(row) = self.row_cache.get(native_id) {
             return row.status == "CASCADE_RUN_STATUS_RUNNING";

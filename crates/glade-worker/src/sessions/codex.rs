@@ -1,5 +1,8 @@
 use super::{
-    jsonl::{IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta},
+    jsonl::{
+        IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta,
+        top_level_json_string_field,
+    },
     paths::{
         is_inside_root, is_noise_cwd, parse_github_slug_from_origin_url, path_basename,
         resolve_git_repo_slug_from_dir,
@@ -151,6 +154,105 @@ fn flush_codex_work(state: &mut CodexParserState, final_status: TurnStatus, ende
     }
 }
 
+pub(crate) fn codex_should_parse_line(raw: &[u8]) -> bool {
+    let trimmed = raw.trim_ascii_start();
+    if trimmed.first().copied() != Some(b'{') {
+        return false;
+    }
+    match top_level_json_string_field(trimmed, b"type") {
+        Some(b"response_item") => true,
+        Some(b"event_msg") => {
+            // Fast-skip noisy `event_msg` `item_completed` payloads via key-anchored scan
+            // of the nested `payload` object rather than substring matching on prose.
+            if let Some(payload_pos) = find_top_level_key_value_start(trimmed, b"payload")
+                && let Some(payload_ty) =
+                    top_level_json_string_field(&trimmed[payload_pos..], b"type")
+            {
+                return payload_ty != b"item_completed";
+            }
+            true
+        }
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn find_top_level_key_value_start(raw: &[u8], target_key: &[u8]) -> Option<usize> {
+    if raw.first().copied() != Some(b'{') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    while i < raw.len() {
+        while i < raw.len() && raw[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= raw.len() {
+            return None;
+        }
+        if depth == 1 && raw[i] == b'"' {
+            let key_start = i + 1;
+            i += 1;
+            let mut has_escape = false;
+            while i < raw.len() && raw[i] != b'"' {
+                if raw[i] == b'\\' {
+                    has_escape = true;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i >= raw.len() {
+                return None;
+            }
+            let key = &raw[key_start..i];
+            i += 1;
+            while i < raw.len() && raw[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if raw.get(i).copied() != Some(b':') {
+                return None;
+            }
+            i += 1;
+            while i < raw.len() && raw[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if !has_escape && key == target_key {
+                return Some(i);
+            }
+            continue;
+        }
+        match raw[i] {
+            b'"' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    if raw[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < raw.len() {
+                    i += 1;
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 pub struct CodexParser;
 
 impl IncrementalParser for CodexParser {
@@ -161,6 +263,10 @@ impl IncrementalParser for CodexParser {
             turns: Vec::new(),
             pending: None,
         }
+    }
+
+    fn should_parse_line(&self, raw: &[u8]) -> bool {
+        codex_should_parse_line(raw)
     }
 
     fn feed_line(&self, state: &mut Self::State, line: &str, byte_offset: u64) {
@@ -745,6 +851,33 @@ impl CodexProvider {
             return Ok(None);
         };
         Ok(authorized.is_file().then_some(authorized))
+    }
+
+    pub fn resolve_readable_session(
+        &self,
+        native_id: &str,
+    ) -> Result<Option<(PathBuf, Option<String>)>, String> {
+        let Some(authorized) = self.transcript_path(native_id)? else {
+            return Ok(None);
+        };
+        let repo_root = self
+            .row_cache
+            .get(native_id)
+            .and_then(|r| r.cwd.clone())
+            .or_else(|| {
+                let db_path = find_newest_codex_state_db(&self.codex_dir)?;
+                let conn = open_readonly(&db_path).ok()?;
+                conn.query_row(
+                    "SELECT cwd FROM threads WHERE id = ?1 AND archived = 0 LIMIT 1",
+                    params![native_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            });
+        Ok(Some((authorized, repo_root)))
     }
 
     pub fn read_transcript(

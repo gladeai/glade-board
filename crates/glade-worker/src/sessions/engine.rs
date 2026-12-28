@@ -369,6 +369,22 @@ impl SessionEngine {
         local.into_machine_result(&self.machine_id)
     }
 
+    pub fn inspect_session(
+        &mut self,
+        provider: &str,
+        native_id: &str,
+        opts: &super::inspect::InspectOptions,
+    ) -> super::inspect::InspectResult {
+        super::inspect::inspect_session(self, provider, native_id, opts)
+    }
+
+    pub fn search_sessions(
+        &mut self,
+        opts: &super::inspect::SearchOptions,
+    ) -> super::inspect::SearchResult {
+        super::inspect::search_sessions(self, opts)
+    }
+
     fn known_ids_for_host(&self, host: &str) -> HashSet<String> {
         let prefix = format!("{host}:");
         self.session_digests

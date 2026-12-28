@@ -1,5 +1,6 @@
 use crate::service::{ServicePlatform, os_default_glade_board_home, user_home_dir};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -201,6 +202,201 @@ pub fn path_basename(path_str: &str) -> String {
         .to_string()
 }
 
+/// Normalize a structured file path emitted in inspection outlines, tool rollups,
+/// search hits, or full activity so raw user home/machine paths never leak:
+/// 1. Inside `repo_root` -> forward-slash repo-relative path (`src/build/linker.ts`).
+/// 2. Otherwise -> strip drive/root/home prefixes and retain at most the last 3
+///    safe segments prefixed with `.../` (`.../build/config/linker.toml`).
+pub fn sanitize_structured_path(raw: &str, repo_root: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+
+    if let Some(root) = repo_root.map(str::trim).filter(|r| !r.is_empty()) {
+        let root_norm = root.replace('\\', "/");
+        let root_clean = root_norm.trim_end_matches('/');
+        if !root_clean.is_empty() {
+            let matches_prefix = if cfg!(windows) {
+                norm.to_ascii_lowercase()
+                    .starts_with(&format!("{}/", root_clean.to_ascii_lowercase()))
+            } else {
+                norm.starts_with(&format!("{root_clean}/"))
+            };
+            if matches_prefix {
+                let rel = norm[root_clean.len() + 1..].trim_start_matches('/');
+                let segs: Vec<&str> = rel
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                    .collect();
+                if !segs.is_empty() {
+                    return Some(segs.join("/"));
+                }
+            }
+        }
+    }
+
+    // Strip Windows drive letter (`C:/`) or leading slashes.
+    let without_drive = if norm.len() >= 2
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm.as_bytes()[1] == b':'
+    {
+        norm[2..].trim_start_matches('/')
+    } else {
+        norm.trim_start_matches('/')
+    };
+
+    // If the input was already a clean relative path without `..`, keep it bounded.
+    let is_absolute = norm.starts_with('/')
+        || norm.starts_with("~/")
+        || (norm.len() >= 2
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':');
+
+    let mut segs: Vec<&str> = without_drive
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+
+    if segs.is_empty() {
+        return None;
+    }
+
+    if !is_absolute && !norm.starts_with("~/") {
+        let keep = segs.len().min(6);
+        let tail = &segs[segs.len() - keep..];
+        return Some(if segs.len() > keep {
+            format!(".../{}", tail.join("/"))
+        } else {
+            tail.join("/")
+        });
+    }
+
+    // Strip `~`, `Users/<name>`, `home/<name>`, `private/var/...` prefixes.
+    if segs.first() == Some(&"~") {
+        segs.remove(0);
+    } else if segs.len() >= 2
+        && (segs[0].eq_ignore_ascii_case("users") || segs[0].eq_ignore_ascii_case("home"))
+    {
+        segs.drain(0..2);
+    }
+
+    if segs.is_empty() {
+        return None;
+    }
+
+    let keep = segs.len().min(3);
+    let tail = &segs[segs.len() - keep..];
+    Some(format!(".../{}", tail.join("/")))
+}
+
+/// Validate an opaque RFC 0012 inspection handle against the wire grammar:
+/// `^h:(?:turn|tool|step|sidecar):[A-Za-z0-9._:-]{1,96}$` (total length <= 128).
+pub fn is_valid_handle(handle: &str) -> bool {
+    if handle.is_empty() || handle.len() > 128 {
+        return false;
+    }
+    let Some(rest) = handle.strip_prefix("h:") else {
+        return false;
+    };
+    let Some((kind, suffix)) = rest.split_once(':') else {
+        return false;
+    };
+    if !matches!(kind, "turn" | "tool" | "step" | "sidecar") {
+        return false;
+    }
+    if suffix.is_empty() || suffix.len() > 96 {
+        return false;
+    }
+    suffix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Compute a deterministic, file-stable opaque handle for an allowlisted
+/// Markdown sidecar (`h:sidecar:<safe-stem>-<4-hex>`), never a positional index.
+pub fn sidecar_stable_handle(file_name: &str) -> String {
+    let stem = file_name
+        .strip_suffix(".md")
+        .or_else(|| file_name.strip_suffix(".MD"))
+        .unwrap_or(file_name);
+    let mut safe = String::new();
+    for ch in stem.chars() {
+        if safe.len() >= 32 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            safe.push(ch.to_ascii_lowercase());
+        } else if !safe.ends_with('-') && !safe.is_empty() {
+            safe.push('-');
+        }
+    }
+    let safe = safe.trim_matches('-');
+    let label = if safe.is_empty() { "doc" } else { safe };
+    let mut hasher = Sha256::new();
+    hasher.update(file_name.as_bytes());
+    let digest = hasher.finalize();
+    format!("h:sidecar:{label}-{:02x}{:02x}", digest[0], digest[1])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarFile {
+    pub handle: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+/// Discover non-recursive, regular `.md` files directly inside `dir` whose
+/// canonicalized targets remain strictly inside `root_dir` (`is_inside_root`).
+pub fn discover_allowlisted_sidecars(root_dir: &Path, dir: &Path) -> Vec<SidecarFile> {
+    if is_inside_root(root_dir, dir).is_none() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".md")
+            || name.contains('/')
+            || name.contains('\\')
+            || name.starts_with('.')
+        {
+            continue;
+        }
+        let candidate = entry.path();
+        let Ok(sym_meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if sym_meta.file_type().is_dir() {
+            continue;
+        }
+        let Some(canon) = is_inside_root(root_dir, &candidate) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&canon) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        out.push(SidecarFile {
+            handle: sidecar_stable_handle(name),
+            name: name.to_string(),
+            path: canon,
+            bytes: meta.len(),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 pub fn is_noise_cwd(cwd: Option<&str>) -> bool {
     let Some(raw) = cwd else {
         return false;
@@ -394,5 +590,67 @@ mod tests {
         assert!(claude_ids.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
         assert!(claude_ids.contains("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb"));
         assert!(!claude_ids.contains("11111111-2222-3333-4444-555555555555"));
+    }
+
+    #[test]
+    fn sanitizes_structured_paths_repo_relative_and_bounded_tail() {
+        assert_eq!(
+            sanitize_structured_path(
+                "/srv/demo/repo/src/build/linker.ts",
+                Some("/srv/demo/repo")
+            )
+            .as_deref(),
+            Some("src/build/linker.ts")
+        );
+        assert_eq!(
+            sanitize_structured_path("/var/workspace/other/build/config/linker.toml", None)
+                .as_deref(),
+            Some(".../build/config/linker.toml")
+        );
+        assert_eq!(
+            sanitize_structured_path("C:\\Users\\alice\\AppData\\Local\\tool\\cfg.toml", None)
+                .as_deref(),
+            Some(".../Local/tool/cfg.toml")
+        );
+        assert_eq!(
+            sanitize_structured_path("src/lib.rs", None).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(sanitize_structured_path("   ", None), None);
+    }
+
+    #[test]
+    fn validates_rfc0012_handle_grammar_strictly() {
+        assert!(is_valid_handle("h:turn:42"));
+        assert!(is_valid_handle("h:tool:12:3"));
+        assert!(is_valid_handle("h:step:108"));
+        assert!(is_valid_handle("h:sidecar:plan-a4f9"));
+        assert!(!is_valid_handle(""));
+        assert!(!is_valid_handle("h:other:1"));
+        assert!(!is_valid_handle("h:sidecar:../secret.md"));
+        assert!(!is_valid_handle("h:sidecar:sub/plan.md"));
+        assert!(!is_valid_handle(&format!("h:turn:{}", "1".repeat(97))));
+    }
+
+    #[test]
+    fn discovers_only_non_recursive_regular_md_sidecars_inside_root() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("brain");
+        let sess = root.join("sess-1");
+        let scratch = sess.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(sess.join("plan.md"), "# Plan\n").unwrap();
+        fs::write(sess.join("notes.txt"), "ignored").unwrap();
+        fs::write(scratch.join("draft.md"), "excluded subdir").unwrap();
+        let outside = tmp.path().join("outside.md");
+        fs::write(&outside, "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, sess.join("escape.md")).unwrap();
+
+        let found = discover_allowlisted_sidecars(&root, &sess);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "plan.md");
+        assert!(is_valid_handle(&found[0].handle));
+        assert!(found[0].handle.starts_with("h:sidecar:plan-"));
     }
 }

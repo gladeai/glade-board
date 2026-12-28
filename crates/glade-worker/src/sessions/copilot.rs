@@ -363,7 +363,7 @@ const COPILOT_PARSED_EVENT_TYPES: &[&str] = &[
 /// Cheaply read the event type when it is the leading key (`{"type":"..."`), as
 /// Copilot writes it. Returns `None` for any other shape so callers fall back to
 /// a full parse.
-fn leading_event_type(raw: &[u8]) -> Option<&[u8]> {
+pub(crate) fn leading_event_type(raw: &[u8]) -> Option<&[u8]> {
     let rest = raw.trim_ascii_start().strip_prefix(b"{\"type\":\"")?;
     let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
     (rest[end] == b'"').then(|| &rest[..end])
@@ -1764,6 +1764,39 @@ impl CopilotProvider {
         let candidate = self.state_dir.join(native_id).join("events.jsonl");
         let authorized = is_inside_root(&self.state_dir, &candidate)?;
         authorized.is_file().then_some(authorized)
+    }
+
+    pub fn sidecar_dir(&self, native_id: &str) -> Option<(PathBuf, PathBuf)> {
+        if !is_safe_id(native_id, false) {
+            return None;
+        }
+        let dir = self.state_dir.join(native_id).join("checkpoints");
+        Some((self.state_dir.clone(), dir))
+    }
+
+    pub fn resolve_readable_session(&mut self, native_id: &str) -> Option<(PathBuf, Option<String>)> {
+        let now = now_ms();
+        if !self.is_readable(native_id, now) {
+            return None;
+        }
+        let authorized = self.transcript_path(native_id)?;
+        let repo_root = self
+            .row_cache
+            .get(native_id)
+            .and_then(|r| r.cwd.clone())
+            .or_else(|| {
+                let conn = open_readonly(&self.db_path).ok()?;
+                conn.query_row(
+                    "SELECT cwd FROM sessions WHERE id = ?1 LIMIT 1",
+                    params![native_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            });
+        Some((authorized, repo_root))
     }
 
     pub fn read_transcript(
