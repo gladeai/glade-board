@@ -22,6 +22,7 @@ export interface SavedAssignmentTarget {
   readonly name: string
   readonly backend: TargetBackend
   readonly domain?: BillingDomain | undefined
+  readonly concurrency?: number | undefined
   readonly configPath: string
   readonly receiptPath: string
 }
@@ -31,6 +32,7 @@ export interface ColleagueTarget {
   readonly name: string
   readonly backend: TargetBackend
   readonly domain?: BillingDomain | undefined
+  readonly concurrency?: number | undefined
   readonly model?: string | undefined
   readonly reasoning?: string | undefined
   readonly account?: string | undefined

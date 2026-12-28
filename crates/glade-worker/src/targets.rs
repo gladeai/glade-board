@@ -43,6 +43,9 @@ enum Target {
         domain: Option<String>,
         #[serde(default)]
         #[allow(dead_code)]
+        concurrency: Option<u32>,
+        #[serde(default)]
+        #[allow(dead_code)]
         account: Option<String>,
         #[serde(default)]
         #[allow(dead_code)]
@@ -61,6 +64,9 @@ enum Target {
         domain: Option<String>,
         #[serde(default)]
         #[allow(dead_code)]
+        concurrency: Option<u32>,
+        #[serde(default)]
+        #[allow(dead_code)]
         account: Option<String>,
         #[serde(default)]
         #[allow(dead_code)]
@@ -74,6 +80,9 @@ enum Target {
         #[serde(default)]
         #[allow(dead_code)]
         domain: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        concurrency: Option<u32>,
         #[serde(default)]
         #[allow(dead_code)]
         account: Option<String>,
@@ -97,6 +106,9 @@ enum AhpTarget {
         #[serde(default)]
         #[allow(dead_code)]
         domain: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        concurrency: Option<u32>,
     },
     Chat(ChatTarget),
     Colleague(ColleagueAhpTarget),
@@ -109,6 +121,9 @@ struct ColleagueAhpTarget {
     #[serde(default)]
     #[allow(dead_code)]
     domain: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    concurrency: Option<u32>,
     #[serde(default)]
     #[allow(dead_code)]
     reasoning: Option<String>,
@@ -691,6 +706,7 @@ mod tests {
                 receipt: "receipt.json".into(),
             },
             domain: None,
+            concurrency: None,
         });
         let config = registry.join("config.json");
         let receipt = registry.join("receipt.json");
