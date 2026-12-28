@@ -417,11 +417,11 @@ dependencies = [
 
 [[package]]
 name = "glade-boardw"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "glade-worker"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "ahp",
  "ahp-types",
