@@ -141,6 +141,7 @@ export async function runAhpColleagueTurn(opts: {
   readonly artifactLines: string
   readonly workspace: string
   readonly desktopMcpPath?: string | undefined
+  readonly desktopMcpServerName?: string | undefined
   readonly env: NodeJS.ProcessEnv
   readonly signal: AbortSignal
   readonly onProviderDegraded?:
@@ -161,6 +162,7 @@ export async function runAhpColleagueTurn(opts: {
     artifactLines,
     workspace,
     desktopMcpPath,
+    desktopMcpServerName,
     env,
     signal,
     onProviderDegraded,
@@ -352,7 +354,10 @@ export async function runAhpColleagueTurn(opts: {
   const launchPath = join(runDir, 'launch.json')
   const resultReqPath = join(runDir, 'result-req.json')
   const statusReqPath = join(runDir, 'status-req.json')
-  const promptText = formatAssignmentPrompt(assignment, artifactLines)
+  const promptText = formatAssignmentPrompt(assignment, artifactLines, {
+    desktopMcpServerName:
+      desktopMcpServerName ?? (desktopMcpPath ? 'glade-desktop' : undefined),
+  })
 
   let launchPayload: Record<string, unknown>
 

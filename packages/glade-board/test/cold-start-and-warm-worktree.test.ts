@@ -206,6 +206,15 @@ describe('RFC 0009 Slice 2: explicit cold-start disposition & warm worktree reus
     assert.match(prompt, /Cold continuation of prior round/)
     assert.match(prompt, /Prior verdict: updated hello\.txt/)
     assert.match(prompt, /Follow up/)
+    assert.doesNotMatch(prompt, /\[Browser access:/)
+
+    // When glade-desktop MCP is attached, append explicit browser-tool guidance.
+    const desktopPrompt = formatAssignmentPrompt(baseAssignment, '', {
+      desktopMcpServerName: 'glade-desktop',
+    })
+    assert.match(desktopPrompt, /\[Browser access:.*`glade-desktop`/)
+    assert.match(desktopPrompt, /desktop_request\(kind: "expand"/)
+    assert.match(desktopPrompt, /Do not launch Chrome/)
 
     // verifyColdStartPredecessor rejects contradictory conversationRef fail-closed.
     const badCold = await verifyColdStartPredecessor({
