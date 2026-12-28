@@ -19,6 +19,7 @@ import {
   MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES,
   minSessionShareMode,
   redactSessionSummaryForWire,
+  SESSION_BOARD_SCHEMAS,
   SESSION_READER_PROFILE,
   SESSIONS_FOCUS_DECK_CHANNEL,
   SESSIONS_PRESENCE_CHANNEL,
@@ -1459,10 +1460,37 @@ export function createBoardSessionBridge(
           `Invalid glade.focus-deck@1 payload: ${validated.issues.map((i) => i.message).join('; ')}`,
         )
       }
-      await raw.post(SESSIONS_FOCUS_DECK_CHANNEL, {
-        text: formatBoardBlock(GLADE_FOCUS_DECK_SCHEMA, validated.value),
-        noSync: true,
-      })
+      const postDeck = () =>
+        raw.post(SESSIONS_FOCUS_DECK_CHANNEL, {
+          text: formatBoardBlock(GLADE_FOCUS_DECK_SCHEMA, validated.value),
+          noSync: true,
+        })
+      try {
+        await postDeck()
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? (err as { code?: unknown }).code
+            : undefined
+        if (code !== 'schema_not_found') throw err
+        const def = SESSION_BOARD_SCHEMAS.find(
+          (s) => s.schema === GLADE_FOCUS_DECK_SCHEMA,
+        )
+        if (!def) throw err
+        const idx = def.schema.lastIndexOf('@')
+        try {
+          await raw.createSchema({
+            name: def.schema.slice(0, idx),
+            version: Number(def.schema.slice(idx + 1)),
+            description: def.description,
+            schema: def.jsonSchema as Record<string, unknown>,
+          })
+        } catch (regErr) {
+          const msg = regErr instanceof Error ? regErr.message : String(regErr)
+          if (!msg.includes('already registered')) throw regErr
+        }
+        await postDeck()
+      }
     },
   }
 }
