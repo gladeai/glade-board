@@ -29,6 +29,7 @@ jobs:
     outputs:
       code: ${{ steps.scope.outputs.code }}
       site: ${{ steps.scope.outputs.site }}
+      darwin_hedge: ${{ steps.scope.outputs.darwin_hedge }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -39,6 +40,18 @@ jobs:
         id: scope
         shell: bash
         run: |
+          # Parallel macOS runner hedging dispatches `darwin-ci-worker.yml` on `main`
+          # using `actions: write`. Fall back cleanly to direct macOS verification on
+          # fork PRs (read-only GITHUB_TOKEN) or before the worker exists on `main`.
+          DARWIN_HEDGE="false"
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ github.event.pull_request.head.repo.full_name }}" = "${{ github.repository }}" ]; then
+            git rev-parse --verify origin/main >/dev/null 2>&1 || git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main || true
+            if git cat-file -e origin/main:.github/workflows/darwin-ci-worker.yml 2>/dev/null; then
+              DARWIN_HEDGE="true"
+            fi
+          fi
+          echo "darwin_hedge=$DARWIN_HEDGE" >> "$GITHUB_OUTPUT"
+
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "site=true" >> "$GITHUB_OUTPUT"
@@ -121,6 +134,10 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         run: pnpm format:check
 
+      - name: Test CI helper scripts
+        if: needs.changes.outputs.code == 'true'
+        run: node --test scripts/darwin-hedge.test.ts
+
   docs-site:
     name: Verify docs site
     needs: changes
@@ -169,11 +186,6 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          # Temporarily pinned to `macos-15-intel` due to GitHub hosted macOS
-          # arm64 queue exhaustion (15m acquisition timeouts on both `macos-26`
-          # and `macos-15`). Switch back to `macos-latest` once hosted macOS
-          # arm64 capacity stabilizes (matches `release.yml`).
-          - macos-15-intel
           - windows-latest
 
     steps:
@@ -209,6 +221,85 @@ jobs:
 
       # `cargo nextest` builds the workspace binary and test harnesses once and
       # schedules tests across all available cores.
+      - name: Build and test Rust workspace
+        run: cargo nextest run --workspace --no-fail-fast
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript packages
+        run: pnpm build
+
+      - name: Run TypeScript tests
+        run: pnpm test
+
+  # Race `macos-15` (arm64) and `macos-15-intel` (x64) in parallel via child
+  # workflow dispatches, immediately cancelling the slower/queued sibling as
+  # soon as either pool acquires a runner. Files a tracking issue on `main`
+  # once a single pool wins reliably across a sustained multi-day streak.
+  verify-darwin:
+    name: Verify (macos)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.darwin_hedge == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Run hedged macOS verification
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ADVISE_FLAG: ${{ github.ref == 'refs/heads/main' && '--advise' || '' }}
+        run: |
+          node scripts/darwin-hedge.ts \
+            --workflow darwin-ci-worker.yml \
+            --mode ci \
+            --ref main \
+            --sha "$TARGET_SHA" \
+            $ADVISE_FLAG
+
+  # Direct macOS verification fallback for fork PRs (read-only GITHUB_TOKEN)
+  # and the initial bootstrap PR before `darwin-ci-worker.yml` lands on `main`.
+  verify-darwin-direct:
+    name: Verify (macos-direct)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.darwin_hedge != 'true'
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
       - name: Build and test Rust workspace
         run: cargo nextest run --workspace --no-fail-fast
 

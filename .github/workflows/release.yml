@@ -66,18 +66,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os_group: darwin
-            # Temporarily pinned off `macos-latest` (`macos-26` arm64) due to GitHub
-            # hosted macOS arm64 queue exhaustion (15m acquisition timeouts). This
-            # job only cross-compiles both darwin-arm64 and darwin-x64 against Xcode's
-            # universal SDK (like win32 builds both x64 and arm64 from x86_64). Switch
-            # back to `macos-latest` once hosted arm64 capacity stabilizes
-            # (`macos-15-intel` retires Nov 29, 2027).
-            runner: macos-15-intel
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            builds: |
-              darwin-arm64 aarch64-apple-darwin glade-board
-              darwin-x64 x86_64-apple-darwin glade-board
           - os_group: linux
             runner: ubuntu-latest
             targets: x86_64-unknown-linux-gnu
@@ -135,108 +123,6 @@ jobs:
           ${{ matrix.builds }}
           EOF
 
-      - name: Sign and notarize macOS binaries
-        if: matrix.os_group == 'darwin'
-        env:
-          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
-          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
-          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
-          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          BUNDLE_ID="com.gladeai.glade-board"
-          BINS=(
-            "artifacts/glade-board-darwin-arm64/glade-board"
-            "artifacts/glade-board-darwin-x64/glade-board"
-          )
-
-          SIGN_SET=0
-          [ -n "${MACOS_SIGN_P12_BASE64:-}" ] && SIGN_SET=$((SIGN_SET + 1))
-          [ -n "${MACOS_SIGN_P12_PASSWORD:-}" ] && SIGN_SET=$((SIGN_SET + 1))
-          [ -n "${MACOS_SIGN_IDENTITY:-}" ] && SIGN_SET=$((SIGN_SET + 1))
-
-          if [ "$SIGN_SET" -gt 0 ] && [ "$SIGN_SET" -lt 3 ]; then
-            echo "::error::Partial macOS signing secrets configured. Set all three of MACOS_SIGN_P12_BASE64, MACOS_SIGN_P12_PASSWORD, and MACOS_SIGN_IDENTITY."
-            exit 1
-          fi
-
-          NOTARY_SET=0
-          [ -n "${MACOS_NOTARY_KEY_BASE64:-}" ] && NOTARY_SET=$((NOTARY_SET + 1))
-          [ -n "${MACOS_NOTARY_KEY_ID:-}" ] && NOTARY_SET=$((NOTARY_SET + 1))
-          [ -n "${MACOS_NOTARY_ISSUER_ID:-}" ] && NOTARY_SET=$((NOTARY_SET + 1))
-
-          if [ "$NOTARY_SET" -gt 0 ] && [ "$NOTARY_SET" -lt 3 ]; then
-            echo "::error::Partial macOS notarization secrets configured. Set all three of MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID, and MACOS_NOTARY_ISSUER_ID."
-            exit 1
-          fi
-
-          if [ "$NOTARY_SET" -eq 3 ] && [ "$SIGN_SET" -ne 3 ]; then
-            echo "::error::macOS notarization secrets are set without signing secrets."
-            exit 1
-          fi
-
-          if [ "$SIGN_SET" -eq 0 ]; then
-            echo "::notice::MACOS_SIGN_* secrets are not configured; applying ad-hoc signature with identifier ${BUNDLE_ID}."
-            for bin in "${BINS[@]}"; do
-              codesign --force --sign - --identifier "$BUNDLE_ID" "$bin"
-              codesign --verify --strict --verbose=2 "$bin"
-            done
-            exit 0
-          fi
-
-          KEYCHAIN_PATH="${RUNNER_TEMP}/glade-board-signing.keychain-db"
-          KEYCHAIN_PASS="$(openssl rand -hex 24)"
-          P12_PATH="${RUNNER_TEMP}/glade-board-signing.p12"
-          printf '%s' "$MACOS_SIGN_P12_BASE64" | base64 --decode > "$P12_PATH"
-
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$P12_PATH" -P "$MACOS_SIGN_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychain -d user | tr -d '"')
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-
-          for bin in "${BINS[@]}"; do
-            echo "==> Signing $bin with Developer ID (${BUNDLE_ID})"
-            codesign --force \
-              --sign "$MACOS_SIGN_IDENTITY" \
-              --keychain "$KEYCHAIN_PATH" \
-              --identifier "$BUNDLE_ID" \
-              --options runtime \
-              --timestamp \
-              "$bin"
-            codesign --verify --strict --verbose=2 "$bin"
-            codesign -dvvv "$bin" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|CodeDirectory|CDHash)=' || true
-          done
-
-          if [ "$NOTARY_SET" -eq 3 ]; then
-            NOTARY_KEY_PATH="${RUNNER_TEMP}/notary-auth-key.p8"
-            printf '%s' "$MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
-            for bin in "${BINS[@]}"; do
-              ZIP_PATH="${RUNNER_TEMP}/$(basename "$(dirname "$bin")").zip"
-              ditto -c -k --keepParent "$bin" "$ZIP_PATH"
-              echo "==> Submitting $bin to Apple notary service"
-              xcrun notarytool submit "$ZIP_PATH" \
-                --key "$NOTARY_KEY_PATH" \
-                --key-id "$MACOS_NOTARY_KEY_ID" \
-                --issuer "$MACOS_NOTARY_ISSUER_ID" \
-                --wait
-              rm -f "$ZIP_PATH"
-            done
-          else
-            echo "::notice::Signed macOS binaries with Developer ID; MACOS_NOTARY_* secrets not set, skipping Apple notarization."
-          fi
-
-      - name: Clean up ephemeral macOS signing keychain
-        if: always() && matrix.os_group == 'darwin'
-        shell: bash
-        run: |
-          security delete-keychain "${RUNNER_TEMP}/glade-board-signing.keychain-db" >/dev/null 2>&1 || true
-          rm -f "${RUNNER_TEMP}/glade-board-signing.p12" "${RUNNER_TEMP}/notary-auth-key.p8"
-
       - name: Upload native binary artifacts
         uses: actions/upload-artifact@v6
         with:
@@ -244,14 +130,55 @@ jobs:
           path: artifacts/glade-board-*
           if-no-files-found: error
 
+  # Race `macos-15` (arm64) and `macos-15-intel` (x64) in parallel via
+  # `darwin-release-worker.yml`, cancelling the slower/queued sibling as soon
+  # as either pool acquires a runner so releases never stall on a 15-minute
+  # macOS runner queue timeout.
+  build-darwin:
+    name: Build glade-board (darwin)
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+    outputs:
+      winning_run_id: ${{ steps.hedge.outputs.winning_run_id }}
+      winning_runner: ${{ steps.hedge.outputs.winning_runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Build and sign macOS binaries via runner hedge
+        id: hedge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node scripts/darwin-hedge.ts \
+            --workflow darwin-release-worker.yml \
+            --mode release \
+            --ref main \
+            --sha "${{ github.sha }}" \
+            --advise
+
   publish:
     name: Assemble self-contained releases & publish npm libraries
     needs:
       - prepare
       - build-binary
+      - build-darwin
     runs-on: ubuntu-latest
     environment: glade-packages
     permissions:
+      actions: read
       contents: write
       id-token: write
       attestations: write
@@ -275,11 +202,19 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Download compiled native binaries
+      - name: Download linux and win32 native binaries
         uses: actions/download-artifact@v7
         with:
           pattern: glade-board-*
           merge-multiple: true
+          path: artifacts/binaries
+
+      - name: Download darwin native binaries from winning hedge run
+        uses: actions/download-artifact@v7
+        with:
+          name: glade-board-darwin
+          run-id: ${{ needs.build-darwin.outputs.winning_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts/binaries
 
       - name: Build and verify TypeScript packages

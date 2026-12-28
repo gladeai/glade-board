@@ -1,0 +1,193 @@
+name: macOS Release Worker
+
+run-name: "macOS Release worker (${{ inputs.runner }}) [${{ inputs.token }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Hosted macOS runner label'
+        required: true
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+      sha:
+        description: '40-character release commit SHA to build'
+        required: true
+        type: string
+      token:
+        description: 'Hedge correlation token (<pairId>:<runner>)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build glade-board (darwin · ${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Validate dispatch inputs
+        shell: bash
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_RUNNER: ${{ inputs.runner }}
+        run: |
+          if [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid commit SHA: $INPUT_SHA"
+            exit 1
+          fi
+          case "$INPUT_RUNNER" in
+            macos-15|macos-15-intel) ;;
+            *)
+              echo "::error::Unsupported macOS runner label: $INPUT_RUNNER"
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout target commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Install Rust targets (aarch64-apple-darwin,x86_64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-darwin
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          while read -r platform target bin_name; do
+            [ -z "$platform" ] && continue
+            echo "==> Building $platform ($target)"
+            cargo build --release --locked --target "$target" -p glade-worker --bin glade-board
+            BIN="target/$target/release/$bin_name"
+            test -f "$BIN"
+            ls -lh "$BIN"
+            mkdir -p "artifacts/glade-board-$platform"
+            cp "$BIN" "artifacts/glade-board-$platform/$bin_name"
+          done <<'EOF'
+          darwin-arm64 aarch64-apple-darwin glade-board
+          darwin-x64 x86_64-apple-darwin glade-board
+          EOF
+
+      - name: Sign and notarize macOS binaries
+        env:
+          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_ID="com.gladeai.glade-board"
+          BINS=(
+            "artifacts/glade-board-darwin-arm64/glade-board"
+            "artifacts/glade-board-darwin-x64/glade-board"
+          )
+
+          SIGN_SET=0
+          [ -n "${MACOS_SIGN_P12_BASE64:-}" ] && SIGN_SET=$((SIGN_SET + 1))
+          [ -n "${MACOS_SIGN_P12_PASSWORD:-}" ] && SIGN_SET=$((SIGN_SET + 1))
+          [ -n "${MACOS_SIGN_IDENTITY:-}" ] && SIGN_SET=$((SIGN_SET + 1))
+
+          if [ "$SIGN_SET" -gt 0 ] && [ "$SIGN_SET" -lt 3 ]; then
+            echo "::error::Partial macOS signing secrets configured. Set all three of MACOS_SIGN_P12_BASE64, MACOS_SIGN_P12_PASSWORD, and MACOS_SIGN_IDENTITY."
+            exit 1
+          fi
+
+          NOTARY_SET=0
+          [ -n "${MACOS_NOTARY_KEY_BASE64:-}" ] && NOTARY_SET=$((NOTARY_SET + 1))
+          [ -n "${MACOS_NOTARY_KEY_ID:-}" ] && NOTARY_SET=$((NOTARY_SET + 1))
+          [ -n "${MACOS_NOTARY_ISSUER_ID:-}" ] && NOTARY_SET=$((NOTARY_SET + 1))
+
+          if [ "$NOTARY_SET" -gt 0 ] && [ "$NOTARY_SET" -lt 3 ]; then
+            echo "::error::Partial macOS notarization secrets configured. Set all three of MACOS_NOTARY_KEY_BASE64, MACOS_NOTARY_KEY_ID, and MACOS_NOTARY_ISSUER_ID."
+            exit 1
+          fi
+
+          if [ "$NOTARY_SET" -eq 3 ] && [ "$SIGN_SET" -ne 3 ]; then
+            echo "::error::macOS notarization secrets are set without signing secrets."
+            exit 1
+          fi
+
+          if [ "$SIGN_SET" -eq 0 ]; then
+            echo "::notice::MACOS_SIGN_* secrets are not configured; applying ad-hoc signature with identifier ${BUNDLE_ID}."
+            for bin in "${BINS[@]}"; do
+              codesign --force --sign - --identifier "$BUNDLE_ID" "$bin"
+              codesign --verify --strict --verbose=2 "$bin"
+            done
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/glade-board-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="${RUNNER_TEMP}/glade-board-signing.p12"
+          printf '%s' "$MACOS_SIGN_P12_BASE64" | base64 --decode > "$P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$MACOS_SIGN_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychain -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          for bin in "${BINS[@]}"; do
+            echo "==> Signing $bin with Developer ID (${BUNDLE_ID})"
+            codesign --force \
+              --sign "$MACOS_SIGN_IDENTITY" \
+              --keychain "$KEYCHAIN_PATH" \
+              --identifier "$BUNDLE_ID" \
+              --options runtime \
+              --timestamp \
+              "$bin"
+            codesign --verify --strict --verbose=2 "$bin"
+            codesign -dvvv "$bin" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|CodeDirectory|CDHash)=' || true
+          done
+
+          if [ "$NOTARY_SET" -eq 3 ]; then
+            NOTARY_KEY_PATH="${RUNNER_TEMP}/notary-auth-key.p8"
+            printf '%s' "$MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
+            for bin in "${BINS[@]}"; do
+              ZIP_PATH="${RUNNER_TEMP}/$(basename "$(dirname "$bin")").zip"
+              ditto -c -k --keepParent "$bin" "$ZIP_PATH"
+              echo "==> Submitting $bin to Apple notary service"
+              xcrun notarytool submit "$ZIP_PATH" \
+                --key "$NOTARY_KEY_PATH" \
+                --key-id "$MACOS_NOTARY_KEY_ID" \
+                --issuer "$MACOS_NOTARY_ISSUER_ID" \
+                --wait
+              rm -f "$ZIP_PATH"
+            done
+          else
+            echo "::notice::Signed macOS binaries with Developer ID; MACOS_NOTARY_* secrets not set, skipping Apple notarization."
+          fi
+
+      - name: Clean up ephemeral macOS signing keychain
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/glade-board-signing.keychain-db" >/dev/null 2>&1 || true
+          rm -f "${RUNNER_TEMP}/glade-board-signing.p12" "${RUNNER_TEMP}/notary-auth-key.p8"
+
+      - name: Upload native binary artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: glade-board-darwin
+          path: artifacts/glade-board-*
+          if-no-files-found: error
