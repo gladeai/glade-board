@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -19,6 +19,7 @@ pub const FULL_READ_THRESHOLD_BYTES: u64 = 1536 * 1024; // <= 1.5 MiB: read from
 pub const MAX_FULL_READ_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB hard cap on single-window reads
 pub const PREFIX_HASH_BYTES: usize = 4096;
 const MAX_CACHE_ENTRIES: usize = 24;
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 fn format_read_error(context: &str, err: io::Error) -> String {
     if err.kind() == io::ErrorKind::FileTooLarge {
@@ -48,6 +49,10 @@ fn filter_indexed_turns(indexed: Vec<IndexedTurn>, omit_work: bool) -> Vec<Index
         .collect()
 }
 
+fn too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, "too_large")
+}
+
 #[derive(Debug, Clone)]
 pub struct IndexedTurn {
     pub byte_offset: u64,
@@ -60,6 +65,13 @@ pub trait IncrementalParser {
     fn create_state(&self) -> Self::State;
     fn feed_line(&self, state: &mut Self::State, line: &str, byte_offset: u64);
     fn snapshot(&self, state: &Self::State, is_running: bool) -> Vec<IndexedTurn>;
+
+    /// Cheap pre-filter over the raw (ASCII-trimmed, possibly non-UTF-8) line bytes,
+    /// run before UTF-8 decoding and `feed_line`. Return `false` only for lines
+    /// `feed_line` would ignore anyway (e.g. large binary or hook events).
+    fn should_parse_line(&self, _raw: &[u8]) -> bool {
+        true
+    }
 }
 
 /// Persistent incremental file watermark for JSONL transcripts:
@@ -166,36 +178,90 @@ fn read_byte_range_from_file(file: &mut File, start: u64, length: u64) -> io::Re
     Ok(buf)
 }
 
-fn feed_complete_lines<P: IncrementalParser>(
-    buf: &[u8],
-    base_byte_offset: u64,
+fn feed_line_bytes<P: IncrementalParser>(
     parser: &P,
     state: &mut P::State,
+    line: &[u8],
+    byte_offset: u64,
+) {
+    let raw = line.trim_ascii();
+    if raw.is_empty() || !parser.should_parse_line(raw) {
+        return;
+    }
+    let text = String::from_utf8_lossy(raw);
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        parser.feed_line(state, trimmed, byte_offset);
+    }
+}
+
+/// Stream the `\n`-terminated lines in `[start, end)` into `parser` one line at a
+/// time, so memory stays bounded by a single line rather than the window size.
+/// A trailing partial line is never consumed. Lines longer than `max_line_bytes`
+/// are dropped without being buffered.
+///
+/// With `skip_first_partial_line`, a line that began before `start` is skipped
+/// (a `start` that already sits on a line boundary loses nothing). Returns
+/// `(first_line_start, consumed_up_to)`, or `None` when skipping and no line
+/// begins inside the window (i.e. a single line spans all of it).
+fn stream_lines<P: IncrementalParser>(
+    parser: &P,
+    state: &mut P::State,
+    file: &mut File,
+    start: u64,
+    end: u64,
     skip_first_partial_line: bool,
-) -> u64 {
-    let mut pos = 0usize;
-    if skip_first_partial_line {
-        let Some(first_nl) = buf.iter().position(|&b| b == b'\n') else {
-            return base_byte_offset;
-        };
-        pos = first_nl + 1;
+    max_line_bytes: u64,
+) -> io::Result<Option<(u64, u64)>> {
+    let skip = skip_first_partial_line && start > 0;
+    // Reading from `start - 1` lets a preceding `\n` mark `start` as a line start.
+    let read_from = if skip { start - 1 } else { start };
+    let mut first_line_start = (!skip).then_some(start);
+    let mut consumed_up_to = start;
+
+    if end > read_from {
+        file.seek(SeekFrom::Start(read_from))?;
+        let mut reader =
+            BufReader::with_capacity(STREAM_BUF_BYTES, file.by_ref().take(end - read_from));
+        let mut line: Vec<u8> = Vec::new();
+        let mut pos = read_from;
+        let mut line_start = read_from;
+        let mut discarding = skip;
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            let nl = chunk.iter().position(|&b| b == b'\n');
+            let take = nl.map_or(chunk.len(), |i| i + 1);
+            if !discarding {
+                let content = &chunk[..nl.unwrap_or(chunk.len())];
+                if (line.len() + content.len()) as u64 > max_line_bytes {
+                    discarding = true;
+                    line = Vec::new();
+                } else {
+                    line.extend_from_slice(content);
+                }
+            }
+            reader.consume(take);
+            pos += take as u64;
+            if nl.is_some() {
+                if first_line_start.is_none() {
+                    first_line_start = Some(pos);
+                } else if !discarding {
+                    feed_line_bytes(parser, state, &line, line_start);
+                }
+                discarding = false;
+                line.clear();
+                line_start = pos;
+                consumed_up_to = pos;
+            }
+        }
     }
 
-    let mut consumed_up_to = base_byte_offset + pos as u64;
-    while pos < buf.len() {
-        let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') else {
-            break;
-        };
-        let nl = pos + rel_nl;
-        let line = String::from_utf8_lossy(&buf[pos..nl]);
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            parser.feed_line(state, trimmed, base_byte_offset + pos as u64);
-        }
-        pos = nl + 1;
-        consumed_up_to = base_byte_offset + pos as u64;
-    }
-    consumed_up_to
+    Ok(first_line_start
+        .filter(|&first| !skip || first < end)
+        .map(|first| (first, consumed_up_to)))
 }
 
 /// Capture an EOF cursor (positioned at the last complete `\n`-terminated line)
@@ -251,6 +317,7 @@ struct CacheEntry<S> {
     file_identity: String,
     prefix_len: usize,
     prefix_hash: String,
+    load_start_byte: u64,
     window_start_byte: u64,
     end_byte: u64,
     state: S,
@@ -302,36 +369,34 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
         &mut self,
         path: &Path,
         file: &mut File,
-        ident: String,
+        ident: &str,
         file_size: u64,
         start_byte: u64,
     ) -> io::Result<()> {
-        let span = file_size.saturating_sub(start_byte);
-        if span > self.max_full_read_bytes {
-            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "too_large"));
+        if file_size.saturating_sub(start_byte) > self.max_full_read_bytes {
+            return Err(too_large());
         }
-        let skip_first = start_byte > 0;
-        let buf = read_byte_range_from_file(file, start_byte, span)?;
         let mut state = self.parser.create_state();
-        let window_start_byte = if skip_first {
-            match buf.iter().position(|&b| b == b'\n') {
-                Some(nl) => start_byte + nl as u64 + 1,
-                None => file_size,
-            }
-        } else {
-            0
-        };
-        let end_byte =
-            feed_complete_lines(&buf, start_byte, &self.parser, &mut state, skip_first);
+        let (window_start_byte, end_byte) = stream_lines(
+            &self.parser,
+            &mut state,
+            file,
+            start_byte,
+            file_size,
+            true,
+            self.max_full_read_bytes,
+        )?
+        .ok_or_else(too_large)?;
         let (prefix_len, prefix_hash) = compute_prefix_hash(file, end_byte as usize)?;
 
         self.evict_if_needed();
         self.cache.insert(
             path.to_path_buf(),
             CacheEntry {
-                file_identity: ident,
+                file_identity: ident.to_string(),
                 prefix_len,
                 prefix_hash,
+                load_start_byte: start_byte,
                 window_start_byte,
                 end_byte,
                 state,
@@ -341,12 +406,99 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
         Ok(())
     }
 
+    /// Load a tail window of `span` bytes into the cache, growing it ×4 (never past
+    /// `max_full_read_bytes`) until it holds `min_turns` turns or reaches byte 0.
+    /// On files larger than the cap the window stops at the cap; older turns are
+    /// reached through bounded `before` windows.
+    #[allow(clippy::too_many_arguments)]
+    fn load_tail_window(
+        &mut self,
+        path: &Path,
+        file: &mut File,
+        ident: &str,
+        file_size: u64,
+        span: u64,
+        min_turns: usize,
+        is_running: bool,
+        omit_work: bool,
+    ) -> io::Result<()> {
+        let mut span = span.max(1);
+        loop {
+            let window = span.min(file_size).min(self.max_full_read_bytes);
+            let start = file_size - window;
+            let can_grow = start > 0 && window < self.max_full_read_bytes;
+            match self.load_window(path, file, ident, file_size, start) {
+                Ok(()) => {
+                    let enough = start == 0
+                        || self.cache.get(path).is_some_and(|entry| {
+                            filter_indexed_turns(
+                                self.parser.snapshot(&entry.state, is_running),
+                                omit_work,
+                            )
+                            .len()
+                                >= min_turns
+                        });
+                    if enough || !can_grow {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::FileTooLarge && can_grow => {}
+                Err(e) => return Err(e),
+            }
+            span = window.saturating_mul(4);
+        }
+    }
+
+    /// Parse a bounded window ending at `end` (exclusive) without touching the
+    /// cache, growing it ×4 (never past `max_full_read_bytes`) until it holds
+    /// `min_turns` turns before `end` or reaches byte 0. Returns
+    /// `(window_start_byte, end_byte, turns)`.
+    fn read_backward_window(
+        &self,
+        file: &mut File,
+        end: u64,
+        min_turns: usize,
+        omit_work: bool,
+    ) -> io::Result<(u64, u64, Vec<IndexedTurn>)> {
+        let mut span = self.initial_tail_bytes.max(1);
+        loop {
+            let window = span.min(end).min(self.max_full_read_bytes);
+            let start = end - window;
+            let can_grow = start > 0 && window < self.max_full_read_bytes;
+            let mut state = self.parser.create_state();
+            match stream_lines(
+                &self.parser,
+                &mut state,
+                file,
+                start,
+                end,
+                true,
+                self.max_full_read_bytes,
+            )? {
+                Some((window_start_byte, end_byte)) => {
+                    let turns: Vec<IndexedTurn> =
+                        filter_indexed_turns(self.parser.snapshot(&state, false), omit_work)
+                            .into_iter()
+                            .filter(|t| t.byte_offset < end)
+                            .collect();
+                    if turns.len() >= min_turns || !can_grow {
+                        return Ok((window_start_byte, end_byte, turns));
+                    }
+                }
+                None if can_grow => {}
+                None => return Err(too_large()),
+            }
+            span = window.saturating_mul(4);
+        }
+    }
+
     fn refresh_incremental(
         &mut self,
         path: &Path,
         file: &mut File,
         file_size: u64,
     ) -> io::Result<()> {
+        let max_line_bytes = self.max_full_read_bytes;
         let Some(entry) = self.cache.get_mut(path) else {
             return Ok(());
         };
@@ -354,13 +506,17 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             entry.last_accessed_at = now_ms();
             return Ok(());
         }
-        let span = file_size - entry.end_byte;
-        if span > self.max_full_read_bytes {
-            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "too_large"));
+        if let Some((_, end_byte)) = stream_lines(
+            &self.parser,
+            &mut entry.state,
+            file,
+            entry.end_byte,
+            file_size,
+            false,
+            max_line_bytes,
+        )? {
+            entry.end_byte = end_byte;
         }
-        let delta = read_byte_range_from_file(file, entry.end_byte, span)?;
-        entry.end_byte =
-            feed_complete_lines(&delta, entry.end_byte, &self.parser, &mut entry.state, false);
         if entry.prefix_len < PREFIX_HASH_BYTES {
             let (new_len, new_hash) = compute_prefix_hash(file, entry.end_byte as usize)?;
             entry.prefix_len = new_len;
@@ -405,20 +561,23 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             None => (0, false),
         };
 
-        let effective_start = if file_size.saturating_sub(start_byte) > MAX_FULL_READ_BYTES {
-            file_size.saturating_sub(MAX_FULL_READ_BYTES)
+        let effective_start = if file_size.saturating_sub(start_byte) > self.max_full_read_bytes {
+            file_size.saturating_sub(self.max_full_read_bytes)
         } else {
             start_byte
         };
         let skip_first = effective_start > start_byte;
-        let buf = read_byte_range_from_file(
+        let mut state = self.parser.create_state();
+        let (_, end_byte) = stream_lines(
+            &self.parser,
+            &mut state,
             &mut file,
             effective_start,
-            file_size.saturating_sub(effective_start),
-        )?;
-        let mut state = self.parser.create_state();
-        let end_byte =
-            feed_complete_lines(&buf, effective_start, &self.parser, &mut state, skip_first);
+            file_size,
+            skip_first,
+            self.max_full_read_bytes,
+        )?
+        .ok_or_else(too_large)?;
         let turns = self
             .parser
             .snapshot(&state, is_running)
@@ -487,8 +646,14 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
         let mtime_ms = meta.modified().map(system_time_to_ms).unwrap_or(0);
         let ident = file_identity(path, &meta);
 
+        // A cached window is reused only while the appended span stays within the
+        // single-window cap; larger jumps reload a fresh bounded tail window.
         let cache_valid = match self.cache.get(path) {
-            Some(entry) if entry.file_identity == ident && file_size >= entry.end_byte => {
+            Some(entry)
+                if entry.file_identity == ident
+                    && file_size >= entry.end_byte
+                    && file_size - entry.end_byte <= self.max_full_read_bytes =>
+            {
                 match compute_prefix_hash(&mut file, entry.prefix_len) {
                     Ok((len, hash)) => len == entry.prefix_len && hash == entry.prefix_hash,
                     Err(_) => false,
@@ -497,15 +662,59 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             _ => false,
         };
 
+        let omit_work = options.omit_work;
+        let initial_page = before_cursor.is_none() && after_cursor.is_none();
+        let min_turns = if initial_page { limit } else { 0 };
         let load_res = if !cache_valid {
-            let start_byte = if file_size <= FULL_READ_THRESHOLD_BYTES {
-                0
+            // Small files are read whole, but a file over the single-window cap is
+            // never "small": it starts from the tail and grows ×4 toward the cap.
+            let span = if file_size <= FULL_READ_THRESHOLD_BYTES.min(self.max_full_read_bytes) {
+                file_size
             } else {
-                file_size.saturating_sub(self.initial_tail_bytes)
+                self.initial_tail_bytes
             };
-            self.load_window(path, &mut file, ident.clone(), file_size, start_byte)
+            self.load_tail_window(
+                path,
+                &mut file,
+                &ident,
+                file_size,
+                span,
+                min_turns,
+                is_running,
+                omit_work,
+            )
         } else {
             self.refresh_incremental(path, &mut file, file_size)
+                .and_then(|()| {
+                    // A window cached by a cursor read may hold too few turns for an
+                    // initial page; keep growing it toward the cap.
+                    let grow_from = self.cache.get(path).and_then(|entry| {
+                        let span = file_size - entry.load_start_byte;
+                        (initial_page
+                            && entry.load_start_byte > 0
+                            && span < self.max_full_read_bytes
+                            && filter_indexed_turns(
+                                self.parser.snapshot(&entry.state, is_running),
+                                omit_work,
+                            )
+                            .len()
+                                < limit)
+                            .then_some(span)
+                    });
+                    match grow_from {
+                        Some(span) => self.load_tail_window(
+                            path,
+                            &mut file,
+                            &ident,
+                            file_size,
+                            span.saturating_mul(4),
+                            min_turns,
+                            is_running,
+                            omit_work,
+                        ),
+                        None => Ok(()),
+                    }
+                })
         };
         if let Err(e) = load_res {
             return TranscriptResult::Error {
@@ -513,7 +722,6 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             };
         }
 
-        let omit_work = options.omit_work;
         let (mut window_start_byte, mut end_byte, mut indexed) = match self.cache.get(path) {
             Some(entry) => (
                 entry.window_start_byte,
@@ -522,8 +730,13 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
             ),
             None => return TranscriptResult::NotFound,
         };
+        let updated_at = indexed
+            .last()
+            .map(|t| t.turn.at.clone())
+            .unwrap_or_else(|| epoch_ms_to_iso(mtime_ms));
+        let mut window_is_tail = true;
 
-        let needs_full_for_before = before_cursor.is_some_and(|bc| {
+        let needs_older_for_before = before_cursor.is_some_and(|bc| {
             window_start_byte > 0
                 && match bc {
                     ParsedCursor::Idx(_) => true,
@@ -532,38 +745,9 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
                     }
                 }
         });
-        let needs_more_for_initial = before_cursor.is_none()
-            && after_cursor.is_none()
-            && window_start_byte > 0
-            && indexed.len() < limit;
-
-        if needs_full_for_before || needs_more_for_initial {
-            let next_start = if needs_full_for_before
-                || window_start_byte <= self.initial_tail_bytes.saturating_mul(4)
-            {
-                0
-            } else {
-                file_size.saturating_sub(self.initial_tail_bytes.saturating_mul(4))
-            };
-            if let Err(e) = self.load_window(path, &mut file, ident.clone(), file_size, next_start)
-            {
-                return TranscriptResult::Error {
-                    reason: format_read_error("failed to expand transcript window", e),
-                };
-            }
-            if let Some(entry) = self.cache.get(path) {
-                window_start_byte = entry.window_start_byte;
-                end_byte = entry.end_byte;
-                indexed =
-                    filter_indexed_turns(self.parser.snapshot(&entry.state, is_running), omit_work);
-            }
-
-            if before_cursor.is_none()
-                && after_cursor.is_none()
-                && window_start_byte > 0
-                && indexed.len() < limit
-            {
-                if let Err(e) = self.load_window(path, &mut file, ident, file_size, 0) {
+        if needs_older_for_before {
+            if file_size <= self.max_full_read_bytes {
+                if let Err(e) = self.load_window(path, &mut file, &ident, file_size, 0) {
                     return TranscriptResult::Error {
                         reason: format_read_error("failed to full-read transcript", e),
                     };
@@ -576,14 +760,31 @@ impl<P: IncrementalParser> IncrementalJsonlStore<P> {
                         omit_work,
                     );
                 }
+            } else {
+                // Files over the cap page backward through bounded windows ending at
+                // the cursor; `idx:` cursors need a full read and stay `too_large`.
+                let Some(ParsedCursor::Byte(val)) = before_cursor else {
+                    return TranscriptResult::Error {
+                        reason: "too_large".to_string(),
+                    };
+                };
+                match self.read_backward_window(&mut file, val.min(file_size), limit, omit_work) {
+                    Ok((ws, eb, turns)) => {
+                        window_start_byte = ws;
+                        end_byte = eb;
+                        indexed = turns;
+                        window_is_tail = false;
+                    }
+                    Err(e) => {
+                        return TranscriptResult::Error {
+                            reason: format_read_error("failed to read earlier transcript", e),
+                        };
+                    }
+                }
             }
         }
 
-        let updated_at = indexed
-            .last()
-            .map(|t| t.turn.at.clone())
-            .unwrap_or_else(|| epoch_ms_to_iso(mtime_ms));
-        let total_turns = if window_start_byte == 0 {
+        let total_turns = if window_is_tail && window_start_byte == 0 {
             Some(indexed.len())
         } else {
             None
@@ -708,6 +909,50 @@ mod tests {
         fn snapshot(&self, state: &Self::State, _is_running: bool) -> Vec<IndexedTurn> {
             state.clone()
         }
+
+        // `feed_line` panics on `pad` lines, so every padded test also proves the
+        // pre-filter runs before parsing.
+        fn should_parse_line(&self, raw: &[u8]) -> bool {
+            !raw.starts_with(b"{\"pad\"")
+        }
+    }
+
+    fn pad_line(len: usize) -> String {
+        let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(len - 11));
+        assert_eq!(line.len(), len);
+        line
+    }
+
+    /// Six `{"n":k}` turns (8 bytes), each followed by a 200-byte ignored `pad`
+    /// line: 208-byte records, 1248 bytes total.
+    fn write_padded_fixture(path: &Path) {
+        let mut content = String::new();
+        for n in 1..=6 {
+            content.push_str(&format!("{{\"n\":{n}}}\n"));
+            content.push_str(&pad_line(200));
+        }
+        assert_eq!(content.len(), 1248);
+        fs::write(path, content).unwrap();
+    }
+
+    fn padded_store() -> IncrementalJsonlStore<CountingParser> {
+        IncrementalJsonlStore::with_initial_tail_bytes(CountingParser { fed: Cell::new(0) }, 64)
+            .with_max_full_read_bytes(512)
+    }
+
+    fn read_ok(
+        store: &mut IncrementalJsonlStore<CountingParser>,
+        path: &Path,
+        options: ReadTranscriptOptions,
+    ) -> LocalTranscriptPage {
+        match store.read_page(path, "copilot", "big-1", false, &options) {
+            TranscriptResult::Ok { page } => page,
+            other => panic!("expected ok, got {other:?}"),
+        }
+    }
+
+    fn texts(page: &LocalTranscriptPage) -> Vec<&str> {
+        page.turns.iter().map(|t| t.text.as_str()).collect()
     }
 
     #[test]
@@ -815,6 +1060,8 @@ mod tests {
 
     #[test]
     fn full_read_cap_returns_too_large_error() {
+        // `idx:` cursors index from byte 0, so they still require a full read and
+        // keep failing with `too_large` on files over the cap.
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("huge.jsonl");
         let content = "{\"n\":1}\n".repeat(40); // 320 bytes
@@ -839,6 +1086,96 @@ mod tests {
             TranscriptResult::Error {
                 reason: "too_large".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn single_line_larger_than_cap_returns_too_large_error() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("one-huge-line.jsonl");
+        fs::write(&file_path, format!("{{\"n\":1}}\n{}", pad_line(600))).unwrap();
+
+        let mut store = padded_store();
+        let res = store.read_page(
+            &file_path,
+            "copilot",
+            "big-1",
+            false,
+            &ReadTranscriptOptions::default(),
+        );
+        assert_eq!(
+            res,
+            TranscriptResult::Error {
+                reason: "too_large".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn initial_tail_read_over_cap_returns_bounded_window_instead_of_too_large() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("padded.jsonl");
+        write_padded_fixture(&file_path);
+
+        let mut store = padded_store();
+        let page = read_ok(
+            &mut store,
+            &file_path,
+            ReadTranscriptOptions {
+                limit: Some(3),
+                ..Default::default()
+            },
+        );
+        // Tail grows 64 -> 256 -> 512 bytes (the cap) and stops with two turns.
+        assert_eq!(texts(&page), vec!["msg 5", "msg 6"]);
+        assert!(page.has_more);
+        assert_eq!(page.total_turns, None);
+        assert_eq!(page.next_cursor.as_deref(), Some("byte:832"));
+        assert_eq!(page.tail_cursor.as_deref(), Some("byte:1040"));
+        // Only real turns reach `feed_line` (64 B: none, 256 B: n6, 512 B: n5+n6).
+        assert_eq!(store.parser.fed.get(), 3);
+
+        // A second initial read reuses the capped cached window without re-parsing.
+        let again = read_ok(
+            &mut store,
+            &file_path,
+            ReadTranscriptOptions {
+                limit: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_eq!(texts(&again), vec!["msg 5", "msg 6"]);
+        assert_eq!(store.parser.fed.get(), 3);
+    }
+
+    #[test]
+    fn before_cursor_pages_backward_over_cap_without_too_large() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("padded.jsonl");
+        write_padded_fixture(&file_path);
+
+        let mut store = padded_store();
+        let opts = |before: Option<String>| ReadTranscriptOptions {
+            limit: Some(3),
+            before,
+            ..Default::default()
+        };
+
+        let mut cursor = read_ok(&mut store, &file_path, opts(None)).next_cursor;
+        let mut pages = Vec::new();
+        while let Some(before) = cursor.take() {
+            assert!(pages.len() < 6, "pagination must make progress");
+            let page = read_ok(&mut store, &file_path, opts(Some(before)));
+            assert_eq!(page.total_turns, None);
+            pages.push((texts(&page).join(","), page.has_more));
+            cursor = page.next_cursor;
+        }
+        assert_eq!(
+            pages,
+            vec![
+                ("msg 3,msg 4".to_string(), true),
+                ("msg 1,msg 2".to_string(), false),
+            ]
         );
     }
 }

@@ -26,6 +26,7 @@ use super::{
 use crate::service::user_home_dir;
 use chrono::DateTime;
 use rusqlite::params;
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -346,6 +347,44 @@ fn flush_copilot_work(
     }
 }
 
+/// Event types `CopilotParser::feed_line` acts on; every other type is ignored,
+/// so lines carrying them (e.g. ~1 MiB `session.binary_asset` PNGs, `hook.start`
+/// / `hook.end` payloads) can be skipped before UTF-8 decoding or JSON parsing.
+const COPILOT_PARSED_EVENT_TYPES: &[&str] = &[
+    "user.message",
+    "assistant.turn_start",
+    "assistant.turn_end",
+    "tool.execution_start",
+    "tool.execution_complete",
+    "assistant.message",
+    "session.error",
+];
+
+/// Cheaply read the event type when it is the leading key (`{"type":"..."`), as
+/// Copilot writes it. Returns `None` for any other shape so callers fall back to
+/// a full parse.
+fn leading_event_type(raw: &[u8]) -> Option<&[u8]> {
+    let rest = raw.trim_ascii_start().strip_prefix(b"{\"type\":\"")?;
+    let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
+    (rest[end] == b'"').then(|| &rest[..end])
+}
+
+fn copilot_event_at(timestamp: Option<&Value>) -> String {
+    timestamp
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| epoch_ms_to_iso(0))
+}
+
+/// `tool.execution_complete` payloads can carry megabytes of tool output, but the
+/// parser only needs the timestamp; serde skips the rest without allocating it.
+#[derive(Deserialize)]
+struct CopilotTimestampOnly {
+    timestamp: Option<Value>,
+}
+
 pub struct CopilotParser;
 
 impl IncrementalParser for CopilotParser {
@@ -359,21 +398,33 @@ impl IncrementalParser for CopilotParser {
         }
     }
 
+    fn should_parse_line(&self, raw: &[u8]) -> bool {
+        match leading_event_type(raw) {
+            Some(ty) => COPILOT_PARSED_EVENT_TYPES
+                .iter()
+                .any(|known| known.as_bytes() == ty),
+            None => true,
+        }
+    }
+
     fn feed_line(&self, state: &mut Self::State, line: &str, byte_offset: u64) {
         if !line.starts_with('{') {
+            return;
+        }
+        if leading_event_type(line.as_bytes()) == Some(b"tool.execution_complete".as_slice()) {
+            if let Some(pending) = state.pending.as_mut()
+                && let Ok(entry) = serde_json::from_str::<CopilotTimestampOnly>(line)
+            {
+                pending.last_at = copilot_event_at(entry.timestamp.as_ref());
+                pending.active_tools = pending.active_tools.saturating_sub(1);
+            }
             return;
         }
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             return;
         };
         let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
-        let at = entry
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| epoch_ms_to_iso(0));
+        let at = copilot_event_at(entry.get("timestamp"));
         let empty_map = serde_json::Map::new();
         let data = entry
             .get("data")
@@ -2306,5 +2357,189 @@ mod tests {
             detect_copilot_session_terminal_after(&events, now),
             Some("session.error")
         );
+    }
+
+    /// Copilot writes `type` as the leading key; `json!` would sort keys, so build
+    /// the envelope by hand.
+    fn copilot_event(ty: &str, ts: &str, data: Value) -> String {
+        format!("{{\"type\":\"{ty}\",\"timestamp\":\"{ts}\",\"data\":{data}}}\n")
+    }
+
+    #[test]
+    fn fast_skips_binary_assets_and_hooks_without_dropping_turns() {
+        let blob = "iVBORw0KGgo".repeat(20_000);
+        let asset = |ts: &str| {
+            copilot_event(
+                "session.binary_asset",
+                ts,
+                json!({ "mimeType": "image/png", "data": blob.as_str() }),
+            )
+        };
+        let lines = [
+            copilot_event("session.start", "2026-12-01T00:00:00Z", json!({})),
+            copilot_event(
+                "user.message",
+                "2026-12-01T00:00:01Z",
+                json!({ "content": "Render the chart" }),
+            ),
+            asset("2026-12-01T00:00:02Z"),
+            copilot_event(
+                "hook.start",
+                "2026-12-01T00:00:03Z",
+                json!({ "hookType": "preToolUse", "input": blob.as_str() }),
+            ),
+            copilot_event("assistant.turn_start", "2026-12-01T00:00:04Z", json!({})),
+            copilot_event(
+                "tool.execution_start",
+                "2026-12-01T00:00:05Z",
+                json!({ "toolCallId": "c1", "toolName": "bash", "arguments": { "command": "ls" } }),
+            ),
+            copilot_event(
+                "hook.end",
+                "2026-12-01T00:00:06Z",
+                json!({ "output": blob.as_str() }),
+            ),
+            copilot_event(
+                "tool.execution_complete",
+                "2026-12-01T00:00:07Z",
+                json!({ "toolCallId": "c1", "result": blob.as_str() }),
+            ),
+            copilot_event(
+                "assistant.message",
+                "2026-12-01T00:00:08Z",
+                json!({ "messageId": "m1", "content": "Here is the chart" }),
+            ),
+            asset("2026-12-01T00:00:09Z"),
+            copilot_event(
+                "user.message",
+                "2026-12-01T00:00:10Z",
+                json!({ "content": "Thanks" }),
+            ),
+            copilot_event(
+                "tool.execution_start",
+                "2026-12-01T00:00:11Z",
+                json!({ "toolCallId": "c2", "toolName": "view", "arguments": { "path": "chart.png" } }),
+            ),
+            copilot_event(
+                "tool.execution_complete",
+                "2026-12-01T00:00:12Z",
+                json!({ "toolCallId": "c2", "result": blob.as_str() }),
+            ),
+        ];
+
+        let parser = CopilotParser;
+        for skipped in [2, 3, 6, 9] {
+            assert!(!parser.should_parse_line(lines[skipped].trim().as_bytes()));
+        }
+        for parsed in [1, 4, 5, 7, 8, 10] {
+            assert!(parser.should_parse_line(lines[parsed].trim().as_bytes()));
+        }
+        // Non-leading `type` keys fall back to a full parse.
+        assert!(parser.should_parse_line(br#"{"data":{},"type":"hook.start"}"#));
+
+        // Reference: feed every line through the full parser with no pre-filter.
+        let mut reference = parser.create_state();
+        let mut offset = 0u64;
+        for line in &lines {
+            parser.feed_line(&mut reference, line.trim(), offset);
+            offset += line.len() as u64;
+        }
+        let expected: Vec<(String, String)> = parser
+            .snapshot(&reference, false)
+            .into_iter()
+            .map(|t| (t.turn.id, t.turn.text))
+            .collect();
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        fs::write(&path, lines.concat()).unwrap();
+        let mut store = IncrementalJsonlStore::new(CopilotParser);
+        let TranscriptResult::Ok { page } = store.read_page(
+            &path,
+            "copilot",
+            "sess-assets",
+            false,
+            &ReadTranscriptOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ) else {
+            panic!("expected ok");
+        };
+        let got: Vec<(String, String)> = page
+            .turns
+            .iter()
+            .map(|t| (t.id.clone(), t.text.clone()))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            page.turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            vec![
+                "Render the chart",
+                "Ran 1 tool step",
+                "Here is the chart",
+                "Thanks",
+                "Ran 1 tool step"
+            ]
+        );
+        // The trailing completion goes through the timestamp-only fast path.
+        let last = page.turns.last().unwrap();
+        assert_eq!(last.status, Some(TurnStatus::Completed));
+        assert_eq!(
+            last.work.as_ref().and_then(|w| w.ended_at.as_deref()),
+            Some("2026-12-01T00:00:12Z")
+        );
+    }
+
+    #[test]
+    fn pages_copilot_sessions_larger_than_read_cap_padded_with_binary_assets() {
+        let blob = "A".repeat(20_000);
+        let mut content = String::new();
+        for n in 1..=10 {
+            let ts = format!("2026-12-01T00:{n:02}:00Z");
+            content.push_str(&copilot_event(
+                "user.message",
+                &ts,
+                json!({ "content": format!("Prompt {n}") }),
+            ));
+            for _ in 0..3 {
+                content.push_str(&copilot_event(
+                    "session.binary_asset",
+                    &ts,
+                    json!({ "data": blob.as_str() }),
+                ));
+            }
+            content.push_str(&copilot_event("hook.end", &ts, json!({ "output": "ok" })));
+        }
+        let max_read = 64 * 1024;
+        assert!(content.len() as u64 > max_read);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        fs::write(&path, &content).unwrap();
+
+        let mut store = IncrementalJsonlStore::with_initial_tail_bytes(CopilotParser, 4096)
+            .with_max_full_read_bytes(max_read);
+        let mut before: Option<String> = None;
+        let mut prompts: Vec<String> = Vec::new();
+        for _ in 0..20 {
+            let opts = ReadTranscriptOptions {
+                limit: Some(5),
+                before: before.take(),
+                ..Default::default()
+            };
+            let res = store.read_page(&path, "copilot", "sess-big", false, &opts);
+            let TranscriptResult::Ok { page } = res else {
+                panic!("expected ok, got {res:?}");
+            };
+            let mut older: Vec<String> = page.turns.iter().map(|t| t.text.clone()).collect();
+            older.extend(prompts);
+            prompts = older;
+            if !page.has_more {
+                break;
+            }
+            before = page.next_cursor;
+        }
+        let expected: Vec<String> = (1..=10).map(|n| format!("Prompt {n}")).collect();
+        assert_eq!(prompts, expected);
     }
 }
