@@ -2,13 +2,19 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   gladeFocusDeckSchema,
+  gladeSessionInspectRequestSchema,
+  gladeSessionInspectResponseSchema,
   gladeSessionsFrameSchema,
   gladeSessionTranscriptPageSchema,
   gladeSessionTranscriptRequestSchema,
   gladeSessionTriageSchema,
+  isValidSessionInspectCursor,
+  isValidSessionInspectHandle,
   paginateLocalTranscriptTurns,
+  parseSessionTurnRange,
   redactSessionSummaryForWire,
   SESSION_BOARD_SCHEMAS,
+  validateSessionInspectPayload,
   type SessionSummary,
   type TranscriptTurn,
 } from '../src/sessions.ts'
@@ -95,9 +101,11 @@ describe('protocol/sessions', () => {
     assert.equal(bad.status, 'error')
   })
 
-  it('exports all five session schemas and rejects local metadata on wire frames', () => {
+  it('exports all seven session schemas and rejects local metadata on wire frames', () => {
     assert.deepEqual(SESSION_BOARD_SCHEMAS.map((s) => s.schema).sort(), [
       'glade.focus-deck@1',
+      'glade.session-inspect-request@1',
+      'glade.session-inspect-response@1',
       'glade.session-transcript-page@1',
       'glade.session-transcript-request@1',
       'glade.session-triage@1',
@@ -296,5 +304,195 @@ describe('protocol/sessions', () => {
     assert.ok(
       'issues' in badOrigin && badOrigin.issues && badOrigin.issues.length > 0,
     )
+  })
+
+  it('validates RFC 0012 glade.session-inspect-request@1 and glade.session-inspect-response@1 frames', () => {
+    // Handle, cursor, and range helpers
+    assert.equal(isValidSessionInspectHandle('h:turn:42'), true)
+    assert.equal(isValidSessionInspectHandle('h:sidecar:plan-a4f9'), true)
+    assert.equal(isValidSessionInspectHandle('h:step:1203'), true)
+    assert.equal(isValidSessionInspectHandle('h:tool:call_1.2:ok'), true)
+    assert.equal(isValidSessionInspectHandle('h:file:/etc/passwd'), false)
+    assert.equal(isValidSessionInspectHandle('h:sidecar:../secret'), false)
+    assert.equal(isValidSessionInspectHandle(`h:turn:${'a'.repeat(97)}`), false)
+
+    assert.equal(isValidSessionInspectCursor('turn:10'), true)
+    assert.equal(isValidSessionInspectCursor('turn:0'), false)
+    assert.equal(isValidSessionInspectCursor('byte:1024'), true)
+    assert.equal(isValidSessionInspectCursor('idx:0'), true)
+    assert.equal(isValidSessionInspectCursor('bogus:1'), false)
+
+    assert.deepEqual(parseSessionTurnRange('42'), { start: 42, end: 42 })
+    assert.deepEqual(parseSessionTurnRange('10..20'), { start: 10, end: 20 })
+    assert.equal(parseSessionTurnRange('0..5'), null)
+    assert.equal(parseSessionTurnRange('20..10'), null)
+    assert.equal(parseSessionTurnRange('1..101'), null)
+
+    const validOps = [
+      {
+        kind: 'orient',
+        host: 'antigravity',
+        nativeId: 'conv-1',
+        limit: 4,
+        includeActivity: 'summary',
+        maxChars: 16_000,
+      },
+      {
+        kind: 'turns',
+        host: 'claude-code',
+        nativeId: 'sess-1',
+        turns: '10..25',
+        includeActivity: 'full',
+      },
+      {
+        kind: 'page',
+        host: 'codex',
+        nativeId: 'rollout:1',
+        before: 'turn:15',
+        limit: 20,
+        includeActivity: 'none',
+      },
+      {
+        kind: 'handle',
+        host: 'antigravity',
+        nativeId: 'conv-1',
+        handle: 'h:step:404',
+        offsetChars: 1000,
+        maxChars: 12_000,
+      },
+      {
+        kind: 'search',
+        query: 'linker error',
+        regex: false,
+        host: 'codex',
+        scope: 'errors',
+        limit: 10,
+        maxAgeHours: 48,
+        maxChars: 16_000,
+      },
+    ] as const
+
+    for (const op of validOps) {
+      const check = gladeSessionInspectRequestSchema['~standard'].validate({
+        requestId: 'ireq-1234',
+        targetMachineId: 'win:Studio',
+        op,
+        requestedBy: { kind: 'agent', host: 'codex', machineId: 'mac:Laptop' },
+        requestedAt: '2026-12-27T00:00:00.000Z',
+      })
+      assert.equal('issues' in check, false, `expected valid op ${op.kind}`)
+    }
+
+    // Reject malformed handle in handle op & oversized maxChars
+    const badHandleReq = gladeSessionInspectRequestSchema['~standard'].validate(
+      {
+        requestId: 'ireq-bad-1',
+        targetMachineId: 'win:Studio',
+        op: {
+          kind: 'handle',
+          host: 'antigravity',
+          nativeId: 'conv-1',
+          handle: 'h:sidecar:../../etc/passwd',
+        },
+        requestedAt: '2026-12-27T00:00:00.000Z',
+      },
+    )
+    assert.ok('issues' in badHandleReq && badHandleReq.issues?.length)
+
+    const badMaxCharsReq = gladeSessionInspectRequestSchema[
+      '~standard'
+    ].validate({
+      requestId: 'ireq-bad-2',
+      targetMachineId: 'win:Studio',
+      op: {
+        kind: 'orient',
+        host: 'codex',
+        nativeId: 'c1',
+        maxChars: 500,
+      },
+      requestedAt: '2026-12-27T00:00:00.000Z',
+    })
+    assert.ok('issues' in badMaxCharsReq && badMaxCharsReq.issues?.length)
+
+    // Validate inline orient response and search response
+    const orientPayload = {
+      status: 'ok' as const,
+      untrusted: true as const,
+      source: {
+        machineId: 'win:Studio',
+        host: 'antigravity',
+        nativeId: 'conv-1',
+      },
+      mode: 'orient' as const,
+      truncated: false,
+      updatedAt: '2026-12-27T00:00:00.000Z',
+      includeActivity: 'summary' as const,
+      stats: {
+        totalTurns: 12,
+        userPrompts: 4,
+        toolCalls: 8,
+        errorCount: 1,
+        checkpointCount: 1,
+        binaryAssetCount: 0,
+        sourceBytes: 4096,
+      },
+      outline: {
+        prompts: [{ turn: 1, at: '2026-12-27T00:00:00.000Z', preview: 'Hi' }],
+        editedFiles: [{ path: 'src/app.ts', edits: 2, lastTurn: 10 }],
+        errors: [
+          {
+            turn: 9,
+            kind: 'command',
+            exitCode: 1,
+            preview: 'failed',
+            handle: 'h:tool:9',
+          },
+        ],
+        checkpoints: [{ turn: 6, preview: 'checkpoint', handle: 'h:step:12' }],
+        refs: [{ ref: '#72', turn: 11 }],
+        sidecars: [{ handle: 'h:sidecar:plan-1', name: 'plan.md', bytes: 256 }],
+        assets: { count: 0, totalBytes: 0 },
+      },
+      tail: [
+        {
+          turnNumber: 12,
+          role: 'assistant' as const,
+          author: 'Assistant',
+          at: '2026-12-27T00:00:00.000Z',
+          text: 'Done.',
+          activitySummary: '[tools: editx2 files=[src/app.ts]]',
+        },
+      ],
+      hasMore: true,
+      nextCursor: 'turn:12',
+    }
+    assert.ok(validateSessionInspectPayload(orientPayload, 'orient'))
+    assert.equal(validateSessionInspectPayload(orientPayload, 'search'), null)
+
+    const okResp = gladeSessionInspectResponseSchema['~standard'].validate({
+      requestId: 'ireq-1234',
+      machineId: 'win:Studio',
+      status: 'ok',
+      result: orientPayload,
+      respondedAt: '2026-12-27T00:00:01.000Z',
+    })
+    assert.equal('issues' in okResp, false)
+
+    const searchPayload = {
+      status: 'ok' as const,
+      untrusted: true as const,
+      truncated: false,
+      hits: [
+        {
+          source: { machineId: 'win:Studio', host: 'codex', nativeId: 'c1' },
+          turn: 3,
+          field: 'prose',
+          excerpt: 'found linker error here',
+          handle: 'h:turn:3',
+        },
+      ],
+    }
+    assert.ok(validateSessionInspectPayload(searchPayload, 'search'))
+    assert.equal(validateSessionInspectPayload(searchPayload, 'orient'), null)
   })
 })

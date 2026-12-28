@@ -5,19 +5,27 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 import type { Board as VercelBoard } from '@vercel/board'
 import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
 import {
+  DEFAULT_SESSION_INSPECT_MAX_CHARS,
   GLADE_FOCUS_DECK_SCHEMA,
+  GLADE_SESSION_INSPECT_REQUEST_SCHEMA,
+  GLADE_SESSION_INSPECT_RESPONSE_SCHEMA,
   GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA,
   GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA,
   GLADE_SESSION_TRIAGE_SCHEMA,
   GLADE_SESSIONS_SCHEMA,
   gladeFocusDeckSchema,
+  gladeSessionInspectRequestSchema,
+  gladeSessionInspectResponseSchema,
   gladeSessionsFrameSchema,
   gladeSessionTranscriptPageSchema,
   gladeSessionTranscriptRequestSchema,
   gladeSessionTriageSchema,
   MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES,
   MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES,
+  DEFAULT_SESSION_SEARCH_LIMIT,
+  DEFAULT_SESSION_SEARCH_MAX_AGE_HOURS,
   minSessionShareMode,
+  parseSessionTurnRange,
   redactSessionSummaryForWire,
   SESSION_BOARD_SCHEMAS,
   SESSION_READER_PROFILE,
@@ -25,18 +33,32 @@ import {
   SESSIONS_PRESENCE_CHANNEL,
   SESSIONS_RPC_CHANNEL,
   SESSIONS_TRIAGE_CHANNEL,
+  validateSessionInspectOp,
+  validateSessionInspectPayload,
   validateTranscriptPage,
   type GladeFocusDeckV1,
+  type GladeSessionInspectRequestV1,
+  type GladeSessionInspectResponseV1,
   type GladeSessionsV1,
+  type GladeSessionTranscriptAttachment,
   type GladeSessionTranscriptPageV1,
   type GladeSessionTranscriptRequestV1,
   type GladeSessionTriageV1,
+  type InspectIncludeActivity,
+  type InspectSessionOptions,
+  type InspectTurn,
   type ListSessionsOptions,
   type ProviderDiagnostic,
   type ReadTranscriptOptions,
+  type SearchSessionsOptions,
+  type SessionInspectOpV1,
+  type SessionInspectResult,
+  type SessionInspectWirePayload,
   type SessionProvider,
   type SessionRef,
   type SessionRegistry,
+  type SessionSearchHit,
+  type SessionSearchResult,
   type SessionShareMode,
   type SessionSummary,
   type SessionTranscriptRequesterV1,
@@ -597,6 +619,90 @@ export function scrubTranscriptPage(page: TranscriptPage): TranscriptPage {
   return { ...page, turns }
 }
 
+export function scrubInspectTurn(turn: InspectTurn): InspectTurn {
+  return {
+    ...turn,
+    text: scrubSecretsFromText(turn.text),
+    ...(turn.activitySummary !== undefined
+      ? { activitySummary: scrubSecretsFromText(turn.activitySummary) }
+      : {}),
+    ...(turn.activity !== undefined
+      ? {
+          activity: turn.activity.map((step) => ({
+            ...step,
+            label: scrubSecretsFromText(step.label),
+            ...(step.path !== undefined
+              ? { path: scrubSecretsFromText(step.path) }
+              : {}),
+            ...(step.detail !== undefined
+              ? { detail: scrubSecretsFromText(step.detail) }
+              : {}),
+          })),
+        }
+      : {}),
+  }
+}
+
+export function scrubSessionInspectPayload<T extends SessionInspectWirePayload>(
+  payload: T,
+): T {
+  if (!('mode' in payload)) {
+    return {
+      ...payload,
+      hits: payload.hits.map((hit) => ({
+        ...hit,
+        excerpt: scrubSecretsFromText(hit.excerpt),
+      })),
+    }
+  }
+  if (payload.mode === 'orient') {
+    return {
+      ...payload,
+      outline: {
+        ...payload.outline,
+        prompts: payload.outline.prompts.map((p) => ({
+          ...p,
+          preview: scrubSecretsFromText(p.preview),
+        })),
+        editedFiles: payload.outline.editedFiles.map((f) => ({
+          ...f,
+          path: scrubSecretsFromText(f.path),
+        })),
+        errors: payload.outline.errors.map((e) => ({
+          ...e,
+          preview: scrubSecretsFromText(e.preview),
+        })),
+        checkpoints: payload.outline.checkpoints.map((c) => ({
+          ...c,
+          preview: scrubSecretsFromText(c.preview),
+        })),
+        refs: payload.outline.refs.map((r) => ({
+          ...r,
+          ref: scrubSecretsFromText(r.ref),
+        })),
+        sidecars: payload.outline.sidecars.map((s) => ({
+          ...s,
+          name: scrubSecretsFromText(s.name),
+        })),
+      },
+      tail: payload.tail.map(scrubInspectTurn),
+    }
+  }
+  if (payload.mode === 'turns' || payload.mode === 'page') {
+    return {
+      ...payload,
+      turns: payload.turns.map(scrubInspectTurn),
+    }
+  }
+  if (payload.mode === 'handle') {
+    return {
+      ...payload,
+      content: scrubSecretsFromText(payload.content),
+    }
+  }
+  return payload
+}
+
 export interface RemoteSessionBridge {
   listRemoteSessions(options?: {
     readonly localMachineId: string
@@ -609,6 +715,13 @@ export interface RemoteSessionBridge {
     ref: SessionRef,
     options?: ReadTranscriptOptions,
   ): Promise<TranscriptResult>
+  inspectRemoteSession?(
+    ref: SessionRef,
+    options?: InspectSessionOptions,
+  ): Promise<SessionInspectResult>
+  searchRemoteSessions?(
+    options: SearchSessionsOptions,
+  ): Promise<SessionSearchResult>
   readTriageMap?(options?: {
     readonly limit?: number | undefined
   }): Promise<ReadonlyMap<string, GladeSessionTriageV1>>
@@ -878,7 +991,567 @@ export function createSessionRegistry(
         }
       }
     },
+
+    async inspectSession(
+      refOrHost: SessionRef | string,
+      nativeIdOrOptions?: string | InspectSessionOptions,
+      maybeOptions?: InspectSessionOptions,
+    ): Promise<SessionInspectResult> {
+      const ref: SessionRef =
+        typeof refOrHost === 'string'
+          ? {
+              machineId,
+              host: refOrHost,
+              nativeId:
+                typeof nativeIdOrOptions === 'string' ? nativeIdOrOptions : '',
+            }
+          : refOrHost
+      const opts: InspectSessionOptions =
+        typeof refOrHost === 'string'
+          ? (maybeOptions ?? {})
+          : typeof nativeIdOrOptions === 'object' && nativeIdOrOptions !== null
+            ? nativeIdOrOptions
+            : (maybeOptions ?? {})
+
+      const validatedOp = buildValidatedInspectOp(ref.host, ref.nativeId, opts)
+      if (typeof validatedOp === 'string') {
+        return {
+          status: 'refused',
+          code: 'invalid_arguments',
+          message: validatedOp,
+        }
+      }
+
+      if (ref.machineId !== machineId) {
+        if (!options.remoteBridge?.inspectRemoteSession) {
+          return {
+            status: 'offline',
+            code: 'offline',
+            message: `Remote machine ${ref.machineId} is unreachable without a Board session bridge.`,
+          }
+        }
+        return options.remoteBridge.inspectRemoteSession(ref, opts)
+      }
+
+      if (byHost) {
+        const provider = byHost.get(ref.host)
+        if (!provider) return { status: 'not_found', code: 'not_found' }
+        return synthesizeInspectFromProvider(
+          machineId,
+          provider,
+          ref,
+          validatedOp,
+        )
+      }
+
+      if (!CANONICAL_SESSION_HOSTS.has(ref.host)) {
+        return { status: 'not_found', code: 'not_found' }
+      }
+      const idRe =
+        ref.host === 'codex' ? SAFE_CODEX_NATIVE_ID_RE : SAFE_NATIVE_ID_RE
+      if (!idRe.test(ref.nativeId)) {
+        return { status: 'not_found', code: 'not_found' }
+      }
+
+      try {
+        const bin = await resolveGladeWorkerBinary({
+          explicitPath: options.workerBinaryPath,
+        })
+        const args = [
+          'sessions',
+          'inspect',
+          '--json',
+          ...buildWorkerCommonSessionArgs(machineId, options),
+        ]
+        if (validatedOp.kind === 'turns') {
+          args.push('--turns', validatedOp.turns)
+        } else if (validatedOp.kind === 'page') {
+          args.push('--before', validatedOp.before)
+        } else if (validatedOp.kind === 'handle') {
+          args.push('--handle', validatedOp.handle)
+          if (validatedOp.offsetChars !== undefined) {
+            args.push('--offset-chars', String(validatedOp.offsetChars))
+          }
+        }
+        if (
+          (validatedOp.kind === 'orient' || validatedOp.kind === 'page') &&
+          validatedOp.limit !== undefined
+        ) {
+          args.push('--limit', String(validatedOp.limit))
+        }
+        if (
+          validatedOp.kind !== 'handle' &&
+          validatedOp.includeActivity !== undefined
+        ) {
+          args.push('--include-activity', validatedOp.includeActivity)
+        }
+        if (validatedOp.maxChars !== undefined) {
+          args.push('--max-chars', String(validatedOp.maxChars))
+        }
+        args.push('--', ref.host, ref.nativeId)
+        const res = await runSubprocess(bin, args, { env: process.env })
+        if (res.code !== 0) {
+          return {
+            status: 'error',
+            code: 'read_failed',
+            message: 'Failed to inspect session.',
+          }
+        }
+        const parsed = JSON.parse(res.stdout) as SessionInspectResult
+        if (parsed.status === 'ok') {
+          return scrubSessionInspectPayload(parsed)
+        }
+        return parsed
+      } catch {
+        return {
+          status: 'error',
+          code: 'read_failed',
+          message: 'Failed to inspect session.',
+        }
+      }
+    },
+
+    async searchSessions(
+      opts: SearchSessionsOptions,
+    ): Promise<SessionSearchResult> {
+      const validatedOp = buildValidatedSearchOp(opts)
+      if (typeof validatedOp === 'string') {
+        return {
+          status: 'refused',
+          code: 'invalid_arguments',
+          message: validatedOp,
+        }
+      }
+      const targetMachineId = opts.machineId?.trim() || machineId
+
+      if (targetMachineId !== machineId) {
+        if (!options.remoteBridge?.searchRemoteSessions) {
+          return {
+            status: 'offline',
+            code: 'offline',
+            message: `Remote machine ${targetMachineId} is unreachable without a Board session bridge.`,
+          }
+        }
+        return options.remoteBridge.searchRemoteSessions({
+          ...opts,
+          machineId: targetMachineId,
+        })
+      }
+
+      if (byHost) {
+        return synthesizeSearchFromProviders(machineId, byHost, validatedOp)
+      }
+
+      try {
+        const bin = await resolveGladeWorkerBinary({
+          explicitPath: options.workerBinaryPath,
+        })
+        const args = [
+          'sessions',
+          'search',
+          '--json',
+          ...buildWorkerCommonSessionArgs(machineId, options),
+          '--query',
+          validatedOp.query,
+        ]
+        if (validatedOp.regex) {
+          args.push('--regex')
+        }
+        if (validatedOp.host) {
+          args.push('--host', validatedOp.host)
+        }
+        if (validatedOp.nativeId) {
+          args.push('--native-id', validatedOp.nativeId)
+        }
+        if (validatedOp.scope) {
+          args.push('--scope', validatedOp.scope)
+        }
+        if (validatedOp.limit !== undefined) {
+          args.push('--limit', String(validatedOp.limit))
+        }
+        if (validatedOp.maxAgeHours !== undefined) {
+          args.push(
+            '--max-age-hours',
+            String(Math.ceil(validatedOp.maxAgeHours)),
+          )
+        }
+        if (validatedOp.maxChars !== undefined) {
+          args.push('--max-chars', String(validatedOp.maxChars))
+        }
+        if (
+          opts.deadlineMs !== undefined &&
+          Number.isFinite(opts.deadlineMs) &&
+          opts.deadlineMs >= 100
+        ) {
+          args.push('--deadline-ms', String(Math.floor(opts.deadlineMs)))
+        }
+        const res = await runSubprocess(bin, args, { env: process.env })
+        if (res.code !== 0) {
+          return {
+            status: 'error',
+            code: 'read_failed',
+            message: 'Failed to search sessions.',
+          }
+        }
+        const parsed = JSON.parse(res.stdout) as SessionSearchResult
+        if (parsed.status === 'ok') {
+          return scrubSessionInspectPayload(parsed)
+        }
+        return parsed
+      } catch {
+        return {
+          status: 'error',
+          code: 'read_failed',
+          message: 'Failed to search sessions.',
+        }
+      }
+    },
   }
+}
+
+function buildValidatedInspectOp(
+  host: string,
+  nativeId: string,
+  opts: InspectSessionOptions,
+): Exclude<SessionInspectOpV1, { readonly kind: 'search' }> | string {
+  const modeCount =
+    (opts.turns !== undefined ? 1 : 0) +
+    (opts.before !== undefined ? 1 : 0) +
+    (opts.handle !== undefined ? 1 : 0)
+  if (modeCount > 1) {
+    return 'Specify at most one of "turns", "before", or "handle".'
+  }
+  if (opts.offsetChars !== undefined && opts.handle === undefined) {
+    return '"offsetChars" is only valid when reading a "handle".'
+  }
+  if (
+    opts.limit !== undefined &&
+    (opts.turns !== undefined || opts.handle !== undefined)
+  ) {
+    return '"limit" cannot be combined with "turns" or "handle".'
+  }
+  const rawOp =
+    opts.handle !== undefined
+      ? {
+          kind: 'handle',
+          host,
+          nativeId,
+          handle: opts.handle,
+          offsetChars: opts.offsetChars,
+          maxChars: opts.maxChars,
+        }
+      : opts.turns !== undefined
+        ? {
+            kind: 'turns',
+            host,
+            nativeId,
+            turns: opts.turns,
+            includeActivity: opts.includeActivity,
+            maxChars: opts.maxChars,
+          }
+        : opts.before !== undefined
+          ? {
+              kind: 'page',
+              host,
+              nativeId,
+              before: opts.before,
+              limit: opts.limit,
+              includeActivity: opts.includeActivity,
+              maxChars: opts.maxChars,
+            }
+          : {
+              kind: 'orient',
+              host,
+              nativeId,
+              limit: opts.limit,
+              includeActivity: opts.includeActivity,
+              maxChars: opts.maxChars,
+            }
+  const validated = validateSessionInspectOp(rawOp)
+  if (typeof validated === 'string' || validated.kind === 'search') {
+    return typeof validated === 'string'
+      ? validated
+      : 'Invalid inspection operation.'
+  }
+  return validated
+}
+
+function buildValidatedSearchOp(
+  opts: SearchSessionsOptions,
+): Extract<SessionInspectOpV1, { readonly kind: 'search' }> | string {
+  const host = opts.host?.trim() || undefined
+  const nativeId = opts.nativeId?.trim() || undefined
+  if (nativeId !== undefined) {
+    const idRe =
+      host === undefined || host === 'codex'
+        ? SAFE_CODEX_NATIVE_ID_RE
+        : SAFE_NATIVE_ID_RE
+    if (!idRe.test(nativeId)) {
+      return 'Invalid nativeId.'
+    }
+  }
+  const validated = validateSessionInspectOp({
+    kind: 'search',
+    query: opts.query,
+    ...(opts.regex === true ? { regex: true } : {}),
+    ...(host ? { host } : {}),
+    ...(nativeId ? { nativeId } : {}),
+    ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
+    ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    ...(opts.maxAgeHours !== undefined
+      ? { maxAgeHours: opts.maxAgeHours }
+      : {}),
+    ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
+  })
+  if (typeof validated === 'string' || validated.kind !== 'search') {
+    return typeof validated === 'string' ? validated : 'Invalid search options.'
+  }
+  return validated
+}
+
+async function synthesizeInspectFromProvider(
+  machineId: string,
+  provider: SessionProvider,
+  ref: SessionRef,
+  op: Exclude<SessionInspectOpV1, { readonly kind: 'search' }>,
+): Promise<SessionInspectResult> {
+  const res = await provider.readTranscript(ref.nativeId, {
+    limit: 100,
+    includeActivity: true,
+  })
+  if (res.status === 'not_found')
+    return { status: 'not_found', code: 'not_found' }
+  if (res.status === 'refused') {
+    return { status: 'refused', code: 'refused', message: res.reason }
+  }
+  if (res.status !== 'ok') {
+    return { status: 'error', code: 'read_failed', message: res.reason }
+  }
+
+  const includeActivity: InspectIncludeActivity =
+    op.kind === 'handle' ? 'summary' : (op.includeActivity ?? 'summary')
+  const convTurns: InspectTurn[] = []
+  let toolCalls = 0
+  let userPrompts = 0
+  let pendingToolCount = 0
+  for (const t of res.page.turns) {
+    if (t.role === 'work' || t.role === 'activity') {
+      const steps = t.work?.steps.length ?? 1
+      toolCalls += steps
+      pendingToolCount += steps
+      continue
+    }
+    const turnNumber = convTurns.length + 1
+    if (t.role === 'user') userPrompts += 1
+    const summary =
+      includeActivity === 'summary' && pendingToolCount > 0
+        ? `[tools: ${pendingToolCount}]`
+        : undefined
+    pendingToolCount = 0
+    const rawText = scrubSecretsFromText(t.text)
+    const clipped =
+      rawText.length > 4_000
+        ? `${rawText.slice(0, 3_987)}… [truncated]`
+        : rawText
+    convTurns.push({
+      turnNumber,
+      role: t.role,
+      author: t.author,
+      at: t.at,
+      text: clipped,
+      ...(summary ? { activitySummary: summary } : {}),
+      ...(rawText.length > 4_000 ? { handles: [`h:turn:${turnNumber}`] } : {}),
+    })
+  }
+
+  if (op.kind === 'handle') {
+    const m = op.handle.match(/^h:turn:(\d+)$/)
+    if (!m) return { status: 'not_found', code: 'not_found' }
+    const idx = Number(m[1]) - 1
+    const rawConv = res.page.turns.filter(
+      (t) => t.role !== 'work' && t.role !== 'activity',
+    )
+    const target = rawConv[idx]
+    if (!target) return { status: 'not_found', code: 'not_found' }
+    const scrubbed = scrubSecretsFromText(target.text)
+    const chars = Array.from(scrubbed)
+    const offset = op.offsetChars ?? 0
+    const maxBudget = Math.max(
+      256,
+      (op.maxChars ?? DEFAULT_SESSION_INSPECT_MAX_CHARS) - 512,
+    )
+    const slice = chars.slice(offset, offset + maxBudget)
+    const nextOffset = offset + slice.length
+    const hasMore = nextOffset < chars.length
+    return {
+      status: 'ok',
+      untrusted: true,
+      source: { machineId, host: ref.host, nativeId: ref.nativeId },
+      mode: 'handle',
+      truncated: false,
+      updatedAt: res.page.updatedAt,
+      handle: op.handle,
+      kind: 'turn',
+      totalChars: chars.length,
+      offsetChars: offset,
+      hasMore,
+      ...(hasMore ? { nextOffsetChars: nextOffset } : {}),
+      content: slice.join(''),
+    }
+  }
+
+  const totalTurns = convTurns.length
+  const source: SessionRef = {
+    machineId,
+    host: ref.host,
+    nativeId: ref.nativeId,
+  }
+  if (op.kind === 'orient') {
+    const tailLimit = Math.min(op.limit ?? 4, totalTurns)
+    const tail = convTurns.slice(Math.max(0, totalTurns - tailLimit))
+    const firstTailTurn = tail[0]?.turnNumber ?? 1
+    const hasMore = firstTailTurn > 1
+    return {
+      status: 'ok',
+      untrusted: true,
+      source,
+      mode: 'orient',
+      truncated: false,
+      updatedAt: res.page.updatedAt,
+      includeActivity,
+      stats: {
+        totalTurns,
+        userPrompts,
+        toolCalls,
+        errorCount: 0,
+        checkpointCount: 0,
+        binaryAssetCount: 0,
+        sourceBytes: 0,
+      },
+      outline: {
+        prompts: convTurns
+          .filter((t) => t.role === 'user')
+          .slice(0, 8)
+          .map((t) => ({
+            turn: t.turnNumber,
+            at: t.at,
+            preview: t.text.slice(0, 160),
+          })),
+        editedFiles: [],
+        errors: [],
+        checkpoints: [],
+        refs: [],
+        sidecars: [],
+        assets: { count: 0, totalBytes: 0 },
+      },
+      tail,
+      hasMore,
+      ...(hasMore ? { nextCursor: `turn:${firstTailTurn}` } : {}),
+    }
+  }
+
+  let sliceTurns: InspectTurn[]
+  if (op.kind === 'turns') {
+    const range = parseSessionTurnRange(op.turns)
+    if (!range) {
+      return {
+        status: 'refused',
+        code: 'invalid_arguments',
+        message: 'Invalid turns range.',
+      }
+    }
+    sliceTurns = convTurns.filter(
+      (t) => t.turnNumber >= range.start && t.turnNumber <= range.end,
+    )
+  } else {
+    const limit = op.limit ?? 20
+    let endIdx = totalTurns
+    if (op.before.startsWith('turn:')) {
+      endIdx = Math.min(totalTurns, Math.max(0, Number(op.before.slice(5)) - 1))
+    } else if (op.before.startsWith('idx:')) {
+      endIdx = Math.min(totalTurns, Math.max(0, Number(op.before.slice(4))))
+    }
+    sliceTurns = convTurns.slice(Math.max(0, endIdx - limit), endIdx)
+  }
+  const firstTurn = sliceTurns[0]?.turnNumber ?? 1
+  const hasMore = sliceTurns.length > 0 && firstTurn > 1
+  return {
+    status: 'ok',
+    untrusted: true,
+    source,
+    mode: op.kind,
+    truncated: false,
+    updatedAt: res.page.updatedAt,
+    includeActivity,
+    totalTurns,
+    turns: sliceTurns,
+    hasMore,
+    ...(hasMore ? { nextCursor: `turn:${firstTurn}` } : {}),
+  }
+}
+
+async function synthesizeSearchFromProviders(
+  machineId: string,
+  byHost: ReadonlyMap<string, SessionProvider>,
+  op: Extract<SessionInspectOpV1, { readonly kind: 'search' }>,
+): Promise<SessionSearchResult> {
+  let re: RegExp | null = null
+  if (op.regex) {
+    try {
+      re = new RegExp(op.query, 'i')
+    } catch {
+      return {
+        status: 'refused',
+        code: 'invalid_arguments',
+        message: 'Invalid regex pattern.',
+      }
+    }
+  }
+  const needle = op.query.toLowerCase()
+  const limit = op.limit ?? DEFAULT_SESSION_SEARCH_LIMIT
+  const hits: SessionSearchHit[] = []
+  let truncated = false
+  const providers = op.host
+    ? [byHost.get(op.host)].filter((p): p is SessionProvider => Boolean(p))
+    : [...byHost.values()]
+
+  for (const provider of providers) {
+    const listed = await provider.listSessions({
+      maxAgeMs:
+        (op.maxAgeHours ?? DEFAULT_SESSION_SEARCH_MAX_AGE_HOURS) * 3_600_000,
+    })
+    for (const s of listed) {
+      if (op.nativeId && s.nativeId !== op.nativeId) continue
+      const res = await provider.readTranscript(s.nativeId, {
+        limit: 100,
+        includeActivity: true,
+      })
+      if (res.status !== 'ok') continue
+      let turnNum = 0
+      for (const t of res.page.turns) {
+        if (t.role !== 'work' && t.role !== 'activity') turnNum += 1
+        const scrubbed = scrubSecretsFromText(t.text)
+        const matched = re
+          ? re.test(scrubbed)
+          : scrubbed.toLowerCase().includes(needle)
+        if (!matched) continue
+        if (hits.length >= limit) {
+          truncated = true
+          break
+        }
+        hits.push({
+          source: { machineId, host: provider.host, nativeId: s.nativeId },
+          ...(turnNum > 0 ? { turn: turnNum } : {}),
+          field: t.role === 'work' || t.role === 'activity' ? 'tools' : 'prose',
+          excerpt: scrubbed.slice(0, 240),
+          ...(turnNum > 0 ? { handle: `h:turn:${turnNum}` } : {}),
+        })
+      }
+      if (truncated) break
+    }
+    if (truncated) break
+  }
+  return { status: 'ok', untrusted: true, truncated, hits }
 }
 
 // ---------------------------------------------------------------------------
@@ -938,6 +1611,291 @@ function toSafeRpcErrorCode(reason: string): string {
   }
   if (lower.includes('not_found')) return 'not_found'
   return 'read_failed'
+}
+
+function toSafeInspectRefusalCode(code: string | undefined): string {
+  if (
+    code === 'agent_reads_disabled' ||
+    code === 'rate_limited' ||
+    code === 'invalid_arguments'
+  ) {
+    return code
+  }
+  return 'refused'
+}
+
+async function downloadAndDecodeJsonAttachment(
+  raw: VercelBoard,
+  attachment: GladeSessionTranscriptAttachment,
+  label: string,
+): Promise<
+  | { readonly ok: true; readonly data: unknown }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const downloaded = await downloadTranscriptAttachment(
+    raw,
+    attachment.id,
+    MAX_COMPRESSED_ATTACHMENT_BYTES,
+  )
+  if (!downloaded) {
+    return {
+      ok: false,
+      reason: `Board client cannot download ${label} attachment.`,
+    }
+  }
+  if (downloaded.byteLength !== attachment.compressedBytes) {
+    return {
+      ok: false,
+      reason: `${label} attachment compressed size mismatch.`,
+    }
+  }
+  const buf = Buffer.from(downloaded)
+  const actualHash = createHash('sha256').update(buf).digest('hex')
+  if (actualHash !== attachment.sha256) {
+    return {
+      ok: false,
+      reason: `${label} attachment checksum mismatch.`,
+    }
+  }
+  let decompressed: Buffer
+  try {
+    decompressed = gunzipSync(buf, {
+      maxOutputLength: Math.min(
+        attachment.uncompressedBytes,
+        MAX_UNCOMPRESSED_ATTACHMENT_BYTES,
+      ),
+    })
+  } catch {
+    return {
+      ok: false,
+      reason: `${label} attachment decompression failed or exceeded size limit.`,
+    }
+  }
+  if (decompressed.byteLength !== attachment.uncompressedBytes) {
+    return {
+      ok: false,
+      reason: `${label} attachment uncompressed size mismatch.`,
+    }
+  }
+  try {
+    return { ok: true, data: JSON.parse(decompressed.toString('utf8')) }
+  } catch {
+    return {
+      ok: false,
+      reason: `${label} attachment contains malformed JSON.`,
+    }
+  }
+}
+
+async function ensureSessionBoardSchema(
+  raw: VercelBoard,
+  schemaName: string,
+): Promise<void> {
+  const def = SESSION_BOARD_SCHEMAS.find((s) => s.schema === schemaName)
+  if (!def || typeof raw.createSchema !== 'function') return
+  const idx = def.schema.lastIndexOf('@')
+  try {
+    await raw.createSchema({
+      name: def.schema.slice(0, idx),
+      version: Number(def.schema.slice(idx + 1)),
+      description: def.description,
+      schema: def.jsonSchema as Record<string, unknown>,
+    })
+  } catch (regErr) {
+    const msg = regErr instanceof Error ? regErr.message : String(regErr)
+    if (!msg.includes('already registered')) throw regErr
+  }
+}
+
+function trimInspectPayloadToInlineBudget(
+  payload: SessionInspectWirePayload,
+  maxBytes: number,
+): SessionInspectWirePayload | null {
+  const fits = (candidate: SessionInspectWirePayload) =>
+    Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= maxBytes
+
+  if (fits(payload)) return payload
+
+  if (!('mode' in payload)) {
+    const hits = [...payload.hits]
+    while (hits.length > 0) {
+      const candidate: SessionInspectWirePayload = {
+        ...payload,
+        truncated: true,
+        hits,
+      }
+      if (fits(candidate)) return candidate
+      if (hits.length === 1) {
+        const only = hits[0]!
+        let keep = Math.min(only.excerpt.length, 512)
+        while (keep >= 16) {
+          const shrunk: SessionInspectWirePayload = {
+            ...payload,
+            truncated: true,
+            hits: [{ ...only, excerpt: `${only.excerpt.slice(0, keep)}…` }],
+          }
+          if (fits(shrunk)) return shrunk
+          keep = Math.floor(keep / 2)
+        }
+      }
+      hits.pop()
+    }
+    const empty: SessionInspectWirePayload = {
+      ...payload,
+      truncated: true,
+      hits: [],
+    }
+    return fits(empty) ? empty : null
+  }
+
+  if (payload.mode === 'handle') {
+    const chars = Array.from(payload.content)
+    let keep = Math.floor(chars.length / 2)
+    while (keep > 0) {
+      const nextOffset = payload.offsetChars + keep
+      const candidate: SessionInspectWirePayload = {
+        ...payload,
+        truncated: true,
+        hasMore: true,
+        nextOffsetChars: nextOffset,
+        content: chars.slice(0, keep).join(''),
+      }
+      if (fits(candidate)) return candidate
+      keep = Math.floor(keep / 2)
+    }
+    return null
+  }
+
+  if (payload.mode === 'turns' || payload.mode === 'page') {
+    const turns = [...payload.turns]
+    let droppedOlder = false
+    while (turns.length > 1) {
+      turns.shift()
+      droppedOlder = true
+      const candidate: SessionInspectWirePayload = {
+        ...payload,
+        truncated: true,
+        turns,
+        hasMore: payload.hasMore || droppedOlder,
+        ...(turns[0] ? { nextCursor: `turn:${turns[0].turnNumber}` } : {}),
+      }
+      if (fits(candidate)) return candidate
+    }
+    if (turns.length === 1) {
+      const only = turns[0]!
+      const stripped: InspectTurn = {
+        turnNumber: only.turnNumber,
+        role: only.role,
+        author: only.author,
+        at: only.at,
+        text: only.text,
+        ...(only.handles && only.handles.length > 0
+          ? { handles: only.handles }
+          : {}),
+      }
+      let keep = Math.min(stripped.text.length, 2048)
+      while (keep >= 32) {
+        const candidate: SessionInspectWirePayload = {
+          ...payload,
+          truncated: true,
+          turns: [{ ...stripped, text: `${stripped.text.slice(0, keep)}…` }],
+          hasMore: payload.hasMore || droppedOlder,
+          ...(droppedOlder
+            ? { nextCursor: `turn:${stripped.turnNumber}` }
+            : payload.nextCursor
+              ? { nextCursor: payload.nextCursor }
+              : {}),
+        }
+        if (fits(candidate)) return candidate
+        keep = Math.floor(keep / 2)
+      }
+    }
+    return null
+  }
+
+  // Orient mode: shed tail turns first, then outline items with omission counts.
+  if (payload.mode !== 'orient') return null
+  const tail = [...payload.tail]
+  let outline = {
+    ...payload.outline,
+    prompts: [...payload.outline.prompts],
+    editedFiles: [...payload.outline.editedFiles],
+    errors: [...payload.outline.errors],
+    checkpoints: [...payload.outline.checkpoints],
+    refs: [...payload.outline.refs],
+    sidecars: [...payload.outline.sidecars],
+    assets: {
+      ...payload.outline.assets,
+      ...(payload.outline.assets.recent
+        ? { recent: [...payload.outline.assets.recent] }
+        : {}),
+    },
+  }
+  const makeOrient = (): SessionInspectWirePayload => ({
+    ...payload,
+    truncated: true,
+    outline,
+    tail,
+    hasMore:
+      payload.hasMore ||
+      tail.length < payload.tail.length ||
+      payload.stats.totalTurns > tail.length,
+    ...(tail[0]
+      ? { nextCursor: `turn:${tail[0].turnNumber}` }
+      : payload.stats.totalTurns > 0
+        ? { nextCursor: `turn:${payload.stats.totalTurns + 1}` }
+        : {}),
+  })
+
+  while (tail.length > 0 && !fits(makeOrient())) {
+    tail.shift()
+  }
+  if (fits(makeOrient())) return makeOrient()
+
+  while (outline.refs.length > 0 && !fits(makeOrient())) {
+    outline.refs.pop()
+    outline = { ...outline, omittedRefs: (outline.omittedRefs ?? 0) + 1 }
+  }
+  while (outline.checkpoints.length > 0 && !fits(makeOrient())) {
+    outline.checkpoints.pop()
+    outline = {
+      ...outline,
+      omittedCheckpoints: (outline.omittedCheckpoints ?? 0) + 1,
+    }
+  }
+  while (outline.errors.length > 0 && !fits(makeOrient())) {
+    outline.errors.pop()
+    outline = { ...outline, omittedErrors: (outline.omittedErrors ?? 0) + 1 }
+  }
+  while (outline.editedFiles.length > 0 && !fits(makeOrient())) {
+    outline.editedFiles.pop()
+    outline = {
+      ...outline,
+      omittedEditedFiles: (outline.omittedEditedFiles ?? 0) + 1,
+    }
+  }
+  while (outline.prompts.length > 0 && !fits(makeOrient())) {
+    outline.prompts.pop()
+    outline = { ...outline, omittedPrompts: (outline.omittedPrompts ?? 0) + 1 }
+  }
+  while (outline.sidecars.length > 0 && !fits(makeOrient())) {
+    outline.sidecars.pop()
+  }
+  if (
+    outline.assets.recent &&
+    outline.assets.recent.length > 0 &&
+    !fits(makeOrient())
+  ) {
+    outline = {
+      ...outline,
+      assets: {
+        count: outline.assets.count,
+        totalBytes: outline.assets.totalBytes,
+      },
+    }
+  }
+  const minimal = makeOrient()
+  return fits(minimal) ? minimal : null
 }
 
 function pruneAndGetAnsweredMap(
@@ -1154,6 +2112,161 @@ export function createBoardSessionBridge(
   const isAgentReader = Boolean(requestProfile)
   const requestedBy = options.requestedBy
 
+  async function sendRemoteInspectRpc(
+    targetMachineId: string,
+    op: SessionInspectOpV1,
+  ): Promise<
+    | SessionInspectWirePayload
+    | {
+        readonly status: 'not_found' | 'refused' | 'offline' | 'error'
+        readonly code: string
+        readonly message?: string | undefined
+      }
+  > {
+    const requestId = `ireq-${randomUUID().slice(0, 12)}`
+    const reqPayload: GladeSessionInspectRequestV1 = {
+      requestId,
+      targetMachineId,
+      op,
+      ...(requestedBy ? { requestedBy } : {}),
+      requestedAt: new Date().toISOString(),
+    }
+    if (requestProfile && typeof raw.as !== 'function') {
+      return {
+        status: 'error',
+        code: 'read_failed',
+        message: 'Board client does not support scoped profile requests.',
+      }
+    }
+    const postClient = requestProfile ? raw.as!(requestProfile) : raw
+    const postReq = () =>
+      postClient.post(SESSIONS_RPC_CHANNEL, {
+        text: formatBoardBlock(
+          GLADE_SESSION_INSPECT_REQUEST_SCHEMA,
+          reqPayload,
+        ),
+        noSync: true,
+      })
+    let posted: unknown
+    try {
+      posted = await postReq()
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? (err as { code?: unknown }).code
+          : undefined
+      if (code !== 'schema_not_found') {
+        return {
+          status: 'error',
+          code: 'read_failed',
+          message: 'Failed to post remote session inspection request.',
+        }
+      }
+      await ensureSessionBoardSchema(raw, GLADE_SESSION_INSPECT_REQUEST_SCHEMA)
+      await ensureSessionBoardSchema(raw, GLADE_SESSION_INSPECT_RESPONSE_SCHEMA)
+      posted = await postReq()
+    }
+    const threadId =
+      (posted as { id?: string; message?: { id?: string } }).id ??
+      (posted as { message?: { id?: string } }).message?.id
+    if (!threadId) {
+      return {
+        status: 'error',
+        code: 'read_failed',
+        message: 'Board did not return a request thread ID.',
+      }
+    }
+
+    const deadline = Date.now() + rpcTimeoutMs
+    while (Date.now() < deadline) {
+      const replies = await readOwnerThreadReplies(raw, threadId, {
+        limit: 20,
+      })
+      for (const reply of replies) {
+        const data = extractValidatedBlockData(
+          reply,
+          'glade.session-inspect-response',
+          gladeSessionInspectResponseSchema,
+        )
+        if (
+          !data ||
+          data.requestId !== requestId ||
+          data.machineId !== targetMachineId
+        ) {
+          continue
+        }
+        if (data.status === 'not_found') {
+          return { status: 'not_found', code: 'not_found' }
+        }
+        if (data.status === 'refused') {
+          const code = toSafeInspectRefusalCode(data.error)
+          return {
+            status: 'refused',
+            code,
+            message:
+              code === 'agent_reads_disabled'
+                ? 'Remote agent reads are disabled on the target machine (set [sessions].agent_reads = "transcripts" in targets.toml to opt in).'
+                : code === 'rate_limited'
+                  ? 'Target machine rate-limited agent session requests; retry shortly.'
+                  : code === 'invalid_arguments'
+                    ? 'Target machine rejected invalid inspection arguments.'
+                    : (data.error ?? 'Remote machine refused request.'),
+          }
+        }
+        if (data.status === 'error') {
+          return {
+            status: 'error',
+            code: 'read_failed',
+            message: 'Remote machine failed to inspect session.',
+          }
+        }
+        if (data.result) {
+          const validated = validateSessionInspectPayload(data.result, op.kind)
+          if (!validated) {
+            return {
+              status: 'error',
+              code: 'read_failed',
+              message: 'Remote session inspect payload failed validation.',
+            }
+          }
+          const scrubbed = scrubSessionInspectPayload(validated)
+          return data.truncated ? { ...scrubbed, truncated: true } : scrubbed
+        }
+        if (data.attachment) {
+          const decoded = await downloadAndDecodeJsonAttachment(
+            raw,
+            data.attachment,
+            'Inspection',
+          )
+          if (!decoded.ok) {
+            return {
+              status: 'error',
+              code: 'read_failed',
+              message: decoded.reason,
+            }
+          }
+          const validated = validateSessionInspectPayload(decoded.data, op.kind)
+          if (!validated) {
+            return {
+              status: 'error',
+              code: 'read_failed',
+              message: 'Inspection attachment failed schema validation.',
+            }
+          }
+          const scrubbed = scrubSessionInspectPayload(validated)
+          return data.truncated ? { ...scrubbed, truncated: true } : scrubbed
+        }
+      }
+      await new Promise((r) => setTimeout(r, pollIntervalMs))
+    }
+
+    return {
+      status: 'offline',
+      code: 'offline',
+      message: `Remote machine ${targetMachineId} did not respond within ${Math.round(rpcTimeoutMs / 1000)}s.`,
+    }
+  }
+
   return {
     async listRemoteSessions(listOpts) {
       const localMachineId = listOpts?.localMachineId ?? ''
@@ -1298,62 +2411,15 @@ export function createBoardSessionBridge(
             }
           }
           if (data.attachment) {
-            const downloaded = await downloadTranscriptAttachment(
+            const decoded = await downloadAndDecodeJsonAttachment(
               raw,
-              data.attachment.id,
-              MAX_COMPRESSED_ATTACHMENT_BYTES,
+              data.attachment,
+              'Transcript',
             )
-            if (!downloaded) {
-              return {
-                status: 'error',
-                reason: 'Board client cannot download transcript attachment.',
-              }
+            if (!decoded.ok) {
+              return { status: 'error', reason: decoded.reason }
             }
-            if (downloaded.byteLength !== data.attachment.compressedBytes) {
-              return {
-                status: 'error',
-                reason: 'Transcript attachment compressed size mismatch.',
-              }
-            }
-            const buf = Buffer.from(downloaded)
-            const actualHash = createHash('sha256').update(buf).digest('hex')
-            if (actualHash !== data.attachment.sha256) {
-              return {
-                status: 'error',
-                reason: 'Transcript attachment checksum mismatch.',
-              }
-            }
-            let decompressed: Buffer
-            try {
-              decompressed = gunzipSync(buf, {
-                maxOutputLength: Math.min(
-                  data.attachment.uncompressedBytes,
-                  MAX_UNCOMPRESSED_ATTACHMENT_BYTES,
-                ),
-              })
-            } catch {
-              return {
-                status: 'error',
-                reason:
-                  'Transcript attachment decompression failed or exceeded size limit.',
-              }
-            }
-            if (decompressed.byteLength !== data.attachment.uncompressedBytes) {
-              return {
-                status: 'error',
-                reason: 'Transcript attachment uncompressed size mismatch.',
-              }
-            }
-            let rawParsed: unknown
-            try {
-              rawParsed = JSON.parse(decompressed.toString('utf8'))
-            } catch {
-              return {
-                status: 'error',
-                reason: 'Transcript attachment contains malformed JSON.',
-              }
-            }
-            const validatedPage = validateTranscriptPage(rawParsed)
+            const validatedPage = validateTranscriptPage(decoded.data)
             if (!validatedPage || !sessionRefEquals(validatedPage.ref, ref)) {
               return {
                 status: 'error',
@@ -1376,6 +2442,83 @@ export function createBoardSessionBridge(
         status: 'offline',
         reason: `Remote machine ${ref.machineId} did not respond within ${Math.round(rpcTimeoutMs / 1000)}s.`,
       }
+    },
+
+    async inspectRemoteSession(
+      ref: SessionRef,
+      inspectOpts?: InspectSessionOptions,
+    ): Promise<SessionInspectResult> {
+      const op = buildValidatedInspectOp(
+        ref.host,
+        ref.nativeId,
+        inspectOpts ?? {},
+      )
+      if (typeof op === 'string') {
+        return {
+          status: 'refused',
+          code: 'invalid_arguments',
+          message: op,
+        }
+      }
+      const res = await sendRemoteInspectRpc(ref.machineId, op)
+      if (res.status !== 'ok') return res
+      if (
+        !('mode' in res) ||
+        res.mode !== op.kind ||
+        !sessionRefEquals(res.source, ref)
+      ) {
+        return {
+          status: 'error',
+          code: 'read_failed',
+          message: 'Remote session inspect payload source or mode mismatch.',
+        }
+      }
+      return res
+    },
+
+    async searchRemoteSessions(
+      searchOpts: SearchSessionsOptions,
+    ): Promise<SessionSearchResult> {
+      const targetMachineId = searchOpts.machineId?.trim()
+      if (!targetMachineId) {
+        return {
+          status: 'refused',
+          code: 'invalid_arguments',
+          message:
+            'Remote session search requires an explicit target machineId.',
+        }
+      }
+      const op = buildValidatedSearchOp(searchOpts)
+      if (typeof op === 'string') {
+        return {
+          status: 'refused',
+          code: 'invalid_arguments',
+          message: op,
+        }
+      }
+      const res = await sendRemoteInspectRpc(targetMachineId, op)
+      if (res.status !== 'ok') return res
+      if ('mode' in res) {
+        return {
+          status: 'error',
+          code: 'read_failed',
+          message: 'Remote session search payload kind mismatch.',
+        }
+      }
+      for (const hit of res.hits) {
+        if (
+          hit.source.machineId !== targetMachineId ||
+          (op.host !== undefined && hit.source.host !== op.host) ||
+          (op.nativeId !== undefined && hit.source.nativeId !== op.nativeId)
+        ) {
+          return {
+            status: 'error',
+            code: 'read_failed',
+            message: 'Remote search hit violated target source constraints.',
+          }
+        }
+      }
+      return res
     },
 
     async readTriageMap(opts?: { readonly limit?: number | undefined }) {
@@ -1573,42 +2716,234 @@ export async function handlePendingSessionRpcRequests(
       'glade.session-transcript-request',
       gladeSessionTranscriptRequestSchema,
     )
-    if (!req || req.targetMachineId !== opts.machineId) continue
-    if (opts.answeredRequestIds.has(req.requestId)) continue
+    if (req) {
+      if (req.targetMachineId !== opts.machineId) continue
+      if (opts.answeredRequestIds.has(req.requestId)) continue
+
+      const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
+      if (createdMs === null || nowMs - createdMs > MAX_RPC_REQUEST_AGE_MS) {
+        continue
+      }
+
+      // Board-backed idempotency: skip if this machine already replied on the thread
+      // (protects against duplicate uploads after a supervisor restart).
+      const existingReplies = await readOwnerThreadReplies(raw, msg.id, {
+        limit: 10,
+      })
+      const alreadyAnsweredOnBoard = existingReplies.some((reply) => {
+        const pageFrame = extractValidatedBlockData(
+          reply,
+          'glade.session-transcript-page',
+          gladeSessionTranscriptPageSchema,
+        )
+        return (
+          pageFrame !== null &&
+          pageFrame.requestId === req.requestId &&
+          pageFrame.machineId === opts.machineId
+        )
+      })
+      if (alreadyAnsweredOnBoard) {
+        opts.answeredRequestIds.add(req.requestId)
+        answeredMap.set(req.requestId, nowMs)
+        continue
+      }
+
+      let replyPayload: GladeSessionTranscriptPageV1
+      let replyAttachments: readonly UploadedAttachmentRef[] | undefined
+      if (kind === 'profile' && effectiveAgentReads !== 'transcripts') {
+        replyPayload = {
+          requestId: req.requestId,
+          machineId: opts.machineId,
+          status: 'refused',
+          error: 'agent_reads_disabled',
+          respondedAt: new Date(nowMs).toISOString(),
+        }
+      } else if (
+        kind === 'profile' &&
+        !consumeAgentReadRateSlot(
+          opts.answeredRequestIds,
+          nowMs,
+          agentRateLimit,
+          agentRateWindowMs,
+        )
+      ) {
+        replyPayload = {
+          requestId: req.requestId,
+          machineId: opts.machineId,
+          status: 'refused',
+          error: 'rate_limited',
+          respondedAt: new Date(nowMs).toISOString(),
+        }
+      } else if (opts.share !== 'transcripts') {
+        replyPayload = {
+          requestId: req.requestId,
+          machineId: opts.machineId,
+          status: 'refused',
+          error: 'Remote transcript sharing is disabled on this machine.',
+          respondedAt: new Date(nowMs).toISOString(),
+        }
+      } else {
+        const res = await opts.registry.readTranscript(
+          { machineId: opts.machineId, host: req.host, nativeId: req.nativeId },
+          {
+            limit: req.limit,
+            before: req.before,
+            after: req.after,
+            ...(req.includeActivity !== undefined
+              ? { includeActivity: req.includeActivity }
+              : {}),
+          },
+        )
+        if (res.status === 'not_found') {
+          replyPayload = {
+            requestId: req.requestId,
+            machineId: opts.machineId,
+            status: 'not_found',
+            respondedAt: new Date(nowMs).toISOString(),
+          }
+        } else if (res.status !== 'ok') {
+          replyPayload = {
+            requestId: req.requestId,
+            machineId: opts.machineId,
+            status: res.status === 'refused' ? 'refused' : 'error',
+            error:
+              res.status === 'refused'
+                ? 'refused'
+                : toSafeRpcErrorCode(res.reason),
+            respondedAt: new Date(nowMs).toISOString(),
+          }
+        } else {
+          const scrubbed = scrubTranscriptPage(res.page)
+          const serialized = JSON.stringify(scrubbed)
+          if (Buffer.byteLength(serialized, 'utf8') <= MAX_INLINE_PAGE_BYTES) {
+            replyPayload = {
+              requestId: req.requestId,
+              machineId: opts.machineId,
+              status: 'ok',
+              page: scrubbed,
+              respondedAt: new Date(nowMs).toISOString(),
+            }
+          } else {
+            const compressed = gzipSync(Buffer.from(serialized, 'utf8'))
+            const uploaded =
+              compressed.byteLength <= MAX_COMPRESSED_ATTACHMENT_BYTES &&
+              Buffer.byteLength(serialized, 'utf8') <=
+                MAX_UNCOMPRESSED_ATTACHMENT_BYTES
+                ? await uploadTranscriptAttachment(
+                    raw,
+                    `${req.requestId}.json.gz`,
+                    compressed,
+                  )
+                : null
+            if (uploaded) {
+              const sha256 = createHash('sha256')
+                .update(compressed)
+                .digest('hex')
+              replyAttachments = [uploaded]
+              replyPayload = {
+                requestId: req.requestId,
+                machineId: opts.machineId,
+                status: 'ok',
+                attachment: {
+                  id: uploaded.id,
+                  encoding: 'gzip+json',
+                  sha256,
+                  compressedBytes: compressed.byteLength,
+                  uncompressedBytes: Buffer.byteLength(serialized, 'utf8'),
+                },
+                respondedAt: new Date(nowMs).toISOString(),
+              }
+            } else {
+              // Trim to newest turns fitting inline if attachments are unavailable or over 2MB.
+              const trimmedTurns = [...scrubbed.turns]
+              while (
+                trimmedTurns.length > 1 &&
+                Buffer.byteLength(
+                  JSON.stringify({ ...scrubbed, turns: trimmedTurns }),
+                  'utf8',
+                ) > MAX_INLINE_PAGE_BYTES
+              ) {
+                trimmedTurns.shift()
+              }
+              if (
+                trimmedTurns.length === 1 &&
+                Buffer.byteLength(
+                  JSON.stringify({ ...scrubbed, turns: trimmedTurns }),
+                  'utf8',
+                ) > MAX_INLINE_PAGE_BYTES
+              ) {
+                trimmedTurns[0] = trimSingleTurnToFit(
+                  scrubbed,
+                  trimmedTurns[0]!,
+                  MAX_INLINE_PAGE_BYTES,
+                )
+              }
+              replyPayload = {
+                requestId: req.requestId,
+                machineId: opts.machineId,
+                status: 'ok',
+                page: { ...scrubbed, turns: trimmedTurns },
+                truncated: true,
+                respondedAt: new Date(nowMs).toISOString(),
+              }
+            }
+          }
+        }
+      }
+
+      await raw.reply(msg.id, {
+        text: formatBoardBlock(
+          GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA,
+          replyPayload,
+        ),
+        noSync: true,
+        ...(replyAttachments ? { attachments: [...replyAttachments] } : {}),
+      })
+      opts.answeredRequestIds.add(req.requestId)
+      answeredMap.set(req.requestId, nowMs)
+      handled += 1
+      continue
+    }
+
+    const inspectReq = extractValidatedBlockData(
+      msg,
+      'glade.session-inspect-request',
+      gladeSessionInspectRequestSchema,
+    )
+    if (!inspectReq || inspectReq.targetMachineId !== opts.machineId) continue
+    if (opts.answeredRequestIds.has(inspectReq.requestId)) continue
 
     const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
     if (createdMs === null || nowMs - createdMs > MAX_RPC_REQUEST_AGE_MS) {
       continue
     }
 
-    // Board-backed idempotency: skip if this machine already replied on the thread
-    // (protects against duplicate uploads after a supervisor restart).
     const existingReplies = await readOwnerThreadReplies(raw, msg.id, {
       limit: 10,
     })
     const alreadyAnsweredOnBoard = existingReplies.some((reply) => {
-      const pageFrame = extractValidatedBlockData(
+      const respFrame = extractValidatedBlockData(
         reply,
-        'glade.session-transcript-page',
-        gladeSessionTranscriptPageSchema,
+        'glade.session-inspect-response',
+        gladeSessionInspectResponseSchema,
       )
       return (
-        pageFrame !== null &&
-        pageFrame.requestId === req.requestId &&
-        pageFrame.machineId === opts.machineId
+        respFrame !== null &&
+        respFrame.requestId === inspectReq.requestId &&
+        respFrame.machineId === opts.machineId
       )
     })
     if (alreadyAnsweredOnBoard) {
-      opts.answeredRequestIds.add(req.requestId)
-      answeredMap.set(req.requestId, nowMs)
+      opts.answeredRequestIds.add(inspectReq.requestId)
+      answeredMap.set(inspectReq.requestId, nowMs)
       continue
     }
 
-    let replyPayload: GladeSessionTranscriptPageV1
+    let replyPayload: GladeSessionInspectResponseV1
     let replyAttachments: readonly UploadedAttachmentRef[] | undefined
     if (kind === 'profile' && effectiveAgentReads !== 'transcripts') {
       replyPayload = {
-        requestId: req.requestId,
+        requestId: inspectReq.requestId,
         machineId: opts.machineId,
         status: 'refused',
         error: 'agent_reads_disabled',
@@ -1624,7 +2959,7 @@ export async function handlePendingSessionRpcRequests(
       )
     ) {
       replyPayload = {
-        requestId: req.requestId,
+        requestId: inspectReq.requestId,
         machineId: opts.machineId,
         status: 'refused',
         error: 'rate_limited',
@@ -1632,51 +2967,103 @@ export async function handlePendingSessionRpcRequests(
       }
     } else if (opts.share !== 'transcripts') {
       replyPayload = {
-        requestId: req.requestId,
+        requestId: inspectReq.requestId,
         machineId: opts.machineId,
         status: 'refused',
-        error: 'Remote transcript sharing is disabled on this machine.',
+        error: 'agent_reads_disabled',
         respondedAt: new Date(nowMs).toISOString(),
       }
     } else {
-      const res = await opts.registry.readTranscript(
-        { machineId: opts.machineId, host: req.host, nativeId: req.nativeId },
-        {
-          limit: req.limit,
-          before: req.before,
-          after: req.after,
-          ...(req.includeActivity !== undefined
-            ? { includeActivity: req.includeActivity }
-            : {}),
-        },
-      )
-      if (res.status === 'not_found') {
+      const op = inspectReq.op
+      let execRes: SessionInspectResult | SessionSearchResult
+      if (op.kind === 'search') {
+        if (!opts.registry.searchSessions) {
+          execRes = {
+            status: 'error',
+            code: 'read_failed',
+            message: 'Session search is not supported by this registry.',
+          }
+        } else {
+          execRes = await opts.registry.searchSessions({
+            query: op.query,
+            regex: op.regex,
+            machineId: opts.machineId,
+            host: op.host,
+            nativeId: op.nativeId,
+            scope: op.scope,
+            limit: op.limit,
+            maxAgeHours: op.maxAgeHours,
+            maxChars: op.maxChars,
+          })
+        }
+      } else if (!opts.registry.inspectSession) {
+        execRes = {
+          status: 'error',
+          code: 'read_failed',
+          message: 'Session inspection is not supported by this registry.',
+        }
+      } else {
+        execRes = await opts.registry.inspectSession(
+          { machineId: opts.machineId, host: op.host, nativeId: op.nativeId },
+          op.kind === 'orient'
+            ? {
+                limit: op.limit,
+                includeActivity: op.includeActivity,
+                maxChars: op.maxChars,
+              }
+            : op.kind === 'turns'
+              ? {
+                  turns: op.turns,
+                  includeActivity: op.includeActivity,
+                  maxChars: op.maxChars,
+                }
+              : op.kind === 'page'
+                ? {
+                    before: op.before,
+                    limit: op.limit,
+                    includeActivity: op.includeActivity,
+                    maxChars: op.maxChars,
+                  }
+                : {
+                    handle: op.handle,
+                    offsetChars: op.offsetChars,
+                    maxChars: op.maxChars,
+                  },
+        )
+      }
+
+      if (execRes.status === 'not_found') {
         replyPayload = {
-          requestId: req.requestId,
+          requestId: inspectReq.requestId,
           machineId: opts.machineId,
           status: 'not_found',
           respondedAt: new Date(nowMs).toISOString(),
         }
-      } else if (res.status !== 'ok') {
+      } else if (execRes.status === 'refused') {
         replyPayload = {
-          requestId: req.requestId,
+          requestId: inspectReq.requestId,
           machineId: opts.machineId,
-          status: res.status === 'refused' ? 'refused' : 'error',
-          error:
-            res.status === 'refused'
-              ? 'refused'
-              : toSafeRpcErrorCode(res.reason),
+          status: 'refused',
+          error: toSafeInspectRefusalCode(execRes.code),
+          respondedAt: new Date(nowMs).toISOString(),
+        }
+      } else if (execRes.status !== 'ok') {
+        replyPayload = {
+          requestId: inspectReq.requestId,
+          machineId: opts.machineId,
+          status: 'error',
+          error: 'read_failed',
           respondedAt: new Date(nowMs).toISOString(),
         }
       } else {
-        const scrubbed = scrubTranscriptPage(res.page)
+        const scrubbed = scrubSessionInspectPayload(execRes)
         const serialized = JSON.stringify(scrubbed)
         if (Buffer.byteLength(serialized, 'utf8') <= MAX_INLINE_PAGE_BYTES) {
           replyPayload = {
-            requestId: req.requestId,
+            requestId: inspectReq.requestId,
             machineId: opts.machineId,
             status: 'ok',
-            page: scrubbed,
+            result: scrubbed,
             respondedAt: new Date(nowMs).toISOString(),
           }
         } else {
@@ -1687,7 +3074,7 @@ export async function handlePendingSessionRpcRequests(
               MAX_UNCOMPRESSED_ATTACHMENT_BYTES
               ? await uploadTranscriptAttachment(
                   raw,
-                  `${req.requestId}.json.gz`,
+                  `${inspectReq.requestId}.json.gz`,
                   compressed,
                 )
               : null
@@ -1695,7 +3082,7 @@ export async function handlePendingSessionRpcRequests(
             const sha256 = createHash('sha256').update(compressed).digest('hex')
             replyAttachments = [uploaded]
             replyPayload = {
-              requestId: req.requestId,
+              requestId: inspectReq.requestId,
               machineId: opts.machineId,
               status: 'ok',
               attachment: {
@@ -1708,53 +3095,55 @@ export async function handlePendingSessionRpcRequests(
               respondedAt: new Date(nowMs).toISOString(),
             }
           } else {
-            // Trim to newest turns fitting inline if attachments are unavailable or over 2MB.
-            const trimmedTurns = [...scrubbed.turns]
-            while (
-              trimmedTurns.length > 1 &&
-              Buffer.byteLength(
-                JSON.stringify({ ...scrubbed, turns: trimmedTurns }),
-                'utf8',
-              ) > MAX_INLINE_PAGE_BYTES
-            ) {
-              trimmedTurns.shift()
-            }
-            if (
-              trimmedTurns.length === 1 &&
-              Buffer.byteLength(
-                JSON.stringify({ ...scrubbed, turns: trimmedTurns }),
-                'utf8',
-              ) > MAX_INLINE_PAGE_BYTES
-            ) {
-              trimmedTurns[0] = trimSingleTurnToFit(
-                scrubbed,
-                trimmedTurns[0]!,
-                MAX_INLINE_PAGE_BYTES,
-              )
-            }
-            replyPayload = {
-              requestId: req.requestId,
-              machineId: opts.machineId,
-              status: 'ok',
-              page: { ...scrubbed, turns: trimmedTurns },
-              truncated: true,
-              respondedAt: new Date(nowMs).toISOString(),
+            const trimmed = trimInspectPayloadToInlineBudget(
+              scrubbed,
+              MAX_INLINE_PAGE_BYTES,
+            )
+            if (trimmed) {
+              replyPayload = {
+                requestId: inspectReq.requestId,
+                machineId: opts.machineId,
+                status: 'ok',
+                result: trimmed,
+                truncated: true,
+                respondedAt: new Date(nowMs).toISOString(),
+              }
+            } else {
+              replyPayload = {
+                requestId: inspectReq.requestId,
+                machineId: opts.machineId,
+                status: 'error',
+                error: 'read_failed',
+                respondedAt: new Date(nowMs).toISOString(),
+              }
             }
           }
         }
       }
     }
 
-    await raw.reply(msg.id, {
-      text: formatBoardBlock(
-        GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA,
-        replyPayload,
-      ),
-      noSync: true,
-      ...(replyAttachments ? { attachments: [...replyAttachments] } : {}),
-    })
-    opts.answeredRequestIds.add(req.requestId)
-    answeredMap.set(req.requestId, nowMs)
+    const postReply = () =>
+      raw.reply(msg.id, {
+        text: formatBoardBlock(
+          GLADE_SESSION_INSPECT_RESPONSE_SCHEMA,
+          replyPayload,
+        ),
+        noSync: true,
+        ...(replyAttachments ? { attachments: [...replyAttachments] } : {}),
+      })
+    try {
+      await postReply()
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? (err as { code?: unknown }).code
+          : undefined
+      if (code !== 'schema_not_found') throw err
+      await ensureSessionBoardSchema(raw, GLADE_SESSION_INSPECT_RESPONSE_SCHEMA)
+      await postReply()
+    }
+    opts.answeredRequestIds.add(inspectReq.requestId)
+    answeredMap.set(inspectReq.requestId, nowMs)
     handled += 1
   }
   return handled

@@ -239,6 +239,12 @@ export interface SessionRegistry {
     nativeIdOrOptions?: string | ReadTranscriptOptions,
     options?: ReadTranscriptOptions,
   ): Promise<TranscriptResult>
+  inspectSession?(
+    refOrHost: SessionRef | string,
+    nativeIdOrOptions?: string | InspectSessionOptions,
+    options?: InspectSessionOptions,
+  ): Promise<SessionInspectResult>
+  searchSessions?(options: SearchSessionsOptions): Promise<SessionSearchResult>
 }
 
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
@@ -359,8 +365,344 @@ export const GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA =
   'glade.session-transcript-request@1' as const
 export const GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA =
   'glade.session-transcript-page@1' as const
+export const GLADE_SESSION_INSPECT_REQUEST_SCHEMA =
+  'glade.session-inspect-request@1' as const
+export const GLADE_SESSION_INSPECT_RESPONSE_SCHEMA =
+  'glade.session-inspect-response@1' as const
 export const GLADE_SESSION_TRIAGE_SCHEMA = 'glade.session-triage@1' as const
 export const GLADE_FOCUS_DECK_SCHEMA = 'glade.focus-deck@1' as const
+
+// ---------------------------------------------------------------------------
+// Non-linear session inspection & search contracts (RFC 0012, browser-safe)
+// ---------------------------------------------------------------------------
+
+export const SESSION_INSPECT_HANDLE_RE =
+  /^h:(?:turn|tool|step|sidecar):[A-Za-z0-9._:-]{1,96}$/
+export const MAX_SESSION_INSPECT_HANDLE_LENGTH = 128
+export const SESSION_INSPECT_CURSOR_RE = /^(?:turn|idx|byte):\d{1,20}$/
+export const DEFAULT_SESSION_INSPECT_MAX_CHARS = 16_000
+export const MIN_SESSION_INSPECT_MAX_CHARS = 4_000
+export const MAX_SESSION_INSPECT_MAX_CHARS = 32_000
+export const MAX_SESSION_INSPECT_TURN_SPAN = 100
+export const DEFAULT_SESSION_SEARCH_LIMIT = 15
+export const MAX_SESSION_SEARCH_LIMIT = 50
+export const DEFAULT_SESSION_SEARCH_MAX_AGE_HOURS = 72
+export const MAX_SESSION_SEARCH_MAX_AGE_HOURS = 8_760
+export const MAX_SESSION_SEARCH_QUERY_CHARS = 256
+
+export type InspectIncludeActivity = 'summary' | 'full' | 'none'
+export type SessionSearchScope = 'prose' | 'tools' | 'errors' | 'all'
+export type InspectSessionMode = 'orient' | 'turns' | 'page' | 'handle'
+
+export interface InspectSessionOptions {
+  readonly turns?: string | undefined
+  readonly before?: string | undefined
+  readonly handle?: string | undefined
+  readonly limit?: number | undefined
+  readonly offsetChars?: number | undefined
+  readonly includeActivity?: InspectIncludeActivity | undefined
+  readonly maxChars?: number | undefined
+}
+
+export interface SearchSessionsOptions {
+  readonly query: string
+  readonly regex?: boolean | undefined
+  readonly machineId?: string | undefined
+  readonly host?: string | undefined
+  readonly nativeId?: string | undefined
+  readonly scope?: SessionSearchScope | undefined
+  readonly limit?: number | undefined
+  readonly maxAgeHours?: number | undefined
+  readonly maxChars?: number | undefined
+  readonly deadlineMs?: number | undefined
+}
+
+export interface InspectStats {
+  readonly totalTurns: number
+  readonly userPrompts: number
+  readonly toolCalls: number
+  readonly errorCount: number
+  readonly checkpointCount: number
+  readonly binaryAssetCount: number
+  readonly sourceBytes: number
+}
+
+export interface PromptLandmark {
+  readonly turn: number
+  readonly at: string
+  readonly preview: string
+}
+
+export interface EditedFileLandmark {
+  readonly path: string
+  readonly edits: number
+  readonly lastTurn: number
+}
+
+export interface ErrorLandmark {
+  readonly turn: number
+  readonly kind: string
+  readonly exitCode?: number | undefined
+  readonly preview: string
+  readonly handle?: string | undefined
+}
+
+export interface CheckpointLandmark {
+  readonly turn: number
+  readonly preview: string
+  readonly handle?: string | undefined
+}
+
+export interface RefLandmark {
+  readonly ref: string
+  readonly turn: number
+}
+
+export interface SidecarStub {
+  readonly handle: string
+  readonly name: string
+  readonly bytes: number
+}
+
+export interface BinaryAssetStub {
+  readonly turn: number
+  readonly mimeType: string
+  readonly bytes: number
+}
+
+export interface BinaryAssetsSummary {
+  readonly count: number
+  readonly totalBytes: number
+  readonly recent?: readonly BinaryAssetStub[] | undefined
+}
+
+export interface InspectOutline {
+  readonly prompts: readonly PromptLandmark[]
+  readonly omittedPrompts?: number | undefined
+  readonly editedFiles: readonly EditedFileLandmark[]
+  readonly omittedEditedFiles?: number | undefined
+  readonly errors: readonly ErrorLandmark[]
+  readonly omittedErrors?: number | undefined
+  readonly checkpoints: readonly CheckpointLandmark[]
+  readonly omittedCheckpoints?: number | undefined
+  readonly refs: readonly RefLandmark[]
+  readonly omittedRefs?: number | undefined
+  readonly sidecars: readonly SidecarStub[]
+  readonly assets: BinaryAssetsSummary
+}
+
+export interface InspectActivityStep {
+  readonly kind: WorkStepSummary['kind']
+  readonly label: string
+  readonly path?: string | undefined
+  readonly detail?: string | undefined
+  readonly failed?: boolean | undefined
+  readonly exitCode?: number | undefined
+  readonly handle?: string | undefined
+}
+
+export interface InspectTurn {
+  readonly turnNumber: number
+  readonly role: TranscriptTurnRole
+  readonly author: string
+  readonly at: string
+  readonly text: string
+  readonly activitySummary?: string | undefined
+  readonly activity?: readonly InspectActivityStep[] | undefined
+  readonly handles?: readonly string[] | undefined
+}
+
+export interface SessionInspectOkBase {
+  readonly status: 'ok'
+  readonly untrusted: true
+  readonly source: SessionRef
+  readonly mode: InspectSessionMode
+  readonly truncated: boolean
+  readonly updatedAt: string
+}
+
+export interface SessionInspectOrientPayload extends SessionInspectOkBase {
+  readonly mode: 'orient'
+  readonly includeActivity: InspectIncludeActivity
+  readonly stats: InspectStats
+  readonly outline: InspectOutline
+  readonly tail: readonly InspectTurn[]
+  readonly hasMore: boolean
+  readonly nextCursor?: string | undefined
+}
+
+export interface SessionInspectTurnsSlicePayload extends SessionInspectOkBase {
+  readonly mode: 'turns' | 'page'
+  readonly includeActivity: InspectIncludeActivity
+  readonly totalTurns: number
+  readonly turns: readonly InspectTurn[]
+  readonly hasMore: boolean
+  readonly nextCursor?: string | undefined
+}
+
+export interface SessionInspectHandlePayload extends SessionInspectOkBase {
+  readonly mode: 'handle'
+  readonly handle: string
+  readonly kind: string
+  readonly totalChars: number
+  readonly offsetChars: number
+  readonly hasMore: boolean
+  readonly nextOffsetChars?: number | undefined
+  readonly content: string
+}
+
+export type SessionInspectOkPayload =
+  | SessionInspectOrientPayload
+  | SessionInspectTurnsSlicePayload
+  | SessionInspectHandlePayload
+
+export type SessionInspectFailureStatus =
+  | 'not_found'
+  | 'refused'
+  | 'offline'
+  | 'error'
+
+export interface SessionInspectFailure {
+  readonly status: SessionInspectFailureStatus
+  readonly code: string
+  readonly message?: string | undefined
+}
+
+export type SessionInspectResult =
+  | SessionInspectOkPayload
+  | SessionInspectFailure
+
+export interface SessionSearchHit {
+  readonly source: SessionRef
+  readonly turn?: number | undefined
+  readonly field: string
+  readonly excerpt: string
+  readonly handle?: string | undefined
+}
+
+export interface SessionSearchOkPayload {
+  readonly status: 'ok'
+  readonly untrusted: true
+  readonly truncated: boolean
+  readonly hits: readonly SessionSearchHit[]
+}
+
+export type SessionSearchResult = SessionSearchOkPayload | SessionInspectFailure
+
+export type SessionInspectWirePayload =
+  | SessionInspectOkPayload
+  | SessionSearchOkPayload
+
+export type SessionInspectOpV1 =
+  | {
+      readonly kind: 'orient'
+      readonly host: string
+      readonly nativeId: string
+      readonly limit?: number | undefined
+      readonly includeActivity?: InspectIncludeActivity | undefined
+      readonly maxChars?: number | undefined
+    }
+  | {
+      readonly kind: 'turns'
+      readonly host: string
+      readonly nativeId: string
+      readonly turns: string
+      readonly includeActivity?: InspectIncludeActivity | undefined
+      readonly maxChars?: number | undefined
+    }
+  | {
+      readonly kind: 'page'
+      readonly host: string
+      readonly nativeId: string
+      readonly before: string
+      readonly limit?: number | undefined
+      readonly includeActivity?: InspectIncludeActivity | undefined
+      readonly maxChars?: number | undefined
+    }
+  | {
+      readonly kind: 'handle'
+      readonly host: string
+      readonly nativeId: string
+      readonly handle: string
+      readonly offsetChars?: number | undefined
+      readonly maxChars?: number | undefined
+    }
+  | {
+      readonly kind: 'search'
+      readonly query: string
+      readonly regex?: boolean | undefined
+      readonly host?: string | undefined
+      readonly nativeId?: string | undefined
+      readonly scope?: SessionSearchScope | undefined
+      readonly limit?: number | undefined
+      readonly maxAgeHours?: number | undefined
+      readonly maxChars?: number | undefined
+    }
+
+export interface GladeSessionInspectRequestV1 {
+  readonly requestId: string
+  readonly targetMachineId: string
+  readonly op: SessionInspectOpV1
+  /** Self-asserted, audit-only metadata for agent readers; never trusted for auth. */
+  readonly requestedBy?: SessionTranscriptRequesterV1 | undefined
+  readonly requestedAt: string
+}
+
+export interface GladeSessionInspectResponseV1 {
+  readonly requestId: string
+  readonly machineId: string
+  readonly status: 'ok' | 'not_found' | 'refused' | 'error'
+  /** Inline inspection or search payload when <= 6 KiB. */
+  readonly result?: SessionInspectWirePayload | undefined
+  /** Gzipped JSON Board attachment when serialized payload > 6 KiB. */
+  readonly attachment?: GladeSessionTranscriptAttachment | undefined
+  readonly truncated?: boolean | undefined
+  readonly error?: string | undefined
+  readonly respondedAt: string
+}
+
+export function isValidSessionInspectHandle(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= MAX_SESSION_INSPECT_HANDLE_LENGTH &&
+    SESSION_INSPECT_HANDLE_RE.test(value)
+  )
+}
+
+export function isValidSessionInspectCursor(value: unknown): value is string {
+  if (typeof value !== 'string' || !SESSION_INSPECT_CURSOR_RE.test(value)) {
+    return false
+  }
+  if (value.startsWith('turn:')) {
+    const n = Number(value.slice(5))
+    return Number.isSafeInteger(n) && n >= 1
+  }
+  return true
+}
+
+export function parseSessionTurnRange(
+  raw: string,
+): { readonly start: number; readonly end: number } | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 48) return null
+  const parts = trimmed.split('..')
+  if (parts.length > 2) return null
+  const parsePos = (s: string): number | null => {
+    const t = s.trim()
+    if (!/^\d{1,12}$/.test(t)) return null
+    const n = Number(t)
+    return Number.isSafeInteger(n) && n >= 1 ? n : null
+  }
+  if (parts.length === 1) {
+    const n = parsePos(parts[0]!)
+    return n !== null ? { start: n, end: n } : null
+  }
+  const start = parsePos(parts[0]!)
+  const end = parsePos(parts[1]!)
+  if (start === null || end === null || end < start) return null
+  if (end - start + 1 > MAX_SESSION_INSPECT_TURN_SPAN) return null
+  return { start, end }
+}
 
 export type SessionShareMode = 'off' | 'summaries' | 'transcripts'
 
@@ -556,6 +898,15 @@ const VALID_TURN_ROLES = new Set<TranscriptTurnRole>([
   'activity',
   'work',
   'question',
+])
+
+const VALID_WORK_STEP_KINDS = new Set<WorkStepSummary['kind']>([
+  'focus',
+  'edit',
+  'read',
+  'command',
+  'subagent',
+  'tool',
 ])
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
@@ -1571,6 +1922,890 @@ export const gladeFocusDeckSchema = makeSchema<GladeFocusDeckV1>(
   },
 )
 
+function isNonNegInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0
+}
+
+function isPosInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1
+}
+
+function isInspectIncludeActivity(v: unknown): v is InspectIncludeActivity {
+  return v === 'summary' || v === 'full' || v === 'none'
+}
+
+function isSessionSearchScope(v: unknown): v is SessionSearchScope {
+  return v === 'prose' || v === 'tools' || v === 'errors' || v === 'all'
+}
+
+function validateSessionRefObj(v: unknown): SessionRef | null {
+  const o = asObj(v)
+  if (!o) return null
+  const machineId = reqBoundedStr(o, 'machineId', 1, 128)
+  const host = reqBoundedStr(o, 'host', 1, 64)
+  const nativeId = reqBoundedStr(o, 'nativeId', 1, 128)
+  if (!machineId || !host || !nativeId) return null
+  return { machineId, host, nativeId }
+}
+
+function validateInspectActivityStep(v: unknown): InspectActivityStep | null {
+  const o = asObj(v)
+  if (!o) return null
+  if (
+    typeof o.kind !== 'string' ||
+    !VALID_WORK_STEP_KINDS.has(o.kind as WorkStepSummary['kind'])
+  ) {
+    return null
+  }
+  if (typeof o.label !== 'string' || o.label.length > 1000) return null
+  if (
+    o.path !== undefined &&
+    (typeof o.path !== 'string' || o.path.length > 1000)
+  ) {
+    return null
+  }
+  if (
+    o.detail !== undefined &&
+    (typeof o.detail !== 'string' || o.detail.length > 16_000)
+  ) {
+    return null
+  }
+  if (o.failed !== undefined && typeof o.failed !== 'boolean') return null
+  if (
+    o.exitCode !== undefined &&
+    (typeof o.exitCode !== 'number' || !Number.isInteger(o.exitCode))
+  ) {
+    return null
+  }
+  if (o.handle !== undefined && !isValidSessionInspectHandle(o.handle)) {
+    return null
+  }
+  return {
+    kind: o.kind as WorkStepSummary['kind'],
+    label: o.label,
+    ...(typeof o.path === 'string' ? { path: o.path } : {}),
+    ...(typeof o.detail === 'string' ? { detail: o.detail } : {}),
+    ...(typeof o.failed === 'boolean' ? { failed: o.failed } : {}),
+    ...(typeof o.exitCode === 'number' ? { exitCode: o.exitCode } : {}),
+    ...(typeof o.handle === 'string' ? { handle: o.handle } : {}),
+  }
+}
+
+function validateInspectTurn(v: unknown): InspectTurn | null {
+  const o = asObj(v)
+  if (!o) return null
+  if (!isPosInt(o.turnNumber)) return null
+  if (
+    typeof o.role !== 'string' ||
+    !VALID_TURN_ROLES.has(o.role as TranscriptTurnRole)
+  ) {
+    return null
+  }
+  if (typeof o.author !== 'string' || o.author.length > 256) return null
+  if (typeof o.at !== 'string' || o.at.length > 64) return null
+  if (typeof o.text !== 'string' || o.text.length > 64_000) return null
+  if (
+    o.activitySummary !== undefined &&
+    (typeof o.activitySummary !== 'string' || o.activitySummary.length > 2000)
+  ) {
+    return null
+  }
+  let activity: InspectActivityStep[] | undefined
+  if (o.activity !== undefined) {
+    if (!Array.isArray(o.activity) || o.activity.length > 200) return null
+    activity = []
+    for (const step of o.activity) {
+      const valid = validateInspectActivityStep(step)
+      if (!valid) return null
+      activity.push(valid)
+    }
+  }
+  let handles: string[] | undefined
+  if (o.handles !== undefined) {
+    if (!Array.isArray(o.handles) || o.handles.length > 64) return null
+    handles = []
+    for (const h of o.handles) {
+      if (!isValidSessionInspectHandle(h)) return null
+      handles.push(h)
+    }
+  }
+  return {
+    turnNumber: o.turnNumber,
+    role: o.role as TranscriptTurnRole,
+    author: o.author,
+    at: o.at,
+    text: o.text,
+    ...(typeof o.activitySummary === 'string'
+      ? { activitySummary: o.activitySummary }
+      : {}),
+    ...(activity !== undefined ? { activity } : {}),
+    ...(handles !== undefined && handles.length > 0 ? { handles } : {}),
+  }
+}
+
+function validateInspectStats(v: unknown): InspectStats | null {
+  const o = asObj(v)
+  if (!o) return null
+  if (
+    !isNonNegInt(o.totalTurns) ||
+    !isNonNegInt(o.userPrompts) ||
+    !isNonNegInt(o.toolCalls) ||
+    !isNonNegInt(o.errorCount) ||
+    !isNonNegInt(o.checkpointCount) ||
+    !isNonNegInt(o.binaryAssetCount) ||
+    !isNonNegInt(o.sourceBytes)
+  ) {
+    return null
+  }
+  return {
+    totalTurns: o.totalTurns,
+    userPrompts: o.userPrompts,
+    toolCalls: o.toolCalls,
+    errorCount: o.errorCount,
+    checkpointCount: o.checkpointCount,
+    binaryAssetCount: o.binaryAssetCount,
+    sourceBytes: o.sourceBytes,
+  }
+}
+
+function validateInspectOutline(v: unknown): InspectOutline | null {
+  const o = asObj(v)
+  if (!o) return null
+  if (
+    !Array.isArray(o.prompts) ||
+    !Array.isArray(o.editedFiles) ||
+    !Array.isArray(o.errors) ||
+    !Array.isArray(o.checkpoints) ||
+    !Array.isArray(o.refs) ||
+    !Array.isArray(o.sidecars)
+  ) {
+    return null
+  }
+  if (
+    o.prompts.length > 100 ||
+    o.editedFiles.length > 100 ||
+    o.errors.length > 100 ||
+    o.checkpoints.length > 100 ||
+    o.refs.length > 200 ||
+    o.sidecars.length > 100
+  ) {
+    return null
+  }
+  const optNonNeg = (key: string): number | undefined | null => {
+    const val = o[key]
+    if (val === undefined) return undefined
+    return isNonNegInt(val) ? val : null
+  }
+  const omittedPrompts = optNonNeg('omittedPrompts')
+  const omittedEditedFiles = optNonNeg('omittedEditedFiles')
+  const omittedErrors = optNonNeg('omittedErrors')
+  const omittedCheckpoints = optNonNeg('omittedCheckpoints')
+  const omittedRefs = optNonNeg('omittedRefs')
+  if (
+    omittedPrompts === null ||
+    omittedEditedFiles === null ||
+    omittedErrors === null ||
+    omittedCheckpoints === null ||
+    omittedRefs === null
+  ) {
+    return null
+  }
+
+  const prompts: PromptLandmark[] = []
+  for (const item of o.prompts) {
+    const p = asObj(item)
+    if (
+      !p ||
+      !isPosInt(p.turn) ||
+      typeof p.at !== 'string' ||
+      p.at.length > 64 ||
+      typeof p.preview !== 'string' ||
+      p.preview.length > 2000
+    ) {
+      return null
+    }
+    prompts.push({ turn: p.turn, at: p.at, preview: p.preview })
+  }
+
+  const editedFiles: EditedFileLandmark[] = []
+  for (const item of o.editedFiles) {
+    const f = asObj(item)
+    if (
+      !f ||
+      typeof f.path !== 'string' ||
+      f.path.length === 0 ||
+      f.path.length > 1000 ||
+      !isPosInt(f.edits) ||
+      !isPosInt(f.lastTurn)
+    ) {
+      return null
+    }
+    editedFiles.push({ path: f.path, edits: f.edits, lastTurn: f.lastTurn })
+  }
+
+  const errors: ErrorLandmark[] = []
+  for (const item of o.errors) {
+    const e = asObj(item)
+    if (
+      !e ||
+      !isPosInt(e.turn) ||
+      typeof e.kind !== 'string' ||
+      e.kind.length > 256 ||
+      typeof e.preview !== 'string' ||
+      e.preview.length > 2000
+    ) {
+      return null
+    }
+    if (
+      e.exitCode !== undefined &&
+      (typeof e.exitCode !== 'number' || !Number.isInteger(e.exitCode))
+    ) {
+      return null
+    }
+    if (e.handle !== undefined && !isValidSessionInspectHandle(e.handle)) {
+      return null
+    }
+    errors.push({
+      turn: e.turn,
+      kind: e.kind,
+      ...(typeof e.exitCode === 'number' ? { exitCode: e.exitCode } : {}),
+      preview: e.preview,
+      ...(typeof e.handle === 'string' ? { handle: e.handle } : {}),
+    })
+  }
+
+  const checkpoints: CheckpointLandmark[] = []
+  for (const item of o.checkpoints) {
+    const c = asObj(item)
+    if (
+      !c ||
+      !isPosInt(c.turn) ||
+      typeof c.preview !== 'string' ||
+      c.preview.length > 2000
+    ) {
+      return null
+    }
+    if (c.handle !== undefined && !isValidSessionInspectHandle(c.handle)) {
+      return null
+    }
+    checkpoints.push({
+      turn: c.turn,
+      preview: c.preview,
+      ...(typeof c.handle === 'string' ? { handle: c.handle } : {}),
+    })
+  }
+
+  const refs: RefLandmark[] = []
+  for (const item of o.refs) {
+    const r = asObj(item)
+    if (
+      !r ||
+      typeof r.ref !== 'string' ||
+      r.ref.length === 0 ||
+      r.ref.length > 256 ||
+      !isPosInt(r.turn)
+    ) {
+      return null
+    }
+    refs.push({ ref: r.ref, turn: r.turn })
+  }
+
+  const sidecars: SidecarStub[] = []
+  for (const item of o.sidecars) {
+    const s = asObj(item)
+    if (
+      !s ||
+      !isValidSessionInspectHandle(s.handle) ||
+      typeof s.name !== 'string' ||
+      s.name.length === 0 ||
+      s.name.length > 256 ||
+      !isNonNegInt(s.bytes)
+    ) {
+      return null
+    }
+    sidecars.push({ handle: s.handle, name: s.name, bytes: s.bytes })
+  }
+
+  const assetsObj = asObj(o.assets)
+  if (
+    !assetsObj ||
+    !isNonNegInt(assetsObj.count) ||
+    !isNonNegInt(assetsObj.totalBytes)
+  ) {
+    return null
+  }
+  let recent: BinaryAssetStub[] | undefined
+  if (assetsObj.recent !== undefined) {
+    if (!Array.isArray(assetsObj.recent) || assetsObj.recent.length > 32) {
+      return null
+    }
+    recent = []
+    for (const item of assetsObj.recent) {
+      const a = asObj(item)
+      if (
+        !a ||
+        !isPosInt(a.turn) ||
+        typeof a.mimeType !== 'string' ||
+        a.mimeType.length > 128 ||
+        !isNonNegInt(a.bytes)
+      ) {
+        return null
+      }
+      recent.push({ turn: a.turn, mimeType: a.mimeType, bytes: a.bytes })
+    }
+  }
+
+  return {
+    prompts,
+    ...(omittedPrompts !== undefined && omittedPrompts > 0
+      ? { omittedPrompts }
+      : {}),
+    editedFiles,
+    ...(omittedEditedFiles !== undefined && omittedEditedFiles > 0
+      ? { omittedEditedFiles }
+      : {}),
+    errors,
+    ...(omittedErrors !== undefined && omittedErrors > 0
+      ? { omittedErrors }
+      : {}),
+    checkpoints,
+    ...(omittedCheckpoints !== undefined && omittedCheckpoints > 0
+      ? { omittedCheckpoints }
+      : {}),
+    refs,
+    ...(omittedRefs !== undefined && omittedRefs > 0 ? { omittedRefs } : {}),
+    sidecars,
+    assets: {
+      count: assetsObj.count,
+      totalBytes: assetsObj.totalBytes,
+      ...(recent !== undefined && recent.length > 0 ? { recent } : {}),
+    },
+  }
+}
+
+export function validateSessionInspectPayload(
+  v: unknown,
+  expectedKind?: SessionInspectOpV1['kind'],
+): SessionInspectWirePayload | null {
+  const o = asObj(v)
+  if (!o) return null
+  if (o.status !== 'ok' || o.untrusted !== true) return null
+  if (typeof o.truncated !== 'boolean') return null
+
+  // Search payload has no `mode` field; it has `hits`.
+  if (o.mode === undefined) {
+    if (expectedKind !== undefined && expectedKind !== 'search') return null
+    if (!Array.isArray(o.hits) || o.hits.length > MAX_SESSION_SEARCH_LIMIT) {
+      return null
+    }
+    const hits: SessionSearchHit[] = []
+    for (const item of o.hits) {
+      const h = asObj(item)
+      if (!h) return null
+      const source = validateSessionRefObj(h.source)
+      if (!source) return null
+      if (h.turn !== undefined && !isPosInt(h.turn)) return null
+      if (typeof h.field !== 'string' || h.field.length > 64) return null
+      if (typeof h.excerpt !== 'string' || h.excerpt.length > 8_000) {
+        return null
+      }
+      if (h.handle !== undefined && !isValidSessionInspectHandle(h.handle)) {
+        return null
+      }
+      hits.push({
+        source,
+        ...(typeof h.turn === 'number' ? { turn: h.turn } : {}),
+        field: h.field,
+        excerpt: h.excerpt,
+        ...(typeof h.handle === 'string' ? { handle: h.handle } : {}),
+      })
+    }
+    return {
+      status: 'ok',
+      untrusted: true,
+      truncated: o.truncated,
+      hits,
+    }
+  }
+
+  const source = validateSessionRefObj(o.source)
+  const updatedAt = reqBoundedStr(o, 'updatedAt', 1, 64)
+  if (!source || !updatedAt) return null
+
+  if (o.mode === 'orient') {
+    if (expectedKind !== undefined && expectedKind !== 'orient') return null
+    if (!isInspectIncludeActivity(o.includeActivity)) return null
+    const stats = validateInspectStats(o.stats)
+    const outline = validateInspectOutline(o.outline)
+    if (!stats || !outline) return null
+    if (!Array.isArray(o.tail) || o.tail.length > 100) return null
+    const tail: InspectTurn[] = []
+    for (const item of o.tail) {
+      const valid = validateInspectTurn(item)
+      if (!valid) return null
+      tail.push(valid)
+    }
+    if (typeof o.hasMore !== 'boolean') return null
+    if (
+      o.nextCursor !== undefined &&
+      !isValidSessionInspectCursor(o.nextCursor)
+    ) {
+      return null
+    }
+    return {
+      status: 'ok',
+      untrusted: true,
+      source,
+      mode: 'orient',
+      truncated: o.truncated,
+      updatedAt,
+      includeActivity: o.includeActivity,
+      stats,
+      outline,
+      tail,
+      hasMore: o.hasMore,
+      ...(typeof o.nextCursor === 'string' ? { nextCursor: o.nextCursor } : {}),
+    }
+  }
+
+  if (o.mode === 'turns' || o.mode === 'page') {
+    if (expectedKind !== undefined && expectedKind !== o.mode) return null
+    if (!isInspectIncludeActivity(o.includeActivity)) return null
+    if (!isNonNegInt(o.totalTurns)) return null
+    if (!Array.isArray(o.turns) || o.turns.length > 100) return null
+    const turns: InspectTurn[] = []
+    for (const item of o.turns) {
+      const valid = validateInspectTurn(item)
+      if (!valid) return null
+      turns.push(valid)
+    }
+    if (typeof o.hasMore !== 'boolean') return null
+    if (
+      o.nextCursor !== undefined &&
+      !isValidSessionInspectCursor(o.nextCursor)
+    ) {
+      return null
+    }
+    return {
+      status: 'ok',
+      untrusted: true,
+      source,
+      mode: o.mode,
+      truncated: o.truncated,
+      updatedAt,
+      includeActivity: o.includeActivity,
+      totalTurns: o.totalTurns,
+      turns,
+      hasMore: o.hasMore,
+      ...(typeof o.nextCursor === 'string' ? { nextCursor: o.nextCursor } : {}),
+    }
+  }
+
+  if (o.mode === 'handle') {
+    if (expectedKind !== undefined && expectedKind !== 'handle') return null
+    if (!isValidSessionInspectHandle(o.handle)) return null
+    if (
+      typeof o.kind !== 'string' ||
+      o.kind.length === 0 ||
+      o.kind.length > 32
+    ) {
+      return null
+    }
+    if (!isNonNegInt(o.totalChars) || !isNonNegInt(o.offsetChars)) return null
+    if (typeof o.hasMore !== 'boolean') return null
+    if (o.nextOffsetChars !== undefined && !isNonNegInt(o.nextOffsetChars)) {
+      return null
+    }
+    if (typeof o.content !== 'string' || o.content.length > 128_000) {
+      return null
+    }
+    return {
+      status: 'ok',
+      untrusted: true,
+      source,
+      mode: 'handle',
+      truncated: o.truncated,
+      updatedAt,
+      handle: o.handle,
+      kind: o.kind,
+      totalChars: o.totalChars,
+      offsetChars: o.offsetChars,
+      hasMore: o.hasMore,
+      ...(typeof o.nextOffsetChars === 'number'
+        ? { nextOffsetChars: o.nextOffsetChars }
+        : {}),
+      content: o.content,
+    }
+  }
+
+  return null
+}
+
+export function validateSessionInspectOp(
+  v: unknown,
+): SessionInspectOpV1 | string {
+  const o = asObj(v)
+  if (!o || typeof o.kind !== 'string') {
+    return 'op must be an object with a valid kind.'
+  }
+
+  const parseMaxChars = (): number | undefined | null => {
+    if (o.maxChars === undefined) return undefined
+    if (
+      typeof o.maxChars !== 'number' ||
+      !Number.isInteger(o.maxChars) ||
+      o.maxChars < MIN_SESSION_INSPECT_MAX_CHARS ||
+      o.maxChars > MAX_SESSION_INSPECT_MAX_CHARS
+    ) {
+      return null
+    }
+    return o.maxChars
+  }
+
+  const maxChars = parseMaxChars()
+  if (maxChars === null) {
+    return `op.maxChars must be an integer between ${MIN_SESSION_INSPECT_MAX_CHARS} and ${MAX_SESSION_INSPECT_MAX_CHARS}.`
+  }
+
+  if (o.kind === 'search') {
+    if (
+      typeof o.query !== 'string' ||
+      o.query.trim().length === 0 ||
+      o.query.length > MAX_SESSION_SEARCH_QUERY_CHARS
+    ) {
+      return `search op requires non-empty query <= ${MAX_SESSION_SEARCH_QUERY_CHARS} chars.`
+    }
+    if (o.regex !== undefined && typeof o.regex !== 'boolean') {
+      return 'search op.regex must be a boolean.'
+    }
+    const host =
+      o.host !== undefined ? reqBoundedStr(o, 'host', 1, 64) : undefined
+    if (o.host !== undefined && !host) {
+      return 'search op.host must be 1..64 chars.'
+    }
+    const nativeId =
+      o.nativeId !== undefined
+        ? reqBoundedStr(o, 'nativeId', 1, 128)
+        : undefined
+    if (o.nativeId !== undefined && !nativeId) {
+      return 'search op.nativeId must be 1..128 chars.'
+    }
+    if (o.scope !== undefined && !isSessionSearchScope(o.scope)) {
+      return 'search op.scope must be prose, tools, errors, or all.'
+    }
+    if (
+      o.limit !== undefined &&
+      (typeof o.limit !== 'number' ||
+        !Number.isInteger(o.limit) ||
+        o.limit < 1 ||
+        o.limit > MAX_SESSION_SEARCH_LIMIT)
+    ) {
+      return `search op.limit must be an integer between 1 and ${MAX_SESSION_SEARCH_LIMIT}.`
+    }
+    if (
+      o.maxAgeHours !== undefined &&
+      (typeof o.maxAgeHours !== 'number' ||
+        !Number.isFinite(o.maxAgeHours) ||
+        o.maxAgeHours < 1 ||
+        o.maxAgeHours > MAX_SESSION_SEARCH_MAX_AGE_HOURS)
+    ) {
+      return `search op.maxAgeHours must be between 1 and ${MAX_SESSION_SEARCH_MAX_AGE_HOURS}.`
+    }
+    return {
+      kind: 'search',
+      query: o.query,
+      ...(typeof o.regex === 'boolean' ? { regex: o.regex } : {}),
+      ...(host ? { host } : {}),
+      ...(nativeId ? { nativeId } : {}),
+      ...(o.scope !== undefined ? { scope: o.scope } : {}),
+      ...(typeof o.limit === 'number' ? { limit: o.limit } : {}),
+      ...(typeof o.maxAgeHours === 'number'
+        ? { maxAgeHours: o.maxAgeHours }
+        : {}),
+      ...(maxChars !== undefined ? { maxChars } : {}),
+    }
+  }
+
+  const host = reqBoundedStr(o, 'host', 1, 64)
+  const nativeId = reqBoundedStr(o, 'nativeId', 1, 128)
+  if (!host || !nativeId) {
+    return `${o.kind} op requires bounded host and nativeId.`
+  }
+
+  if (o.kind === 'handle') {
+    if (!isValidSessionInspectHandle(o.handle)) {
+      return 'handle op requires a syntactically valid handle token.'
+    }
+    if (o.offsetChars !== undefined && !isNonNegInt(o.offsetChars)) {
+      return 'handle op.offsetChars must be a non-negative integer.'
+    }
+    return {
+      kind: 'handle',
+      host,
+      nativeId,
+      handle: o.handle,
+      ...(typeof o.offsetChars === 'number'
+        ? { offsetChars: o.offsetChars }
+        : {}),
+      ...(maxChars !== undefined ? { maxChars } : {}),
+    }
+  }
+
+  if (
+    o.includeActivity !== undefined &&
+    !isInspectIncludeActivity(o.includeActivity)
+  ) {
+    return 'op.includeActivity must be summary, full, or none.'
+  }
+
+  if (o.kind === 'orient') {
+    if (
+      o.limit !== undefined &&
+      (typeof o.limit !== 'number' ||
+        !Number.isInteger(o.limit) ||
+        o.limit < 1 ||
+        o.limit > 100)
+    ) {
+      return 'orient op.limit must be an integer between 1 and 100.'
+    }
+    return {
+      kind: 'orient',
+      host,
+      nativeId,
+      ...(typeof o.limit === 'number' ? { limit: o.limit } : {}),
+      ...(o.includeActivity !== undefined
+        ? { includeActivity: o.includeActivity }
+        : {}),
+      ...(maxChars !== undefined ? { maxChars } : {}),
+    }
+  }
+
+  if (o.kind === 'turns') {
+    if (
+      typeof o.turns !== 'string' ||
+      parseSessionTurnRange(o.turns) === null
+    ) {
+      return 'turns op requires a valid 1-based turn or range (max span 100).'
+    }
+    return {
+      kind: 'turns',
+      host,
+      nativeId,
+      turns: o.turns.trim(),
+      ...(o.includeActivity !== undefined
+        ? { includeActivity: o.includeActivity }
+        : {}),
+      ...(maxChars !== undefined ? { maxChars } : {}),
+    }
+  }
+
+  if (o.kind === 'page') {
+    if (!isValidSessionInspectCursor(o.before)) {
+      return 'page op requires a valid before cursor.'
+    }
+    if (
+      o.limit !== undefined &&
+      (typeof o.limit !== 'number' ||
+        !Number.isInteger(o.limit) ||
+        o.limit < 1 ||
+        o.limit > 100)
+    ) {
+      return 'page op.limit must be an integer between 1 and 100.'
+    }
+    return {
+      kind: 'page',
+      host,
+      nativeId,
+      before: o.before,
+      ...(typeof o.limit === 'number' ? { limit: o.limit } : {}),
+      ...(o.includeActivity !== undefined
+        ? { includeActivity: o.includeActivity }
+        : {}),
+      ...(maxChars !== undefined ? { maxChars } : {}),
+    }
+  }
+
+  return 'op.kind must be orient, turns, page, handle, or search.'
+}
+
+export const gladeSessionInspectRequestSchema =
+  makeSchema<GladeSessionInspectRequestV1>(
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['requestId', 'targetMachineId', 'op', 'requestedAt'],
+      properties: {
+        requestId: { type: 'string', minLength: 4, maxLength: 128 },
+        targetMachineId: { type: 'string', minLength: 1, maxLength: 128 },
+        op: { type: 'object' },
+        requestedBy: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['kind'],
+          properties: {
+            kind: { type: 'string', enum: ['agent'] },
+            host: { type: 'string', minLength: 1, maxLength: 64 },
+            machineId: { type: 'string', minLength: 1, maxLength: 128 },
+            sessionId: { type: 'string', minLength: 1, maxLength: 128 },
+          },
+        },
+        requestedAt: { type: 'string', minLength: 10, maxLength: 64 },
+      },
+    },
+    (input) => {
+      const o = asObj(input)
+      if (!o) return 'Expected glade.session-inspect-request@1 object.'
+      const requestId = reqBoundedStr(o, 'requestId', 4, 128)
+      const targetMachineId = reqBoundedStr(o, 'targetMachineId', 1, 128)
+      const requestedAt = reqBoundedStr(o, 'requestedAt', 10, 64)
+      if (!requestId || !targetMachineId || !requestedAt) {
+        return 'Missing or out-of-bounds required session inspect request fields.'
+      }
+      const op = validateSessionInspectOp(o.op)
+      if (typeof op === 'string') return op
+      let requestedBy: SessionTranscriptRequesterV1 | undefined
+      if (o.requestedBy !== undefined) {
+        const rb = asObj(o.requestedBy)
+        if (!rb || rb.kind !== 'agent') {
+          return 'requestedBy must be an object with kind "agent".'
+        }
+        const rbHost =
+          rb.host !== undefined ? reqBoundedStr(rb, 'host', 1, 64) : undefined
+        if (rb.host !== undefined && !rbHost) {
+          return 'requestedBy.host must be 1..64 chars.'
+        }
+        const rbMachine =
+          rb.machineId !== undefined
+            ? reqBoundedStr(rb, 'machineId', 1, 128)
+            : undefined
+        if (rb.machineId !== undefined && !rbMachine) {
+          return 'requestedBy.machineId must be 1..128 chars.'
+        }
+        const rbSession =
+          rb.sessionId !== undefined
+            ? reqBoundedStr(rb, 'sessionId', 1, 128)
+            : undefined
+        if (rb.sessionId !== undefined && !rbSession) {
+          return 'requestedBy.sessionId must be 1..128 chars.'
+        }
+        requestedBy = {
+          kind: 'agent',
+          ...(rbHost ? { host: rbHost } : {}),
+          ...(rbMachine ? { machineId: rbMachine } : {}),
+          ...(rbSession ? { sessionId: rbSession } : {}),
+        }
+      }
+      return {
+        requestId,
+        targetMachineId,
+        op,
+        ...(requestedBy ? { requestedBy } : {}),
+        requestedAt,
+      }
+    },
+  )
+
+export const gladeSessionInspectResponseSchema =
+  makeSchema<GladeSessionInspectResponseV1>(
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['requestId', 'machineId', 'status', 'respondedAt'],
+      properties: {
+        requestId: { type: 'string', minLength: 4, maxLength: 128 },
+        machineId: { type: 'string', minLength: 1, maxLength: 128 },
+        status: {
+          type: 'string',
+          enum: ['ok', 'not_found', 'refused', 'error'],
+        },
+        result: { type: 'object' },
+        attachment: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'id',
+            'encoding',
+            'sha256',
+            'compressedBytes',
+            'uncompressedBytes',
+          ],
+          properties: {
+            id: { type: 'string', minLength: 1, maxLength: 256 },
+            encoding: { type: 'string', enum: ['gzip+json'] },
+            sha256: { type: 'string', minLength: 64, maxLength: 64 },
+            compressedBytes: {
+              type: 'integer',
+              minimum: 1,
+              maximum: MAX_SESSION_ATTACHMENT_COMPRESSED_BYTES,
+            },
+            uncompressedBytes: {
+              type: 'integer',
+              minimum: 1,
+              maximum: MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES,
+            },
+          },
+        },
+        truncated: { type: 'boolean' },
+        error: { type: 'string', maxLength: 1000 },
+        respondedAt: { type: 'string', minLength: 10, maxLength: 64 },
+      },
+    },
+    (input) => {
+      const o = asObj(input)
+      if (!o) return 'Expected glade.session-inspect-response@1 object.'
+      const requestId = reqBoundedStr(o, 'requestId', 4, 128)
+      const machineId = reqBoundedStr(o, 'machineId', 1, 128)
+      const respondedAt = reqBoundedStr(o, 'respondedAt', 10, 64)
+      const status = o.status
+      if (!requestId || !machineId || !respondedAt) {
+        return 'Missing or out-of-bounds required session inspect response fields.'
+      }
+      if (
+        status !== 'ok' &&
+        status !== 'not_found' &&
+        status !== 'refused' &&
+        status !== 'error'
+      ) {
+        return 'Invalid status in session inspect response.'
+      }
+      let result: SessionInspectWirePayload | undefined
+      if (o.result !== undefined) {
+        const validated = validateSessionInspectPayload(o.result)
+        if (!validated) {
+          return 'Invalid inline session inspect payload.'
+        }
+        result = validated
+      }
+      let attachment: GladeSessionTranscriptAttachment | undefined
+      if (o.attachment !== undefined) {
+        const validated = validateTranscriptAttachment(o.attachment)
+        if (!validated) {
+          return 'Invalid session inspect attachment metadata.'
+        }
+        attachment = validated
+      }
+      if (o.truncated !== undefined && typeof o.truncated !== 'boolean') {
+        return 'truncated must be a boolean.'
+      }
+      if (
+        o.error !== undefined &&
+        (typeof o.error !== 'string' || o.error.length > 1000)
+      ) {
+        return 'error must be a string <= 1000 chars.'
+      }
+      return {
+        requestId,
+        machineId,
+        status,
+        ...(result !== undefined ? { result } : {}),
+        ...(attachment !== undefined ? { attachment } : {}),
+        ...(typeof o.truncated === 'boolean' ? { truncated: o.truncated } : {}),
+        ...(typeof o.error === 'string' ? { error: o.error } : {}),
+        respondedAt,
+      }
+    },
+  )
+
 export const gladeSessionsProtocol = defineProtocol({
   name: 'glade',
   version: 1,
@@ -1591,6 +2826,18 @@ export const gladeSessionsProtocol = defineProtocol({
       schema: gladeSessionTranscriptPageSchema,
       description:
         'Paginated normalized transcript reply (inline JSON or gzip Board attachment).',
+      noSync: true,
+    },
+    'session-inspect-request': {
+      schema: gladeSessionInspectRequestSchema,
+      description:
+        'Owner-authenticated non-linear session inspection or single-machine search request (RFC 0012).',
+      noSync: true,
+    },
+    'session-inspect-response': {
+      schema: gladeSessionInspectResponseSchema,
+      description:
+        'Bounded non-linear session inspection or search reply (inline JSON or gzip Board attachment).',
       noSync: true,
     },
     'session-triage': {
