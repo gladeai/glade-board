@@ -39,16 +39,27 @@ export function isColdStartPredecessor(assignment: GladeAssignmentV1): boolean {
   return assignment.predecessor?.mode === 'cold_start'
 }
 
+export interface FormatAssignmentPromptOptions {
+  readonly desktopMcpServerName?: string | undefined
+}
+
 /**
  * Format the prompt delivered to a colleague runner. When `predecessor.mode === 'cold_start'`,
  * prepends an explicit cold-continuation header and any coordinator-supplied
- * `coldContextDigest` ahead of `assignment.brief.summary`.
+ * `coldContextDigest` ahead of `assignment.brief.summary`. When a per-attempt
+ * desktop MCP server is attached, appends concise guidance directing browser
+ * verification through `glade-desktop` rather than raw Chrome/Playwright or
+ * OS-level GUI automation.
  */
 export function formatAssignmentPrompt(
   assignment: GladeAssignmentV1,
   artifactLines: string,
+  options?: FormatAssignmentPromptOptions,
 ): string {
-  const base = `${assignment.brief.summary}${artifactLines}\n`
+  const desktopGuidance = options?.desktopMcpServerName
+    ? `\n\n[Browser access: The \`${options.desktopMcpServerName}\` MCP server is attached for this attempt. If this task needs browser inspection, interaction, or screenshots, call \`desktop_request(kind: "expand", addOrigins: [...], reason: "...")\` first, use its \`browser_*\` tools, and call \`desktop_cancel({ scope: "grant" })\` when done. Do not launch Chrome, Chromium, or Playwright directly from the shell or use OS-level GUI automation.]`
+    : ''
+  const base = `${assignment.brief.summary}${artifactLines}${desktopGuidance}\n`
   if (!isColdStartPredecessor(assignment) || !assignment.predecessor) {
     return base
   }
@@ -60,7 +71,9 @@ export function formatAssignmentPrompt(
   if (digest) {
     sections.push(`Prior round digest:\n${digest}`)
   }
-  sections.push(`Follow-up brief:\n${assignment.brief.summary}${artifactLines}`)
+  sections.push(
+    `Follow-up brief:\n${assignment.brief.summary}${artifactLines}${desktopGuidance}`,
+  )
   return `${sections.join('\n\n')}\n`
 }
 

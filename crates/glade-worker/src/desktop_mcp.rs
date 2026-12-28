@@ -84,6 +84,9 @@ pub fn verify_codex_desktop_mcp_config() -> HarnessVerification {
     for kv in cfg.codex_config_overrides() {
         cmd.arg("-c").arg(kv);
     }
+    for kv in crate::codex::codex_delegated_desktop_isolation_overrides(Path::new("")) {
+        cmd.arg("-c").arg(kv);
+    }
     cmd.args(["--strict-config", "exec", "--help"]);
     cmd.stdin(Stdio::null());
     match cmd.output() {

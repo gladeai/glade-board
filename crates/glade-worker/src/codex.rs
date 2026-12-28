@@ -209,6 +209,9 @@ pub fn run(
     ) {
         cmd.arg("-c").arg(override_kv);
     }
+    for override_kv in codex_delegated_desktop_isolation_overrides(&effective_home) {
+        cmd.arg("-c").arg(override_kv);
+    }
     if let Some(mcp) = &desktop_mcp {
         for override_kv in mcp.codex_config_overrides() {
             cmd.arg("-c").arg(override_kv);
@@ -972,12 +975,108 @@ fn dispose_codex_session(
     }))
 }
 
+const CODEX_COMPETING_DESKTOP_FEATURES: &[&str] = &[
+    "computer_use",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "in_app_browser",
+];
+
+const CODEX_COMPETING_DESKTOP_PLUGINS: &[&str] = &[
+    "unified-computer-use@openai-bundled",
+    "computer-use@openai-bundled",
+    "browser@openai-bundled",
+    "chrome@openai-bundled",
+];
+
+const CODEX_COMPETING_DESKTOP_MCP_SERVERS: &[&str] = &["node_repl", "cua_repl", "computer-use"];
+
+fn codex_config_key_segment(name: &str) -> String {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        name.to_owned()
+    } else {
+        crate::desktop_mcp::toml_basic_string(name)
+    }
+}
+
+/// Emit `-c` overrides that disable Codex's built-in OS-level Computer Use and
+/// native browser plugins/servers on delegated background worker turns so
+/// workers never hijack desktop focus or bypass `glade-desktop`'s origin fence.
+///
+/// Plugin keys are emitted unquoted because `codex -c` splits dotted key paths
+/// literally without TOML-unquoting quoted segments. Competing `[mcp_servers]`
+/// entries (`node_repl`, `cua_repl`, `computer-use`) are only disabled when
+/// present in `codex_home/config.toml`, because defining a partial
+/// `[mcp_servers.<name>]` table without `command`/`url` fails Codex bootstrap
+/// config validation.
+pub(crate) fn codex_delegated_desktop_isolation_overrides(codex_home: &Path) -> Vec<String> {
+    let mut overrides = Vec::new();
+    for feature in CODEX_COMPETING_DESKTOP_FEATURES {
+        overrides.push(format!("features.{feature}=false"));
+    }
+    for plugin in CODEX_COMPETING_DESKTOP_PLUGINS {
+        overrides.push(format!("plugins.{plugin}.enabled=false"));
+    }
+
+    let config_path = codex_home.join("config.toml");
+    let raw = match fs::read_to_string(&config_path) {
+        Ok(text) => text,
+        Err(_) => return overrides,
+    };
+    let parsed: toml::Value = match toml::from_str(&raw) {
+        Ok(val) => val,
+        Err(_) => return overrides,
+    };
+
+    if let Some(plugins) = parsed.get("plugins").and_then(|v| v.as_table()) {
+        for (name, val) in plugins {
+            if CODEX_COMPETING_DESKTOP_PLUGINS.contains(&name.as_str()) {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if !(lower.contains("computer-use") || lower.contains("visible-browser")) {
+                continue;
+            }
+            if name.contains('.') || name.chars().any(char::is_whitespace) {
+                continue;
+            }
+            let explicitly_disabled = val
+                .as_table()
+                .and_then(|t| t.get("enabled"))
+                .and_then(|v| v.as_bool())
+                == Some(false);
+            if !explicitly_disabled {
+                overrides.push(format!("plugins.{name}.enabled=false"));
+            }
+        }
+    }
+
+    if let Some(servers) = parsed.get("mcp_servers").and_then(|v| v.as_table()) {
+        for name in CODEX_COMPETING_DESKTOP_MCP_SERVERS {
+            if servers.contains_key(*name) {
+                overrides.push(format!(
+                    "mcp_servers.{}.enabled=false",
+                    codex_config_key_segment(name)
+                ));
+            }
+        }
+    }
+
+    overrides
+}
+
 /// Emit `-c mcp_servers.<name>.env_vars=[..., "GLADE_DELEGATED_WORKER"]`
 /// overrides for every existing stdio MCP server in `codex_home/config.toml`
-/// (skipping any server managed by `desktop_mcp`). Because Codex only forwards
-/// env vars explicitly listed in `env_vars` to stdio MCP servers, this ensures
-/// `GLADE_DELEGATED_WORKER=1` reaches user-configured `glade-board mcp`
-/// servers during delegated worker turns without defining nonexistent tables.
+/// (skipping any server managed by `desktop_mcp` or disabled by desktop
+/// isolation). Because Codex only forwards env vars explicitly listed in
+/// `env_vars` to stdio MCP servers, this ensures `GLADE_DELEGATED_WORKER=1`
+/// reaches user-configured `glade-board mcp` servers during delegated worker
+/// turns without defining nonexistent tables.
 pub(crate) fn codex_delegated_mcp_env_overrides(
     codex_home: &Path,
     skip_server: Option<&str>,
@@ -996,7 +1095,9 @@ pub(crate) fn codex_delegated_mcp_env_overrides(
     };
     let mut overrides = Vec::new();
     for (name, val) in servers {
-        if skip_server.is_some_and(|s| s == name) {
+        if skip_server.is_some_and(|s| s == name)
+            || CODEX_COMPETING_DESKTOP_MCP_SERVERS.contains(&name.as_str())
+        {
             continue;
         }
         let Some(table) = val.as_table() else {
@@ -1018,15 +1119,7 @@ pub(crate) fn codex_delegated_mcp_env_overrides(
         if !vars.iter().any(|v| v == "GLADE_DELEGATED_WORKER") {
             vars.push("GLADE_DELEGATED_WORKER".into());
         }
-        let key_segment = if !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            name.clone()
-        } else {
-            crate::desktop_mcp::toml_basic_string(name)
-        };
+        let key_segment = codex_config_key_segment(name);
         overrides.push(format!(
             "mcp_servers.{key_segment}.env_vars={}",
             crate::desktop_mcp::toml_string_array(&vars)
@@ -1207,5 +1300,61 @@ args = ["desktop-shim"]
                     .to_string()
             ]
         );
+    }
+
+    #[test]
+    fn codex_delegated_desktop_isolation_disables_cua_without_inventing_missing_mcp_tables() {
+        let empty = tempdir().unwrap();
+        let empty_overrides = codex_delegated_desktop_isolation_overrides(empty.path());
+        assert!(empty_overrides.contains(&"features.computer_use=false".to_string()));
+        assert!(empty_overrides.contains(&"features.browser_use=false".to_string()));
+        assert!(
+            empty_overrides
+                .contains(&"plugins.unified-computer-use@openai-bundled.enabled=false".to_string())
+        );
+        assert!(
+            !empty_overrides
+                .iter()
+                .any(|kv| kv.starts_with("mcp_servers.")),
+            "must not emit partial mcp_servers tables when absent from config.toml"
+        );
+
+        let configured = tempdir().unwrap();
+        fs::write(
+            configured.path().join("config.toml"),
+            r#"
+[plugins."unified-computer-use@openai-bundled"]
+enabled = true
+
+[plugins."visible-browser-lab@visible-browser-lab-release"]
+enabled = true
+
+[plugins."wycats@wycats"]
+enabled = true
+
+[mcp_servers.node_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+
+[mcp_servers.glade-board]
+command = "glade-board"
+args = ["mcp"]
+"#,
+        )
+        .unwrap();
+
+        let overrides = codex_delegated_desktop_isolation_overrides(configured.path());
+        assert!(
+            overrides.contains(
+                &"plugins.visible-browser-lab@visible-browser-lab-release.enabled=false".to_string()
+            )
+        );
+        assert!(!overrides.iter().any(|kv| kv.contains("wycats@wycats")));
+        assert!(overrides.contains(&"mcp_servers.node_repl.enabled=false".to_string()));
+        assert!(!overrides.iter().any(|kv| kv.contains("mcp_servers.cua_repl")));
+
+        let env_overrides =
+            codex_delegated_mcp_env_overrides(configured.path(), Some("glade-desktop"));
+        assert!(!env_overrides.iter().any(|kv| kv.contains("node_repl")));
+        assert!(env_overrides.iter().any(|kv| kv.contains("glade-board")));
     }
 }

@@ -555,7 +555,9 @@ export function createAgentDelegationExecutor(
         : ''
       await writeFile(
         taskFile,
-        formatAssignmentPrompt(assignment, artifactLines),
+        formatAssignmentPrompt(assignment, artifactLines, {
+          desktopMcpServerName: request.desktopMcp?.serverName,
+        }),
         { mode: 0o600 },
       )
 
@@ -715,6 +717,7 @@ export function createAgentDelegationExecutor(
           codexResume,
           nativeWarmResumeDir,
           desktopMcpPath,
+          desktopMcpServerName: request.desktopMcp?.serverName,
           env,
           signal,
           onProviderDegraded: options.onProviderDegraded,

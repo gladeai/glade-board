@@ -69,6 +69,7 @@ export interface AdapterTurnContext {
   readonly codexResume?: CodexResume | undefined
   readonly nativeWarmResumeDir?: string | undefined
   readonly desktopMcpPath?: string | undefined
+  readonly desktopMcpServerName?: string | undefined
   readonly env: NodeJS.ProcessEnv
   readonly signal: AbortSignal
   readonly onProviderDegraded?:
@@ -221,6 +222,7 @@ const ahpAdapter: ProviderBackendAdapter = {
       artifactLines: ctx.artifactLines,
       workspace: ctx.workspace,
       desktopMcpPath: ctx.desktopMcpPath,
+      desktopMcpServerName: ctx.desktopMcpServerName,
       env: ctx.env,
       signal: ctx.signal,
       onProviderDegraded: ctx.onProviderDegraded,
