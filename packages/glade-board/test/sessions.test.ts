@@ -2039,4 +2039,95 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
     )
     assert.equal(isDelegatedWorkerEnv({}), false)
   })
+
+  it('publishes and reads owner-scoped glade.focus-deck@1 snapshots with revision precedence', async () => {
+    const messages: Array<{
+      id: string
+      createdAt: string
+      editedAt: null
+      from: null
+      by: { actor: string; principal: string; profile: null }
+      blocks: Array<{ schema: string; version: number; data: unknown }>
+    }> = []
+    const postedChannels: string[] = []
+    const mockBoard = {
+      async me() {
+        return {
+          actor: 'user:owner',
+          principal: 'user:owner',
+          kind: 'person',
+          profile: null,
+        }
+      },
+      async post(channel: string, input: { text: string; noSync?: boolean }) {
+        assert.equal(input.noSync, true)
+        postedChannels.push(channel)
+        const match = input.text.match(/```[^\n]*\n([\s\S]+?)\n```/)
+        const data = JSON.parse(match![1]!) as unknown
+        messages.unshift({
+          id: `m_fd_${messages.length + 1}`,
+          createdAt: new Date(
+            Date.now() + messages.length * 1000,
+          ).toISOString(),
+          editedAt: null,
+          from: null,
+          by: { actor: 'user:owner', principal: 'user:owner', profile: null },
+          blocks: [{ schema: 'glade.focus-deck', version: 1, data }],
+        })
+        return { id: messages[0]!.id }
+      },
+      channel() {
+        return {
+          async messages() {
+            return { messages }
+          },
+        }
+      },
+    } as unknown as VercelBoard
+
+    const bridge = createBoardSessionBridge(mockBoard)
+    assert.equal(await bridge.readFocusDeck!(), null)
+
+    await bridge.publishFocusDeck!({
+      revision: 2,
+      visions: [{ id: 'v1', title: 'Unified Console' }],
+      clusters: [
+        {
+          id: 'c1',
+          title: 'Console & Broker',
+          cognitiveFrame: 'Keep scanning calm.',
+          visionIds: ['v1'],
+          projectKeys: ['gladeai/glade-board', 'gladeai/workbench'],
+          domain: 'personal',
+          state: 'active',
+          lastActiveAt: '2026-12-27T18:00:00.000Z',
+          updatedAt: '2026-12-27T18:00:00.000Z',
+        },
+      ],
+      clusterAssignments: { 'vscode-copilot:s1': 'c1' },
+      watchpoints: [],
+      updatedAt: '2026-12-27T18:00:00.000Z',
+      updatedByMachineId: 'mac:Local',
+    })
+
+    // Older revision posted afterwards must not overwrite higher revision.
+    await bridge.publishFocusDeck!({
+      revision: 1,
+      visions: [],
+      clusters: [],
+      clusterAssignments: {},
+      watchpoints: [],
+      updatedAt: '2026-12-27T17:00:00.000Z',
+      updatedByMachineId: 'win:Desktop',
+    })
+
+    assert.deepEqual(postedChannels, [
+      'sessions/focus-deck',
+      'sessions/focus-deck',
+    ])
+    const latest = await bridge.readFocusDeck!()
+    assert.equal(latest?.revision, 2)
+    assert.equal(latest?.clusters[0]?.id, 'c1')
+    assert.equal(latest?.clusterAssignments['vscode-copilot:s1'], 'c1')
+  })
 })
