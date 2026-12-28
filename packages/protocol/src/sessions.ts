@@ -352,6 +352,7 @@ export function paginateLocalTranscriptTurns(
 export const SESSIONS_PRESENCE_CHANNEL = 'sessions/presence' as const
 export const SESSIONS_RPC_CHANNEL = 'sessions/rpc' as const
 export const SESSIONS_TRIAGE_CHANNEL = 'sessions/triage' as const
+export const SESSIONS_FOCUS_DECK_CHANNEL = 'sessions/focus-deck' as const
 
 export const GLADE_SESSIONS_SCHEMA = 'glade.sessions@1' as const
 export const GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA =
@@ -359,6 +360,7 @@ export const GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA =
 export const GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA =
   'glade.session-transcript-page@1' as const
 export const GLADE_SESSION_TRIAGE_SCHEMA = 'glade.session-triage@1' as const
+export const GLADE_FOCUS_DECK_SCHEMA = 'glade.focus-deck@1' as const
 
 export type SessionShareMode = 'off' | 'summaries' | 'transcripts'
 
@@ -431,6 +433,63 @@ export interface GladeSessionTriageV1 {
   readonly archived: boolean
   readonly archivedAtUpdatedAt: string
   readonly recordedAt: string
+}
+
+export type FocusClusterDomain = 'work' | 'personal' | 'dual' | 'meta'
+export type FocusClusterState = 'active' | 'cooled' | 'parked'
+export type WatchpointKind = 'pr_event' | 'date' | 'note'
+
+export interface FocusVision {
+  readonly id: string
+  readonly title: string
+  readonly thesis?: string | undefined
+}
+
+export interface FocusClusterExoAnchor {
+  readonly projectKey: string
+  readonly entityId: string
+}
+
+export interface FocusCluster {
+  readonly id: string
+  readonly title: string
+  readonly cognitiveFrame: string
+  readonly visionIds: readonly string[]
+  readonly projectKeys: readonly string[]
+  readonly domain: FocusClusterDomain
+  readonly state: FocusClusterState
+  readonly lastActiveAt: string
+  readonly exoAnchors?: readonly FocusClusterExoAnchor[] | undefined
+  readonly updatedAt: string
+}
+
+export type ClusterAssignments = Readonly<Record<string, string>>
+
+export interface WorkstreamWatchpoint {
+  readonly id: string
+  readonly workstreamKey: string
+  readonly clusterId?: string | undefined
+  readonly kind: WatchpointKind
+  readonly label: string
+  readonly prRef?: string | undefined
+  readonly wakeAt?: string | undefined
+  readonly createdAt: string
+  readonly firedAt?: string | undefined
+  readonly firedReason?: string | undefined
+}
+
+/**
+ * Owner-scoped portable Focus Deck state synced via `sessions/focus-deck` (`noSync: true`).
+ * Machine-local workspace file paths (`*.code-workspace`) are intentionally excluded.
+ */
+export interface GladeFocusDeckV1 {
+  readonly revision: number
+  readonly visions: readonly FocusVision[]
+  readonly clusters: readonly FocusCluster[]
+  readonly clusterAssignments: ClusterAssignments
+  readonly watchpoints: readonly WorkstreamWatchpoint[]
+  readonly updatedAt: string
+  readonly updatedByMachineId?: string | undefined
 }
 
 function makeSchema<T>(
@@ -1240,6 +1299,278 @@ export const gladeSessionTriageSchema = makeSchema<GladeSessionTriageV1>(
   },
 )
 
+const VALID_FOCUS_CLUSTER_DOMAINS = new Set<FocusClusterDomain>([
+  'work',
+  'personal',
+  'dual',
+  'meta',
+])
+
+const VALID_FOCUS_CLUSTER_STATES = new Set<FocusClusterState>([
+  'active',
+  'cooled',
+  'parked',
+])
+
+const VALID_WATCHPOINT_KINDS = new Set<WatchpointKind>([
+  'pr_event',
+  'date',
+  'note',
+])
+
+export const gladeFocusDeckSchema = makeSchema<GladeFocusDeckV1>(
+  {
+    type: 'object',
+    additionalProperties: false,
+    required: [
+      'revision',
+      'visions',
+      'clusters',
+      'clusterAssignments',
+      'watchpoints',
+      'updatedAt',
+    ],
+    properties: {
+      revision: { type: 'integer', minimum: 0 },
+      visions: { type: 'array', maxItems: 12, items: { type: 'object' } },
+      clusters: { type: 'array', maxItems: 32, items: { type: 'object' } },
+      clusterAssignments: { type: 'object' },
+      watchpoints: { type: 'array', maxItems: 100, items: { type: 'object' } },
+      updatedAt: { type: 'string', minLength: 10, maxLength: 64 },
+      updatedByMachineId: { type: 'string', minLength: 1, maxLength: 128 },
+    },
+  },
+  (input) => {
+    const o = asObj(input)
+    if (!o) return 'Expected glade.focus-deck@1 object.'
+    const revision = o.revision
+    if (
+      typeof revision !== 'number' ||
+      !Number.isInteger(revision) ||
+      revision < 0
+    ) {
+      return 'revision must be a non-negative integer.'
+    }
+    const updatedAt = reqBoundedStr(o, 'updatedAt', 10, 64)
+    if (!updatedAt) return 'updatedAt is required (10..64 chars).'
+    const updatedByMachineId =
+      o.updatedByMachineId !== undefined
+        ? reqBoundedStr(o, 'updatedByMachineId', 1, 128)
+        : undefined
+    if (o.updatedByMachineId !== undefined && !updatedByMachineId) {
+      return 'updatedByMachineId must be 1..128 chars.'
+    }
+    if (!Array.isArray(o.visions) || o.visions.length > 12) {
+      return 'visions must be an array of at most 12 entries.'
+    }
+    const visions: FocusVision[] = []
+    for (const v of o.visions) {
+      const vo = asObj(v)
+      if (!vo) return 'Each vision must be an object.'
+      const id = reqBoundedStr(vo, 'id', 1, 64)
+      const title = reqBoundedStr(vo, 'title', 1, 120)
+      if (!id || !title) return 'Each vision requires id and title.'
+      if (
+        vo.thesis !== undefined &&
+        (typeof vo.thesis !== 'string' || vo.thesis.length > 500)
+      ) {
+        return 'vision.thesis must be a string <= 500 chars.'
+      }
+      visions.push({
+        id,
+        title,
+        ...(typeof vo.thesis === 'string' ? { thesis: vo.thesis } : {}),
+      })
+    }
+
+    if (!Array.isArray(o.clusters) || o.clusters.length > 32) {
+      return 'clusters must be an array of at most 32 entries.'
+    }
+    const clusters: FocusCluster[] = []
+    for (const c of o.clusters) {
+      const co = asObj(c)
+      if (!co) return 'Each cluster must be an object.'
+      if ('workspaceFilePath' in co && co.workspaceFilePath !== undefined) {
+        return 'Machine-local workspaceFilePath is forbidden on wire glade.focus-deck@1.'
+      }
+      const id = reqBoundedStr(co, 'id', 1, 64)
+      const title = reqBoundedStr(co, 'title', 1, 120)
+      const lastActiveAt = reqBoundedStr(co, 'lastActiveAt', 10, 64)
+      const cUpdatedAt = reqBoundedStr(co, 'updatedAt', 10, 64)
+      if (!id || !title || !lastActiveAt || !cUpdatedAt) {
+        return 'Each cluster requires id, title, lastActiveAt, and updatedAt.'
+      }
+      if (
+        typeof co.cognitiveFrame !== 'string' ||
+        co.cognitiveFrame.length > 600
+      ) {
+        return 'cluster.cognitiveFrame must be a string <= 600 chars.'
+      }
+      if (
+        typeof co.domain !== 'string' ||
+        !VALID_FOCUS_CLUSTER_DOMAINS.has(co.domain as FocusClusterDomain)
+      ) {
+        return 'cluster.domain must be work, personal, dual, or meta.'
+      }
+      if (
+        typeof co.state !== 'string' ||
+        !VALID_FOCUS_CLUSTER_STATES.has(co.state as FocusClusterState)
+      ) {
+        return 'cluster.state must be active, cooled, or parked.'
+      }
+      if (
+        !Array.isArray(co.visionIds) ||
+        co.visionIds.length > 4 ||
+        !co.visionIds.every(
+          (vid) =>
+            typeof vid === 'string' &&
+            vid.trim().length > 0 &&
+            vid.length <= 64,
+        )
+      ) {
+        return 'cluster.visionIds must be an array of up to 4 vision IDs.'
+      }
+      if (
+        !Array.isArray(co.projectKeys) ||
+        co.projectKeys.length > 32 ||
+        !co.projectKeys.every(
+          (pk) =>
+            typeof pk === 'string' && pk.trim().length > 0 && pk.length <= 160,
+        )
+      ) {
+        return 'cluster.projectKeys must be an array of up to 32 project keys.'
+      }
+      let exoAnchors: FocusClusterExoAnchor[] | undefined
+      if (co.exoAnchors !== undefined) {
+        if (!Array.isArray(co.exoAnchors) || co.exoAnchors.length > 24) {
+          return 'cluster.exoAnchors must be an array of at most 24 anchors.'
+        }
+        exoAnchors = []
+        for (const a of co.exoAnchors) {
+          const ao = asObj(a)
+          if (!ao) return 'Each exoAnchor must be an object.'
+          const projectKey = reqBoundedStr(ao, 'projectKey', 1, 160)
+          const entityId = reqBoundedStr(ao, 'entityId', 1, 128)
+          if (!projectKey || !entityId) {
+            return 'Each exoAnchor requires projectKey and entityId.'
+          }
+          exoAnchors.push({ projectKey, entityId })
+        }
+      }
+      clusters.push({
+        id,
+        title,
+        cognitiveFrame: co.cognitiveFrame,
+        visionIds: [...co.visionIds],
+        projectKeys: [...co.projectKeys],
+        domain: co.domain as FocusClusterDomain,
+        state: co.state as FocusClusterState,
+        lastActiveAt,
+        ...(exoAnchors !== undefined ? { exoAnchors } : {}),
+        updatedAt: cUpdatedAt,
+      })
+    }
+
+    const rawAssignments = asObj(o.clusterAssignments)
+    if (!rawAssignments) return 'clusterAssignments must be an object.'
+    const assignmentEntries = Object.entries(rawAssignments)
+    if (assignmentEntries.length > 400) {
+      return 'clusterAssignments exceeds max 400 entries.'
+    }
+    const clusterAssignments: Record<string, string> = {}
+    for (const [k, v] of assignmentEntries) {
+      if (
+        k.trim().length === 0 ||
+        k.length > 160 ||
+        typeof v !== 'string' ||
+        v.trim().length === 0 ||
+        v.length > 64
+      ) {
+        return 'clusterAssignments must map bounded keys (<=160) to cluster IDs (<=64).'
+      }
+      clusterAssignments[k] = v
+    }
+
+    if (!Array.isArray(o.watchpoints) || o.watchpoints.length > 100) {
+      return 'watchpoints must be an array of at most 100 entries.'
+    }
+    const watchpoints: WorkstreamWatchpoint[] = []
+    for (const wp of o.watchpoints) {
+      const wo = asObj(wp)
+      if (!wo) return 'Each watchpoint must be an object.'
+      const id = reqBoundedStr(wo, 'id', 1, 64)
+      const workstreamKey = reqBoundedStr(wo, 'workstreamKey', 1, 160)
+      const label = reqBoundedStr(wo, 'label', 1, 240)
+      const createdAt = reqBoundedStr(wo, 'createdAt', 10, 64)
+      if (!id || !workstreamKey || !label || !createdAt) {
+        return 'Each watchpoint requires id, workstreamKey, label, and createdAt.'
+      }
+      if (
+        typeof wo.kind !== 'string' ||
+        !VALID_WATCHPOINT_KINDS.has(wo.kind as WatchpointKind)
+      ) {
+        return 'watchpoint.kind must be pr_event, date, or note.'
+      }
+      const clusterId =
+        wo.clusterId !== undefined
+          ? reqBoundedStr(wo, 'clusterId', 1, 64)
+          : undefined
+      if (wo.clusterId !== undefined && !clusterId) {
+        return 'watchpoint.clusterId must be 1..64 chars.'
+      }
+      const prRef =
+        wo.prRef !== undefined ? reqBoundedStr(wo, 'prRef', 1, 160) : undefined
+      if (wo.prRef !== undefined && !prRef) {
+        return 'watchpoint.prRef must be 1..160 chars.'
+      }
+      const wakeAt =
+        wo.wakeAt !== undefined
+          ? reqBoundedStr(wo, 'wakeAt', 10, 64)
+          : undefined
+      if (wo.wakeAt !== undefined && !wakeAt) {
+        return 'watchpoint.wakeAt must be 10..64 chars.'
+      }
+      const firedAt =
+        wo.firedAt !== undefined
+          ? reqBoundedStr(wo, 'firedAt', 10, 64)
+          : undefined
+      if (wo.firedAt !== undefined && !firedAt) {
+        return 'watchpoint.firedAt must be 10..64 chars.'
+      }
+      if (
+        wo.firedReason !== undefined &&
+        (typeof wo.firedReason !== 'string' || wo.firedReason.length > 240)
+      ) {
+        return 'watchpoint.firedReason must be <= 240 chars.'
+      }
+      watchpoints.push({
+        id,
+        workstreamKey,
+        ...(clusterId ? { clusterId } : {}),
+        kind: wo.kind as WatchpointKind,
+        label,
+        ...(prRef ? { prRef } : {}),
+        ...(wakeAt ? { wakeAt } : {}),
+        createdAt,
+        ...(firedAt ? { firedAt } : {}),
+        ...(typeof wo.firedReason === 'string'
+          ? { firedReason: wo.firedReason }
+          : {}),
+      })
+    }
+
+    return {
+      revision,
+      visions,
+      clusters,
+      clusterAssignments,
+      watchpoints,
+      updatedAt,
+      ...(updatedByMachineId ? { updatedByMachineId } : {}),
+    }
+  },
+)
+
 export const gladeSessionsProtocol = defineProtocol({
   name: 'glade',
   version: 1,
@@ -1266,6 +1597,12 @@ export const gladeSessionsProtocol = defineProtocol({
       schema: gladeSessionTriageSchema,
       description:
         'Owner-scoped cross-machine archive/restore triage state for interactive sessions.',
+      noSync: true,
+    },
+    'focus-deck': {
+      schema: gladeFocusDeckSchema,
+      description:
+        'Owner-scoped cross-machine Focus Deck state (visions, clusters, assignments, and watchpoints; local paths excluded).',
       noSync: true,
     },
   },

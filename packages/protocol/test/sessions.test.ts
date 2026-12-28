@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  gladeFocusDeckSchema,
   gladeSessionsFrameSchema,
   gladeSessionTranscriptPageSchema,
   gladeSessionTranscriptRequestSchema,
@@ -94,8 +95,9 @@ describe('protocol/sessions', () => {
     assert.equal(bad.status, 'error')
   })
 
-  it('exports all four session schemas and rejects local metadata on wire frames', () => {
+  it('exports all five session schemas and rejects local metadata on wire frames', () => {
     assert.deepEqual(SESSION_BOARD_SCHEMAS.map((s) => s.schema).sort(), [
+      'glade.focus-deck@1',
       'glade.session-transcript-page@1',
       'glade.session-transcript-request@1',
       'glade.session-triage@1',
@@ -143,6 +145,74 @@ describe('protocol/sessions', () => {
       recordedAt: '2026-12-17T00:01:00.000Z',
     })
     assert.equal('issues' in okTriage, false)
+
+    const okDeck = gladeFocusDeckSchema['~standard'].validate({
+      revision: 3,
+      visions: [
+        {
+          id: 'v-console',
+          title: 'Unified Local Agent Console',
+          thesis: 'Converge scanning and durable framing.',
+        },
+      ],
+      clusters: [
+        {
+          id: 'c-console',
+          title: 'Console & Broker',
+          cognitiveFrame: 'Verify live UX on workbench.localhost.',
+          visionIds: ['v-console'],
+          projectKeys: ['gladeai/glade-board', 'gladeai/workbench'],
+          domain: 'personal',
+          state: 'active',
+          lastActiveAt: '2026-12-27T18:00:00.000Z',
+          updatedAt: '2026-12-27T18:00:00.000Z',
+        },
+      ],
+      clusterAssignments: {
+        'vscode-copilot:sess-1': 'c-console',
+      },
+      watchpoints: [
+        {
+          id: 'wp-1',
+          workstreamKey: 'vscode-copilot:sess-1',
+          clusterId: 'c-console',
+          kind: 'pr_event',
+          label: 'Wait for PR #71 green',
+          prRef: 'gladeai/glade-board#71',
+          createdAt: '2026-12-27T18:00:00.000Z',
+        },
+      ],
+      updatedAt: '2026-12-27T18:00:00.000Z',
+      updatedByMachineId: 'mac:Studio',
+    })
+    assert.equal('issues' in okDeck, false)
+
+    const badDeckWithLocalPath = gladeFocusDeckSchema['~standard'].validate({
+      revision: 1,
+      visions: [],
+      clusters: [
+        {
+          id: 'c-leak',
+          title: 'Leak',
+          cognitiveFrame: '',
+          visionIds: [],
+          projectKeys: [],
+          workspaceFilePath: '/workspace/secret.code-workspace',
+          domain: 'personal',
+          state: 'active',
+          lastActiveAt: '2026-12-27T18:00:00.000Z',
+          updatedAt: '2026-12-27T18:00:00.000Z',
+        },
+      ],
+      clusterAssignments: {},
+      watchpoints: [],
+      updatedAt: '2026-12-27T18:00:00.000Z',
+    })
+    assert.ok(
+      'issues' in badDeckWithLocalPath &&
+        badDeckWithLocalPath.issues &&
+        badDeckWithLocalPath.issues.length > 0,
+    )
   })
 
   it('validates and preserves additive Stage 1 originKind, lineage, and turn metrics on glade.sessions@1', () => {

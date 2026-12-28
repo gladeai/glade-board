@@ -5,10 +5,12 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 import type { Board as VercelBoard } from '@vercel/board'
 import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
 import {
+  GLADE_FOCUS_DECK_SCHEMA,
   GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA,
   GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA,
   GLADE_SESSION_TRIAGE_SCHEMA,
   GLADE_SESSIONS_SCHEMA,
+  gladeFocusDeckSchema,
   gladeSessionsFrameSchema,
   gladeSessionTranscriptPageSchema,
   gladeSessionTranscriptRequestSchema,
@@ -17,11 +19,14 @@ import {
   MAX_SESSION_ATTACHMENT_UNCOMPRESSED_BYTES,
   minSessionShareMode,
   redactSessionSummaryForWire,
+  SESSION_BOARD_SCHEMAS,
   SESSION_READER_PROFILE,
+  SESSIONS_FOCUS_DECK_CHANNEL,
   SESSIONS_PRESENCE_CHANNEL,
   SESSIONS_RPC_CHANNEL,
   SESSIONS_TRIAGE_CHANNEL,
   validateTranscriptPage,
+  type GladeFocusDeckV1,
   type GladeSessionsV1,
   type GladeSessionTranscriptPageV1,
   type GladeSessionTranscriptRequestV1,
@@ -608,6 +613,10 @@ export interface RemoteSessionBridge {
     readonly limit?: number | undefined
   }): Promise<ReadonlyMap<string, GladeSessionTriageV1>>
   publishTriage?(entry: GladeSessionTriageV1): Promise<void>
+  readFocusDeck?(options?: {
+    readonly limit?: number | undefined
+  }): Promise<GladeFocusDeckV1 | null>
+  publishFocusDeck?(deck: GladeFocusDeckV1): Promise<void>
 }
 
 export interface CreateSessionRegistryOptions extends LocalSessionsWorkerOptions {
@@ -1407,6 +1416,81 @@ export function createBoardSessionBridge(
         text: formatBoardBlock(GLADE_SESSION_TRIAGE_SCHEMA, entry),
         noSync: true,
       })
+    },
+
+    async readFocusDeck(opts?: { readonly limit?: number | undefined }) {
+      const nowMs = Date.now()
+      const messages = await readOwnerChannelRecords(
+        raw,
+        SESSIONS_FOCUS_DECK_CHANNEL,
+        { limit: opts?.limit ?? 30 },
+      )
+      let latest: {
+        readonly createdMs: number
+        readonly data: GladeFocusDeckV1
+      } | null = null
+      for (const msg of messages) {
+        const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
+        if (createdMs === null) continue
+        const data = extractValidatedBlockData(
+          msg,
+          'glade.focus-deck',
+          gladeFocusDeckSchema,
+        )
+        if (!data) continue
+        if (
+          !latest ||
+          data.revision > latest.data.revision ||
+          (data.revision === latest.data.revision &&
+            createdMs > latest.createdMs)
+        ) {
+          latest = { createdMs, data }
+        }
+      }
+      return latest?.data ?? null
+    },
+
+    async publishFocusDeck(deck: GladeFocusDeckV1) {
+      const validated = gladeFocusDeckSchema['~standard'].validate(deck)
+      if (validated instanceof Promise) {
+        throw new Error('Unexpected async focus-deck schema validation.')
+      }
+      if ('issues' in validated && validated.issues) {
+        throw new Error(
+          `Invalid glade.focus-deck@1 payload: ${validated.issues.map((i) => i.message).join('; ')}`,
+        )
+      }
+      const postDeck = () =>
+        raw.post(SESSIONS_FOCUS_DECK_CHANNEL, {
+          text: formatBoardBlock(GLADE_FOCUS_DECK_SCHEMA, validated.value),
+          noSync: true,
+        })
+      try {
+        await postDeck()
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? (err as { code?: unknown }).code
+            : undefined
+        if (code !== 'schema_not_found') throw err
+        const def = SESSION_BOARD_SCHEMAS.find(
+          (s) => s.schema === GLADE_FOCUS_DECK_SCHEMA,
+        )
+        if (!def) throw err
+        const idx = def.schema.lastIndexOf('@')
+        try {
+          await raw.createSchema({
+            name: def.schema.slice(0, idx),
+            version: Number(def.schema.slice(idx + 1)),
+            description: def.description,
+            schema: def.jsonSchema as Record<string, unknown>,
+          })
+        } catch (regErr) {
+          const msg = regErr instanceof Error ? regErr.message : String(regErr)
+          if (!msg.includes('already registered')) throw regErr
+        }
+        await postDeck()
+      }
     },
   }
 }
