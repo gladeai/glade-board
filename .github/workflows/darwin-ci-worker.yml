@@ -1,0 +1,88 @@
+name: macOS CI Worker
+
+run-name: "macOS CI worker (${{ inputs.runner }}) [${{ inputs.token }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Hosted macOS runner label'
+        required: true
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+      sha:
+        description: '40-character commit SHA to verify'
+        required: true
+        type: string
+      token:
+        description: 'Hedge correlation token (<pairId>:<runner>)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  verify:
+    name: Verify (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Validate dispatch inputs
+        shell: bash
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_RUNNER: ${{ inputs.runner }}
+        run: |
+          if [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid commit SHA: $INPUT_SHA"
+            exit 1
+          fi
+          case "$INPUT_RUNNER" in
+            macos-15|macos-15-intel) ;;
+            *)
+              echo "::error::Unsupported macOS runner label: $INPUT_RUNNER"
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout target commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Build and test Rust workspace
+        run: cargo nextest run --workspace --no-fail-fast
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript packages
+        run: pnpm build
+
+      - name: Run TypeScript tests
+        run: pnpm test
