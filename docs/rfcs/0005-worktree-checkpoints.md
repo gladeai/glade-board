@@ -8,7 +8,7 @@ stage: recommended
 
 This RFC adds `workspaceMode: 'worktree'` and Board-attached thin Git bundle checkpoints across `@gladeai/glade-board-protocol` (re-exported at `@gladeai/glade-board/protocol`), `@gladeai/glade-board`, and the native `glade-worker` engine.
 
-The worker runtime, never the sandboxed LLM, owns Git preparation and snapshotting. Before a turn starts, `glade-worker` materializes an isolated detached worktree from a supervisor-owned bare cache clone at a pinned `project.revision` (applying any inbound `--dirty` bundle). After the turn finishes, it exports changed files as a thin Git bundle (`base..snap`) attached to the verdict alongside a readable diffstat and file manifest.
+The worker runtime owns Git preparation and snapshotting. Before a turn starts, `glade-worker` materializes a standalone, detached repository in the attempt directory at the exact base commit, including any inbound `--dirty` checkpoint. After the turn finishes, it exports the final working files as a thin Git bundle (`base..snap`) attached to the verdict alongside a readable diffstat and file manifest.
 
 Explicit `glade-board fetch <thread>` and `glade-board publish <thread> [--pr]` commands then let any machine import or promote a reviewed checkpoint to a remote branch without auto-pushing unreviewed code to public repositories. For the current normative specification, see [Board Mediation canon](../canon/board-mediation.md).
 
@@ -22,17 +22,19 @@ Automatically pushing draft `glade/*` branches to `origin` on every turn is unsa
 
 Separating **private checkpoint transport** (Board attachments) from **explicit publication** (`glade-board publish`) lets sandboxed workers edit files safely while keeping GitHub history and credentials under host control.
 
+The original materializer checked out files from the bare cache into a directory with no `.git`. A repository script that called `git ls-files` could no longer enumerate its inputs, and an editor could no longer show the worker's diff. Giving the attempt its own object database and index lets both tools work inside the sandbox. The host can still checkpoint the result using only the final files and the base commit it selected.
+
 ## Guide-Level Explanation
 
-### The worker edits files; `glade-worker` owns Git
+### The attempt owns its local repository and the host owns its checkpoint
 
-A delegated code task moves through three stages, with Git isolated entirely inside `glade-worker`:
+A delegated code task moves through three stages.
 
 ![Runtime-managed worktrees and thin Git bundle checkpoints: glade-worker prepares an isolated detached worktree from a bare cache clone, exports hardened thin Git bundles onto Board verdicts, and lets any machine fetch locally or explicitly publish to origin across multi-round checkpoint chains](assets/0005-worktree-checkpoints.svg)
 
-In the **prepare** stage, the caller requests `workspaceMode: 'worktree'`, optionally pins `project.revision` to an exact Git commit OID, and may attach uncommitted local edits with `--dirty`. On the receiving machine, `glade-worker` updates a supervisor-owned bare cache clone, checks out a detached worktree for this attempt (applying any inbound bundle), and starts the colleague inside that directory.
+In the **prepare** stage, the caller requests `workspaceMode: 'worktree'`, optionally pins `project.revision` to an exact Git commit OID, and may attach uncommitted local edits with `--dirty`. On the receiving machine, `glade-worker` updates a supervisor-owned bare cache clone, imports any inbound checkpoint, and creates a standalone detached repository at the resulting exact base OID. The attempt has a real `.git/` directory with no remote or hooks and no shared object storage with the cache. Commands such as `git ls-files`, `git diff`, and `git status`, as well as IDE source-control features, can therefore see the repository and its changes without access to the host cache.
 
-In the **checkpoint** stage, once the colleague finishes, `glade-worker` builds a synthetic snapshot commit using a temporary `GIT_INDEX_FILE` (`git read-tree`, `git add -A`, `git commit-tree`) without touching the operator's primary checkout. If files changed, it exports a thin Git bundle (`base..snap`), attaches it to the `glade.verdict@1` reply, and appends a readable diffstat and file manifest to the verdict summary.
+In the **checkpoint** stage, the host seeds its temporary index from the base in the external bare cache (`git read-tree`) and stages the final working files (`git add -A`). A colleague can commit an edit and then revise it again. The checkpoint contains the final revision in a single synthetic commit whose parent is the base (`git commit-tree`). If the tree changed, the host exports a thin Git bundle (`base..snap`), attaches it to the `glade.verdict@1` reply, and appends a readable diffstat and file manifest to the verdict summary.
 
 In the **consume or promote** stage, any machine with a checkout of the project can inspect the result locally or publish it explicitly to `origin`:
 
@@ -53,7 +55,7 @@ glade-board publish msg_01abc... --branch feat/retry-backoff --pr
 
 The **checkpoint chain** (`base -> input -> r1 -> r2`) is the source of truth instead of any single machine's disk directory. Each attempt runs in an ephemeral detached worktree rebuilt from `project.revision` plus any predecessor checkpoint, so Round 2 continues even after the original checkout moves on or across linked follow-up threads (see [RFC 0007](0007-read-to-settle-and-delegation-provenance.md)).
 
-Attempt worktrees are removed automatically when a turn finishes. They are retained only on `uncertain` or aborted turns so a live harness process is never stripped of its working directory.
+Attempt worktrees and their host sessions can remain warm across follow-up rounds and are reaped after settlement or expiry. Cold continuations reconstruct the checkpoint chain. The standalone repository replaces the earlier `.git`-free checkout described in RFC 0009. Its retention and cleanup rules still apply. [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) and [resource lifecycle canon](../canon/resource-lifecycle.md).
 
 ## Reference-Level Explanation
 
@@ -135,11 +137,15 @@ All Git worktree operations execute in the native Rust engine (`crates/glade-wor
 | Boundary | Enforced behavior |
 | --- | --- |
 | **Bare cache clone** | Per-project bare clones live under `<glade-board-root>/git-cache/<slug>.git`, outside the worker's writable sandbox. The primary checkout is never modified during worker execution. |
-| **Attempt worktrees** | Detached checkouts live under `<glade-board-root>/worktrees/` on Unix and `%LOCALAPPDATA%\gbw` on Windows (avoiding `MAX_PATH` failures). Removed on completion unless retained for an `uncertain` or aborted turn. |
-| **Hardened Git flags** | Every `glade-worker` Git invocation uses explicit `--git-dir` / `--work-tree` with `-c core.hooksPath=/dev/null` (`NUL` on Windows), `-c core.fsmonitor=false`, `-c core.longpaths=true`, and `-c core.autocrlf=false`. |
+| **Attempt worktrees** | Detached standalone repositories live under `<glade-board-root>/worktrees/` on Unix and `%LOCALAPPDATA%\gbw` on Windows (avoiding `MAX_PATH` failures). Each has a disposable real `.git/`, no remote or hooks, and no shared inodes, object alternates, or cache pointer. Retention follows the resource lifecycle. |
+| **Hardened Git configuration** | The attempt repository sets `core.hooksPath=/dev/null` (`NUL` on Windows), `core.fsmonitor=false`, `core.longpaths=true`, and `core.autocrlf=false`. Host Git operations also apply these settings. |
 | **Secret file guard** | Hard-refuses inbound and outbound bundles containing `.env`, `.env.*`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `.pem`, `.p12`, `.pfx`, or `.key`. |
 | **Bundle size guard** | Hard-refuses bundles exceeding `4 MiB` (`4 * 1024 * 1024` bytes). Outbound worker refusals emit a `failed` verdict (`error: 'checkpoint_export_failed'`) with the refusal details and hold in `awaiting_review`. |
 | **Publication policy** | `glade-board publish` is strictly explicit (never run on turn completion) and honors `[projects.*].publish` in `targets.toml`. |
+
+For a bare cache of at most 64 MiB, materialization copies its objects with `--no-hardlinks`, preserving the available history. If the cache itself borrows objects through alternates, Git transfers full history for the selected commit into the attempt's own object store. For a larger cache, it materializes only the selected commit and its tree. Git records that commit in `.git/shallow`, so `git log` initially shows one commit with the original OID.
+
+Export runs `git --git-dir <bare> --work-tree <attempt> add -A` with a host-owned temporary index. Git skips the top-level `.git/`. A nested repository, such as one created by a test, can stage as a gitlink (mode `160000`), which records only the nested commit ID. The host refuses that entry unless the same path was already a gitlink in the base tree.
 
 Per-project publication policy in `targets.toml` defaults to `"on-request"` and can disable remote pushes completely:
 
@@ -178,7 +184,7 @@ Passing `dirty` (`--dirty`) snapshots tracked modifications, non-ignored untrack
 
 ## Drawbacks
 
-Fresh detached worktrees start cold, without `node_modules`, `.env`, or local build caches. Pure code-editing and lightweight unit-test turns are fast, while heavy builds or browser suites may require dependency installation inside the attempt worktree.
+Fresh detached worktrees consume separate object storage and start cold, without `node_modules`, `.env`, or local build caches. Pure code-editing and lightweight unit-test turns are fast, while heavy builds or browser suites may require dependency installation inside the attempt worktree.
 
 Thin `.bundle` files are opaque binary attachments that cannot be read directly in a web view. To mitigate this, the worker appends a readable checkpoint block (commit/base OIDs, file manifest, diffstat, and `glade-board fetch` command) to the verdict summary so reviewers can inspect scope before fetching.
 
@@ -200,7 +206,7 @@ Asking the model to run `git worktree`, `git fetch`, and `git push` breaks insid
 
 ## Prior Art
 
-This design builds directly on Git's native `git bundle` and `git worktree` primitives, paired with `@vercel/board` message attachments (`upload` / `download`) and fenced task leases ([RFC 0003](0003-board-mediation-and-delegation.md)).
+This design builds directly on Git's native repository and `git bundle` primitives, paired with `@vercel/board` message attachments (`upload` / `download`) and fenced task leases ([RFC 0003](0003-board-mediation-and-delegation.md)).
 
 ## Unresolved Questions
 

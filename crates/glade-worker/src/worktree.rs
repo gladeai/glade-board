@@ -22,6 +22,8 @@ use std::{
 /// Maximum v1 checkpoint bundle size accepted for Board attachment upload (4 MiB).
 pub const MAX_CHECKPOINT_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
 
+const MAX_FULL_ATTEMPT_CLONE_BYTES: u64 = 64 * 1024 * 1024;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
@@ -212,6 +214,15 @@ fn run_hardened_git_with_options(
     extra_env: &[(&str, &str)],
     disable_autocrlf: bool,
 ) -> Result<String, String> {
+    let mut cmd = hardened_git_command(disable_autocrlf);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.envs(extra_env.iter().copied());
+    git_output(cmd, args)
+}
+
+fn hardened_git_command(disable_autocrlf: bool) -> Command {
     let mut cmd = Command::new("git");
     cmd.args([
         "-c",
@@ -224,13 +235,33 @@ fn run_hardened_git_with_options(
     if disable_autocrlf {
         cmd.args(["-c", "core.autocrlf=false"]);
     }
+    cmd
+}
+
+/// Prevent inherited Git paths from redirecting commands out of the attempt.
+fn attempt_git_command() -> Command {
+    let mut cmd = hardened_git_command(true);
+    for (key, _) in env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
+fn run_attempt_setup_git(args: &[&str]) -> Result<String, String> {
+    let mut cmd = attempt_git_command();
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", NULL_HOOKS_PATH);
+    git_output(cmd, args)
+}
+
+fn git_output(mut cmd: Command, args: &[&str]) -> Result<String, String> {
     cmd.args(args);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
     let output = cmd
         .output()
         .map_err(|e| format!("failed to spawn git: {e}"))?;
@@ -460,9 +491,128 @@ pub struct MaterializeInput<'a> {
     pub pin_ref: Option<&'a str>,
 }
 
-/// Materialize a fresh hookless, `.git`-free worktree at `base_commit` (or HEAD),
-/// optionally verifying and unbundling a prior checkpoint bundle or multi-hop
-/// ancestor checkpoint chain.
+fn materialize_attempt_dir(input: &MaterializeInput<'_>) -> Result<PathBuf, String> {
+    if let Some(explicit_dir) = input.attempt_dir {
+        if let Some(parent) = explicit_dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_private(parent)?;
+        }
+        Ok(explicit_dir.to_path_buf())
+    } else if let (Some(glade_root), Some(attempt_key)) = (input.glade_root, input.attempt_key) {
+        let wt_root = resolve_worktree_root(glade_root);
+        create_dir_private(&wt_root)?;
+        Ok(wt_root.join(attempt_dir_name(attempt_key)))
+    } else {
+        Err("supply --attempt-dir <dir> (or --glade-root <dir> and --attempt-key <key>)".into())
+    }
+}
+
+fn cache_fits_full_attempt_clone(bare_dir: &Path) -> Result<bool, String> {
+    let mut remaining = MAX_FULL_ATTEMPT_CLONE_BYTES;
+    let mut directories = vec![bare_dir.to_path_buf()];
+    while let Some(dir) = directories.pop() {
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("cannot read cache {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("cannot inspect cache {}: {e}", dir.display()))?;
+            let metadata = entry.metadata().map_err(|e| {
+                format!("cannot inspect cache entry {}: {e}", entry.path().display())
+            })?;
+            if metadata.is_dir() {
+                directories.push(entry.path());
+            } else if let Some(bytes) = remaining.checked_sub(metadata.len()) {
+                remaining = bytes;
+            } else {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn seed_attempt_repository(bare_dir: &Path, worktree_dir: &Path, oid: &str) -> Result<(), String> {
+    let bare_path = std::path::absolute(bare_dir)
+        .map_err(|e| format!("cannot resolve cache path {}: {e}", bare_dir.display()))?;
+    let bare = path_str(&bare_path)?;
+    let attempt = path_str(worktree_dir)?;
+    let full_clone = cache_fits_full_attempt_clone(bare_dir)?;
+    if full_clone {
+        // Use Git transport when a cache borrows objects so clone never writes an
+        // alternate into the attempt. Otherwise copy the object files directly.
+        let object_info = bare_dir.join("objects/info");
+        let clone_mode = if object_info.join("alternates").exists()
+            || object_info.join("http-alternates").exists()
+        {
+            "--no-local"
+        } else {
+            "--no-hardlinks"
+        };
+        run_attempt_setup_git(&[
+            "-c",
+            "core.logAllRefUpdates=false",
+            "clone",
+            "--quiet",
+            clone_mode,
+            "--no-checkout",
+            "--template=",
+            "--origin=origin",
+            "--",
+            bare,
+            attempt,
+        ])?;
+        run_attempt_setup_git(&["-C", attempt, "remote", "remove", "origin"])?;
+    } else {
+        let format =
+            run_attempt_setup_git(&["--git-dir", bare, "rev-parse", "--show-object-format"])?;
+        run_attempt_setup_git(&[
+            "init",
+            "--quiet",
+            "--template=",
+            &format!("--object-format={format}"),
+            "--",
+            attempt,
+        ])?;
+    }
+
+    // A transport clone copies advertised history. Fetch an unadvertised checkpoint
+    // explicitly if it was not included.
+    if !full_clone || run_attempt_setup_git(&["-C", attempt, "cat-file", "-e", oid]).is_err() {
+        let mut args = vec![
+            "-C",
+            attempt,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+        ];
+        if !full_clone {
+            args.push("--depth=1");
+        }
+        args.extend(["--", bare, oid]);
+        run_attempt_setup_git(&args)?;
+    }
+
+    for (key, value) in [
+        ("core.hooksPath", NULL_HOOKS_PATH),
+        ("core.fsmonitor", "false"),
+        ("core.longpaths", "true"),
+        ("core.autocrlf", "false"),
+    ] {
+        run_attempt_setup_git(&["-C", attempt, "config", "--local", key, value])?;
+    }
+    Ok(())
+}
+
+fn cache_has_commit(bare: &str, rev: &str) -> bool {
+    run_hardened_git(&["--git-dir", bare, "cat-file", "-t", "--", rev], None, &[])
+        .is_ok_and(|kind| kind == "commit")
+}
+
+/// Materialize a fresh hookless repository with a detached HEAD at `base_commit`
+/// (or the source HEAD), optionally verifying and applying a checkpoint chain.
 pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<MaterializedWorktree, String> {
     if let Some(pin_ref) = input.pin_ref {
         validate_checkpoint_pin_ref(pin_ref)?;
@@ -470,6 +620,7 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
     let bare_dir = resolve_bare_dir(input.project, input.cache_dir, input.glade_root)?;
     let bare_s = path_str(&bare_dir)?;
     let source_s = path_str(input.repo)?;
+    let worktree_dir = materialize_attempt_dir(input)?;
 
     // Serialize bare-cache initialization, fetches, and unbundling per project so
     // concurrent dispatches do not race on `git clone --bare` or ref locks.
@@ -480,24 +631,26 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
         let target_oid = if let Some(rev) =
             input.base_commit.map(str::trim).filter(|s| !s.is_empty())
         {
-            let verified =
-                run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", rev], None, &[])
-                    .unwrap_or_default();
-            if verified != "commit" {
+            if !cache_has_commit(bare_s, rev) {
                 if let Ok(origin_url) =
                     run_hardened_git(&["-C", source_s, "remote", "get-url", "origin"], None, &[])
                     && !origin_url.is_empty()
                 {
                     let _ = run_hardened_git(
-                        &["--git-dir", bare_s, "fetch", "--quiet", &origin_url, rev],
+                        &[
+                            "--git-dir",
+                            bare_s,
+                            "fetch",
+                            "--quiet",
+                            "--",
+                            &origin_url,
+                            rev,
+                        ],
                         None,
                         &[],
                     );
                 }
-                let recheck =
-                    run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", rev], None, &[])
-                        .unwrap_or_default();
-                if recheck != "commit" {
+                if !cache_has_commit(bare_s, rev) {
                     return Err(format!(
                         "Requested project revision \"{rev}\" not found in local repository or origin remote."
                     ));
@@ -508,10 +661,7 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
             let oid = run_hardened_git(&["-C", source_s, "rev-parse", "HEAD"], None, &[]).or_else(
                 |_| run_hardened_git(&["--git-dir", bare_s, "rev-parse", "HEAD"], None, &[]),
             )?;
-            let has_target =
-                run_hardened_git(&["--git-dir", bare_s, "cat-file", "-t", &oid], None, &[])
-                    .unwrap_or_default();
-            if has_target != "commit" {
+            if !cache_has_commit(bare_s, &oid) {
                 run_hardened_git(
                     &["--git-dir", bare_s, "fetch", "--quiet", source_s, "HEAD"],
                     None,
@@ -524,13 +674,7 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
         let mut checkout_oid = target_oid;
         if let Some(chain) = input.bundle_chain.filter(|c| !c.is_empty()) {
             for entry in chain {
-                let existing = run_hardened_git(
-                    &["--git-dir", bare_s, "cat-file", "-t", &entry.commit_oid],
-                    None,
-                    &[],
-                )
-                .unwrap_or_default();
-                if existing != "commit" {
+                if !cache_has_commit(bare_s, &entry.commit_oid) {
                     let bytes = fs::read(&entry.bundle_path).map_err(|e| {
                         format!(
                             "cannot read inbound checkpoint bundle {}: {e}",
@@ -557,12 +701,7 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
                         None,
                         &[],
                     )?;
-                    let obj_type = run_hardened_git(
-                        &["--git-dir", bare_s, "cat-file", "-t", &entry.commit_oid],
-                        None,
-                        &[],
-                    )?;
-                    if obj_type != "commit" {
+                    if !cache_has_commit(bare_s, &entry.commit_oid) {
                         return Err(format!(
                             "Inbound checkpoint commit \"{}\" missing after unbundle.",
                             entry.commit_oid
@@ -594,12 +733,7 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
                     &[],
                 )?;
                 if let Some(snap_oid) = input.snapshot_commit {
-                    let obj_type = run_hardened_git(
-                        &["--git-dir", bare_s, "cat-file", "-t", snap_oid],
-                        None,
-                        &[],
-                    )?;
-                    if obj_type != "commit" {
+                    if !cache_has_commit(bare_s, snap_oid) {
                         return Err(format!(
                             "Inbound checkpoint commit \"{snap_oid}\" missing after unbundle."
                         ));
@@ -609,8 +743,22 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
             }
         }
 
+        let checkout_oid = run_hardened_git(
+            &[
+                "--git-dir",
+                bare_s,
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &checkout_oid,
+            ],
+            None,
+            &[],
+        )?;
         let tree_ref = format!("{checkout_oid}^{{tree}}");
         let tree_oid = run_hardened_git(&["--git-dir", bare_s, "rev-parse", &tree_ref], None, &[])?;
+        prepare_empty_worktree_dir(&worktree_dir)?;
+        seed_attempt_repository(&bare_dir, &worktree_dir, &checkout_oid)?;
         let pinned_ref = if let Some(pin_ref) = input.pin_ref {
             run_hardened_git(
                 &["--git-dir", bare_s, "update-ref", pin_ref, &checkout_oid],
@@ -625,52 +773,17 @@ pub fn materialize_worktree(input: &MaterializeInput<'_>) -> Result<Materialized
         (checkout_oid, tree_oid, pinned_ref)
     };
 
-    let worktree_dir = if let Some(explicit_dir) = input.attempt_dir {
-        if let Some(parent) = explicit_dir.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            create_dir_private(parent)?;
-        }
-        explicit_dir.to_path_buf()
-    } else if let (Some(glade_root), Some(attempt_key)) = (input.glade_root, input.attempt_key) {
-        let wt_root = resolve_worktree_root(glade_root);
-        create_dir_private(&wt_root)?;
-        wt_root.join(attempt_dir_name(attempt_key))
-    } else {
-        return Err(
-            "supply --attempt-dir <dir> (or --glade-root <dir> and --attempt-key <key>)".into(),
-        );
-    };
-
-    prepare_empty_worktree_dir(&worktree_dir)?;
-
-    // Materialize files via hardened --git-dir / --work-tree checkout using an
-    // isolated per-attempt GIT_INDEX_FILE so concurrent workers on the same
-    // bare cache never contend on `<bare_dir>/index.lock` and no `.git` entry
-    // is created inside the worker sandbox.
-    let wt_s = path_str(&worktree_dir)?;
-    let tmp_index = env::temp_dir().join(format!("glade-mat-idx-{}", next_tmp_id()));
-    let tmp_index_s = path_str(&tmp_index)?.to_owned();
-    let checkout_res = run_hardened_git(
+    git_output(
+        attempt_git_command(),
         &[
-            "--git-dir",
-            bare_s,
-            "--work-tree",
-            wt_s,
+            "-C",
+            path_str(&worktree_dir)?,
             "checkout",
-            "--force",
+            "--quiet",
+            "--detach",
             &checkout_oid,
-            "--",
-            ".",
         ],
-        None,
-        &[("GIT_INDEX_FILE", &tmp_index_s)],
-    );
-    let _ = fs::remove_file(&tmp_index);
-    let mut tmp_index_lock = tmp_index.into_os_string();
-    tmp_index_lock.push(".lock");
-    let _ = fs::remove_file(PathBuf::from(tmp_index_lock));
-    checkout_res?;
+    )?;
 
     Ok(MaterializedWorktree {
         bare_dir: bare_dir.display().to_string(),
@@ -716,8 +829,10 @@ pub struct ExportInput<'a> {
 /// temporary `GIT_INDEX_FILE` (`git read-tree` + `git add -A` + `git commit-tree`)
 /// and write a thin Git bundle (`base..snap`) to `bundle_out`.
 ///
-/// Returns `changed = false` (and does not write a bundle) when the tree matches `base_commit`.
-/// Refuses blocked secret paths and bundles exceeding `max_bytes`.
+/// The bare cache supplies the index's starting tree and the snapshot's parent.
+/// The attempt's own HEAD, index, and repository config are disposable.
+/// Returns `changed = false` when the tree matches `base_commit`. Refuses new
+/// gitlinks, blocked secret paths, and bundles exceeding `max_bytes`.
 pub fn export_worktree_checkpoint(
     input: &ExportInput<'_>,
 ) -> Result<ExportedCheckpointMeta, String> {
@@ -786,15 +901,18 @@ pub fn export_worktree_checkpoint(
             });
         }
 
-        // Use `-z` so Git emits raw unquoted POSIX-normalized paths even when
-        // filenames contain spaces or non-ASCII characters.
+        // Compare modes at each path. Git stages an embedded repository as a
+        // gitlink, whose contents would be missing from the checkpoint. A path
+        // that was already a submodule in the base may retain or update its link.
         let changed_raw = run_hardened_git(
             &[
                 "--git-dir",
                 bare_s,
                 "diff-tree",
                 "--no-commit-id",
-                "--name-only",
+                "--raw",
+                "--no-renames",
+                "--ignore-submodules=none",
                 "-r",
                 "-z",
                 input.base_commit,
@@ -803,11 +921,26 @@ pub fn export_worktree_checkpoint(
             None,
             &git_env,
         )?;
-        let files: Vec<String> = changed_raw
-            .split('\0')
-            .map(|f| f.trim().replace('\\', "/"))
-            .filter(|f| !f.is_empty())
-            .collect();
+        let mut entries = changed_raw.split_terminator('\0');
+        let mut files = Vec::new();
+        while let Some(header) = entries.next() {
+            // With -z and --no-renames each raw header has exactly one path.
+            let path = entries
+                .next()
+                .ok_or("missing path in git diff-tree output")?;
+            let mut fields = header.split_ascii_whitespace();
+            let old_mode = fields.next();
+            let new_mode = fields.next();
+            if new_mode == Some("160000") && old_mode != Some(":160000") {
+                return Err(format!(
+                    "Refusing to export unexpected gitlink at {path:?}: this path was not a submodule in the checkpoint base."
+                ));
+            }
+            let path = path.trim();
+            if !path.is_empty() {
+                files.push(path.replace('\\', "/"));
+            }
+        }
 
         let blocked: Vec<&str> = files
             .iter()
@@ -2218,5 +2351,177 @@ mod tests {
             "example-org-sample-repo"
         );
         assert_eq!(slugify_project("glade_ai/board-1"), "glade_ai-board-1");
+    }
+}
+
+#[cfg(test)]
+mod materialize_tests {
+    use super::*;
+
+    fn fixture_git(dir: &Path, args: &[&str]) -> String {
+        let mut git_args = vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-C",
+            path_str(dir).unwrap(),
+        ];
+        git_args.extend(args);
+        run_attempt_setup_git(&git_args).unwrap()
+    }
+
+    fn fixture_source(source: &Path, object_format: &str) -> String {
+        fs::create_dir(source).unwrap();
+        fixture_git(
+            source,
+            &[
+                "init",
+                "--quiet",
+                "--initial-branch=main",
+                "--template=",
+                &format!("--object-format={object_format}"),
+            ],
+        );
+        fs::write(source.join("README.md"), "Fixture\n").unwrap();
+        fixture_git(source, &["add", "README.md"]);
+        fixture_git(source, &["commit", "--quiet", "-m", "Initial"]);
+        fixture_git(source, &["rev-parse", "HEAD"])
+    }
+
+    fn fixture_checkpoint(repo: &Path, parent: &str) -> String {
+        fixture_git(
+            repo,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                parent,
+                "-m",
+                "Checkpoint",
+            ],
+        )
+    }
+
+    fn materialize_fixture(
+        source: &Path,
+        bare: &Path,
+        attempt: &Path,
+        base: &str,
+    ) -> MaterializedWorktree {
+        materialize_worktree(&MaterializeInput {
+            project: "example/project",
+            repo: source,
+            base_commit: Some(base),
+            attempt_dir: Some(attempt),
+            glade_root: None,
+            attempt_key: None,
+            cache_dir: Some(bare),
+            bundle_path: None,
+            bundle_sha256: None,
+            snapshot_commit: None,
+            bundle_chain: None,
+            pin_ref: None,
+        })
+        .unwrap()
+    }
+
+    fn assert_detached_and_independent(attempt: &Path, bare: &Path, base: &str) {
+        let git_dir = attempt.join(".git");
+        assert!(fs::symlink_metadata(&git_dir).unwrap().is_dir());
+        assert_eq!(
+            fs::read_to_string(git_dir.join("HEAD")).unwrap().trim(),
+            base
+        );
+        assert!(!git_dir.join("objects/info/alternates").exists());
+        assert!(!git_dir.join("objects/info/http-alternates").exists());
+        assert!(!git_dir.join("commondir").exists());
+        assert!(!git_dir.join("FETCH_HEAD").exists());
+        assert_eq!(fixture_git(attempt, &["remote"]), "");
+        assert_eq!(fixture_git(attempt, &["status", "--porcelain"]), "");
+        assert!(
+            !fs::read_to_string(git_dir.join("config"))
+                .unwrap()
+                .contains(bare.to_str().unwrap())
+        );
+        assert!(!fixture_git(attempt, &["reflog", "--all"]).contains(bare.to_str().unwrap()));
+    }
+
+    #[test]
+    fn full_clone_budget_includes_exactly_64_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::File::create(dir.path().join("reserved"))
+            .unwrap()
+            .set_len(MAX_FULL_ATTEMPT_CLONE_BYTES)
+            .unwrap();
+        assert!(cache_fits_full_attempt_clone(dir.path()).unwrap());
+        fs::write(dir.path().join("extra"), b"x").unwrap();
+        assert!(!cache_fits_full_attempt_clone(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn shallow_attempt_checks_out_an_unadvertised_sha256_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let bare = dir.path().join("cache.git");
+        let attempt = dir.path().join("attempt");
+        let parent = fixture_source(&source, "sha256");
+        ensure_bare_cache_clone(&bare, &source).unwrap();
+        let checkpoint = fixture_checkpoint(&bare, &parent);
+        fs::File::create(bare.join("reserved"))
+            .unwrap()
+            .set_len(MAX_FULL_ATTEMPT_CLONE_BYTES + 1)
+            .unwrap();
+
+        let materialized = materialize_fixture(&source, &bare, &attempt, &checkpoint);
+        assert_eq!(materialized.base_oid, checkpoint);
+        fs::rename(&bare, dir.path().join("former-cache.git")).unwrap();
+        assert_detached_and_independent(&attempt, &bare, &checkpoint);
+        assert_eq!(
+            fixture_git(&attempt, &["rev-parse", "--show-object-format"]),
+            "sha256"
+        );
+        assert_eq!(
+            fixture_git(&attempt, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+        assert_eq!(
+            fs::read_to_string(attempt.join(".git/shallow"))
+                .unwrap()
+                .trim(),
+            checkpoint
+        );
+        assert_eq!(fixture_git(&attempt, &["rev-list", "HEAD"]), checkpoint);
+    }
+
+    #[test]
+    fn full_attempt_copies_checkpoint_objects_from_a_cache_alternate() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let bare = dir.path().join("cache.git");
+        let attempt = dir.path().join("attempt");
+        let parent = fixture_source(&source, "sha1");
+        run_attempt_setup_git(&[
+            "clone",
+            "--bare",
+            "--shared",
+            "--template=",
+            path_str(&source).unwrap(),
+            path_str(&bare).unwrap(),
+        ])
+        .unwrap();
+        fs::write(
+            bare.join("objects/info/http-alternates"),
+            "https://example.com/objects\n",
+        )
+        .unwrap();
+        let checkpoint = fixture_checkpoint(&source, &parent);
+
+        let materialized = materialize_fixture(&source, &bare, &attempt, &checkpoint);
+        assert_eq!(materialized.base_oid, checkpoint);
+        fs::rename(&source, dir.path().join("former-source")).unwrap();
+        fs::rename(&bare, dir.path().join("former-cache.git")).unwrap();
+        assert_detached_and_independent(&attempt, &bare, &checkpoint);
+        assert_eq!(fixture_git(&attempt, &["rev-parse", "HEAD^"]), parent);
     }
 }
