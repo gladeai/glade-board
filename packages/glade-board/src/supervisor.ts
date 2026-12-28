@@ -803,18 +803,24 @@ export async function runSupervisedWorkers(
       try {
         while (!opts.signal.aborted && !draining) {
           if (inFlight.size >= maxConcurrency) {
-            await Promise.race([
-              ...inFlight,
-              new Promise<void>((resolve) => {
-                if (claimCtrl.signal.aborted) {
-                  resolve()
-                  return
-                }
-                claimCtrl.signal.addEventListener('abort', () => resolve(), {
-                  once: true,
-                })
-              }),
-            ])
+            let onClaimAbort: (() => void) | undefined
+            const abortPromise = new Promise<void>((resolve) => {
+              if (claimCtrl.signal.aborted) {
+                resolve()
+                return
+              }
+              onClaimAbort = () => resolve()
+              claimCtrl.signal.addEventListener('abort', onClaimAbort, {
+                once: true,
+              })
+            })
+            try {
+              await Promise.race([...inFlight, abortPromise])
+            } finally {
+              if (onClaimAbort) {
+                claimCtrl.signal.removeEventListener('abort', onClaimAbort)
+              }
+            }
             continue
           }
 
