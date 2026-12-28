@@ -1,7 +1,7 @@
 use super::{
     jsonl::{
         IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta,
-        file_identity, read_byte_range,
+        file_identity, read_byte_range, top_level_json_string_field,
     },
     paths::{
         default_copilot_runs_dir, is_inside_root, is_noise_cwd,
@@ -33,34 +33,21 @@ const DELEGATED_RUNS_SCAN_TTL_MS: i64 = 60_000;
 const COMPACTION_PREFIX: &str = "This session is being continued from a previous conversation";
 
 fn might_be_relevant_claude_line(line: &str, include_last_prompt: bool) -> bool {
-    if !line.starts_with('{') {
+    might_be_relevant_claude_bytes(line.as_bytes(), include_last_prompt)
+}
+
+pub(crate) fn might_be_relevant_claude_bytes(raw: &[u8], include_last_prompt: bool) -> bool {
+    let trimmed = raw.trim_ascii_start();
+    if trimmed.first().copied() != Some(b'{') {
         return false;
     }
-    if line.contains("\"type\":\"user\"")
-        || line.contains("\"type\":\"assistant\"")
-        || line.contains("\"type\":\"system\"")
-        || line.contains("\"type\": \"user\"")
-        || line.contains("\"type\": \"assistant\"")
-        || line.contains("\"type\": \"system\"")
-    {
-        return true;
+    match top_level_json_string_field(trimmed, b"type") {
+        Some(b"user" | b"assistant" | b"system") => true,
+        Some(b"last-prompt") => include_last_prompt,
+        Some(_) => false,
+        // If `"type"` isn't a plain unescaped top-level string, fall back to full parse.
+        None => true,
     }
-    if include_last_prompt
-        && (line.contains("\"type\":\"last-prompt\"") || line.contains("\"type\": \"last-prompt\""))
-    {
-        return true;
-    }
-    if line.contains("\"type\":\"api-request")
-        || line.contains("\"type\":\"attachment\"")
-        || line.contains("\"type\":\"file-history-snapshot\"")
-        || line.contains("\"type\":\"progress\"")
-        || line.contains("\"type\":\"cost-state\"")
-        || line.contains("\"type\":\"tools-used\"")
-        || line.contains("\"type\":\"atis-latch\"")
-    {
-        return false;
-    }
-    false
 }
 
 fn find_tag_ci_from(
@@ -619,6 +606,10 @@ impl IncrementalParser for ClaudeCodeParser {
             pending: None,
             open_questions: HashMap::new(),
         }
+    }
+
+    fn should_parse_line(&self, raw: &[u8]) -> bool {
+        might_be_relevant_claude_bytes(raw, false)
     }
 
     fn feed_line(&self, state: &mut Self::State, line: &str, byte_offset: u64) {
@@ -1651,6 +1642,19 @@ impl ClaudeCodeProvider {
             return false;
         }
         true
+    }
+
+    pub fn resolve_readable_session(&mut self, native_id: &str) -> Option<(PathBuf, Option<String>)> {
+        let authorized = self.locate_session_file(native_id)?;
+        let now = now_ms();
+        if !self.is_readable(native_id, &authorized, now) {
+            return None;
+        }
+        let repo_root = self
+            .meta_cache
+            .get(&authorized)
+            .and_then(|m| m.cwd.clone());
+        Some((authorized, repo_root))
     }
 
     pub fn read_transcript(

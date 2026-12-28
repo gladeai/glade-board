@@ -59,6 +59,100 @@ pub struct IndexedTurn {
     pub turn: TranscriptTurn,
 }
 
+/// Read a top-level string field (e.g. `"type"`) from a JSON object line without
+/// allocating or being spoofed by nested keys or prose strings. Returns `None` if
+/// the field is absent, non-string, escaped, or the JSON prefix is non-standard.
+pub(crate) fn top_level_json_string_field<'a>(raw: &'a [u8], target_key: &[u8]) -> Option<&'a [u8]> {
+    let bytes = raw.trim_ascii_start();
+    if bytes.first().copied() != Some(b'{') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        if depth == 1 && bytes[i] == b'"' {
+            let key_start = i + 1;
+            i += 1;
+            let mut has_escape = false;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    has_escape = true;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            let key = &bytes[key_start..i];
+            i += 1; // closing '"'
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i).copied() != Some(b':') {
+                return None;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if !has_escape && key == target_key {
+                if bytes.get(i).copied() != Some(b'"') {
+                    return None;
+                }
+                let val_start = i + 1;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        return None;
+                    }
+                    i += 1;
+                }
+                return (i < bytes.len()).then(|| &bytes[val_start..i]);
+            }
+            // Skip value cleanly by continuing loop (handles strings, nested objects/arrays).
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
 pub trait IncrementalParser {
     type State;
 

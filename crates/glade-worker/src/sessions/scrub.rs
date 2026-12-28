@@ -521,11 +521,17 @@ fn try_match_labeled_generic_secret(bytes: &[u8], pos: usize) -> Option<(usize, 
 /// Scrub high-value secret patterns from `input` in strictly linear time,
 /// capping inputs at `MAX_SCRUB_INPUT_BYTES` (256 KiB) before scanning.
 pub fn scrub_text(input: &str) -> String {
+    scrub_text_with_limit(input, MAX_SCRUB_INPUT_BYTES).0
+}
+
+/// Scrub high-value secret patterns from `input` in strictly linear time up to
+/// `max_bytes`, returning `(scrubbed, truncated_at_cap)`.
+pub fn scrub_text_with_limit(input: &str, max_bytes: usize) -> (String, bool) {
     if input.is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
-    let (working, truncated_cap) = if input.len() > MAX_SCRUB_INPUT_BYTES {
-        let cut = floor_char_boundary(input, MAX_SCRUB_INPUT_BYTES);
+    let (working, truncated_cap) = if input.len() > max_bytes {
+        let cut = floor_char_boundary(input, max_bytes);
         (&input[..cut], true)
     } else {
         (input, false)
@@ -668,13 +674,13 @@ pub fn scrub_text(input: &str) -> String {
     }
 
     if last_copied == 0 && !truncated_cap {
-        return input.to_string();
+        return (input.to_string(), false);
     }
     out.push_str(&working[last_copied..]);
     if truncated_cap {
         out.push_str(" [TRUNCATED]");
     }
-    out
+    (out, truncated_cap)
 }
 
 /// Scrub secrets BEFORE truncating so closing markers and minimum-length token
