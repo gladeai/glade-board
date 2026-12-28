@@ -39,6 +39,7 @@ import {
 import { runSubprocess, sanitizedEnv } from './subprocess.ts'
 import {
   classifyTargetDomain,
+  isMissingTargetsConfigError,
   loadTargetsConfig,
   resolveColleagueViaWorker,
   resolveProjectPolicy,
@@ -306,8 +307,10 @@ export async function resolveWorkerWorkspace(opts: {
   if (!localCfg && opts.configPath) {
     try {
       localCfg = await loadTargetsConfig(opts.configPath)
-    } catch {
-      // ignore missing/unreadable targets.toml when called standalone
+    } catch (err) {
+      if (!isMissingTargetsConfigError(err)) {
+        throw err
+      }
     }
   }
 

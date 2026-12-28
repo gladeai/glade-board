@@ -46,6 +46,17 @@ pub(crate) const SCRUBBED_PREFIXES: &[&str] = &[
     "GEMINI_",
 ];
 
+/// Internal launcher-dispatch hints that must never leak into delegated
+/// provider child processes (unlike explicit user `GLADE_WORKER_BIN`),
+/// kept separate from billing/route `SCRUBBED_EXACT` audit receipts.
+const INTERNAL_LAUNCHER_VARS: &[&str] = &["GLADE_LAUNCHER_WORKER_BIN", "GLADE_BOARD_DISPATCHED"];
+
+fn is_internal_launcher_var(key: &str) -> bool {
+    INTERNAL_LAUNCHER_VARS
+        .iter()
+        .any(|var| key.eq_ignore_ascii_case(var))
+}
+
 /// Returns `true` if `key` matches any scrubbed exact variable or prefix.
 pub(crate) fn is_scrubbed_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
@@ -80,6 +91,9 @@ pub(crate) fn scrub_command(cmd: &mut Command) -> Vec<String> {
             stripped.push(s.to_owned());
         }
     }
+    for key in INTERNAL_LAUNCHER_VARS {
+        cmd.env_remove(key);
+    }
     cmd.env("GLADE_ORIGIN_KIND", "agent");
     cmd.env("GLADE_DELEGATED_WORKER", "1");
     stripped.sort();
@@ -103,7 +117,7 @@ where
     for (k, v) in pairs {
         if is_scrubbed_env_key(&k) {
             stripped.push(k);
-        } else {
+        } else if !is_internal_launcher_var(&k) {
             kept.insert(k, v);
         }
     }
@@ -191,5 +205,29 @@ mod tests {
             stripped,
             vec!["AGY_LLM_GATEWAY_URL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
         );
+    }
+
+    #[test]
+    fn sanitize_pairs_drops_internal_launcher_vars_without_affecting_user_override_or_receipts() {
+        let input = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                "GLADE_WORKER_BIN".to_string(),
+                "/custom/glade-board".to_string(),
+            ),
+            (
+                "GLADE_LAUNCHER_WORKER_BIN".to_string(),
+                "/managed/versions/0.7.0/bin/glade-board".to_string(),
+            ),
+            ("GLADE_BOARD_DISPATCHED".to_string(), "1".to_string()),
+        ];
+        let (kept, stripped) = sanitize_pairs(input);
+        assert_eq!(
+            kept.get("GLADE_WORKER_BIN").map(String::as_str),
+            Some("/custom/glade-board")
+        );
+        assert!(!kept.contains_key("GLADE_LAUNCHER_WORKER_BIN"));
+        assert!(!kept.contains_key("GLADE_BOARD_DISPATCHED"));
+        assert!(stripped.is_empty());
     }
 }

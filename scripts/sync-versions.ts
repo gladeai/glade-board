@@ -5,7 +5,6 @@
 //   - packages/protocol/package.json
 //   - packages/desktop/package.json
 //   - packages/glade-board/package.json
-//   - packages/glade-board/src/mcp.ts (serverInfo.version)
 //
 // Usage:
 //   node scripts/sync-versions.ts --version <x.y.z>    # bump all packages in lockstep
@@ -41,7 +40,6 @@ const cargoLockPath = join(repoRoot, 'Cargo.lock')
 const protocolPkgPath = join(repoRoot, 'packages', 'protocol', 'package.json')
 const desktopPkgPath = join(repoRoot, 'packages', 'desktop', 'package.json')
 const mainPkgPath = join(repoRoot, 'packages', 'glade-board', 'package.json')
-const mcpTsPath = join(repoRoot, 'packages', 'glade-board', 'src', 'mcp.ts')
 
 function readCargoLockVersion(lockText: string, pkgName: string): string {
   const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -175,16 +173,6 @@ if (checkMode) {
       `Cargo.lock (glade-boardw): ${boardwLockVersion} !== ${expected}`,
     )
   }
-  const mcpText = await readFile(mcpTsPath, 'utf8')
-  const mcpMatch =
-    /serverInfo:\s*\{\s*name:\s*'@gladeai\/glade-board',\s*version:\s*'([^']+)'/.exec(
-      mcpText,
-    )
-  if (!mcpMatch || mcpMatch[1] !== expected) {
-    mismatches.push(
-      `packages/glade-board/src/mcp.ts serverInfo.version: ${String(mcpMatch?.[1])} !== ${expected}`,
-    )
-  }
 
   if (mismatches.length > 0) {
     console.error('Lockstep version check failed:')
@@ -255,14 +243,6 @@ const mainPkg = JSON.parse(await readFile(mainPkgPath, 'utf8')) as Record<
 >
 mainPkg.version = nextVersion
 await writeFile(mainPkgPath, `${JSON.stringify(mainPkg, null, 2)}\n`)
-
-// 5. packages/glade-board/src/mcp.ts
-const mcpText = await readFile(mcpTsPath, 'utf8')
-const updatedMcp = mcpText.replace(
-  /(serverInfo:\s*\{\s*name:\s*'@gladeai\/glade-board',\s*version:\s*')[^']+(')/,
-  `$1${nextVersion}$2`,
-)
-await writeFile(mcpTsPath, updatedMcp)
 
 console.log(
   `Synced all lockstep packages, Cargo.toml, and Cargo.lock to ${nextVersion}`,

@@ -264,7 +264,11 @@ pub fn dispatch_to_node_runtime(args: &[String]) -> ! {
 
     let mut cmd = Command::new(&runtime.node_bin);
     cmd.arg(&runtime.cli_script).args(args);
-    cmd.env("GLADE_WORKER_BIN", &canonical_exe);
+    // Pass the running binary as a soft launcher hint without clobbering any
+    // explicit user `GLADE_WORKER_BIN` override, and clear outer-launcher
+    // dispatch suppression so spawned children resolve `current.json` cleanly.
+    cmd.env("GLADE_LAUNCHER_WORKER_BIN", &canonical_exe);
+    cmd.env_remove("GLADE_BOARD_DISPATCHED");
 
     if env::var_os("GLADE_BOARD_LAUNCHER").is_none() && raw_exe != canonical_exe {
         cmd.env("GLADE_BOARD_LAUNCHER", &raw_exe);

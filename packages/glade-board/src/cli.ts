@@ -31,6 +31,7 @@ import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import { runHandoffCliCommand } from './handoff-cli.ts'
 import { startDelegationInspector } from './inspect.ts'
 import {
+  acquireRuntimeVersionLease,
   classifyRuntimeOrigin,
   compareVersions,
   displayPath,
@@ -181,7 +182,11 @@ async function discoverActiveVercelTeam(): Promise<string | null> {
   }
   return null
 }
-import { loadTargetsConfig, resolveTargetsTomlPath } from './targets.ts'
+import {
+  isMissingTargetsConfigError,
+  loadTargetsConfig,
+  resolveTargetsTomlPath,
+} from './targets.ts'
 
 async function readOwnPackageVersion(): Promise<string | undefined> {
   try {
@@ -697,6 +702,7 @@ async function main(): Promise<void> {
       }
 
       if (withWorkers) {
+        const versionLease = await acquireRuntimeVersionLease()
         const binaryPath = await resolveGladeWorkerBinary({
           explicitPath: ctx.binaryFlag,
         })
@@ -728,6 +734,7 @@ async function main(): Promise<void> {
         } finally {
           process.off('SIGINT', handleShutdownSignal)
           process.off('SIGTERM', handleShutdownSignal)
+          versionLease?.release()
         }
         if (supRes.restartRequested) {
           console.log(
@@ -808,6 +815,16 @@ async function main(): Promise<void> {
         if (verbose && status.logFile) console.log(`  log: ${status.logFile}`)
       } else if (status.source === 'team') {
         console.log(`unreachable (hosted team: ${status.team ?? 'unknown'})`)
+        if (status.error) console.log(`  error: ${status.error}`)
+        if (status.hint) console.log(`  hint: ${status.hint}`)
+        process.exitCode = 1
+      } else if (status.source === 'config') {
+        console.log('config error')
+        if (status.error) console.log(`  error: ${status.error}`)
+        if (status.hint) console.log(`  hint: ${status.hint}`)
+        process.exitCode = 1
+      } else if (status.source === 'env') {
+        console.log(`unreachable (${status.url ?? 'BOARD_URL'})`)
         if (status.error) console.log(`  error: ${status.error}`)
         if (status.hint) console.log(`  hint: ${status.hint}`)
         process.exitCode = 1
@@ -893,7 +910,10 @@ async function main(): Promise<void> {
       >['projects'] = []
       try {
         localPolicies = (await loadTargetsConfig(cfgPath)).projects
-      } catch {
+      } catch (err) {
+        if (!isMissingTargetsConfigError(err)) {
+          throw err
+        }
         // targets.toml may not exist yet; addProjectPolicy will scaffold it.
       }
       let boardPolicies: Awaited<ReturnType<typeof readBoardProjectPolicies>> =
@@ -901,7 +921,7 @@ async function main(): Promise<void> {
       const boardStatus = await localBoardStatus({
         rootDir,
         configPath: cfgPath,
-      }).catch(() => ({ running: false as const }))
+      })
       if (boardStatus.running) {
         try {
           const { raw } = connectBoardAtUrl(boardStatus.url)
@@ -1082,20 +1102,27 @@ async function main(): Promise<void> {
       process.on('SIGINT', handleShutdownSignal)
       process.on('SIGTERM', handleShutdownSignal)
 
+      const versionLease = await acquireRuntimeVersionLease()
       const boardVersion = await readOwnPackageVersion()
-      await runSupervisedWorkers({
-        boardUrl,
-        rootDir,
-        configPath,
-        binaryPath,
-        channel,
-        boardVersion,
-        targetFilter: targetName,
-        once,
-        skipDoctor,
-        drainSignal: drainController.signal,
-        signal: abortController.signal,
-      })
+      try {
+        await runSupervisedWorkers({
+          boardUrl,
+          rootDir,
+          configPath,
+          binaryPath,
+          channel,
+          boardVersion,
+          targetFilter: targetName,
+          once,
+          skipDoctor,
+          drainSignal: drainController.signal,
+          signal: abortController.signal,
+        })
+      } finally {
+        process.off('SIGINT', handleShutdownSignal)
+        process.off('SIGTERM', handleShutdownSignal)
+        versionLease?.release()
+      }
       break
     }
     case 'delegate': {
@@ -1525,20 +1552,30 @@ async function main(): Promise<void> {
       break
     }
     case 'desktop-mcp': {
-      await runDesktopLeadMcpServer({
-        rootDir,
-        project: flagValue(args, '--project'),
-        originHost: flagValue(args, '--origin-host'),
-        originSessionId: flagValue(args, '--origin-session'),
-        originLabel: flagValue(args, '--origin-label'),
-      })
+      const versionLease = await acquireRuntimeVersionLease()
+      try {
+        await runDesktopLeadMcpServer({
+          rootDir,
+          project: flagValue(args, '--project'),
+          originHost: flagValue(args, '--origin-host'),
+          originSessionId: flagValue(args, '--origin-session'),
+          originLabel: flagValue(args, '--origin-label'),
+        })
+      } finally {
+        versionLease?.release()
+      }
       break
     }
     case 'mcp': {
-      await runBoardMcpServer({
-        rootDir,
-        configPath: flagValue(args, '--config'),
-      })
+      const versionLease = await acquireRuntimeVersionLease()
+      try {
+        await runBoardMcpServer({
+          rootDir,
+          configPath: flagValue(args, '--config'),
+        })
+      } finally {
+        versionLease?.release()
+      }
       break
     }
     default:

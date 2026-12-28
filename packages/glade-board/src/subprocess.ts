@@ -38,10 +38,18 @@ export function isScrubbedEnvKey(key: string): boolean {
   return STRIPPED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
 }
 
+const INTERNAL_LAUNCHER_ENV_SET = new Set<string>([
+  'GLADE_LAUNCHER_WORKER_BIN',
+  'GLADE_BOARD_DISPATCHED',
+])
+
 export function sanitizedEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(process.env)) {
-    if (!isScrubbedEnvKey(key)) {
+    if (
+      !isScrubbedEnvKey(key) &&
+      !INTERNAL_LAUNCHER_ENV_SET.has(key.toUpperCase())
+    ) {
       env[key] = value
     }
   }

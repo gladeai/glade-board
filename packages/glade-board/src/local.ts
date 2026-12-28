@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { board as createVercelBoard } from '@vercel/board'
 import { ensureCollaborationSchemas } from './index.ts'
-import { loadTargetsConfig } from './targets.ts'
+import { isMissingTargetsConfigError, loadTargetsConfig } from './targets.ts'
 
 export interface LocalBoardPaths {
   readonly rootDir: string
@@ -30,6 +30,7 @@ export interface LocalBoardOptions {
   readonly host?: string | undefined
   readonly tailscaleHost?: string | undefined
   readonly configPath?: string | undefined
+  readonly binaryPath?: string | undefined
   /** Optional probe override for deterministic hosted-team status testing. */
   readonly probeTeamBoard?: ((team: string) => Promise<void>) | undefined
 }
@@ -123,7 +124,7 @@ export type LocalBoardStatus =
     }
   | {
       readonly running: false
-      readonly source?: 'team' | 'env' | 'managed' | undefined
+      readonly source?: 'team' | 'env' | 'managed' | 'config' | undefined
       readonly team?: string | undefined
       readonly url?: string | undefined
       readonly error?: string | undefined
@@ -141,17 +142,39 @@ export type LocalBoardStatus =
 export async function localBoardStatus(
   options: LocalBoardOptions = {},
 ): Promise<LocalBoardStatus> {
+  const paths = resolveLocalBoardPaths(options.rootDir)
+  const explicitEnvTeam = process.env.GLADE_BOARD_TEAM?.trim() || undefined
+  const explicitEnvUrl = process.env.BOARD_URL?.trim() || undefined
+
   let configTeam: string | undefined
   let configUrl: string | undefined
-  try {
-    const cfg = await loadTargetsConfig(options.configPath)
-    configTeam = cfg.board?.team
-    configUrl = cfg.board?.url
-  } catch {
-    // targets.toml optional for status checks
+  if (!explicitEnvTeam && !explicitEnvUrl) {
+    try {
+      const cfg = await loadTargetsConfig(
+        options.configPath,
+        options.binaryPath ? { binaryPath: options.binaryPath } : undefined,
+      )
+      configTeam = cfg.board?.team
+      configUrl = cfg.board?.url
+    } catch (err) {
+      if (!isMissingTargetsConfigError(err)) {
+        // Fail closed: only a missing targets.toml falls through to local
+        // server.json. Invalid TOML or a missing/broken glade-worker binary
+        // must surface its real error rather than misreporting "stopped".
+        const detail = err instanceof Error ? err.message : String(err)
+        return {
+          running: false,
+          source: 'config',
+          error: detail,
+          hint: 'Fix targets.toml or verify the glade-board / glade-worker binary (check GLADE_WORKER_BIN or run `glade-board doctor`).',
+          stateFile: paths.stateFile,
+          logFile: paths.logFile,
+        }
+      }
+    }
   }
 
-  const envTeam = process.env.GLADE_BOARD_TEAM?.trim() || configTeam
+  const envTeam = explicitEnvTeam || configTeam
   if (envTeam) {
     try {
       if (options.probeTeamBoard) {
@@ -171,7 +194,6 @@ export async function localBoardStatus(
       // Fail closed: when a hosted team Board is explicitly configured, never
       // silently drop down to a leftover local SQLite Board, and preserve the
       // hosted auth/reachability failure so callers report the real error.
-      const paths = resolveLocalBoardPaths(options.rootDir)
       const detail = err instanceof Error ? err.message : String(err)
       return {
         running: false,
@@ -186,7 +208,7 @@ export async function localBoardStatus(
     }
   }
 
-  const envUrl = process.env.BOARD_URL?.trim() || configUrl
+  const envUrl = explicitEnvUrl || configUrl
   if (envUrl && envUrl.length > 0) {
     const reachable = await isBoardReachable(envUrl)
     if (reachable) {
@@ -197,9 +219,17 @@ export async function localBoardStatus(
         inspectorUrl: envUrl.replace(/\/api\/board\/?$/, ''),
       }
     }
+    return {
+      running: false,
+      source: 'env',
+      url: envUrl,
+      error: `Configured Board URL "${envUrl}" is unreachable.`,
+      hint: 'Verify the Board server is running or update BOARD_URL / [board].url in targets.toml.',
+      stateFile: paths.stateFile,
+      logFile: paths.logFile,
+    }
   }
 
-  const paths = resolveLocalBoardPaths(options.rootDir)
   const state = await readLocalBoardState(paths)
   if (state && (await isBoardReachable(state.url))) {
     return {
@@ -477,6 +507,20 @@ export async function requireBoardUrl(
     throw new Error(
       `Hosted Vercel Board for team "${teamLabel}" is unreachable or unauthorized${detail}. ${hint}`,
     )
+  }
+  if (status.source === 'config') {
+    const detail = status.error ?? 'failed to load targets.toml'
+    const hint = status.hint ? ` ${status.hint}` : ''
+    throw new Error(
+      `Could not determine Board connection from targets.toml: ${detail}.${hint}`,
+    )
+  }
+  if (status.source === 'env') {
+    const detail =
+      status.error ??
+      `Configured Board URL "${status.url ?? 'BOARD_URL'}" is unreachable.`
+    const hint = status.hint ? ` ${status.hint}` : ''
+    throw new Error(`${detail}${hint}`)
   }
   throw new Error(
     `No local Board is running (checked BOARD_URL and ${status.stateFile}). Start one explicitly with: glade-board up`,

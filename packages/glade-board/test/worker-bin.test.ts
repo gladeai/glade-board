@@ -13,6 +13,7 @@ import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import {
   boardBinaryFilename,
+  findWorkerBinarySync,
   releasePlatformKey,
   resolveGladeWorkerBinary,
   SUPPORTED_RELEASE_PLATFORMS,
@@ -221,6 +222,151 @@ describe('worker-bin lockstep platform resolution', () => {
             allowPathFallback: false,
           }),
         /Could not locate the native glade-board \/ glade-worker binary for linux\/x64.*linux-x64.*cargo build --release -p glade-worker/s,
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('prefers sibling binary over GLADE_LAUNCHER_WORKER_BIN, falls back cleanly when launcher hint is pruned, and keeps GLADE_WORKER_BIN fail-closed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-worker-bin-launcher-hint-'))
+    try {
+      const siblingDir = join(dir, 'v1')
+      const siblingConsumer = join(
+        siblingDir,
+        'runtime',
+        'dist',
+        'worker-bin.js',
+      )
+      await mkdir(join(siblingDir, 'runtime', 'dist'), { recursive: true })
+      await writeFile(siblingConsumer, 'export {}\n')
+      const siblingBin = join(siblingDir, 'bin', 'glade-board')
+      await makeExecutable(siblingBin)
+
+      const hintBin = join(dir, 'hint', 'glade-board')
+      await makeExecutable(hintBin)
+
+      const managedRoot = join(dir, 'managed')
+      const currentBin = join(
+        managedRoot,
+        'versions',
+        '0.7.0',
+        'bin',
+        'glade-board',
+      )
+      await makeExecutable(currentBin)
+      await writeFile(
+        join(managedRoot, 'current.json'),
+        JSON.stringify({
+          schemaVersion: 2,
+          version: '0.7.0',
+          origin: 'managed',
+          binaryPath: currentBin,
+          nodePath: join(managedRoot, 'versions', '0.7.0', 'runtime', 'node'),
+          cliPath: join(managedRoot, 'versions', '0.7.0', 'runtime', 'cli.mjs'),
+          installedAt: '2026-12-27T00:00:00.000Z',
+        }),
+      )
+
+      const outerLauncher = join(dir, 'outer-launcher', 'bin', 'glade-board')
+      await makeExecutable(outerLauncher)
+
+      // 1. Sibling binary wins over GLADE_LAUNCHER_WORKER_BIN inside a managed runtime.
+      const resolvedSibling = await resolveGladeWorkerBinary({
+        env: { GLADE_LAUNCHER_WORKER_BIN: hintBin },
+        platform: 'darwin',
+        arch: 'arm64',
+        resolveFrom: pathToFileURL(siblingConsumer),
+        repoRoot: join(dir, 'empty-repo'),
+        managedRoot,
+        allowPathFallback: false,
+      })
+      assert.equal(await realpath(resolvedSibling), await realpath(siblingBin))
+
+      // 2. Outside a sibling runtime, live GLADE_LAUNCHER_WORKER_BIN wins over current.json.
+      const standaloneConsumer = join(dir, 'standalone.mjs')
+      await writeFile(standaloneConsumer, 'export {}\n')
+      const resolvedHint = await resolveGladeWorkerBinary({
+        env: { GLADE_LAUNCHER_WORKER_BIN: hintBin },
+        platform: 'darwin',
+        arch: 'arm64',
+        resolveFrom: pathToFileURL(standaloneConsumer),
+        repoRoot: join(dir, 'empty-repo'),
+        managedRoot,
+        allowPathFallback: false,
+      })
+      assert.equal(await realpath(resolvedHint), await realpath(hintBin))
+      assert.equal(
+        findWorkerBinarySync({
+          env: { GLADE_LAUNCHER_WORKER_BIN: hintBin },
+          platform: 'darwin',
+          resolveFrom: pathToFileURL(standaloneConsumer),
+          repoRoot: join(dir, 'empty-repo'),
+          managedRoot,
+        }),
+        hintBin,
+      )
+
+      // 3. Pruned GLADE_LAUNCHER_WORKER_BIN falls through cleanly to current.json...
+      const prunedHint = join(dir, 'deleted-version', 'bin', 'glade-board')
+      const resolvedCurrent = await resolveGladeWorkerBinary({
+        env: {
+          GLADE_LAUNCHER_WORKER_BIN: prunedHint,
+          GLADE_BOARD_LAUNCHER: outerLauncher,
+        },
+        platform: 'darwin',
+        arch: 'arm64',
+        resolveFrom: pathToFileURL(standaloneConsumer),
+        repoRoot: join(dir, 'empty-repo'),
+        managedRoot,
+        allowPathFallback: false,
+      })
+      assert.equal(await realpath(resolvedCurrent), await realpath(currentBin))
+
+      // 4. ...and if current.json is absent, falls through to GLADE_BOARD_LAUNCHER.
+      const resolvedOuter = await resolveGladeWorkerBinary({
+        env: {
+          GLADE_LAUNCHER_WORKER_BIN: prunedHint,
+          GLADE_BOARD_LAUNCHER: outerLauncher,
+        },
+        platform: 'darwin',
+        arch: 'arm64',
+        resolveFrom: pathToFileURL(standaloneConsumer),
+        repoRoot: join(dir, 'empty-repo'),
+        managedRoot: null,
+        allowPathFallback: false,
+      })
+      assert.equal(await realpath(resolvedOuter), await realpath(outerLauncher))
+
+      // 5. Explicit user GLADE_WORKER_BIN stays strictly fail-closed.
+      await assert.rejects(
+        () =>
+          resolveGladeWorkerBinary({
+            env: {
+              GLADE_WORKER_BIN: prunedHint,
+              GLADE_BOARD_LAUNCHER: outerLauncher,
+            },
+            platform: 'darwin',
+            arch: 'arm64',
+            resolveFrom: pathToFileURL(standaloneConsumer),
+            repoRoot: join(dir, 'empty-repo'),
+            managedRoot,
+            allowPathFallback: false,
+          }),
+        /does not exist or is not executable/,
+      )
+      assert.equal(
+        findWorkerBinarySync({
+          env: {
+            GLADE_WORKER_BIN: prunedHint,
+            GLADE_BOARD_LAUNCHER: outerLauncher,
+          },
+          platform: 'darwin',
+          resolveFrom: pathToFileURL(standaloneConsumer),
+          repoRoot: join(dir, 'empty-repo'),
+          managedRoot,
+        }),
+        null,
       )
     } finally {
       await rm(dir, { recursive: true, force: true })

@@ -96,8 +96,13 @@ export function buildMacLaunchdPlist(opts: {
 }): string {
   const bin = findWorkerBinarySync()
   if (!bin) {
+    const explicit =
+      process.env.GLADE_WORKER_BIN?.trim() ||
+      process.env.AGENT_DELEGATION_BIN?.trim()
     throw new Error(
-      'Could not locate glade-worker binary to render macOS LaunchAgent plist.',
+      explicit
+        ? `Configured glade-worker binary at "${explicit}" does not exist or is not executable (cannot render macOS LaunchAgent plist).`
+        : 'Could not locate glade-worker binary to render macOS LaunchAgent plist.',
     )
   }
   const args = [

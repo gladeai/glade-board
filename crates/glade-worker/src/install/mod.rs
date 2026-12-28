@@ -1,3 +1,4 @@
+use crate::lease::FileLease;
 use crate::service::{self, ServicePlatform};
 use chrono::Utc;
 use flate2::read::GzDecoder;
@@ -6,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     env,
-    fs::{self, File},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::Command,
@@ -186,6 +187,8 @@ pub struct InstallStatusOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<ManagedInstallState>,
     pub installed_versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_use_versions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -219,6 +222,16 @@ pub struct InstallUpgradeOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_path: Option<String>,
     pub pruned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_in_use: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallPruneOutput {
+    pub pruned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_in_use: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1130,6 +1143,175 @@ fn ensure_windows_user_path(
     }
 }
 
+const VERSION_LOCKS_DIR_NAME: &str = "version-locks";
+
+fn is_valid_version_dir_name(version: &str) -> bool {
+    !version.is_empty()
+        && !version.starts_with('.')
+        && !version.contains('/')
+        && !version.contains('\\')
+        && version != ".."
+}
+
+/// Store version lease lock files as a sibling `<root>/version-locks/` dir
+/// (outside both `versions/<ver>/` and `versions/`) so `versions/` contains
+/// only version directories and Windows `remove_dir_all` never collides with
+/// the pruner's own lock handle.
+fn version_locks_dir(versions_dir: &Path) -> PathBuf {
+    if versions_dir.file_name().is_some_and(|n| n == "versions")
+        && let Some(root) = versions_dir.parent()
+    {
+        return root.join(VERSION_LOCKS_DIR_NAME);
+    }
+    versions_dir.join(".locks")
+}
+
+fn version_lock_path(versions_dir: &Path, version: &str) -> Result<PathBuf, String> {
+    if !is_valid_version_dir_name(version) {
+        return Err(format!("invalid version directory name: {version:?}"));
+    }
+    Ok(version_locks_dir(versions_dir).join(format!("{version}.lock")))
+}
+
+/// Acquire a process-local shared OS lease on `<versions_dir>/.locks/<version>.lock`
+/// protecting `<versions_dir>/<version>` from pruning while this process runs.
+///
+/// Storing lock files outside `<versions_dir>/<version>` avoids Windows
+/// `ERROR_DIR_NOT_EMPTY` when the pruner deletes `<version>` while holding its
+/// exclusive lock and closes the Unix `open()`-before-`unlink()` race.
+pub(crate) fn acquire_version_lease(
+    versions_dir: &Path,
+    version: &str,
+) -> Result<Option<FileLease>, String> {
+    let version_dir = versions_dir.join(version);
+    if !version_dir.is_dir() {
+        return Ok(None);
+    }
+    let lock_path = version_lock_path(versions_dir, version)?;
+    let locks_dir = version_locks_dir(versions_dir);
+    fs::create_dir_all(&locks_dir)
+        .map_err(|e| format!("failed to create {}: {e}", locks_dir.display()))?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+    match file.try_lock_shared() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(err)) => {
+            return Err(format!(
+                "failed to acquire shared lease on {}: {err}",
+                lock_path.display()
+            ));
+        }
+    }
+    // Re-check after lock acquisition in case a pruner deleted the version dir
+    // before we acquired the shared lease.
+    if !version_dir.is_dir() {
+        let _ = file.unlock();
+        return Ok(None);
+    }
+    Ok(Some(FileLease::acquired(file)))
+}
+
+/// If `current_exe` lives inside `<root>/versions/<ver>/bin/<exe>`, acquire a
+/// shared OS lease on `<ver>` for the lifetime of this process.
+pub(crate) fn acquire_current_version_lease() -> Option<FileLease> {
+    let exe = env::current_exe().ok()?;
+    let canonical = fs::canonicalize(&exe).unwrap_or(exe);
+    let bin_dir = canonical.parent()?;
+    if !bin_dir.file_name().is_some_and(|n| n == "bin") {
+        return None;
+    }
+    let version_dir = bin_dir.parent()?;
+    let version = version_dir.file_name()?.to_str()?;
+    let versions_dir = version_dir.parent()?;
+    if !versions_dir.file_name().is_some_and(|n| n == "versions") {
+        return None;
+    }
+    acquire_version_lease(versions_dir, version).ok().flatten()
+}
+
+fn try_lock_version_exclusive(
+    versions_dir: &Path,
+    version: &str,
+) -> Result<Option<FileLease>, String> {
+    let lock_path = version_lock_path(versions_dir, version)?;
+    let locks_dir = version_locks_dir(versions_dir);
+    fs::create_dir_all(&locks_dir)
+        .map_err(|e| format!("failed to create {}: {e}", locks_dir.display()))?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLease::acquired(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(format!(
+            "failed to acquire exclusive lock on {}: {err}",
+            lock_path.display()
+        )),
+    }
+}
+
+fn list_in_use_versions(versions_dir: &Path) -> Vec<String> {
+    let locks_dir = version_locks_dir(versions_dir);
+    let Ok(entries) = fs::read_dir(&locks_dir) else {
+        return Vec::new();
+    };
+    let mut in_use = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(version) = name.strip_suffix(".lock") else {
+            continue;
+        };
+        if !is_valid_version_dir_name(version) || !versions_dir.join(version).is_dir() {
+            continue;
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(entry.path()) else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+            }
+            Err(TryLockError::WouldBlock) => {
+                in_use.push(version.to_string());
+            }
+            Err(TryLockError::Error(_)) => {}
+        }
+    }
+    in_use.sort();
+    in_use
+}
+
+fn reap_orphan_version_locks(versions_dir: &Path) {
+    let locks_dir = version_locks_dir(versions_dir);
+    let Ok(entries) = fs::read_dir(&locks_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(version) = name.strip_suffix(".lock") else {
+            continue;
+        };
+        if versions_dir.join(version).exists() {
+            continue;
+        }
+        if let Ok(file) = OpenOptions::new().read(true).write(true).open(entry.path())
+            && file.try_lock().is_ok()
+        {
+            let _ = file.unlock();
+            drop(file);
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Defense-in-depth: if `service.json` still pins `workerBin` inside
 /// `<root>/versions/<ver>/...`, never prune `<ver>` out from under the
 /// Scheduled Task before registration has migrated onto `<root>/bin/glade-boardw.exe`.
@@ -1146,24 +1328,54 @@ fn version_pinned_by_service_manifest(versions_dir: &Path) -> Option<String> {
     let prefix = format!("{versions_norm}/");
     let rest = worker_norm.strip_prefix(&prefix)?;
     let ver = rest.split('/').next()?;
-    if is_strict_semver(ver) {
+    if is_valid_version_dir_name(ver) {
         Some(ver.to_string())
     } else {
         None
     }
 }
 
-fn prune_old_versions(versions_dir: &Path, active_version: &str, keep: usize) -> Vec<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneDirOutcome {
+    Pruned,
+    InUse,
+    Skipped,
+}
+
+fn try_prune_version_dir(versions_dir: &Path, version: &str) -> PruneDirOutcome {
+    let dir = versions_dir.join(version);
+    if !dir.is_dir() {
+        return PruneDirOutcome::Skipped;
+    }
+    let lease = match try_lock_version_exclusive(versions_dir, version) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return PruneDirOutcome::InUse,
+        Err(_) => return PruneDirOutcome::Skipped,
+    };
+    let outcome = match fs::remove_dir_all(&dir) {
+        Ok(()) => PruneDirOutcome::Pruned,
+        Err(_) => PruneDirOutcome::Skipped,
+    };
+    drop(lease);
+    outcome
+}
+
+pub fn prune_old_versions_report(
+    versions_dir: &Path,
+    active_version: &str,
+    keep: usize,
+) -> InstallPruneOutput {
     let mut installed = list_installed_versions(versions_dir);
+    let pinned = version_pinned_by_service_manifest(versions_dir);
     let mut retained = Vec::new();
     if installed.iter().any(|v| v == active_version) {
         retained.push(active_version.to_string());
     }
-    if let Some(pinned) = version_pinned_by_service_manifest(versions_dir)
-        && installed.iter().any(|v| v == &pinned)
-        && !retained.iter().any(|r| r == &pinned)
+    if let Some(pinned_ver) = pinned.as_ref()
+        && installed.iter().any(|v| v == pinned_ver)
+        && !retained.iter().any(|r| r == pinned_ver)
     {
-        retained.push(pinned);
+        retained.push(pinned_ver.clone());
     }
     for v in &installed {
         if retained.len() >= keep {
@@ -1174,27 +1386,54 @@ fn prune_old_versions(versions_dir: &Path, active_version: &str, keep: usize) ->
         }
     }
     let mut pruned = Vec::new();
+    let mut retained_in_use = Vec::new();
     for v in installed.drain(..) {
         if retained.iter().any(|r| r == &v) {
             continue;
         }
-        let dir = versions_dir.join(&v);
-        if fs::remove_dir_all(&dir).is_ok() {
-            pruned.push(v);
+        match try_prune_version_dir(versions_dir, &v) {
+            PruneDirOutcome::Pruned => pruned.push(v),
+            PruneDirOutcome::InUse => retained_in_use.push(v),
+            PruneDirOutcome::Skipped => {}
         }
     }
-    // Clean up temporary `*-dev.*` local-dev directories once a managed release is active.
+    // Clean up temporary `*-dev.*` local-dev directories once a newer version is active,
+    // skipping any version still held by a live long-lived process or service manifest.
     if let Ok(entries) = fs::read_dir(versions_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name != active_version && name.contains("-dev.") && entry.path().is_dir() {
-                if fs::remove_dir_all(entry.path()).is_ok() {
-                    pruned.push(name);
+        let mut dev_names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name != active_version
+                    && pinned.as_deref() != Some(name.as_str())
+                    && name.contains("-dev.")
+                    && entry.path().is_dir()
+                {
+                    Some(name)
+                } else {
+                    None
                 }
+            })
+            .collect();
+        dev_names.sort();
+        for name in dev_names {
+            match try_prune_version_dir(versions_dir, &name) {
+                PruneDirOutcome::Pruned => pruned.push(name),
+                PruneDirOutcome::InUse => retained_in_use.push(name),
+                PruneDirOutcome::Skipped => {}
             }
         }
     }
-    pruned
+    reap_orphan_version_locks(versions_dir);
+    InstallPruneOutput {
+        pruned,
+        retained_in_use,
+    }
+}
+
+#[cfg(test)]
+fn prune_old_versions(versions_dir: &Path, active_version: &str, keep: usize) -> Vec<String> {
+    prune_old_versions_report(versions_dir, active_version, keep).pruned
 }
 
 pub struct UpgradeRequest {
@@ -1244,6 +1483,7 @@ pub fn run_status(
         upgrade_hint: origin_meta.upgrade_hint,
         active,
         installed_versions: list_installed_versions(&paths.versions_dir),
+        in_use_versions: list_in_use_versions(&paths.versions_dir),
     }
 }
 
@@ -1304,6 +1544,7 @@ pub fn run_upgrade(req: &UpgradeRequest) -> Result<InstallUpgradeOutput, String>
             node_path: existing.as_ref().map(|s| s.node_path.clone()),
             cli_path: existing.as_ref().map(|s| s.cli_path.clone()),
             pruned: Vec::new(),
+            retained_in_use: Vec::new(),
         });
     }
 
@@ -1406,6 +1647,15 @@ pub fn run_upgrade(req: &UpgradeRequest) -> Result<InstallUpgradeOutput, String>
             )?;
 
             if target_dir.exists() {
+                let Some(_replace_lock) =
+                    try_lock_version_exclusive(&paths.versions_dir, &target_version)?
+                else {
+                    return Err(format!(
+                        "refusing to replace {} because a running glade-board process still holds a lease on version {}",
+                        target_dir.display(),
+                        target_version
+                    ));
+                };
                 let backup = paths.versions_dir.join(format!(
                     ".replacing-{}-{}",
                     target_version,
@@ -1463,7 +1713,8 @@ pub fn run_upgrade(req: &UpgradeRequest) -> Result<InstallUpgradeOutput, String>
     install_outer_launcher(&paths, &verified.binary_path, req.platform)?;
     let (launcher_on_path, path_change_reason) =
         ensure_windows_user_path(&paths.launcher_dir, req.platform, req.update_windows_path);
-    let pruned = prune_old_versions(&paths.versions_dir, &target_version, MANAGED_VERSIONS_TO_KEEP);
+    let prune_report =
+        prune_old_versions_report(&paths.versions_dir, &target_version, MANAGED_VERSIONS_TO_KEEP);
 
     let changed = previous_version.as_deref() != Some(target_version.as_str());
     Ok(InstallUpgradeOutput {
@@ -1485,7 +1736,8 @@ pub fn run_upgrade(req: &UpgradeRequest) -> Result<InstallUpgradeOutput, String>
         binary_path: Some(state.binary_path),
         node_path: Some(state.node_path),
         cli_path: Some(state.cli_path),
-        pruned,
+        pruned: prune_report.pruned,
+        retained_in_use: prune_report.retained_in_use,
     })
 }
 
@@ -1600,7 +1852,7 @@ fn parse_origin_flag(raw: &str) -> Result<InstallOrigin, String> {
 }
 
 fn install_usage() -> &'static str {
-    "Usage:\n  glade-worker install status [--dir PATH] [--launcher-dir PATH] [--platform KEY] [--json]\n  glade-worker install upgrade [--version X.Y.Z] [--allow-downgrade] [--dir PATH] [--launcher-dir PATH] [--release-base-url URL] [--platform KEY] [--no-service] [--json]\n  glade-worker install ensure [--min-version X.Y.Z] [--dir PATH] [--launcher-dir PATH] [--release-base-url URL] [--platform KEY] [--json]\n  glade-worker install latest [--release-base-url URL] [--json]"
+    "Usage:\n  glade-worker install status [--dir PATH] [--launcher-dir PATH] [--platform KEY] [--json]\n  glade-worker install upgrade [--version X.Y.Z] [--allow-downgrade] [--dir PATH] [--launcher-dir PATH] [--release-base-url URL] [--platform KEY] [--no-service] [--json]\n  glade-worker install ensure [--min-version X.Y.Z] [--dir PATH] [--launcher-dir PATH] [--release-base-url URL] [--platform KEY] [--json]\n  glade-worker install latest [--release-base-url URL] [--json]\n  glade-worker install prune [--dir PATH] [--versions-dir PATH] [--active-version VER] [--keep N] [--json]\n  glade-worker install hold-lease --version VER [--dir PATH | --versions-dir PATH]"
 }
 
 pub fn run(args: &[String]) -> Result<String, String> {
@@ -1613,6 +1865,8 @@ pub fn run(args: &[String]) -> Result<String, String> {
         "upgrade" => cli_upgrade(rest, false),
         "ensure" => cli_ensure(rest),
         "latest" => cli_latest(rest),
+        "prune" => cli_prune(rest),
+        "hold-lease" => cli_hold_lease(rest),
         other => Err(format!("unknown install subcommand: {other}\n{}", install_usage())),
     }
 }
@@ -1698,16 +1952,23 @@ fn cli_status(args: &[String]) -> Result<String, String> {
                 .clone()
                 .unwrap_or_else(|| "package-manager".to_string()),
         };
-        Ok(format!(
-            "root: {}\nversion: {ver} ({origin_label})\nlauncher: {}{}",
-            out.root_dir,
-            out.launcher_path,
-            if out.launcher_on_path {
-                ""
-            } else {
-                " (not on PATH)"
-            }
-        ))
+        let mut out_lines = vec![
+            format!("root: {}", out.root_dir),
+            format!("version: {ver} ({origin_label})"),
+            format!(
+                "launcher: {}{}",
+                out.launcher_path,
+                if out.launcher_on_path {
+                    ""
+                } else {
+                    " (not on PATH)"
+                }
+            ),
+        ];
+        if !out.in_use_versions.is_empty() {
+            out_lines.push(format!("in-use: {}", out.in_use_versions.join(", ")));
+        }
+        Ok(out_lines.join("\n"))
     }
 }
 
@@ -1885,6 +2146,12 @@ fn cli_upgrade(args: &[String], restart_service_by_default: bool) -> Result<Stri
             out.pruned.join(", ")
         ));
     }
+    if !out.retained_in_use.is_empty() {
+        lines.push(format!(
+            "[glade-board] retained in-use versions (still held by running processes): {}",
+            out.retained_in_use.join(", ")
+        ));
+    }
     if let Some(note) = service_note {
         lines.push(note);
     } else if no_service && restart_service_by_default {
@@ -1995,6 +2262,128 @@ fn cli_latest(args: &[String]) -> Result<String, String> {
     } else {
         Ok(out.version)
     }
+}
+
+fn cli_prune(args: &[String]) -> Result<String, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut versions_dir: Option<PathBuf> = None;
+    let mut active_version: Option<String> = None;
+    let mut keep: usize = MANAGED_VERSIONS_TO_KEEP;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--dir")?)),
+            "--versions-dir" => {
+                versions_dir = Some(PathBuf::from(take_flag_value(
+                    args,
+                    &mut i,
+                    "--versions-dir",
+                )?))
+            }
+            "--active-version" => {
+                active_version = Some(take_flag_value(args, &mut i, "--active-version")?)
+            }
+            "--keep" => {
+                let raw = take_flag_value(args, &mut i, "--keep")?;
+                keep = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --keep value {raw:?}: expected non-negative integer"))?;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown install prune argument: {other}")),
+        }
+    }
+
+    let resolved_platform = ReleasePlatform::current()?;
+    let paths = resolve_managed_install_paths(dir.as_deref(), None, resolved_platform);
+    let target_versions_dir = versions_dir.unwrap_or(paths.versions_dir);
+    let active = active_version
+        .or_else(|| read_managed_install_state(&paths.state_file).map(|s| s.version))
+        .unwrap_or_default();
+
+    let report = prune_old_versions_report(&target_versions_dir, &active, keep);
+    if json {
+        serde_json::to_string(&report)
+            .map_err(|e| format!("failed to serialize prune output: {e}"))
+    } else {
+        let mut lines = Vec::new();
+        if !report.pruned.is_empty() {
+            lines.push(format!("pruned: {}", report.pruned.join(", ")));
+        }
+        if !report.retained_in_use.is_empty() {
+            lines.push(format!(
+                "retained in-use: {}",
+                report.retained_in_use.join(", ")
+            ));
+        }
+        if lines.is_empty() {
+            Ok("nothing to prune".to_string())
+        } else {
+            Ok(lines.join("\n"))
+        }
+    }
+}
+
+fn cli_hold_lease(args: &[String]) -> Result<String, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut versions_dir: Option<PathBuf> = None;
+    let mut version: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--dir")?)),
+            "--versions-dir" => {
+                versions_dir = Some(PathBuf::from(take_flag_value(
+                    args,
+                    &mut i,
+                    "--versions-dir",
+                )?))
+            }
+            "--version" => version = Some(take_flag_value(args, &mut i, "--version")?),
+            other => return Err(format!("unknown install hold-lease argument: {other}")),
+        }
+    }
+
+    let version = version
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "install hold-lease requires --version <VER>".to_string())?;
+    let target_versions_dir = match versions_dir {
+        Some(v) => v,
+        None => {
+            let platform = ReleasePlatform::current()?;
+            resolve_managed_install_paths(dir.as_deref(), None, platform).versions_dir
+        }
+    };
+
+    let lease = acquire_version_lease(&target_versions_dir, &version)?;
+    let mut stdout = io::stdout().lock();
+    let Some(_lease) = lease else {
+        let _ = writeln!(stdout, "missing");
+        let _ = stdout.flush();
+        return Ok(String::new());
+    };
+    let _ = writeln!(stdout, "ok");
+    let _ = stdout.flush();
+    drop(stdout);
+
+    // Block until parent closes stdin (normal exit, crash, or SIGKILL).
+    let mut buf = [0u8; 64];
+    let mut stdin = io::stdin().lock();
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    Ok(String::new())
 }
 
 #[cfg(test)]
@@ -2405,5 +2794,128 @@ mod tests {
         assert!(pruned.contains(&"0.5.3-dev.abc1234".to_string()));
         assert!(!versions_dir.join("0.5.3-dev.abc1234").exists());
         assert!(versions_dir.join("0.5.3").is_dir());
+    }
+
+    #[test]
+    fn prune_retains_version_held_by_shared_lease_and_prunes_after_release() {
+        let tmp = tempdir().unwrap();
+        let versions_dir = tmp.path().join("versions");
+        for ver in [
+            "0.5.1",
+            "0.5.2",
+            "0.5.3",
+            "0.5.4",
+            "0.5.5",
+            "0.5.5-dev.old111.100",
+            "0.5.5-dev.new222.200",
+        ] {
+            fs::create_dir_all(versions_dir.join(ver).join("bin")).unwrap();
+        }
+
+        let semver_lease = acquire_version_lease(&versions_dir, "0.5.1")
+            .unwrap()
+            .expect("lease on 0.5.1");
+        let dev_lease = acquire_version_lease(&versions_dir, "0.5.5-dev.old111.100")
+            .unwrap()
+            .expect("lease on old dev version");
+
+        // Lock files must live outside the version directories (and outside `versions/`).
+        assert!(!versions_dir.join("0.5.1").join(".in-use.lock").exists());
+        assert!(!versions_dir.join(".locks").exists());
+        assert!(
+            tmp.path()
+                .join("version-locks")
+                .join("0.5.1.lock")
+                .is_file()
+        );
+        assert_eq!(
+            list_in_use_versions(&versions_dir),
+            vec!["0.5.1", "0.5.5-dev.old111.100"]
+        );
+
+        let first = prune_old_versions_report(&versions_dir, "0.5.5-dev.new222.200", 3);
+        assert!(versions_dir.join("0.5.1").is_dir());
+        assert!(versions_dir.join("0.5.5-dev.old111.100").is_dir());
+        assert!(!versions_dir.join("0.5.2").exists());
+        assert!(first.pruned.contains(&"0.5.2".to_string()));
+        assert!(first.retained_in_use.contains(&"0.5.1".to_string()));
+        assert!(
+            first
+                .retained_in_use
+                .contains(&"0.5.5-dev.old111.100".to_string())
+        );
+
+        drop(semver_lease);
+        drop(dev_lease);
+
+        let second = prune_old_versions_report(&versions_dir, "0.5.5-dev.new222.200", 3);
+        assert!(second.pruned.contains(&"0.5.1".to_string()));
+        assert!(
+            second
+                .pruned
+                .contains(&"0.5.5-dev.old111.100".to_string())
+        );
+        assert!(second.retained_in_use.is_empty());
+        assert!(!versions_dir.join("0.5.1").exists());
+        assert!(!versions_dir.join("0.5.5-dev.old111.100").exists());
+        // Orphan lock files should be reaped once the directories are removed.
+        assert!(
+            !tmp.path()
+                .join("version-locks")
+                .join("0.5.1.lock")
+                .exists()
+        );
+        assert!(
+            !tmp.path()
+                .join("version-locks")
+                .join("0.5.5-dev.old111.100.lock")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn cli_prune_json_reports_pruned_and_retained_in_use() {
+        let tmp = tempdir().unwrap();
+        let root_dir = tmp.path().join("home");
+        let versions_dir = root_dir.join("versions");
+        fs::create_dir_all(versions_dir.join("0.7.0-dev.aaa.1")).unwrap();
+        fs::create_dir_all(versions_dir.join("0.7.0-dev.bbb.2")).unwrap();
+        fs::create_dir_all(versions_dir.join("0.7.0-dev.ccc.3")).unwrap();
+
+        let _lease = acquire_version_lease(&versions_dir, "0.7.0-dev.aaa.1")
+            .unwrap()
+            .unwrap();
+
+        let raw = run(&[
+            "prune".to_string(),
+            "--dir".to_string(),
+            root_dir.to_string_lossy().to_string(),
+            "--active-version".to_string(),
+            "0.7.0-dev.ccc.3".to_string(),
+            "--json".to_string(),
+        ])
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["pruned"], serde_json::json!(["0.7.0-dev.bbb.2"]));
+        assert_eq!(
+            parsed["retainedInUse"],
+            serde_json::json!(["0.7.0-dev.aaa.1"])
+        );
+    }
+
+    #[test]
+    fn acquire_version_lease_handles_missing_and_invalid_version_names() {
+        let tmp = tempdir().unwrap();
+        let versions_dir = tmp.path().join("versions");
+        fs::create_dir_all(&versions_dir).unwrap();
+        assert!(
+            acquire_version_lease(&versions_dir, "0.9.9")
+                .unwrap()
+                .is_none()
+        );
+        assert!(acquire_version_lease(&versions_dir, "../escape").is_ok());
+        // If someone passes an invalid traversal name that resolves to an existing dir, reject it.
+        assert!(version_lock_path(&versions_dir, "../escape").is_err());
+        assert!(version_lock_path(&versions_dir, ".locks").is_err());
     }
 }

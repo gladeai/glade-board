@@ -16,6 +16,7 @@ import {
   STATIC_BROWSER_TOOL_DEFINITIONS,
   shimIpcRequest,
 } from './desktop-shim.ts'
+import { readRuntimeVersion } from './install.ts'
 import {
   detectHarnessFromEnv,
   normalizeOriginHost,
@@ -193,6 +194,7 @@ export interface RunDesktopLeadMcpServerOptions {
 export async function runDesktopLeadMcpServer(
   options: RunDesktopLeadMcpServerOptions = {},
 ): Promise<void> {
+  const serverVersion = (await readRuntimeVersion()) ?? '0.1.0'
   const controlClient =
     options.controlClient ??
     createDesktopControlIpcClient({
@@ -332,7 +334,7 @@ export async function runDesktopLeadMcpServer(
           capabilities: { tools: {} },
           serverInfo: {
             name: DESKTOP_MCP_SERVER_NAME,
-            version: '0.1.0',
+            version: serverVersion,
           },
         })
         return
