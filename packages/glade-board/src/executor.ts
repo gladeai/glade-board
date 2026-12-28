@@ -376,16 +376,16 @@ export function createAgentDelegationExecutor(
   const machine = options.machineId ?? defaultMachineId()
   const attested = buildAttestedWorker(target, accountPrincipal, machine)
 
-  // Keep a per-attempt local config snapshot from checkProjectPolicy so
-  // workspace binding observes the exact same targets.toml as authorization.
-  let lastAuthorizedConfig: TargetsConfig | undefined
+  // Keep per-project local config snapshots from checkProjectPolicy so
+  // concurrent turns on the same target never clobber one another's config.
+  const authorizedConfigsByProject = new Map<string, TargetsConfig>()
 
   return {
     profile,
     attested,
     allowedProjects: target.kind === 'colleague' ? target.projects : undefined,
     async checkProjectPolicy(projectName: string) {
-      lastAuthorizedConfig = undefined
+      authorizedConfigsByProject.delete(projectName)
       if (!configPath) return { allowed: true as const }
       let cfg: TargetsConfig
       try {
@@ -418,7 +418,7 @@ export function createAgentDelegationExecutor(
           target.kind === 'colleague' &&
           Boolean(target.projects && target.projects.length > 0)
         if (hasTargetAllowlist || !targetDomain) {
-          lastAuthorizedConfig = cfg
+          authorizedConfigsByProject.set(projectName, cfg)
           return { allowed: true as const }
         }
         return {
@@ -439,7 +439,7 @@ export function createAgentDelegationExecutor(
           reason: resolved.message,
         }
       }
-      lastAuthorizedConfig = cfg
+      authorizedConfigsByProject.set(projectName, cfg)
       return { allowed: true as const }
     },
     async checkWorkspaceAvailability(assignment) {
@@ -451,7 +451,7 @@ export function createAgentDelegationExecutor(
         assignmentWorkspace: assignment.project.workspace,
         workspaceMode: assignment.project.workspaceMode,
         configPath,
-        localConfig: lastAuthorizedConfig,
+        localConfig: authorizedConfigsByProject.get(assignment.project.name),
         defaultWorkspace,
       })
       if (res.ok) return { ok: true as const }
@@ -558,8 +558,9 @@ export function createAgentDelegationExecutor(
 
       const env = sanitizedEnv()
       env.GLADE_DELEGATED_WORKER = '1'
-      const localConfigSnapshot = lastAuthorizedConfig
-      lastAuthorizedConfig = undefined
+      const localConfigSnapshot = authorizedConfigsByProject.get(
+        assignment.project.name,
+      )
       const resolvedWs = await resolveWorkerWorkspace({
         projectName: assignment.project.name,
         assignmentWorkspace: assignment.project.workspace,

@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { DesktopBroker } from '@gladeai/glade-board-protocol/desktop'
 import {
@@ -10,6 +11,7 @@ import { DesktopRuntimeHost } from './desktop-runtime.ts'
 import { createBoardHandleControlPoster } from './desktop-wal.ts'
 import {
   createAgentDelegationExecutor,
+  resolveWorkerWorkspace,
   runAgentDelegationDoctor,
   type DoctorDesktopHealth,
   type DoctorReport,
@@ -69,6 +71,12 @@ import {
 export const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
 export const DOCTOR_PROBE_TIMEOUT_MS = 30_000
 export const SESSION_RPC_FALLBACK_INTERVAL_MS = 60_000
+export const DEFAULT_WORKER_CONCURRENCY = 3
+export const MAX_WORKER_CONCURRENCY = 16
+export const DELEGATION_FALLBACK_POLL_MS = 15_000
+export const DELEGATION_NO_SSE_POLL_MS = 2_000
+const MISSING_WORKSPACE_COOLDOWN_MS = 15_000
+const WRONG_MACHINE_COOLDOWN_MS = 10_000
 /**
  * Consecutive unready `glade-worker doctor` probes required before draining a
  * previously healthy active worker (except explicit `provider_unconfigured`,
@@ -76,6 +84,111 @@ export const SESSION_RPC_FALLBACK_INTERVAL_MS = 60_000
  * transient probe flake.
  */
 export const DOCTOR_UNREADY_DRAIN_THRESHOLD = 3
+
+interface ReadyTaskPreflight {
+  readonly projectName?: string | undefined
+  readonly workspace?: string | undefined
+  readonly workspaceMode?: 'required' | 'none' | 'worktree' | undefined
+  readonly machine?: string | undefined
+  readonly targetProfile?: string | undefined
+}
+
+function extractReadyTaskPreflight(msg: {
+  readonly blocks?: unknown
+}): ReadyTaskPreflight {
+  if (!Array.isArray(msg.blocks)) return {}
+  for (const b of msg.blocks as readonly {
+    readonly schema?: unknown
+    readonly data?: unknown
+  }[]) {
+    if (
+      b.schema === 'glade.assignment' &&
+      typeof b.data === 'object' &&
+      b.data !== null
+    ) {
+      const data = b.data as {
+        readonly project?: {
+          readonly name?: unknown
+          readonly workspace?: unknown
+          readonly workspaceMode?: unknown
+        }
+        readonly target?: {
+          readonly profile?: unknown
+          readonly constraints?: {
+            readonly machine?: unknown
+          }
+        }
+      }
+      const mode = data.project?.workspaceMode
+      return {
+        projectName:
+          typeof data.project?.name === 'string'
+            ? data.project.name
+            : undefined,
+        workspace:
+          typeof data.project?.workspace === 'string'
+            ? data.project.workspace
+            : undefined,
+        workspaceMode:
+          mode === 'worktree' || mode === 'none' || mode === 'required'
+            ? mode
+            : undefined,
+        machine:
+          typeof data.target?.constraints?.machine === 'string'
+            ? data.target.constraints.machine
+            : undefined,
+        targetProfile:
+          typeof data.target?.profile === 'string'
+            ? data.target.profile
+            : undefined,
+      }
+    }
+  }
+  return {}
+}
+
+function taskMatchesProfile(
+  taskFor: string | null | undefined,
+  assignmentProfile: string | undefined,
+  workerProfile: string,
+): boolean {
+  if (typeof taskFor === 'string' && taskFor.length > 0) {
+    return taskFor === workerProfile || taskFor.endsWith(`+${workerProfile}`)
+  }
+  if (assignmentProfile && assignmentProfile.length > 0) {
+    return assignmentProfile === workerProfile
+  }
+  return true
+}
+
+function isBenignClaimRaceError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { readonly status?: unknown; readonly code?: unknown }
+  if (rec.status === 409) return true
+  if (typeof rec.code === 'string') {
+    const code = rec.code.toLowerCase()
+    return (
+      code === 'already_claimed' ||
+      code === 'claim_lost' ||
+      code === 'not_ready' ||
+      code === 'task_finished' ||
+      code === 'task_waiting' ||
+      code === 'not_found'
+    )
+  }
+  return false
+}
+
+function clampConcurrency(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_WORKER_CONCURRENCY
+  }
+  return Math.max(1, Math.min(MAX_WORKER_CONCURRENCY, Math.floor(value)))
+}
+
+function normalizeWorkspaceLockKey(dirPath: string): string {
+  return process.platform === 'win32' ? dirPath.toLowerCase() : dirPath
+}
 
 function logInfo(message: string): void {
   console.log(`${new Date().toISOString()} ${message}`)
@@ -94,6 +207,7 @@ export interface ActiveWorkerHandle {
 
 export interface ReconcileSupervisorState {
   machineName?: string | undefined
+  lastConfig?: TargetsConfig | undefined
   sessionShare: SessionSharingConfig['share']
   sessionAgentReads: NonNullable<SessionSharingConfig['agentReads']>
   doctorTargets: DoctorTargetHealth[]
@@ -111,6 +225,11 @@ export interface RunSupervisedWorkersOptions {
   readonly channel: string
   readonly boardVersion?: string | undefined
   readonly targetFilter?: string | undefined
+  /**
+   * Default maximum concurrent tasks per target when a target does not set
+   * `concurrency` in `targets.toml`. Defaults to `DEFAULT_WORKER_CONCURRENCY` (3).
+   */
+  readonly defaultConcurrency?: number | undefined
   readonly once?: boolean | undefined
   readonly skipDoctor?: boolean | undefined
   readonly reprobeIntervalMs?: number | undefined
@@ -217,6 +336,140 @@ export async function runSupervisedWorkers(
   const activeWorkers = new Map<string, ActiveWorkerHandle>()
   const consecutiveUnreadyCounts = new Map<string, number>()
   const lastReadyHealth = new Map<string, DoctorTargetHealth>()
+  // Machine-wide mutual exclusion for direct (non-worktree) tasks targeting
+  // the exact same local checkout directory, plus dedupe of in-flight task IDs.
+  const activeDirectWorkspaces = new Map<string, string>()
+  const inFlightTaskIds = new Set<string>()
+  const workerWakers = new Set<() => void>()
+  let delegationEventsCtrl: AbortController | null = null
+  let delegationEventsLive = false
+
+  const wakeAllWorkers = () => {
+    for (const wake of workerWakers) {
+      try {
+        wake()
+      } catch {
+        // ignore individual waker errors
+      }
+    }
+  }
+
+  const resolveDirectWorkspaceLockKey = async (
+    preflight: ReadyTaskPreflight,
+  ): Promise<string | null> => {
+    if (
+      preflight.workspaceMode === 'worktree' ||
+      preflight.workspaceMode === 'none' ||
+      !preflight.projectName
+    ) {
+      return null
+    }
+    const res = await resolveWorkerWorkspace({
+      projectName: preflight.projectName,
+      assignmentWorkspace: preflight.workspace,
+      workspaceMode: preflight.workspaceMode,
+      localConfig: state.lastConfig,
+      configPath: opts.configPath,
+    }).catch(() => null)
+    if (!res?.ok) return null
+    const canonical = await realpath(res.workspace).catch(() => res.workspace)
+    return normalizeWorkspaceLockKey(canonical)
+  }
+
+  const stopDelegationEventsWatcher = () => {
+    delegationEventsLive = false
+    if (delegationEventsCtrl) {
+      delegationEventsCtrl.abort()
+      delegationEventsCtrl = null
+    }
+  }
+
+  const startDelegationEventsWatcher = () => {
+    if (
+      delegationEventsCtrl ||
+      opts.once ||
+      opts.signal.aborted ||
+      opts.drainSignal?.aborted ||
+      pendingFleetUpdate ||
+      typeof raw.events !== 'function'
+    ) {
+      return
+    }
+    const ctrl = new AbortController()
+    delegationEventsCtrl = ctrl
+    void (async () => {
+      let backoffMs = 1_000
+      try {
+        while (
+          !ctrl.signal.aborted &&
+          !opts.signal.aborted &&
+          !opts.drainSignal?.aborted &&
+          !pendingFleetUpdate
+        ) {
+          try {
+            for await (const event of raw.events(
+              { channel: opts.channel },
+              {
+                signal: ctrl.signal,
+                onState: (streamState) => {
+                  delegationEventsLive = streamState === 'live'
+                  if (streamState === 'live') {
+                    backoffMs = 1_000
+                    wakeAllWorkers()
+                  }
+                },
+              },
+            )) {
+              if (ctrl.signal.aborted) break
+              const type = (event as { readonly type?: string }).type
+              if (
+                type === 'task.created' ||
+                type === 'task.ready' ||
+                type === 'task.released' ||
+                type === 'task.expired' ||
+                type === 'task.assigned' ||
+                type === 'task.reopened' ||
+                type === 'task.unblocked'
+              ) {
+                wakeAllWorkers()
+              } else if (type === 'message.posted') {
+                const re = (
+                  event as {
+                    readonly message?: { readonly re?: string | null }
+                  }
+                ).message?.re
+                if (re === null || re === undefined) {
+                  wakeAllWorkers()
+                }
+              }
+            }
+          } catch {
+            // Stream closed or errored; reconnect with backoff while fallback polling stays active.
+          } finally {
+            delegationEventsLive = false
+          }
+          if (ctrl.signal.aborted || opts.signal.aborted) break
+          await new Promise<void>((resolve) => {
+            const onAbort = () => {
+              clearTimeout(t)
+              resolve()
+            }
+            const t = setTimeout(() => {
+              ctrl.signal.removeEventListener('abort', onAbort)
+              resolve()
+            }, backoffMs)
+            ctrl.signal.addEventListener('abort', onAbort, { once: true })
+          })
+          backoffMs = Math.min(backoffMs * 2, 30_000)
+        }
+      } finally {
+        delegationEventsLive = false
+        if (delegationEventsCtrl === ctrl) {
+          delegationEventsCtrl = null
+        }
+      }
+    })()
+  }
   const state: ReconcileSupervisorState = {
     sessionShare: 'off',
     sessionAgentReads: 'off',
@@ -437,32 +690,63 @@ export async function runSupervisedWorkers(
           onProviderDegraded,
         })
 
+    const maxConcurrency = clampConcurrency(
+      target.concurrency ?? opts.defaultConcurrency,
+    )
+    const workerMachine = executor.attested.machine ?? machineId
+
     logInfo(
-      `[glade-board] started worker "${target.name}" on ${opts.boardUrl} as ${machineId}`,
+      `[glade-board] started worker "${target.name}" on ${opts.boardUrl} as ${machineId} (concurrency=${String(maxConcurrency)})`,
     )
 
     void (async () => {
       let backoffMs = 1000
-      try {
-        while (!opts.signal.aborted && !draining) {
+      const inFlight = new Set<Promise<void>>()
+      const taskCooldownUntil = new Map<string, number>()
+      let pendingWake = false
+      let wakeResolve: (() => void) | null = null
+      const signalWake = () => {
+        pendingWake = true
+        if (wakeResolve) {
+          const fn = wakeResolve
+          wakeResolve = null
+          fn()
+        }
+      }
+      workerWakers.add(signalWake)
+
+      const waitForWake = (ms: number): Promise<void> => {
+        if (pendingWake || opts.signal.aborted || draining) {
+          pendingWake = false
+          return Promise.resolve()
+        }
+        return new Promise<void>((resolve) => {
+          let settledWait = false
+          const doneWait = () => {
+            if (settledWait) return
+            settledWait = true
+            clearTimeout(timer)
+            claimCtrl.signal.removeEventListener('abort', doneWait)
+            if (wakeResolve === doneWait) wakeResolve = null
+            pendingWake = false
+            resolve()
+          }
+          wakeResolve = doneWait
+          const timer = setTimeout(doneWait, Math.max(25, ms))
+          claimCtrl.signal.addEventListener('abort', doneWait, { once: true })
+        })
+      }
+
+      const spawnClaimedTask = (
+        existingClaim: ReturnType<typeof toBoardClaim>,
+        directWorkspaceKey: string | null,
+      ) => {
+        const taskId = existingClaim.taskId
+        logInfo(
+          `[glade-board worker:${executor.profile}] claimed task #${taskId} (active=${String(inFlight.size + 1)}/${String(maxConcurrency)})`,
+        )
+        const taskPromise: Promise<void> = (async () => {
           try {
-            const next = await raw
-              .as(executor.profile)
-              .tasks.claim(
-                { channel: opts.channel, wait: 30 },
-                { signal: claimCtrl.signal },
-              )
-            if (!next) {
-              backoffMs = 1000
-              if (opts.once) break
-              continue
-            }
-            backoffMs = 1000
-            const existingClaim = toBoardClaim(next)
-            const taskId = existingClaim.taskId
-            logInfo(
-              `[glade-board worker:${executor.profile}] claimed task #${taskId}`,
-            )
             const outcome = await runWorkerTask({
               board: handle,
               taskId,
@@ -480,14 +764,205 @@ export async function runSupervisedWorkers(
               `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'}${reasonSuffix})`,
             )
             if (outcome.status === 'skipped_wrong_machine') {
-              // Back off briefly so the intended machine wins the next claim.
-              await new Promise((r) => setTimeout(r, 2000))
+              taskCooldownUntil.set(
+                taskId,
+                Date.now() + WRONG_MACHINE_COOLDOWN_MS,
+              )
             } else if (outcome.status === 'skipped_missing_workspace') {
-              // Wait longer before re-claiming so an eligible peer machine
-              // (even one finishing a turn or reconnecting long-poll) can claim first.
-              await new Promise((r) => setTimeout(r, 15_000))
+              taskCooldownUntil.set(
+                taskId,
+                Date.now() + MISSING_WORKSPACE_COOLDOWN_MS,
+              )
             }
-            if (opts.once) break
+          } catch (err) {
+            if (!opts.signal.aborted && !draining) {
+              logError(
+                `[glade-board worker:${executor.profile}] task #${taskId} failed: ${err instanceof Error ? err.message : String(err)}`,
+              )
+            }
+          } finally {
+            inFlightTaskIds.delete(taskId)
+            if (
+              directWorkspaceKey &&
+              activeDirectWorkspaces.get(directWorkspaceKey) === taskId
+            ) {
+              activeDirectWorkspaces.delete(directWorkspaceKey)
+            }
+          }
+        })()
+        inFlight.add(taskPromise)
+        void taskPromise.finally(() => {
+          inFlight.delete(taskPromise)
+          wakeAllWorkers()
+        })
+      }
+
+      const scopedClient = raw.as(executor.profile)
+      const supportsTaskList = typeof scopedClient.tasks.list === 'function'
+
+      try {
+        while (!opts.signal.aborted && !draining) {
+          if (inFlight.size >= maxConcurrency) {
+            await Promise.race([
+              ...inFlight,
+              new Promise<void>((resolve) => {
+                if (claimCtrl.signal.aborted) {
+                  resolve()
+                  return
+                }
+                claimCtrl.signal.addEventListener('abort', () => resolve(), {
+                  once: true,
+                })
+              }),
+            ])
+            continue
+          }
+
+          try {
+            if (supportsTaskList) {
+              const nowMs = Date.now()
+              for (const [id, until] of taskCooldownUntil) {
+                if (until <= nowMs) taskCooldownUntil.delete(id)
+              }
+
+              const page = await scopedClient.tasks.list({
+                channel: opts.channel,
+                state: 'ready',
+                limit: 30,
+              })
+              backoffMs = 1000
+              let claimedAny = false
+
+              for (const entry of page.tasks ?? []) {
+                if (
+                  opts.signal.aborted ||
+                  draining ||
+                  inFlight.size >= maxConcurrency
+                ) {
+                  break
+                }
+                const msg = entry.message
+                const taskId = msg.id
+                if (
+                  msg.channel === 'delegation/workers' ||
+                  msg.channel === 'delegation/policies' ||
+                  msg.channel === 'delegation/control'
+                ) {
+                  continue
+                }
+                if (inFlightTaskIds.has(taskId)) continue
+                const cooldownUntil = taskCooldownUntil.get(taskId)
+                if (cooldownUntil !== undefined && cooldownUntil > Date.now()) {
+                  continue
+                }
+
+                const preflight = extractReadyTaskPreflight(msg)
+                if (
+                  !taskMatchesProfile(
+                    msg.task?.for,
+                    preflight.targetProfile,
+                    executor.profile,
+                  )
+                ) {
+                  continue
+                }
+                if (
+                  preflight.machine !== undefined &&
+                  preflight.machine !== workerMachine
+                ) {
+                  // Pinned to another machine: skip without claiming so we
+                  // never spin-claim, flicker status, or starve sibling tasks.
+                  continue
+                }
+
+                const directWorkspaceKey =
+                  await resolveDirectWorkspaceLockKey(preflight)
+                if (opts.signal.aborted || draining) break
+                if (inFlightTaskIds.has(taskId)) continue
+                if (
+                  directWorkspaceKey &&
+                  activeDirectWorkspaces.has(directWorkspaceKey)
+                ) {
+                  // Direct (non-worktree) checkout is currently busy on this
+                  // machine; leave this task ready and check other tasks.
+                  continue
+                }
+
+                inFlightTaskIds.add(taskId)
+                if (directWorkspaceKey) {
+                  activeDirectWorkspaces.set(directWorkspaceKey, taskId)
+                }
+
+                let claimed: Awaited<
+                  ReturnType<typeof scopedClient.tasks.claim>
+                >
+                try {
+                  claimed = await scopedClient.tasks.claim(taskId, {
+                    signal: claimCtrl.signal,
+                  })
+                } catch (claimErr) {
+                  inFlightTaskIds.delete(taskId)
+                  if (
+                    directWorkspaceKey &&
+                    activeDirectWorkspaces.get(directWorkspaceKey) === taskId
+                  ) {
+                    activeDirectWorkspaces.delete(directWorkspaceKey)
+                  }
+                  if (isBenignClaimRaceError(claimErr)) {
+                    continue
+                  }
+                  throw claimErr
+                }
+
+                if (!claimed) {
+                  inFlightTaskIds.delete(taskId)
+                  if (
+                    directWorkspaceKey &&
+                    activeDirectWorkspaces.get(directWorkspaceKey) === taskId
+                  ) {
+                    activeDirectWorkspaces.delete(directWorkspaceKey)
+                  }
+                  continue
+                }
+
+                claimedAny = true
+                spawnClaimedTask(toBoardClaim(claimed), directWorkspaceKey)
+                if (opts.once) break
+              }
+
+              if (opts.once) {
+                if (claimedAny || inFlight.size === 0) break
+              }
+              if (!claimedAny && !opts.signal.aborted && !draining) {
+                let waitMs = delegationEventsLive
+                  ? DELEGATION_FALLBACK_POLL_MS
+                  : DELEGATION_NO_SSE_POLL_MS
+                const nowAfter = Date.now()
+                for (const until of taskCooldownUntil.values()) {
+                  const remaining = until - nowAfter
+                  if (remaining > 0 && remaining < waitMs) {
+                    waitMs = remaining
+                  }
+                }
+                await waitForWake(waitMs)
+              }
+            } else {
+              // Fallback for minimal Board test doubles without tasks.list().
+              const next = await scopedClient.tasks.claim(
+                { channel: opts.channel, wait: 30 },
+                { signal: claimCtrl.signal },
+              )
+              if (!next) {
+                backoffMs = 1000
+                if (opts.once) break
+                continue
+              }
+              backoffMs = 1000
+              const existingClaim = toBoardClaim(next)
+              inFlightTaskIds.add(existingClaim.taskId)
+              spawnClaimedTask(existingClaim, null)
+              if (opts.once) break
+            }
           } catch (err) {
             if (opts.signal.aborted || draining) break
             // Isolate per-worker failures so one claim_lost or transient network
@@ -495,11 +970,15 @@ export async function runSupervisedWorkers(
             logError(
               `[glade-board worker:${executor.profile}] error (backing off ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
             )
-            await new Promise((r) => setTimeout(r, backoffMs))
+            await waitForWake(backoffMs)
             backoffMs = Math.min(backoffMs * 2, 30_000)
           }
         }
+        if (inFlight.size > 0) {
+          await Promise.allSettled(inFlight)
+        }
       } finally {
+        workerWakers.delete(signalWake)
         opts.signal.removeEventListener('abort', onParentAbort)
         if (activeWorkers.get(target.name) === entry) {
           activeWorkers.delete(target.name)
@@ -523,6 +1002,7 @@ export async function runSupervisedWorkers(
         return
       }
       if (isShuttingDown()) return
+      state.lastConfig = config
       state.machineName = config.board?.name
       const prevSessionShare = state.sessionShare
       const prevAgentReads = state.sessionAgentReads
@@ -1189,6 +1669,7 @@ export async function runSupervisedWorkers(
 
     const stopTimers = () => {
       clearIntervalsOnly()
+      stopDelegationEventsWatcher()
       stopSessionPresenceWatcher()
       stopSessionRpcEvents()
       activeDoctorCtrl?.abort(new Error('supervisor stopping'))
@@ -1196,6 +1677,7 @@ export async function runSupervisedWorkers(
 
     const startTimers = () => {
       clearIntervalsOnly()
+      startDelegationEventsWatcher()
       timer = setInterval(() => {
         if (
           !opts.signal.aborted &&

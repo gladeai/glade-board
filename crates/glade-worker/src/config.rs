@@ -116,6 +116,8 @@ pub enum DelegationTarget {
         backend: TargetBackend,
         #[serde(skip_serializing_if = "Option::is_none")]
         domain: Option<BillingDomain>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        concurrency: Option<u32>,
         config_path: String,
         receipt_path: String,
     },
@@ -125,6 +127,8 @@ pub enum DelegationTarget {
         backend: TargetBackend,
         #[serde(skip_serializing_if = "Option::is_none")]
         domain: Option<BillingDomain>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        concurrency: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -521,6 +525,11 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
                 .get("domain")
                 .and_then(toml::Value::as_str)
                 .and_then(BillingDomain::parse);
+            let concurrency = fields
+                .get("concurrency")
+                .and_then(toml::Value::as_integer)
+                .and_then(|n| u32::try_from(n).ok())
+                .map(|n| n.clamp(1, 16));
 
             if let Some(assignment) = fields.get("assignment").and_then(toml::Value::as_table) {
                 if let (Some(config_path), Some(receipt_path)) = (
@@ -531,6 +540,7 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
                         name: name.clone(),
                         backend,
                         domain,
+                        concurrency,
                         config_path,
                         receipt_path,
                     });
@@ -546,6 +556,7 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
                 name: name.clone(),
                 backend,
                 domain,
+                concurrency,
                 model: non_empty_str(fields.get("model")),
                 reasoning: non_empty_str(fields.get("reasoning")),
                 account: non_empty_str(fields.get("account")),
@@ -2660,6 +2671,48 @@ fn cmd_align(initial_config: Option<&Path>, args: &[String]) -> Result<String, S
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn parses_and_clamps_target_concurrency() {
+        let cfg = parse_targets_config(
+            r#"
+[targets.default-target]
+backend = "codex"
+domain = "personal"
+
+[targets.custom-target]
+backend = "codex"
+domain = "personal"
+concurrency = 5
+
+[targets.zero-clamped]
+backend = "claude"
+domain = "work"
+concurrency = 0
+
+[targets.high-clamped]
+backend = "google"
+domain = "personal"
+concurrency = 99
+"#,
+        )
+        .unwrap();
+
+        let concurrency_for = |name: &str| {
+            cfg.targets
+                .iter()
+                .find(|t| t.name() == name)
+                .and_then(|t| match t {
+                    DelegationTarget::Colleague { concurrency, .. }
+                    | DelegationTarget::SavedAssignment { concurrency, .. } => *concurrency,
+                })
+        };
+
+        assert_eq!(concurrency_for("default-target"), None);
+        assert_eq!(concurrency_for("custom-target"), Some(5));
+        assert_eq!(concurrency_for("zero-clamped"), Some(1));
+        assert_eq!(concurrency_for("high-clamped"), Some(16));
+    }
 
     #[test]
     fn parses_targets_aliases_projects_and_rejects_invalid_policies() {
