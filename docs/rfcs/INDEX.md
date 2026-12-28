@@ -4,11 +4,12 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 1 | 0 | 3 | 5 | 0 |
+| 2 | 2 | 0 | 3 | 5 | 0 |
 
 ## Proposals (Stage 1)
 
 - [0011: Plans and Local Automations](0011-plans-and-local-automations.md)
+- [0012: Non-Linear Agent Session Inspection](0012-non-linear-session-inspection.md)
 
 ## Available (Stage 3)
 
