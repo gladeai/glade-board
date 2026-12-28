@@ -427,7 +427,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "shlex",
  "tar",
  "tempfile",
  "tokio",

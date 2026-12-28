@@ -176,18 +176,26 @@ fn relative_workspace_and_home_remain_bound_after_the_caller_moves() {
 }
 
 #[test]
-fn search_misses_on_a_completed_turn_succeed_and_legacy_failures_still_resume() {
+fn recovered_tool_errors_on_a_completed_turn_succeed_and_legacy_failures_still_resume() {
     let f = Fixture::new();
     let root = f.tmp.path();
-    let item = |command: &str| {
+    let item = |command: &str, output: &str| {
         json!({"type":"item.completed", "item":{
             "type":"command_execution", "command":command, "exit_code":1,
-            "status":"failed", "aggregated_output":""
+            "status":"failed", "aggregated_output":output
         }})
     };
     let events = [
-        item(r#"/bin/zsh -lc "rg -n -i 'first|second' src""#),
-        item("/usr/bin/grep -F 'no match' file"),
+        item(r#"/bin/zsh -lc "rg -n -i 'first|second' src""#, ""),
+        item("/bin/zsh -lc 'diff -u old new'", "--- old\n+++ new\n"),
+        item("/bin/zsh -lc 'cargo test 2>&1 | tail -n 20'", "test failed"),
+        json!({"type":"item.completed", "item":{
+            "type":"mcp_tool_call", "server":"desktop", "tool":"browser_click",
+            "status":"failed", "error":{"message":"stale target"}
+        }}),
+        json!({"type":"item.completed", "item":{
+            "type":"file_change", "status":"failed", "error":"patch did not apply"
+        }}),
         json!({"type":"turn.completed"}),
     ];
     fs::write(
@@ -197,19 +205,42 @@ fn search_misses_on_a_completed_turn_succeed_and_legacy_failures_still_resume() 
     .unwrap();
     assert!(f.run(&f.prior, false, ID, &[]).status.success());
     let mut receipt = f.read_completion();
+    assert_eq!(receipt["ok"], true);
     assert_eq!(receipt["toolErrors"], json!([]));
     assert_eq!(receipt["resumable"], true);
+    let recovered = receipt["recoveredToolErrors"].as_array().unwrap();
+    assert_eq!(recovered.len(), 5);
+    assert_eq!(recovered[1]["command"], "/bin/zsh -lc 'diff -u old new'");
+    assert_eq!(recovered[1]["exitCode"], 1);
+    assert_eq!(recovered[3]["error"]["message"], "stale target");
+    // A clean receipt needs no review, and review cannot be claimed for it.
+    f.refuse(&["--reviewed-tool-failure"]);
     assert!(
         f.run(&root.join("ordinary"), true, ID, &[])
             .status
             .success()
     );
 
+    // Forged diagnostics disagree with the event evidence.
+    let path = f.prior.join("completion.json");
+    let mut forged = receipt.clone();
+    forged["recoveredToolErrors"] = json!([]);
+    fs::write(&path, forged.to_string()).unwrap();
+    f.refuse(&[]);
+
+    // Older runners failed such turns and listed every failed item.
     receipt["ok"] = json!(false);
     receipt["resumable"] = json!(false);
+    receipt.as_object_mut().unwrap().remove("recoveredToolErrors");
     let failure = "item failed: command_execution";
-    receipt["toolErrors"] = json!([failure, failure]);
-    let path = f.prior.join("completion.json");
+    let all = json!([
+        failure,
+        failure,
+        failure,
+        "item failed: mcp_tool_call",
+        "item failed: patch did not apply"
+    ]);
+    receipt["toolErrors"] = all.clone();
     fs::write(&path, receipt.to_string()).unwrap();
     f.refuse(&[]);
     assert!(
@@ -223,16 +254,34 @@ fn search_misses_on_a_completed_turn_succeed_and_legacy_failures_still_resume() 
         .success()
     );
     receipt["toolErrors"] = json!([failure]);
-    fs::write(path, receipt.to_string()).unwrap();
+    fs::write(&path, receipt.to_string()).unwrap();
+    f.refuse(&["--reviewed-tool-failure"]);
+    // A current receipt that recorded diagnostics cannot pose as a legacy one.
+    receipt["toolErrors"] = all;
+    receipt["recoveredToolErrors"] = forged["recoveredToolErrors"].clone();
+    fs::write(&path, receipt.to_string()).unwrap();
     f.refuse(&["--reviewed-tool-failure"]);
 }
 
 #[test]
-fn ambiguous_commands_diagnostics_and_unsuccessful_turns_keep_their_errors() {
+fn declined_items_and_unsuccessful_turns_keep_their_errors() {
     let f = Fixture::new();
     let root = f.tmp.path();
     let miss = json!({"type":"command_execution","command":"rg word file",
         "exit_code":1, "status":"failed", "aggregated_output":""});
+    let write_events = |real: &Value| {
+        let events = [
+            json!({"type":"item.completed","item":miss}),
+            json!({"type":"item.completed","item":real}),
+            json!({"type":"turn.completed"}),
+        ];
+        fs::write(
+            root.join("events"),
+            events.map(|e| e.to_string()).join("\n"),
+        )
+        .unwrap();
+    };
+    // Recovered failures need no command-specific allowlist.
     for (field, value) in [
         ("command", json!("rg word file; false")),
         (
@@ -244,36 +293,53 @@ fn ambiguous_commands_diagnostics_and_unsuccessful_turns_keep_their_errors() {
         ("command", json!("git grep word file")),
         ("command", json!("./rg word file")),
         ("exit_code", json!(2)),
-        ("status", json!("declined")),
         ("aggregated_output", json!("grep: file: Permission denied")),
         ("error", json!("permission denied")),
         ("type", json!("other_tool")),
     ] {
         let mut real = miss.clone();
         real[field] = value;
-        let events = [
-            json!({"type":"item.completed","item":miss}),
-            json!({"type":"item.completed","item":real}),
-            json!({"type":"turn.completed"}),
-        ];
-        fs::write(
-            root.join("events"),
-            events.map(|e| e.to_string()).join("\n"),
-        )
-        .unwrap();
-        assert!(!f.run(&f.prior, false, ID, &[]).status.success(), "{real}");
+        write_events(&real);
+        assert!(f.run(&f.prior, false, ID, &[]).status.success(), "{real}");
         let receipt = f.read_completion();
-        assert_eq!(receipt["toolErrors"].as_array().unwrap().len(), 1, "{real}");
-        assert_eq!(receipt["resumable"], false);
+        assert_eq!(receipt["toolErrors"], json!([]), "{real}");
+        assert_eq!(receipt["recoveredToolErrors"].as_array().unwrap().len(), 2);
+        assert_eq!(receipt["resumable"], true);
     }
+
+    // Policy rejections still fail the turn and require explicit review.
+    let mut declined = miss.clone();
+    declined["status"] = json!("declined");
+    write_events(&declined);
+    assert!(!f.run(&f.prior, false, ID, &[]).status.success());
+    let receipt = f.read_completion();
+    assert_eq!(
+        receipt["toolErrors"],
+        json!(["item declined: command_execution"])
+    );
+    assert_eq!(receipt["recoveredToolErrors"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["resumable"], false);
+    fs::remove_file(root.join("events")).unwrap();
+    f.refuse(&[]);
+    let out = f.run(
+        &root.join("reviewed"),
+        true,
+        ID,
+        &["--reviewed-tool-failure"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     let failed_item = json!({"type":"item.completed","item":miss});
     for tail in ["", r#"{"type":"turn.failed","message":"provider failed"}"#] {
         fs::write(root.join("events"), format!("{failed_item}\n{tail}")).unwrap();
         assert!(!f.run(&f.prior, false, ID, &[]).status.success());
-        assert_eq!(
-            f.read_completion()["toolErrors"][0],
-            "item failed: command_execution"
-        );
+        let receipt = f.read_completion();
+        assert_eq!(receipt["toolErrors"][0], "item failed: command_execution");
+        assert_eq!(receipt["recoveredToolErrors"], json!([]));
     }
 }
 
@@ -284,6 +350,7 @@ fn resumes_a_legacy_receipt_by_exact_uuid_with_fresh_output() {
     let mut legacy = f.read_completion();
     assert_eq!(legacy["resumable"], true);
     legacy["resumable"] = json!(false);
+    legacy.as_object_mut().unwrap().remove("recoveredToolErrors");
     fs::write(f.prior.join("completion.json"), legacy.to_string()).unwrap();
     let dir = root.join("round2/runner");
     fs::write(root.join("prompt"), "follow up\n").unwrap();
@@ -346,6 +413,7 @@ fn refuses_missing_mismatched_or_unsuccessful_evidence_before_launch() {
         ("cwd", json!("/")),
         ("events", json!("../events.jsonl")),
         ("toolErrors", json!(["failed"])),
+        ("recoveredToolErrors", json!([{"detail": "forged"}])),
     ] {
         let mut bad = original.clone();
         bad[key] = value;
@@ -446,7 +514,7 @@ fn cli_returning_another_thread_cannot_report_completion() {
 }
 
 #[test]
-fn explicit_review_can_continue_a_completed_turn_with_failed_tool_items() {
+fn explicit_review_can_continue_a_legacy_completed_turn_with_failed_tool_items() {
     let f = Fixture::new();
     let path = f.prior.join("events.jsonl");
     let good = fs::read_to_string(&path).unwrap().replace(
@@ -458,6 +526,7 @@ fn explicit_review_can_continue_a_completed_turn_with_failed_tool_items() {
     receipt["ok"] = json!(false);
     receipt["resumable"] = json!(false);
     receipt["toolErrors"] = json!(["item failed: command_execution"]);
+    receipt.as_object_mut().unwrap().remove("recoveredToolErrors");
     fs::write(f.prior.join("completion.json"), receipt.to_string()).unwrap();
     f.refuse(&[]);
     let out = f.run(
@@ -518,7 +587,7 @@ fn workspace_independent_turns_move_only_between_attempt_scratch_directories() {
 }
 
 #[test]
-fn fresh_turn_requires_turn_completed_and_discounts_empty_command_v_probes() {
+fn fresh_turn_requires_turn_completed_and_forgives_recovered_probes() {
     let f = Fixture::new();
 
     // Missing turn.completed on a fresh turn must not report ok: true.
@@ -530,7 +599,7 @@ fn fresh_turn_requires_turn_completed_and_discounts_empty_command_v_probes() {
         serde_json::from_slice(&fs::read(missing_dir.join("completion.json")).unwrap()).unwrap();
     assert_eq!(completion["ok"], json!(false));
 
-    // Empty `command -v ... || command -v ...` exit 1 probe is discounted on a completed turn.
+    // Empty `command -v ... || command -v ...` exit 1 probe is recovered on a completed turn.
     let probe_events = concat!(
         r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"/bin/zsh -lc 'command -v magick || command -v convert'"}}"#,
         "\n",
@@ -549,75 +618,8 @@ fn fresh_turn_requires_turn_completed_and_discounts_empty_command_v_probes() {
         serde_json::from_slice(&fs::read(probe_dir.join("completion.json")).unwrap()).unwrap();
     assert_eq!(completion["ok"], json!(true));
     assert_eq!(completion["toolErrors"], json!([]));
-
-    // Unwrapped `command -v missing` (no shell wrapper, no ||) is also discounted.
-    let direct_events = concat!(
-        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"command -v missing"}}"#,
-        "\n",
-        r#"{"type":"turn.completed"}"#,
-        "\n",
-    );
-    fs::write(f.tmp.path().join("events"), direct_events).unwrap();
-    let direct_dir = f.tmp.path().join("direct-probe-ok");
-    let out = f.run(&direct_dir, false, ID, &[]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-fn reviewed_tool_failure_accepts_legacy_v045_and_pr21_mixed_probe_receipts() {
-    let f = Fixture::new();
-    let path = f.prior.join("events.jsonl");
-    let mixed = concat!(
-        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"/bin/zsh -lc 'rg nope src'"}}"#,
-        "\n",
-        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"/bin/zsh -lc 'command -v magick'"}}"#,
-        "\n",
-        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"command -v missing"}}"#,
-        "\n",
-        r#"{"type":"turn.completed"}"#,
-    );
-    let updated = fs::read_to_string(&path)
-        .unwrap()
-        .replace(r#"{"type":"turn.completed"}"#, mixed);
-    fs::write(&path, updated).unwrap();
-
-    // PR #21 (5eb4aec) recorded only the unwrapped probe (1 toolError).
-    let mut receipt = f.read_completion();
-    receipt["ok"] = json!(false);
-    receipt["resumable"] = json!(false);
-    receipt["toolErrors"] = json!(["item failed: command_execution"]);
-    fs::write(f.prior.join("completion.json"), receipt.to_string()).unwrap();
-    let out = f.run(
-        &f.tmp.path().join("reviewed-pr21"),
-        true,
-        ID,
-        &["--reviewed-tool-failure"],
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // v0.4.5 recorded both command -v probes (2 toolErrors).
-    receipt["toolErrors"] = json!([
-        "item failed: command_execution",
-        "item failed: command_execution"
-    ]);
-    fs::write(f.prior.join("completion.json"), receipt.to_string()).unwrap();
-    let out = f.run(
-        &f.tmp.path().join("reviewed-v045"),
-        true,
-        ID,
-        &["--reviewed-tool-failure"],
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    assert_eq!(
+        completion["recoveredToolErrors"][0]["command"],
+        "/bin/zsh -lc 'command -v magick || command -v convert'"
     );
 }

@@ -261,14 +261,15 @@ pub fn run(
         turn_failed: true,
         failures: vec![EventFailure {
             detail: error,
-            search_miss: false,
-            probe_miss: false,
-            legacy_pr21_miss: false,
+            kind: FailureKind::Turn,
+            diagnostic: Value::Null,
         }],
         ..Events::default()
     });
     let thread_id = &events.thread_id;
-    let mut tool_errors = events.tool_errors(exit_code == 0 && has_written_reply);
+    let successful_process_and_reply = exit_code == 0 && has_written_reply;
+    let mut tool_errors = events.tool_errors(successful_process_and_reply);
+    let recovered_tool_errors = events.recovered_tool_errors(successful_process_and_reply);
     if let Some(expected) = &resume_id {
         if thread_id.as_ref() != Some(expected) || !events.completed {
             tool_errors
@@ -288,6 +289,7 @@ pub fn run(
         "threadId": thread_id,
         "hasWrittenReply": has_written_reply,
         "toolErrors": tool_errors,
+        "recoveredToolErrors": recovered_tool_errors,
         "exitCode": exit_code,
         "final": "final.txt",
         "events": "events.jsonl",
@@ -405,22 +407,27 @@ fn predecessor_thread(
         .as_deref()
         .ok_or("missing predecessor thread.started UUID")?;
     let current_errors = events.tool_errors(true);
-    let legacy_v045_errors = events.legacy_v045_tool_errors(true);
-    let legacy_pr21_errors = events.legacy_pr21_tool_errors(true);
-    // Older runners included every failed item (v0.4.3), only discounted
-    // grep/rg misses (v0.4.4/v0.4.5), or discounted grep/rg + wrapped/chained
-    // probes (PR #21). Board may explicitly review that failed receipt. Require
-    // the entire list in order against any supported epoch.
-    let matches_receipt = |errors: &[&str]| {
-        reviewed_failure != errors.is_empty() && completion["toolErrors"] == json!(errors)
+    let all_item_errors = events.tool_errors(false);
+    let recorded_recovered = completion.get("recoveredToolErrors");
+    // Only real failures (e.g. declined items) need review. Receipts written
+    // before recovered tool errors were forgiven listed every failed item and
+    // carry no recoveredToolErrors; Board may explicitly review those too.
+    // Require the entire list in order against the event evidence.
+    let matches_receipt = |errors: &[&str]| completion["toolErrors"] == json!(errors);
+    let receipt_agrees = if reviewed_failure {
+        (!current_errors.is_empty() && matches_receipt(&current_errors))
+            || (recorded_recovered.is_none()
+                && !all_item_errors.is_empty()
+                && matches_receipt(&all_item_errors))
+    } else {
+        current_errors.is_empty() && matches_receipt(&current_errors)
     };
     if completion["threadId"] != id
         || !events.completed
         || events.turn_failed
-        || !(matches_receipt(&current_errors)
-            || (reviewed_failure && matches_receipt(&legacy_pr21_errors))
-            || (reviewed_failure && matches_receipt(&legacy_v045_errors))
-            || (reviewed_failure && matches_receipt(&events.tool_errors(false))))
+        || !receipt_agrees
+        || recorded_recovered
+            .is_some_and(|recorded| *recorded != json!(events.recovered_tool_errors(true)))
         || (!intent["resumedThreadId"].is_null() && intent["resumedThreadId"] != id)
     {
         return Err("predecessor completion and event evidence disagree".into());
@@ -566,11 +573,21 @@ fn message_text(message: &Value, kind: &str) -> Option<String> {
         .collect()
 }
 
+#[derive(PartialEq)]
+enum FailureKind {
+    /// Top-level `error` / `turn.failed`, or unreadable event evidence.
+    Turn,
+    /// Policy or approval rejection of a tool call.
+    Declined,
+    /// A tool call that failed (non-zero shell exit, MCP or patch error) and
+    /// that the agent observed and may have recovered from.
+    Failed,
+}
+
 struct EventFailure {
     detail: String,
-    search_miss: bool,
-    probe_miss: bool,
-    legacy_pr21_miss: bool,
+    kind: FailureKind,
+    diagnostic: Value,
 }
 
 #[derive(Default)]
@@ -582,32 +599,49 @@ struct Events {
 }
 
 impl Events {
+    // A turn that exits 0, writes its reply and completes without turn.failed
+    // recovered from its failed tool items; only declined items still count.
+    fn recovered(&self, successful_process_and_reply: bool) -> bool {
+        successful_process_and_reply && self.completed && !self.turn_failed
+    }
+
     fn tool_errors(&self, successful_process_and_reply: bool) -> Vec<&str> {
-        let completed = successful_process_and_reply && self.completed && !self.turn_failed;
+        let recovered = self.recovered(successful_process_and_reply);
         self.failures
             .iter()
-            .filter(|failure| !(completed && (failure.search_miss || failure.probe_miss)))
+            .filter(|failure| !(recovered && failure.kind == FailureKind::Failed))
             .map(|failure| failure.detail.as_str())
             .collect()
     }
 
-    fn legacy_v045_tool_errors(&self, successful_process_and_reply: bool) -> Vec<&str> {
-        let completed = successful_process_and_reply && self.completed && !self.turn_failed;
+    fn recovered_tool_errors(&self, successful_process_and_reply: bool) -> Vec<&Value> {
+        if !self.recovered(successful_process_and_reply) {
+            return Vec::new();
+        }
         self.failures
             .iter()
-            .filter(|failure| !(completed && failure.search_miss))
-            .map(|failure| failure.detail.as_str())
+            .filter(|failure| failure.kind == FailureKind::Failed)
+            .map(|failure| &failure.diagnostic)
             .collect()
     }
+}
 
-    fn legacy_pr21_tool_errors(&self, successful_process_and_reply: bool) -> Vec<&str> {
-        let completed = successful_process_and_reply && self.completed && !self.turn_failed;
-        self.failures
-            .iter()
-            .filter(|failure| !(completed && failure.legacy_pr21_miss))
-            .map(|failure| failure.detail.as_str())
-            .collect()
+// Factual summary of a failed item for reviewers; omits command output.
+fn item_diagnostic(item: &Value, detail: &str) -> Value {
+    let mut diagnostic = json!({ "detail": detail, "type": item["type"] });
+    for (from, to) in [
+        ("id", "id"),
+        ("command", "command"),
+        ("exit_code", "exitCode"),
+        ("server", "server"),
+        ("tool", "tool"),
+        ("error", "error"),
+    ] {
+        if !item[from].is_null() {
+            diagnostic[to] = item[from].clone();
+        }
     }
+    diagnostic
 }
 
 fn parse_codex_events(events_path: &Path) -> Result<Events, String> {
@@ -644,30 +678,30 @@ fn parse_codex_events(events_path: &Path) -> Result<Events, String> {
                     .unwrap_or("codex turn error");
                 failures.push(EventFailure {
                     detail: msg.to_owned(),
-                    search_miss: false,
-                    probe_miss: false,
-                    legacy_pr21_miss: false,
+                    kind: FailureKind::Turn,
+                    diagnostic: Value::Null,
                 });
             }
             Some("item.completed") => {
                 let item = &ev["item"];
-                if item["status"].as_str() == Some("failed")
-                    || item["status"].as_str() == Some("declined")
-                {
-                    let detail = item["error"]
-                        .as_str()
-                        .or_else(|| item["type"].as_str())
-                        .unwrap_or("tool execution rejected");
-                    failures.push(EventFailure {
-                        search_miss: search_no_match(item),
-                        probe_miss: command_probe_miss(item),
-                        legacy_pr21_miss: legacy_pr21_search_or_probe_miss(item),
-                        detail: format!(
-                            "item {}: {detail}",
-                            item["status"].as_str().unwrap_or("failed")
-                        ),
-                    });
-                }
+                let kind = match item["status"].as_str() {
+                    Some("failed") => FailureKind::Failed,
+                    Some("declined") => FailureKind::Declined,
+                    _ => continue,
+                };
+                let detail = item["error"]
+                    .as_str()
+                    .or_else(|| item["type"].as_str())
+                    .unwrap_or("tool execution rejected");
+                let detail = format!(
+                    "item {}: {detail}",
+                    item["status"].as_str().unwrap_or("failed")
+                );
+                failures.push(EventFailure {
+                    diagnostic: item_diagnostic(item, &detail),
+                    detail,
+                    kind,
+                });
             }
             _ => {}
         }
@@ -678,167 +712,6 @@ fn parse_codex_events(events_path: &Path) -> Result<Events, String> {
         turn_failed,
         failures,
     })
-}
-
-fn is_empty_exit1_command(item: &Value) -> bool {
-    item["type"] == "command_execution"
-        && item["status"] == "failed"
-        && item["exit_code"] == 1
-        && item["error"].is_null()
-        && item["aggregated_output"] == ""
-}
-
-fn unwrap_shell_script(command: &str) -> &str {
-    if let Some(argv) = literal_argv(command)
-        && let [shell, flag, script] = argv.as_slice()
-        && matches!(
-            shell.as_str(),
-            "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh"
-        )
-        && matches!(flag.as_str(), "-c" | "-lc")
-        && let Some(pos) = command.find(script.as_str())
-    {
-        return &command[pos..pos + script.len()];
-    }
-    command
-}
-
-fn search_no_match(item: &Value) -> bool {
-    if !is_empty_exit1_command(item) {
-        return false;
-    }
-    let Some(mut argv) = item["command"].as_str().and_then(literal_argv) else {
-        return false;
-    };
-    // Codex renders the shell and its script as argv, e.g. /bin/zsh -lc "rg ...".
-    if let [shell, flag, script] = argv.as_slice()
-        && matches!(
-            shell.as_str(),
-            "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh"
-        )
-        && matches!(flag.as_str(), "-c" | "-lc")
-    {
-        let Some(inner) = literal_argv(script) else {
-            return false;
-        };
-        argv = inner;
-    }
-    matches!(argv.split_first(), Some((program, args)) if !args.is_empty()
-        && matches!(program.as_str(), "grep" | "/usr/bin/grep" | "/bin/grep" |
-            "rg" | "/usr/bin/rg" | "/usr/local/bin/rg" | "/opt/homebrew/bin/rg"))
-}
-
-fn command_probe_miss(item: &Value) -> bool {
-    if !is_empty_exit1_command(item) {
-        return false;
-    }
-    let Some(command) = item["command"].as_str() else {
-        return false;
-    };
-    let script = if let Some(argv) = literal_argv(command)
-        && let [shell, flag, inner] = argv.as_slice()
-        && matches!(
-            shell.as_str(),
-            "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh"
-        )
-        && matches!(flag.as_str(), "-c" | "-lc")
-    {
-        inner.clone()
-    } else {
-        unwrap_shell_script(command).to_owned()
-    };
-    is_empty_command_existence_probe(&script)
-}
-
-fn legacy_pr21_search_or_probe_miss(item: &Value) -> bool {
-    if !is_empty_exit1_command(item) {
-        return false;
-    }
-    let is_pr21_probe = |script: &str| {
-        let parts: Vec<&str> = script.split("||").map(str::trim).collect();
-        !parts.is_empty()
-            && parts.iter().all(|part| {
-                let Some(argv) = literal_argv(part) else {
-                    return false;
-                };
-                matches!(
-                    argv.as_slice(),
-                    [cmd, flag, name] if cmd == "command" && flag == "-v" && !name.is_empty()
-                ) || matches!(
-                    argv.as_slice(),
-                    [cmd, name]
-                        if matches!(cmd.as_str(), "which" | "/usr/bin/which") && !name.is_empty()
-                )
-            })
-    };
-    let Some(mut argv) = item["command"].as_str().and_then(literal_argv) else {
-        return item["command"].as_str().is_some_and(is_pr21_probe);
-    };
-    if let [shell, flag, script] = argv.as_slice()
-        && matches!(
-            shell.as_str(),
-            "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh"
-        )
-        && matches!(flag.as_str(), "-c" | "-lc")
-    {
-        if is_pr21_probe(script) {
-            return true;
-        }
-        let Some(inner) = literal_argv(script) else {
-            return false;
-        };
-        argv = inner;
-    }
-    matches!(argv.split_first(), Some((program, args)) if !args.is_empty()
-        && matches!(program.as_str(), "grep" | "/usr/bin/grep" | "/bin/grep" |
-            "rg" | "/usr/bin/rg" | "/usr/local/bin/rg" | "/opt/homebrew/bin/rg" |
-            "which" | "/usr/bin/which"))
-}
-
-fn is_empty_command_existence_probe(script: &str) -> bool {
-    let parts: Vec<&str> = script.split("||").map(str::trim).collect();
-    !parts.is_empty()
-        && parts.iter().all(|part| {
-            let Some(argv) = literal_argv(part) else {
-                return false;
-            };
-            match argv.as_slice() {
-                [cmd, flag, rest @ ..] if cmd == "command" && flag == "-v" && !rest.is_empty() => {
-                    true
-                }
-                [cmd, rest @ ..]
-                    if matches!(cmd.as_str(), "which" | "/usr/bin/which") && !rest.is_empty() =>
-                {
-                    true
-                }
-                _ => false,
-            }
-        })
-}
-
-// shlex decodes quoted words, but does not parse pipelines, redirections or
-// substitutions. Accept only literal arguments so exit 1 belongs to the search.
-fn literal_argv(command: &str) -> Option<Vec<String>> {
-    let mut quote = None;
-    let mut chars = command.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (_, '\n' | '\r' | '\0') => return None,
-            (Some(q), c) if c == q => quote = None,
-            (Some('\''), _) => {}
-            (_, '\\') => {
-                if matches!(chars.next(), None | Some('\n' | '\r' | '\0')) {
-                    return None;
-                }
-            }
-            (_, '$' | '`') => return None,
-            (Some('"'), _) => {}
-            (None, '\'' | '"') => quote = Some(c),
-            (None, c) if c.is_alphanumeric() || " \t_.,:/@%+=-".contains(c) => {}
-            _ => return None,
-        }
-    }
-    shlex::split(command)
 }
 
 pub(crate) fn default_codex_home() -> Option<PathBuf> {
@@ -1160,6 +1033,54 @@ pub(crate) fn codex_delegated_mcp_env_overrides(
         ));
     }
     overrides
+}
+
+#[cfg(test)]
+mod classifier_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn events(lines: &[Value]) -> Events {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("events.jsonl");
+        let body: Vec<_> = lines.iter().map(Value::to_string).collect();
+        fs::write(&path, body.join("\n")).unwrap();
+        parse_codex_events(&path).unwrap()
+    }
+
+    #[test]
+    fn completed_turns_forgive_failed_items_but_not_declined_or_turn_failures() {
+        let failed = json!({"type":"item.completed","item":{"type":"command_execution",
+            "command":"diff -u a b","exit_code":1,"status":"failed","aggregated_output":"-a\n+b"}});
+        let mcp = json!({"type":"item.completed","item":{"type":"mcp_tool_call",
+            "server":"desktop","tool":"browser_click","status":"failed","error":{"message":"stale ref"}}});
+        let declined = json!({"type":"item.completed","item":{"type":"command_execution",
+            "command":"rm -rf /","status":"declined"}});
+        let done = json!({"type":"turn.completed"});
+
+        let clean = events(&[failed.clone(), mcp.clone(), done.clone()]);
+        assert!(clean.tool_errors(true).is_empty());
+        let recovered = clean.recovered_tool_errors(true);
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0]["exitCode"], 1);
+        assert_eq!(recovered[0]["command"], "diff -u a b");
+        assert!(recovered[0].get("aggregated_output").is_none());
+        assert_eq!(recovered[1]["tool"], "browser_click");
+        // An unsuccessful process or missing reply forgives nothing.
+        assert_eq!(clean.tool_errors(false).len(), 2);
+        assert!(clean.recovered_tool_errors(false).is_empty());
+
+        let policy = events(&[failed.clone(), declined, done]);
+        assert_eq!(policy.tool_errors(true), ["item declined: command_execution"]);
+        assert_eq!(policy.recovered_tool_errors(true).len(), 1);
+
+        let provider = events(&[failed, json!({"type":"turn.failed","message":"boom"})]);
+        assert_eq!(
+            provider.tool_errors(true),
+            ["item failed: command_execution", "boom"]
+        );
+        assert!(provider.recovered_tool_errors(true).is_empty());
+    }
 }
 
 #[cfg(test)]
