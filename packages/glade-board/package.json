@@ -152,6 +152,10 @@
       "types": "./dist/plan-runner.d.ts",
       "default": "./dist/plan-runner.js"
     },
+    "./plan-executor": {
+      "types": "./dist/plan-executor.d.ts",
+      "default": "./dist/plan-executor.js"
+    },
     "./plan-wal": {
       "types": "./dist/plan-wal.d.ts",
       "default": "./dist/plan-wal.js"

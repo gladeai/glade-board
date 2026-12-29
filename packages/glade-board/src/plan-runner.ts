@@ -9,7 +9,7 @@ import {
   rm,
   stat,
 } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { Board, MessageView } from '@vercel/board'
 import type {
   BoardBlock,
@@ -57,12 +57,13 @@ import {
   markResourceTransferPending,
 } from './resources.ts'
 import { runSubprocess, sanitizedAutomationEnv } from './subprocess.ts'
-import type {
-  ColleagueTarget,
-  DelegationTarget,
-  DesktopStandingGrant,
-  PlansUsageGateConfig,
-  TargetsConfig,
+import {
+  matchesProjectPattern,
+  type ColleagueTarget,
+  type DelegationTarget,
+  type DesktopStandingGrant,
+  type PlansUsageGateConfig,
+  type TargetsConfig,
 } from './targets.ts'
 
 export const DEFAULT_PROPOSAL_TTL_MS = 7 * 24 * 60 * 60 * 1000 // 7d
@@ -116,6 +117,125 @@ export function planExecutionClaimsDir(rootDir: string): string {
 
 export function planSchedulerStatePath(rootDir: string): string {
   return join(plansStateDir(rootDir), 'scheduler-state.json')
+}
+
+export function planLastRunsPath(rootDir: string): string {
+  return join(plansStateDir(rootDir), 'last-runs.json')
+}
+
+export interface PlanRecentRunStepRecord {
+  readonly stepId: string
+  readonly exitCode: number
+  readonly durationMs: number
+  readonly skippedAgent?: boolean | undefined
+  readonly summary: string
+}
+
+export interface PlanRecentRunRecord {
+  readonly runId: string
+  readonly slug: string
+  readonly triggerKind: 'cron' | 'manual' | 'board'
+  readonly status: PlanRunStatus
+  readonly startedAt: string
+  readonly finishedAt: string
+  readonly durationMs: number
+  readonly skippedAgent: boolean
+  readonly summary?: string | undefined
+  readonly error?: string | undefined
+  readonly preSteps?: readonly PlanRecentRunStepRecord[] | undefined
+}
+
+interface PlanLastRunsFile {
+  readonly schema: 1
+  readonly runs: Record<string, PlanRecentRunRecord>
+}
+
+export async function loadPlanLastRuns(
+  rootDir: string,
+): Promise<readonly PlanRecentRunRecord[]> {
+  try {
+    const raw = await readFile(planLastRunsPath(rootDir), 'utf8')
+    const parsed = JSON.parse(raw) as Partial<PlanLastRunsFile>
+    if (
+      parsed.schema !== 1 ||
+      typeof parsed.runs !== 'object' ||
+      parsed.runs === null ||
+      Array.isArray(parsed.runs)
+    ) {
+      return []
+    }
+    return Object.values(parsed.runs).sort((a, b) =>
+      b.finishedAt.localeCompare(a.finishedAt),
+    )
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw err
+  }
+}
+
+/**
+ * Resolve the local workspace directory for an automation's `project` from
+ * `targets.toml` `[[projects]]` entries: exact `pattern` or `repo` match first,
+ * then longest matching wildcard via `matchesProjectPattern(project, pattern)`.
+ */
+export function resolveAutomationRepoDir(
+  project: string,
+  targetsConfig?: TargetsConfig | undefined,
+): string | undefined {
+  if (!targetsConfig) return undefined
+  const withWorkspace = targetsConfig.projects.filter((p) =>
+    Boolean(p.workspace),
+  )
+  const exact = withWorkspace.find(
+    (p) => p.pattern === project || p.repo === project,
+  )
+  if (exact?.workspace) return exact.workspace
+  const wildcard = withWorkspace
+    .filter((p) => matchesProjectPattern(project, p.pattern))
+    .sort((a, b) => b.pattern.length - a.pattern.length)[0]
+  return wildcard?.workspace
+}
+
+const lastRunMutationChains = new Map<string, Promise<void>>()
+
+export async function recordPlanLastRun(
+  rootDir: string,
+  record: PlanRecentRunRecord,
+): Promise<void> {
+  const key = resolve(rootDir)
+  const prev = lastRunMutationChains.get(key) ?? Promise.resolve()
+  const next = prev
+    .catch(() => undefined)
+    .then(async () => {
+      let existing: readonly PlanRecentRunRecord[] = []
+      try {
+        existing = await loadPlanLastRuns(rootDir)
+      } catch (err) {
+        if (
+          !(err instanceof SyntaxError) &&
+          (err as NodeJS.ErrnoException).code !== 'ENOENT'
+        ) {
+          throw err
+        }
+      }
+      const runs: Record<string, PlanRecentRunRecord> = Object.create(null)
+      for (const item of existing) {
+        runs[item.slug] = item
+      }
+      runs[record.slug] = record
+      await writePrivateFileAtomic(
+        planLastRunsPath(rootDir),
+        `${JSON.stringify({ schema: 1, runs }, null, 2)}\n`,
+      )
+    })
+  lastRunMutationChains.set(key, next)
+  try {
+    await next
+  } finally {
+    if (lastRunMutationChains.get(key) === next) {
+      lastRunMutationChains.delete(key)
+    }
+  }
 }
 
 async function writePrivateFileAtomic(
@@ -632,11 +752,13 @@ export interface AuthRequiredClassification {
 
 const AUTH_WALL_PATTERNS = [
   /auth[_\s-]?required/i,
+  /auth[_\s-]?refused/i,
   /sso\s+(expired|login|required)/i,
   /session\s+expired/i,
   /interactive\s+handoff\s+denied/i,
   /touch\s*id|passkey|webauthn/i,
-  /sign\s+in\s+required|login\s+wall/i,
+  /sign\s+in\s+(required|with\s+personal\s+google)|login\s+wall/i,
+  /requires\s+loggedIn\s+claude\.ai|google\s+account\s+preflight\s+failed/i,
   /http\s*401|unauthorized/i,
 ] as const
 
@@ -2406,6 +2528,8 @@ export interface ExecuteAutomationRunResult {
   readonly runId: string
   readonly status: PlanRunStatus
   readonly skippedAgent: boolean
+  readonly summary?: string | undefined
+  readonly preSteps?: readonly PlanRecentRunStepRecord[] | undefined
   readonly boardUnreachable?: boolean | undefined
   readonly proposal?: IngestProposalResult | undefined
   readonly worktreeDisposedImmediately: boolean
@@ -2574,6 +2698,7 @@ export async function executeAutomationRun(
   let worktreeDisposedImmediately = false
   let emittedProposal: IngestProposalResult | undefined
   let outcome: ExecuteAutomationRunResult | undefined
+  let completedPreSteps: readonly PlanRecentRunStepRecord[] = []
   let postedStarted = false
   let postedTerminal = false
 
@@ -2646,6 +2771,16 @@ export async function executeAutomationRun(
     }
     const effectiveCwd =
       preparedWorktree?.worktreeDir ?? options.workspaceDir ?? options.repoDir
+    if (
+      def.enforcement.tier === 'host-narrowed' &&
+      (def.enforcement.workspaceMode === 'required' ||
+        def.enforcement.workspaceMode === 'worktree') &&
+      !effectiveCwd
+    ) {
+      throw new Error(
+        `Automation "${def.slug}" requires workspaceMode="${def.enforcement.workspaceMode}" for project "${def.project}", but no local workspace or worktree directory was resolved.`,
+      )
+    }
 
     // 5. Run deterministic `pre_steps` with `sanitizedAutomationEnv()`.
     if (def.preSteps.length > 0) {
@@ -2664,6 +2799,13 @@ export async function executeAutomationRun(
           })
         },
       })
+      completedPreSteps = preRes.steps.map((step) => ({
+        stepId: step.stepId,
+        exitCode: step.exitCode ?? 0,
+        durationMs: step.durationMs,
+        ...(step.skippedAgent ? { skippedAgent: true } : {}),
+        summary: step.summary.slice(0, 512),
+      }))
       if (preRes.skipAgent) {
         const doneIso = new Date(now()).toISOString()
         await postRunFrame({
@@ -2890,6 +3032,12 @@ export async function executeAutomationRun(
         runId,
         status: finalStatus,
         skippedAgent: false,
+        ...(turnOut.summary.trim().length > 0
+          ? { summary: turnOut.summary.slice(0, 2048) }
+          : {}),
+        ...(completedPreSteps.length > 0
+          ? { preSteps: completedPreSteps }
+          : {}),
         ...(emittedProposal !== undefined ? { proposal: emittedProposal } : {}),
         worktreeDisposedImmediately: false,
         ...(authResult !== undefined ? { authRequired: authResult } : {}),
@@ -2901,6 +3049,8 @@ export async function executeAutomationRun(
   } catch (err) {
     // Ensure a started run never sticks in `running` forever on Board when an
     // unexpected error (e.g. malformed proposal-candidate.json or executor throw) occurs.
+    const failedMs = now()
+    const failedIso = new Date(failedMs).toISOString()
     if (postedStarted && !postedTerminal) {
       await postRunFrame({
         runId,
@@ -2910,17 +3060,30 @@ export async function executeAutomationRun(
         machineId: options.machineId,
         phase: 'completed',
         status: 'failed',
-        recordedAt: new Date(now()).toISOString(),
+        recordedAt: failedIso,
       }).catch(() => undefined)
       postedTerminal = true
     }
+    await recordPlanLastRun(options.rootDir, {
+      runId,
+      slug: def.slug,
+      triggerKind: options.triggerKind,
+      status: 'failed',
+      startedAt: startedIso,
+      finishedAt: failedIso,
+      durationMs: Math.max(0, failedMs - startedMs),
+      skippedAgent: false,
+      ...(completedPreSteps.length > 0 ? { preSteps: completedPreSteps } : {}),
+      error: err instanceof Error ? err.message : String(err),
+    }).catch(() => undefined)
     throw err
   } finally {
     if (leaseRenewTimer) {
       clearInterval(leaseRenewTimer)
     }
-    // Dispose temporary automation worktree immediately whenever NO Proposed Plan was committed.
-    if (preparedWorktree && !emittedProposal) {
+    // Dispose temporary automation worktree immediately whenever NO Proposed Plan
+    // retained a registered warm worktree resource manifest.
+    if (preparedWorktree && !emittedProposal?.stored.warmResourceId) {
       await preparedWorktree.dispose().catch(() => undefined)
       worktreeDisposedImmediately = true
     }
@@ -2932,10 +3095,33 @@ export async function executeAutomationRun(
     }
   }
 
-  return {
+  const finalOutcome: ExecuteAutomationRunResult = {
     ...outcome!,
+    ...(completedPreSteps.length > 0 && !outcome!.preSteps
+      ? { preSteps: completedPreSteps }
+      : {}),
     worktreeDisposedImmediately,
   }
+  const finishedMs = now()
+  await recordPlanLastRun(options.rootDir, {
+    runId: finalOutcome.runId,
+    slug: def.slug,
+    triggerKind: options.triggerKind,
+    status: finalOutcome.status,
+    startedAt: startedIso,
+    finishedAt: new Date(finishedMs).toISOString(),
+    durationMs: Math.max(0, finishedMs - startedMs),
+    skippedAgent: finalOutcome.skippedAgent,
+    ...(finalOutcome.summary !== undefined
+      ? { summary: finalOutcome.summary }
+      : {}),
+    ...(finalOutcome.error !== undefined ? { error: finalOutcome.error } : {}),
+    ...(finalOutcome.preSteps !== undefined
+      ? { preSteps: finalOutcome.preSteps }
+      : {}),
+  }).catch(() => undefined)
+
+  return finalOutcome
 }
 
 // ---------------------------------------------------------------------------
@@ -3011,11 +3197,20 @@ export async function runPlanSchedulerTick(options: {
   readonly resolveRepoDir?: (
     automation: DiscoveredAutomation,
   ) => string | undefined
-  readonly prepareWorktreeFor?: (automation: DiscoveredAutomation) => Promise<{
+  readonly prepareWorktreeFor?: (
+    automation: DiscoveredAutomation,
+    runId: string,
+  ) => Promise<{
     readonly worktreeDir: string
     readonly baseOid?: string | undefined
     readonly dispose: () => Promise<void>
   }>
+  readonly onRunStart?: (info: {
+    readonly runId: string
+    readonly automation: DiscoveredAutomation
+    readonly triggerKind: 'cron'
+    readonly startedAt: string
+  }) => (() => void) | void
   readonly gitRunner?: GitCommandRunner | undefined
   readonly signal?: AbortSignal | undefined
   readonly nowMs?: number | undefined
@@ -3108,12 +3303,24 @@ export async function runPlanSchedulerTick(options: {
       continue
     }
 
+    let releaseActiveRun: (() => void) | void = undefined
     try {
       const repoDir = options.resolveRepoDir?.(auto)
       const clockOffsetMs =
         options.nowMs !== undefined ? options.nowMs - Date.now() : 0
       const tickingNow = () => Date.now() + clockOffsetMs
+      const runId = `run_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+      const wantsWorktree =
+        def.enforcement.tier === 'host-narrowed' &&
+        def.enforcement.workspaceMode === 'worktree'
+      releaseActiveRun = options.onRunStart?.({
+        runId,
+        automation: auto,
+        triggerKind: 'cron',
+        startedAt: new Date(tickingNow()).toISOString(),
+      })
       const result = await executeAutomationRun({
+        runId,
         automation: auto,
         targetsConfig: options.targetsConfig,
         rootDir: options.rootDir,
@@ -3126,9 +3333,9 @@ export async function runPlanSchedulerTick(options: {
         board: options.board,
         nonceStore: options.nonceStore,
         repoDir,
-        prepareWorktree: options.prepareWorktreeFor
-          ? () => options.prepareWorktreeFor!(auto)
-          : undefined,
+        ...(wantsWorktree && options.prepareWorktreeFor
+          ? { prepareWorktree: () => options.prepareWorktreeFor!(auto, runId) }
+          : {}),
         agentExecutor: options.agentExecutor,
         gitRunner: options.gitRunner,
         signal: options.signal,
@@ -3149,6 +3356,10 @@ export async function runPlanSchedulerTick(options: {
       errors.push(
         `Automation "${def.slug}" failed: ${err instanceof Error ? err.message : String(err)}`,
       )
+    } finally {
+      if (typeof releaseActiveRun === 'function') {
+        releaseActiveRun()
+      }
     }
   }
 

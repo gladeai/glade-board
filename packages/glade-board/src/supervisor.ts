@@ -34,7 +34,12 @@ import { connectBoardAtUrl, resolveLocalBoardPaths } from './local.ts'
 import { discoverAutomations } from './plan-config.ts'
 import { PlanControlHub } from './plan-control.ts'
 import {
+  createAutomationWorktreePreparer,
+  createLocalPlanAgentExecutor,
+} from './plan-executor.ts'
+import {
   LocalProposalNonceStore,
+  resolveAutomationRepoDir,
   runPlanSchedulerTick,
   sweepAutomationClaims,
   WallClockWakeDetector,
@@ -517,6 +522,13 @@ export async function runSupervisedWorkers(
     opts.planScheduler?.controlHub?.nonceStore ??
     opts.planScheduler?.nonceStore ??
     new LocalProposalNonceStore()
+  const effectivePlanAgentExecutor =
+    opts.planScheduler?.agentExecutor ??
+    createLocalPlanAgentExecutor({
+      binaryPath: opts.binaryPath,
+      configPath: opts.configPath,
+      getTargetsConfig: () => state.lastConfig,
+    })
   const ownsPlanHub = !opts.planScheduler?.controlHub
   const planControlHub =
     opts.planScheduler?.controlHub ??
@@ -529,9 +541,7 @@ export async function runSupervisedWorkers(
       board: raw,
       boardHandle: handle,
       nonceStore: planNonceStore,
-      ...(opts.planScheduler?.agentExecutor
-        ? { agentExecutor: opts.planScheduler.agentExecutor }
-        : {}),
+      agentExecutor: effectivePlanAgentExecutor,
     })
   const ownsDesktopHost = !opts.desktopHost
   const desktopHost =
@@ -1734,9 +1744,7 @@ export async function runSupervisedWorkers(
     const runPlanTickPass = async () => {
       const planCfg = opts.planScheduler
       if (
-        !planCfg ||
-        planCfg.enabled === false ||
-        !planCfg.agentExecutor ||
+        planCfg?.enabled === false ||
         planTickInFlight ||
         settled ||
         opts.signal.aborted ||
@@ -1759,6 +1767,9 @@ export async function runSupervisedWorkers(
           targetsConfig: cfg,
           machineId,
         })
+        const resolveRepoForAuto = (
+          auto: (typeof discovered.automations)[number],
+        ) => resolveAutomationRepoDir(auto.definition.project, cfg)
         await runPlanSchedulerTick({
           automations: discovered.automations,
           targetsConfig: cfg,
@@ -1766,14 +1777,35 @@ export async function runSupervisedWorkers(
           machineId,
           board: raw,
           nonceStore: planNonceStore,
-          resolveRepoDir: (auto) =>
-            cfg.projects.find(
-              (p) =>
-                p.workspace &&
-                (p.pattern === auto.definition.project ||
-                  p.repo === auto.definition.project),
-            )?.workspace,
-          agentExecutor: planCfg.agentExecutor,
+          resolveRepoDir: resolveRepoForAuto,
+          prepareWorktreeFor: (auto, runId) => {
+            const sourceRepoPath = resolveRepoForAuto(auto)
+            if (!sourceRepoPath) {
+              throw new Error(
+                `Automation "${auto.definition.slug}" requires workspace_mode="worktree" for project "${auto.definition.project}", but no local workspace path is configured in targets.toml.`,
+              )
+            }
+            return createAutomationWorktreePreparer({
+              gladeRootDir: paths.rootDir,
+              projectName: auto.definition.project,
+              sourceRepoPath,
+              slug: auto.definition.slug,
+              runId,
+              binaryPath: opts.binaryPath,
+              signal: opts.signal,
+            })()
+          },
+          onRunStart: ({ runId, automation, triggerKind, startedAt }) =>
+            planControlHub.registerActiveRun({
+              runId,
+              slug: automation.definition.slug,
+              title: automation.definition.title,
+              project: automation.definition.project,
+              triggerKind,
+              interactive: false,
+              startedAt,
+            }),
+          agentExecutor: effectivePlanAgentExecutor,
           signal: opts.signal,
         })
       } catch (err) {
@@ -1840,11 +1872,8 @@ export async function runSupervisedWorkers(
       reaperTimer = setInterval(() => {
         void runReaperPass(false)
       }, DEFAULT_REAP_INTERVAL_MS)
-      if (
-        opts.planScheduler?.enabled !== false &&
-        opts.planScheduler?.agentExecutor
-      ) {
-        const planTickMs = opts.planScheduler.tickIntervalMs ?? 15_000
+      if (opts.planScheduler?.enabled !== false) {
+        const planTickMs = opts.planScheduler?.tickIntervalMs ?? 15_000
         planSchedulerTimer = setInterval(() => {
           void runPlanTickPass()
         }, planTickMs)
