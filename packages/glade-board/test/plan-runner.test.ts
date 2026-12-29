@@ -409,6 +409,47 @@ prompt = "Status."
       assert.ok(scopedClaude.args.includes('Read,Bash'))
       assert.ok(scopedClaude.args.includes('Read,Bash(git status)'))
 
+      // Regression: Claude Code matches path-scoped Write tool calls against `Edit(<pattern>)`
+      // in `--allowedTools`, while `--tools` must still enable `Write`.
+      const scopedWriteAuto = await makeApprovedAutomation(
+        `
+schema = 1
+slug = "scoped-write"
+project = "acme/web"
+
+[schedule]
+cron = "0 7 * * 1-5"
+timezone = "UTC"
+
+[enforcement]
+tier = "host-narrowed"
+colleague = "work-claude"
+workspace_mode = "required"
+allowed_tools = ["Read(scratch/in.json)", "Write(scratch/out.json)"]
+
+[access]
+workspace = "repo-write"
+network = "none"
+credentials = []
+
+[agent]
+prompt = "Write output."
+`,
+        { dir, slug: 'scoped-write' },
+      )
+      const scopedWrite = compileHostNarrowedHarnessArgs(
+        scopedWriteAuto.definition,
+        { kind: 'colleague', name: 'work-claude', backend: 'claude' },
+        policy,
+      )
+      const toolsIdx = scopedWrite.args.indexOf('--tools')
+      const allowedIdx = scopedWrite.args.indexOf('--allowed-tools')
+      assert.equal(scopedWrite.args[toolsIdx + 1], 'Read,Write')
+      assert.equal(
+        scopedWrite.args[allowedIdx + 1],
+        'Read(scratch/in.json),Edit(scratch/out.json)',
+      )
+
       // Regression: Codex refuses allowed_tools fail-closed; without allowed_tools compiles --sandbox read-only.
       assert.throws(
         () =>
