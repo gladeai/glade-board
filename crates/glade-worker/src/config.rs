@@ -14,6 +14,7 @@
 //! - `config align [--config PATH] [--json]`
 
 use crate::{provider_io::write_atomic, targets::default_config_path};
+use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -107,6 +108,90 @@ pub struct BoardConnectionConfig {
     pub url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationStatus {
+    Current,
+    Aging,
+    ModelChanged,
+    ReasoningChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all(serialize = "camelCase"))]
+pub struct TargetObserved {
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
+    #[serde(with = "observation_date")]
+    at: NaiveDate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    best_for: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strengths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cautions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<Vec<String>>,
+}
+
+mod observation_date {
+    use chrono::NaiveDate;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<NaiveDate, D::Error> {
+        let raw = String::deserialize(de)?;
+        // Chrono also accepts unpadded components; require the canonical spelling.
+        raw.parse::<NaiveDate>()
+            .ok()
+            .filter(|date| raw.len() == 10 && date.to_string() == raw)
+            .ok_or_else(|| D::Error::custom("at must be a valid YYYY-MM-DD date"))
+    }
+
+    pub fn serialize<S: Serializer>(date: &NaiveDate, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(date)
+    }
+}
+
+impl TargetObserved {
+    pub(crate) fn parse(value: toml::Value) -> Result<Self, String> {
+        let fields = value.as_table().ok_or("expected a table")?;
+        // Check the original values before TOML deserialization can coerce dates to strings.
+        for (field, item) in fields {
+            let strings = match item {
+                toml::Value::Array(items) => items.as_slice(),
+                single => std::slice::from_ref(single),
+            };
+            if strings
+                .iter()
+                .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err(format!("{field} must contain only non-empty strings"));
+            }
+        }
+        value
+            .try_into()
+            .map_err(|e: toml::de::Error| e.message().to_owned())
+    }
+
+    fn status(
+        &self,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        today: NaiveDate,
+    ) -> ObservationStatus {
+        if Some(self.model.as_str()) != model {
+            ObservationStatus::ModelChanged
+        } else if self.reasoning.as_deref() != reasoning.filter(|s| !s.is_empty()) {
+            ObservationStatus::ReasoningChanged
+        } else if (today - self.at).num_days() > 90 {
+            ObservationStatus::Aging
+        } else {
+            ObservationStatus::Current
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum DelegationTarget {
@@ -133,6 +218,10 @@ pub enum DelegationTarget {
         model: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        observed: Option<TargetObserved>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        observation_status: Option<ObservationStatus>,
         #[serde(skip_serializing_if = "Option::is_none")]
         account: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -508,12 +597,26 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
         }
     });
 
+    let today = Utc::now().date_naive();
     let mut targets = Vec::new();
     if let Some(targets_table) = doc.get("targets").and_then(toml::Value::as_table) {
         for (name, raw_entry) in targets_table {
             let Some(fields) = raw_entry.as_table() else {
                 continue;
             };
+            let observed = fields
+                .get("observed")
+                .cloned()
+                .map(TargetObserved::parse)
+                .transpose()
+                .map_err(|err| format!("Invalid [targets.{name}.observed]: {err}"))?;
+            if observed.is_some()
+                && (fields.contains_key("assignment") || fields.contains_key("chat"))
+            {
+                return Err(format!(
+                    "Invalid [targets.{name}.observed]: only colleagues support observations"
+                ));
+            }
             let Some(backend) = fields
                 .get("backend")
                 .and_then(toml::Value::as_str)
@@ -552,13 +655,20 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
                 matches!(v.as_str(), "default" | "assisted" | "autoApprove")
             });
 
+            let model = non_empty_str(fields.get("model"));
+            let reasoning = non_empty_str(fields.get("reasoning"));
+            let observation_status = observed
+                .as_ref()
+                .map(|o| o.status(model.as_deref(), reasoning.as_deref(), today));
             targets.push(DelegationTarget::Colleague {
                 name: name.clone(),
                 backend,
                 domain,
                 concurrency,
-                model: non_empty_str(fields.get("model")),
-                reasoning: non_empty_str(fields.get("reasoning")),
+                model,
+                reasoning,
+                observed,
+                observation_status,
                 account: non_empty_str(fields.get("account")),
                 auth_method: non_empty_str(fields.get("auth_method")),
                 codex_home: non_empty_str(fields.get("codex_home")),
@@ -2671,6 +2781,86 @@ fn cmd_align(initial_config: Option<&Path>, args: &[String]) -> Result<String, S
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn observation_status_prioritizes_model_then_reasoning_then_age() {
+        let observed =
+            TargetObserved::parse(toml::from_str("model = 'm'\nat = '2024-02-29'").unwrap())
+                .unwrap();
+        let day_90 = NaiveDate::from_ymd_opt(2024, 5, 29).unwrap();
+        let day_91 = day_90.succ_opt().unwrap();
+        assert_eq!(
+            observed.status(Some("m"), Some(""), day_90),
+            ObservationStatus::Current
+        );
+        assert_eq!(
+            observed.status(Some("m"), None, day_91),
+            ObservationStatus::Aging
+        );
+        assert_eq!(
+            observed.status(Some("m"), Some("high"), day_91),
+            ObservationStatus::ReasoningChanged
+        );
+        assert_eq!(
+            observed.status(Some("other"), Some("high"), day_91),
+            ObservationStatus::ModelChanged
+        );
+    }
+
+    #[test]
+    fn observations_are_optional_and_only_for_colleagues() {
+        let source = "[targets.example]\nbackend = 'ahp'\nmodel = 'm'\n";
+        let config = parse_targets_config(source).unwrap();
+        let target = serde_json::to_value(&config.targets[0]).unwrap();
+        assert!(target.get("observed").is_none());
+        assert!(target.get("observationStatus").is_none());
+        for extra in [
+            "assignment = {config = 'a', receipt = 'b'}",
+            "session = 's'\nchat = 'c'",
+        ] {
+            let invalid = format!(
+                "{source}{extra}\n[targets.example.observed]\nmodel = 'm'\nat = '2024-02-29'"
+            );
+            assert!(parse_targets_config(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_observations_fail_closed_with_target_context() {
+        let target = "[targets.example]\nbackend = 'codex'\nmodel = 'm'\n";
+        let required = "model = 'm', at = '2024-02-29'";
+        for observed in [
+            "false",
+            "['m', '2024-02-29']",
+            "{at = '2024-02-29'}",
+            "{model = 'm'}",
+            "{model = '  ', at = '2024-02-29'}",
+            "{model = 'm', at = '2023-02-29'}",
+            "{model = 'm', at = '2024-2-29'}",
+            "{model = 'm', at = '2024-02-29T00:00:00Z'}",
+            "{model = 'm', at = 2024-02-29}",
+        ] {
+            let err = parse_targets_config(&format!("{target}observed = {observed}")).unwrap_err();
+            assert!(err.contains("targets.example.observed"), "{err}");
+        }
+        for extra in [
+            "bestFor = ['unknown-key']",
+            "reasoning = ''",
+            "best_for = ['ok', ' ']",
+            "strengths = ['']",
+            "cautions = ['  ']",
+            "evidence = ['ok', '']",
+            "strengths = 'not an array'",
+            "evidence = ['ok', 1]",
+            "evidence = [2024-02-29]",
+            "reasoning = ['high']",
+        ] {
+            let err =
+                parse_targets_config(&format!("{target}observed = {{ {required}, {extra} }}"))
+                    .unwrap_err();
+            assert!(err.contains("targets.example.observed"), "{err}");
+        }
+    }
 
     #[test]
     fn parses_and_clamps_target_concurrency() {

@@ -10,10 +10,12 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import type { ColleagueDirectory } from '../src/coordinator.ts'
 import {
   createAgentDelegationExecutor,
   resolveWorkerWorkspace,
 } from '../src/executor.ts'
+import { handleBoardMcpToolCall } from '../src/mcp.ts'
 import {
   mergeProjectPolicies,
   publishBoardProjectPolicy,
@@ -117,6 +119,104 @@ allowed_domains = []
       await assert.rejects(() => loadTargetsConfig(badPath))
     } finally {
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('projects dated observations from config load through board_list_colleagues', async (t) => {
+    for (const key of ['GLADE_BOARD_TEAM', 'BOARD_URL']) {
+      const previous = process.env[key]
+      if (previous !== undefined) {
+        delete process.env[key]
+        t.after(() => {
+          process.env[key] = previous
+        })
+      }
+    }
+    const rootDir = await mkdtemp(join(tmpdir(), 'glade-observed-'))
+    t.after(() => rm(rootDir, { recursive: true, force: true }))
+    const configPath = join(rootDir, 'targets.toml')
+    const today = new Date().toISOString().slice(0, 10)
+    await writeFile(
+      configPath,
+      `[targets.analyst]
+backend = "ahp"
+model = "provider/analyst"
+reasoning = "high"
+[targets.analyst.observed]
+model = "provider/analyst"
+reasoning = "high"
+at = "${today}"
+best_for = ["future-archetype"]
+strengths = ["Traces across clients"]
+cautions = ["Check older versions"]
+evidence = ["board:example", "https://example.org/review"]
+
+[targets.writer]
+backend = "claude"
+model = "writer"
+observed = { model = "writer", at = "2000-01-01" }
+
+[targets.reviewer]
+backend = "google"
+model = "new"
+observed = { model = "old", at = "2000-01-01" }
+
+[targets.coder]
+backend = "codex"
+model = "coder"
+observed = { model = "coder", reasoning = "high", at = "2000-01-01" }
+`,
+    )
+    const { targets } = await loadTargetsConfig(configPath)
+    const analyst = targets.find((target) => target.name === 'analyst')
+    assert.equal(analyst?.kind, 'colleague')
+    assert.deepEqual(analyst.observed, {
+      model: 'provider/analyst',
+      reasoning: 'high',
+      at: today,
+      bestFor: ['future-archetype'],
+      strengths: ['Traces across clients'],
+      cautions: ['Check older versions'],
+      evidence: ['board:example', 'https://example.org/review'],
+    })
+    const statuses = targets.map((target) => {
+      assert.equal(target.kind, 'colleague')
+      return [target.backend, target.observationStatus] as const
+    })
+    assert.deepEqual(Object.fromEntries(statuses), {
+      ahp: 'current',
+      claude: 'aging',
+      google: 'model_changed',
+      codex: 'reasoning_changed',
+    })
+    const directory = (await handleBoardMcpToolCall(
+      'board_list_colleagues',
+      {},
+      { rootDir, configPath },
+    )) as ColleagueDirectory
+    assert.deepEqual(directory.targets, targets)
+  })
+
+  it('rejects unknown and invalid observation fields in config load', async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-invalid-observed-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const configPath = join(dir, 'targets.toml')
+    for (const extra of ['typo = "bad"', 'evidence = ["ok", ""]']) {
+      await writeFile(
+        configPath,
+        `[targets.coder]
+backend = "codex"
+model = "coder"
+[targets.coder.observed]
+model = "coder"
+at = "2024-02-29"
+${extra}
+`,
+      )
+      await assert.rejects(
+        loadTargetsConfig(configPath),
+        /targets\.coder\.observed/,
+      )
     }
   })
 

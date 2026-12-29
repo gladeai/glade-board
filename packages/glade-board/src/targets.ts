@@ -27,6 +27,22 @@ export interface SavedAssignmentTarget {
   readonly receiptPath: string
 }
 
+export interface TargetObserved {
+  readonly model: string
+  readonly reasoning?: string | undefined
+  readonly at: string
+  readonly bestFor?: readonly string[] | undefined
+  readonly strengths?: readonly string[] | undefined
+  readonly cautions?: readonly string[] | undefined
+  readonly evidence?: readonly string[] | undefined
+}
+
+export type ObservationStatus =
+  | 'current'
+  | 'aging'
+  | 'model_changed'
+  | 'reasoning_changed'
+
 export interface ColleagueTarget {
   readonly kind: 'colleague'
   readonly name: string
@@ -35,6 +51,8 @@ export interface ColleagueTarget {
   readonly concurrency?: number | undefined
   readonly model?: string | undefined
   readonly reasoning?: string | undefined
+  readonly observed?: TargetObserved | undefined
+  readonly observationStatus?: ObservationStatus | undefined
   readonly account?: string | undefined
   readonly authMethod?: string | undefined
   readonly codexHome?: string | undefined
