@@ -26,6 +26,8 @@ export const ADVISOR_COOLDOWN_DAYS = 14
 const POLL_RACE_MS = 5_000
 const POLL_RUN_MS = 10_000
 const DISCOVER_TIMEOUT_MS = 60_000
+const POST_DISPATCH_PROPAGATION_MS = 60_000
+const MAX_CONSECUTIVE_POLL_ERRORS = 6
 const RACE_TIMEOUT_MS = 25 * 60_000
 const WINNER_TIMEOUT_MS = 45 * 60_000
 const SHA_RE = /^[0-9a-f]{40}$/
@@ -318,6 +320,35 @@ export function hasRecentAdvisorIssue(
   return null
 }
 
+export class GitHubApiError extends Error {
+  readonly status: number
+  readonly method: string
+  readonly path: string
+
+  constructor(method: string, path: string, status: number, detail: string) {
+    super(
+      `GitHub API ${method} ${path} failed (${String(status)}): ${detail.slice(0, 400)}`,
+    )
+    this.name = 'GitHubApiError'
+    this.status = status
+    this.method = method
+    this.path = path
+  }
+}
+
+export function isTransientPollError(
+  err: unknown,
+  opts?: { readonly allowNotFound?: boolean },
+): boolean {
+  if (err instanceof GitHubApiError) {
+    if (err.status === 404) return opts?.allowNotFound === true
+    if (err.status === 429 || err.status === 408) return true
+    return err.status >= 500 && err.status < 600
+  }
+  // Fetch network failures (ECONNRESET, DNS, TLS, timeout) are transient.
+  return err instanceof TypeError || (err instanceof Error && 'cause' in err)
+}
+
 class GitHubApi {
   readonly repo: string
   readonly token: string
@@ -350,9 +381,7 @@ class GitHubApi {
     })
     const text = await res.text()
     if (!res.ok) {
-      throw new Error(
-        `GitHub API ${method} ${path} failed (${String(res.status)}): ${text.slice(0, 400)}`,
-      )
+      throw new GitHubApiError(method, path, res.status, text)
     }
     if (res.status === 204 || !text.trim()) {
       return { status: res.status, data: null }
@@ -503,16 +532,52 @@ async function discoverDispatchedRun(
   )
 }
 
-async function snapshotCandidate(
-  api: GitHubApi,
+export interface SnapshotClient {
+  getRun(runId: number): Promise<WorkflowRunRecord>
+  getRunJobs(runId: number): Promise<readonly WorkflowJobRecord[]>
+}
+
+export async function snapshotCandidate(
+  api: SnapshotClient,
   runner: string,
   runId: number,
   htmlUrl: string,
+  opts?: { readonly allowNotFound?: boolean },
 ): Promise<CandidateSnapshot> {
-  const [run, jobs] = await Promise.all([
-    api.getRun(runId),
-    api.getRunJobs(runId),
-  ])
+  const allowNotFound = opts?.allowNotFound === true
+  let run: WorkflowRunRecord
+  try {
+    run = await api.getRun(runId)
+  } catch (err) {
+    if (allowNotFound && err instanceof GitHubApiError && err.status === 404) {
+      return {
+        runner,
+        runId,
+        htmlUrl,
+        run: {
+          id: runId,
+          status: 'queued',
+          conclusion: null,
+          html_url: htmlUrl,
+          created_at: new Date().toISOString(),
+        },
+        job: null,
+      }
+    }
+    throw err
+  }
+
+  let jobs: readonly WorkflowJobRecord[] = []
+  try {
+    jobs = await api.getRunJobs(runId)
+  } catch (err) {
+    if (allowNotFound && err instanceof GitHubApiError && err.status === 404) {
+      jobs = []
+    } else {
+      throw err
+    }
+  }
+
   return {
     runner,
     runId,
@@ -703,16 +768,16 @@ async function main(): Promise<void> {
   }
 
   let cancellingAll = false
-  const cancelAllChildren = async () => {
+  const cancelAllChildren = async (reason = 'parent cancelled') => {
     if (cancellingAll) return
     cancellingAll = true
     console.log(
-      '[darwin-hedge] parent cancelled; cancelling dispatched macOS child runs...',
+      `[darwin-hedge] ${reason}; cancelling dispatched macOS child runs...`,
     )
     await Promise.all(dispatched.map((d) => api.cancelRun(d.runId)))
   }
   const onSignal = (sig: NodeJS.Signals) => {
-    void cancelAllChildren().finally(() => {
+    void cancelAllChildren('parent cancelled').finally(() => {
       process.exit(sig === 'SIGINT' ? 130 : 143)
     })
   }
@@ -723,35 +788,64 @@ async function main(): Promise<void> {
   const raceDeadline = Date.now() + RACE_TIMEOUT_MS
   let winner: CandidateSnapshot | null = null
   let losers: readonly CandidateSnapshot[] = []
+  let consecutiveRaceErrors = 0
 
-  while (Date.now() < raceDeadline) {
-    const snapshots = await Promise.all(
-      dispatched.map((d) =>
-        snapshotCandidate(api, d.runner, d.runId, d.htmlUrl),
-      ),
-    )
-    const decision = evaluateRace(snapshots, opts.runners)
-    if (decision.kind === 'winner') {
-      winner = decision.winner
-      losers = decision.losers
-      break
+  try {
+    while (Date.now() < raceDeadline) {
+      const allowNotFound =
+        Date.now() - startedAtMs < POST_DISPATCH_PROPAGATION_MS
+      let snapshots: CandidateSnapshot[]
+      try {
+        snapshots = await Promise.all(
+          dispatched.map((d) =>
+            snapshotCandidate(api, d.runner, d.runId, d.htmlUrl, {
+              allowNotFound,
+            }),
+          ),
+        )
+        consecutiveRaceErrors = 0
+      } catch (err) {
+        if (
+          isTransientPollError(err, { allowNotFound }) &&
+          consecutiveRaceErrors < MAX_CONSECUTIVE_POLL_ERRORS
+        ) {
+          consecutiveRaceErrors += 1
+          console.warn(
+            `[darwin-hedge] transient race poll error (${String(consecutiveRaceErrors)}/${String(MAX_CONSECUTIVE_POLL_ERRORS)}): ${err instanceof Error ? err.message : String(err)}`,
+          )
+          await delay(POLL_RACE_MS)
+          continue
+        }
+        throw err
+      }
+      const decision = evaluateRace(snapshots, opts.runners)
+      if (decision.kind === 'winner') {
+        winner = decision.winner
+        losers = decision.losers
+        break
+      }
+      if (decision.kind === 'all_dead') {
+        throw new Error(decision.detail)
+      }
+      const statusLine = snapshots
+        .map(
+          (s) =>
+            `${s.runner}=${s.job?.status ?? s.run.status ?? 'unknown'}(runner=${s.job?.runner_name ?? 'pending'})`,
+        )
+        .join(' | ')
+      console.log(`[darwin-hedge] waiting for acquisition: ${statusLine}`)
+      await delay(POLL_RACE_MS)
     }
-    if (decision.kind === 'all_dead') {
-      throw new Error(decision.detail)
-    }
-    const statusLine = snapshots
-      .map(
-        (s) =>
-          `${s.runner}=${s.job?.status ?? s.run.status ?? 'unknown'}(runner=${s.job?.runner_name ?? 'pending'})`,
-      )
-      .join(' | ')
-    console.log(`[darwin-hedge] waiting for acquisition: ${statusLine}`)
-    await delay(POLL_RACE_MS)
-  }
 
-  if (!winner) {
-    await cancelAllChildren()
-    throw new Error('Timed out waiting for any macOS runner pool to acquire.')
+    if (!winner) {
+      await cancelAllChildren('race timed out')
+      throw new Error('Timed out waiting for any macOS runner pool to acquire.')
+    }
+  } catch (err) {
+    if (!winner) {
+      await cancelAllChildren('fatal race error')
+    }
+    throw err
   }
 
   const acquireSec = Math.max(0, Math.round((Date.now() - startedAtMs) / 1000))
@@ -770,6 +864,7 @@ async function main(): Promise<void> {
   // Phase 2: Wait for the winning run to finish.
   const winnerDeadline = Date.now() + WINNER_TIMEOUT_MS
   let finalRun = winner.run
+  let consecutiveRunErrors = 0
   while (finalRun.status !== 'completed') {
     if (Date.now() >= winnerDeadline) {
       await api.cancelRun(winner.runId)
@@ -778,10 +873,33 @@ async function main(): Promise<void> {
       )
     }
     await delay(POLL_RUN_MS)
-    finalRun = await api.getRun(winner.runId)
+    try {
+      finalRun = await api.getRun(winner.runId)
+      consecutiveRunErrors = 0
+    } catch (err) {
+      if (
+        isTransientPollError(err) &&
+        consecutiveRunErrors < MAX_CONSECUTIVE_POLL_ERRORS
+      ) {
+        consecutiveRunErrors += 1
+        console.warn(
+          `[darwin-hedge] transient poll error for winner #${String(winner.runId)} (${String(consecutiveRunErrors)}/${String(MAX_CONSECUTIVE_POLL_ERRORS)}): ${err instanceof Error ? err.message : String(err)}`,
+        )
+        continue
+      }
+      await api.cancelRun(winner.runId)
+      throw err
+    }
   }
 
-  const finalJobs = await api.getRunJobs(winner.runId)
+  let finalJobs: readonly WorkflowJobRecord[] = []
+  try {
+    finalJobs = await api.getRunJobs(winner.runId)
+  } catch (err) {
+    console.warn(
+      `[darwin-hedge] warning: could not fetch final jobs for #${String(winner.runId)}: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
   const failedSteps = finalJobs.flatMap((j) =>
     (j.steps ?? [])
       .filter((st) => st.conclusion === 'failure')

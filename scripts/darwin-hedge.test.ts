@@ -2,11 +2,15 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   ADVISOR_MARKER,
+  GitHubApiError,
   computeReliabilityStreak,
   evaluateRace,
   hasRecentAdvisorIssue,
+  isTransientPollError,
   parseHedgeRunTag,
+  snapshotCandidate,
   type CandidateSnapshot,
+  type SnapshotClient,
   type WorkflowRunRecord,
 } from './darwin-hedge.ts'
 
@@ -296,6 +300,90 @@ describe('darwin-hedge reliability streak advisor', () => {
         now,
       ),
       null,
+    )
+  })
+})
+
+describe('darwin-hedge post-dispatch and transient poll resilience', () => {
+  it('treats newly dispatched 404 responses on getRun or getRunJobs as queued while allowNotFound is true', async () => {
+    const run404Client: SnapshotClient = {
+      async getRun() {
+        throw new GitHubApiError('GET', '/runs/1', 404, 'Not Found')
+      },
+      async getRunJobs() {
+        return []
+      },
+    }
+    const jobs404Client: SnapshotClient = {
+      async getRun(id) {
+        return {
+          id,
+          status: 'queued',
+          conclusion: null,
+          html_url: `https://example.invalid/runs/${String(id)}`,
+          created_at: '2026-12-29T00:08:02Z',
+        }
+      },
+      async getRunJobs() {
+        throw new GitHubApiError('GET', '/runs/2/jobs', 404, 'Not Found')
+      },
+    }
+
+    const snap1 = await snapshotCandidate(
+      run404Client,
+      'macos-15',
+      1,
+      'https://example.invalid/runs/1',
+      { allowNotFound: true },
+    )
+    assert.equal(snap1.run.status, 'queued')
+    assert.equal(snap1.job, null)
+
+    const snap2 = await snapshotCandidate(
+      jobs404Client,
+      'macos-15',
+      2,
+      'https://example.invalid/runs/2',
+      { allowNotFound: true },
+    )
+    assert.equal(snap2.run.status, 'queued')
+    assert.equal(snap2.job, null)
+
+    await assert.rejects(
+      snapshotCandidate(
+        jobs404Client,
+        'macos-15',
+        2,
+        'https://example.invalid/runs/2',
+        { allowNotFound: false },
+      ),
+      GitHubApiError,
+    )
+  })
+
+  it('classifies transient poll errors vs fatal 4xx errors', () => {
+    const notFound = new GitHubApiError('GET', '/runs/1/jobs', 404, 'Not Found')
+    assert.equal(isTransientPollError(notFound), false)
+    assert.equal(isTransientPollError(notFound, { allowNotFound: true }), true)
+
+    assert.equal(
+      isTransientPollError(
+        new GitHubApiError('GET', '/runs/1', 502, 'Bad Gateway'),
+      ),
+      true,
+    )
+    assert.equal(
+      isTransientPollError(
+        new GitHubApiError('GET', '/runs/1', 429, 'Rate limit'),
+      ),
+      true,
+    )
+    assert.equal(isTransientPollError(new TypeError('fetch failed')), true)
+    assert.equal(
+      isTransientPollError(
+        new GitHubApiError('GET', '/runs/1', 403, 'Forbidden'),
+      ),
+      false,
     )
   })
 })
