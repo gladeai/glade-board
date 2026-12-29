@@ -31,6 +31,15 @@ import {
 } from './index.ts'
 import { resolveManagedInstallPaths } from './install.ts'
 import { connectBoardAtUrl, resolveLocalBoardPaths } from './local.ts'
+import { discoverAutomations } from './plan-config.ts'
+import {
+  LocalProposalNonceStore,
+  runPlanSchedulerTick,
+  sweepAutomationClaims,
+  WallClockWakeDetector,
+  type AutomationAgentTurnInput,
+  type AutomationAgentTurnOutput,
+} from './plan-runner.ts'
 import { readBoardProjectPolicies } from './policies.ts'
 import {
   DEFAULT_PRESENCE_TTL_MS,
@@ -293,6 +302,17 @@ export interface RunSupervisedWorkersOptions {
   /** Optional desktop runtime host or broker factory override for tests. */
   readonly desktopHost?: DesktopRuntimeHost | undefined
   readonly loadDesktopBroker?: (() => Promise<DesktopBroker>) | undefined
+  /** Optional RFC 0011 Plan automation scheduler configuration. */
+  readonly planScheduler?:
+    | {
+        readonly enabled?: boolean | undefined
+        readonly tickIntervalMs?: number | undefined
+        readonly nonceStore?: LocalProposalNonceStore | undefined
+        readonly agentExecutor?: (
+          input: AutomationAgentTurnInput,
+        ) => Promise<AutomationAgentTurnOutput>
+      }
+    | undefined
 }
 
 export interface RunSupervisedWorkersResult {
@@ -1621,9 +1641,23 @@ export async function runSupervisedWorkers(
       `[glade-board] reconciled ${String(swept)} persisted claim(s) from previous run`,
     )
   }
+  await ensureSessionSchemasOnce()
+  const sweptPlans = await sweepAutomationClaims({
+    board: raw,
+    rootDir: paths.rootDir,
+  }).catch((err: unknown) => {
+    logError(
+      `[glade-board] automation claim sweep failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return { swept: 0, recordedFailed: 0, alreadyCompleted: 0, errors: [] }
+  })
+  if (sweptPlans.swept > 0) {
+    logInfo(
+      `[glade-board] reconciled ${String(sweptPlans.swept)} automation claim(s) from previous run`,
+    )
+  }
   void runReaperPass(true)
 
-  void ensureSessionSchemasOnce()
   if (process.platform === 'win32' && !opts.once) {
     void syncBoardServiceRegistration({
       rootDir: opts.rootDir,
@@ -1665,6 +1699,65 @@ export async function runSupervisedWorkers(
     let drainTimer: ReturnType<typeof setInterval> | undefined
     let sessionRpcTimer: ReturnType<typeof setInterval> | undefined
     let reaperTimer: ReturnType<typeof setInterval> | undefined
+    let planSchedulerTimer: ReturnType<typeof setInterval> | undefined
+    const wakeDetector = new WallClockWakeDetector()
+    const planNonceStore =
+      opts.planScheduler?.nonceStore ?? new LocalProposalNonceStore()
+    let planTickInFlight = false
+
+    const runPlanTickPass = async () => {
+      const planCfg = opts.planScheduler
+      if (
+        !planCfg ||
+        planCfg.enabled === false ||
+        !planCfg.agentExecutor ||
+        planTickInFlight ||
+        settled ||
+        opts.signal.aborted ||
+        opts.drainSignal?.aborted
+      ) {
+        return
+      }
+      planTickInFlight = true
+      try {
+        const wake = wakeDetector.sample()
+        if (wake.woke) {
+          logInfo(
+            `[glade-board] detected system wake jump (${String(Math.round(wake.sleepGapMs / 1000))}s); evaluating automation missed_window schedules`,
+          )
+        }
+        const cfg = state.lastConfig
+        if (!cfg) return
+        const discovered = await discoverAutomations({
+          configPath: opts.configPath,
+          targetsConfig: cfg,
+          machineId,
+        })
+        await runPlanSchedulerTick({
+          automations: discovered.automations,
+          targetsConfig: cfg,
+          rootDir: paths.rootDir,
+          machineId,
+          board: raw,
+          nonceStore: planNonceStore,
+          resolveRepoDir: (auto) =>
+            cfg.projects.find(
+              (p) =>
+                p.workspace &&
+                (p.pattern === auto.definition.project ||
+                  p.repo === auto.definition.project),
+            )?.workspace,
+          agentExecutor: planCfg.agentExecutor,
+          signal: opts.signal,
+        })
+      } catch (err) {
+        logError(
+          `[glade-board] plan scheduler tick failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      } finally {
+        planTickInFlight = false
+      }
+    }
 
     const clearIntervalsOnly = () => {
       if (timer) clearInterval(timer)
@@ -1672,11 +1765,13 @@ export async function runSupervisedWorkers(
       if (drainTimer) clearInterval(drainTimer)
       if (sessionRpcTimer) clearInterval(sessionRpcTimer)
       if (reaperTimer) clearInterval(reaperTimer)
+      if (planSchedulerTimer) clearInterval(planSchedulerTimer)
       timer = undefined
       fleetTimer = undefined
       drainTimer = undefined
       sessionRpcTimer = undefined
       reaperTimer = undefined
+      planSchedulerTimer = undefined
     }
 
     const stopTimers = () => {
@@ -1719,6 +1814,15 @@ export async function runSupervisedWorkers(
       reaperTimer = setInterval(() => {
         void runReaperPass(false)
       }, DEFAULT_REAP_INTERVAL_MS)
+      if (
+        opts.planScheduler?.enabled !== false &&
+        opts.planScheduler?.agentExecutor
+      ) {
+        const planTickMs = opts.planScheduler.tickIntervalMs ?? 15_000
+        planSchedulerTimer = setInterval(() => {
+          void runPlanTickPass()
+        }, planTickMs)
+      }
     }
 
     const finish = () => {

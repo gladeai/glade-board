@@ -17,9 +17,20 @@ const HELP: &str = "glade-worker google run --cwd DIR --model GEMINI_SLUG --task
 glade-worker google run --resume-from PREVIOUS_DIR --task FILE --run-dir NEW_DIR\n\
 glade-worker google review --run-dir DIR --note TEXT\n\
 glade-worker google reconcile --run-dir DIR --note TEXT\n\
-Optional: --expect FILE (repeatable), --timeout-seconds N (default 600), --desktop-mcp FILE\n\n\
+Optional: --expect FILE (repeatable), --timeout-seconds N (default 600), --desktop-mcp FILE, --tool-permission request-review|strict|always-proceed\n\n\
 Uses the signed-in Antigravity CLI (agy). Run agy models to see available slugs.\n\
 Review final.txt, stderr.txt and any requested files before accepting the work.";
+
+pub(crate) fn validate_tool_permission(raw: &str) -> Result<&'static str, String> {
+    match raw {
+        "request-review" => Ok("request-review"),
+        "strict" => Ok("strict"),
+        "always-proceed" => Ok("always-proceed"),
+        other => Err(format!(
+            "unsupported --tool-permission {other:?}; expected request-review, strict, or always-proceed"
+        )),
+    }
+}
 
 pub(crate) struct AgyUsageProbeOutput {
     pub success: bool,
@@ -125,7 +136,12 @@ struct TurnSummary {
     recovered_tool_errors: Vec<Value>,
 }
 
-fn read_turn(events_path: &Path, model: &str, previous_id: Option<&str>) -> Result<TurnSummary, String> {
+fn read_turn(
+    events_path: &Path,
+    model: &str,
+    previous_id: Option<&str>,
+    expected_permission: &str,
+) -> Result<TurnSummary, String> {
     let file = fs::File::open(events_path)
         .map_err(|e| format!("cannot open {}: {e}", events_path.display()))?;
     let reader = BufReader::new(file);
@@ -153,7 +169,7 @@ fn read_turn(events_path: &Path, model: &str, previous_id: Option<&str>) -> Resu
                 if id.is_some()
                     || !is_uuid(conv)
                     || init_model != Some(model)
-                    || perm != Some("request-review")
+                    || perm != Some(expected_permission)
                     || previous_id.is_some_and(|prev| prev != conv)
                 {
                     return Err(
@@ -321,6 +337,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     let mut run_dir_arg: Option<PathBuf> = None;
     let mut resume_from_arg: Option<PathBuf> = None;
     let mut desktop_mcp_arg: Option<PathBuf> = None;
+    let mut tool_permission: &'static str = "request-review";
     let mut timeout_seconds: u64 = 600;
     let mut expect_args: Vec<String> = Vec::new();
 
@@ -337,6 +354,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
             "--run-dir" => run_dir_arg = Some(PathBuf::from(val)),
             "--resume-from" => resume_from_arg = Some(PathBuf::from(val)),
             "--desktop-mcp" => desktop_mcp_arg = Some(PathBuf::from(val)),
+            "--tool-permission" => tool_permission = validate_tool_permission(val)?,
             "--timeout-seconds" => {
                 timeout_seconds = val
                     .parse::<u64>()
@@ -489,12 +507,13 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
 
         create_exclusive(&dir.join("prompt.txt"), prompt.as_bytes())?;
 
-        let settings = if let Some(mcp) = &desktop_mcp {
-            write_json_exclusive(&dir, "agy-settings.json", &mcp.agy_settings_json())?;
-            dir.join("agy-settings.json").display().to_string()
+        let settings_json = if let Some(mcp) = &desktop_mcp {
+            mcp.agy_settings_json_with_permission(tool_permission)
         } else {
-            json!({ "toolPermission": "request-review" }).to_string()
+            json!({ "toolPermission": tool_permission })
         };
+        write_json_exclusive(&dir, "agy-settings.json", &settings_json)?;
+        let settings = dir.join("agy-settings.json").display().to_string();
         let timeout_arg = format!("{timeout_seconds}s");
         let mut agy_args = vec![
             "--input-format".to_string(),
@@ -578,7 +597,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
         let prev_id = previous
             .as_ref()
             .and_then(|p| p["conversationId"].as_str());
-        let turn = read_turn(&events_path, &model, prev_id)?;
+        let turn = read_turn(&events_path, &model, prev_id, tool_permission)?;
         create_exclusive(&dir.join("final.txt"), turn.response.as_bytes())?;
 
         let missing: Vec<PathBuf> = expected
@@ -870,11 +889,32 @@ mod tests {
         )
         .unwrap();
 
-        let summary = read_turn(&events, "gemini-4-neon", None).unwrap();
+        let summary = read_turn(&events, "gemini-4-neon", None, "request-review").unwrap();
         assert_eq!(summary.id, conv);
         assert_eq!(summary.response, "Reviewed cleanly.");
         assert!(!summary.tool_failed);
         assert!(summary.recovered_tool_errors.is_empty());
+
+        // Non-interactive envelopes match strictly and fail closed on mismatch.
+        fs::write(
+            &events,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"event":"init","conversation_id":conv,"init":{"model":"gemini-4-neon","permission_mode":"strict"}}),
+                json!({"event":"step_update","step_update":{"conversation_id":conv,"step_type":"user_input","state":"DONE"}}),
+                json!({"event":"result","result":{"conversation_id":conv,"status":"SUCCESS","response":"Strict read-only."}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_turn(&events, "gemini-4-neon", None, "strict")
+                .unwrap()
+                .response,
+            "Strict read-only."
+        );
+        assert!(read_turn(&events, "gemini-4-neon", None, "request-review").is_err());
+        assert_eq!(validate_tool_permission("always-proceed").unwrap(), "always-proceed");
+        assert!(validate_tool_permission("yolo").is_err());
     }
 
     #[test]
@@ -900,7 +940,7 @@ mod tests {
 
         // ACTIVE then DONE updates for one failed tool step yield one diagnostic.
         write(&[tool_step("ACTIVE"), tool_step("DONE")], "SUCCESS");
-        let summary = read_turn(&events, "gemini-4-neon", None).unwrap();
+        let summary = read_turn(&events, "gemini-4-neon", None, "request-review").unwrap();
         assert!(!summary.tool_failed);
         assert_eq!(
             summary.recovered_tool_errors,
@@ -909,11 +949,15 @@ mod tests {
 
         // Abnormal step states still fail the turn.
         write(&[tool_step("CANCELED")], "SUCCESS");
-        assert!(read_turn(&events, "gemini-4-neon", None).unwrap().tool_failed);
+        assert!(
+            read_turn(&events, "gemini-4-neon", None, "request-review")
+                .unwrap()
+                .tool_failed
+        );
 
         // Without a successful terminal result nothing is forgiven.
         write(&[tool_step("DONE")], "ERROR");
-        assert!(read_turn(&events, "gemini-4-neon", None).is_err());
+        assert!(read_turn(&events, "gemini-4-neon", None, "request-review").is_err());
     }
 
     #[test]

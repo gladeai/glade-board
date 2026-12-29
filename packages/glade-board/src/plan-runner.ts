@@ -1,0 +1,3072 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import {
+  chmod,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import type { Board, MessageView } from '@vercel/board'
+import type {
+  BoardBlock,
+  BoardMessage,
+} from '@gladeai/glade-board-protocol/board'
+import { checkNonGrantableTarget } from '@gladeai/glade-board-protocol/desktop'
+import {
+  automationChannel,
+  computePlanEffectsDigest,
+  computePlanProposalDigest,
+  formatPlanProposalBlock,
+  formatPlanRunBlock,
+  formatPlanStepBlock,
+  formatPlanTriggerBlock,
+  gladePlanProposalSchema,
+  gladePlanProtocol,
+  planProposalIdempotencyKey,
+  planRunIdempotencyKey,
+  planStepIdempotencyKey,
+  planTriggerIdempotencyKey,
+  verifyPlanDigest,
+  type GladePlanProposalV1,
+  type GladePlanRunV1,
+  type GladePlanStepV1,
+  type GladePlanTriggerV1,
+  type PlanAccessSpec,
+  type PlanEnforcementSpec,
+  type PlanExecutionRefusalCode,
+  type PlanMissedWindowDisposition,
+  type PlanPreflightExpectation,
+  type PlanRunStatus,
+  type PlanRunUsage,
+  type ProposedPlanExecution,
+} from '@gladeai/glade-board-protocol/plan'
+import { reduceProtocolThread } from '@gladeai/glade-board-protocol/protocol'
+import type {
+  AutomationPreStepConfig,
+  DiscoveredAutomation,
+  NormalizedAutomationDefinition,
+} from './plan-config.ts'
+import { evaluateMissedWindow } from './plan-cron.ts'
+import {
+  DEFAULT_TRANSFER_PENDING_TTL_MS,
+  loadResourceManifest,
+  markResourceTransferPending,
+} from './resources.ts'
+import { runSubprocess, sanitizedAutomationEnv } from './subprocess.ts'
+import type {
+  ColleagueTarget,
+  DelegationTarget,
+  DesktopStandingGrant,
+  PlansUsageGateConfig,
+  TargetsConfig,
+} from './targets.ts'
+
+export const DEFAULT_PROPOSAL_TTL_MS = 7 * 24 * 60 * 60 * 1000 // 7d
+export const DEFAULT_WARM_WORKTREE_TTL_MS = DEFAULT_TRANSFER_PENDING_TTL_MS // 24h
+export const DEFAULT_MAX_TURNS_PER_RUN = 20
+export const DEFAULT_MAX_BUDGET_USD_PER_RUN = 5.0
+export const DEFAULT_MAX_REPEATED_TOOL_CALLS = 5
+export const DEFAULT_PRE_STEP_TIMEOUT_MS = 5 * 60 * 1000
+
+const AUTH_BACKOFF_SCHEDULE_MS = [
+  15 * 60 * 1000, // 15m
+  60 * 60 * 1000, // 1h
+  4 * 60 * 60 * 1000, // 4h
+  24 * 60 * 60 * 1000, // 24h
+] as const
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const WEEK_MS = 7 * DAY_MS
+
+// ---------------------------------------------------------------------------
+// Path & atomic mode-0600 helpers
+// ---------------------------------------------------------------------------
+
+export function plansStateDir(rootDir: string): string {
+  return join(rootDir, 'plans')
+}
+
+export function planLocksDir(rootDir: string): string {
+  return join(plansStateDir(rootDir), 'locks')
+}
+
+export function planClaimsDir(rootDir: string): string {
+  return join(plansStateDir(rootDir), 'claims')
+}
+
+export function planProposalsDir(rootDir: string): string {
+  return join(plansStateDir(rootDir), 'proposals')
+}
+
+export function planUsageLedgerPath(rootDir: string): string {
+  return join(plansStateDir(rootDir), 'usage-ledger.jsonl')
+}
+
+export function planAuthRequiredPath(rootDir: string): string {
+  return join(plansStateDir(rootDir), 'auth-required.json')
+}
+
+export function planExecutionClaimsDir(rootDir: string): string {
+  return join(plansStateDir(rootDir), 'execution-claims')
+}
+
+export function planSchedulerStatePath(rootDir: string): string {
+  return join(plansStateDir(rootDir), 'scheduler-state.json')
+}
+
+async function writePrivateFileAtomic(
+  filePath: string,
+  content: string,
+): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
+  const fh = await open(tmpPath, 'wx', 0o600)
+  try {
+    await fh.writeFile(content, 'utf8')
+    await fh.sync()
+  } finally {
+    await fh.close()
+  }
+  if (process.platform !== 'win32') {
+    await chmod(tmpPath, 0o600).catch(() => undefined)
+  }
+  await rename(tmpPath, filePath)
+}
+
+async function appendPrivateLine(
+  filePath: string,
+  line: string,
+): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
+  const fh = await open(filePath, 'a', 0o600)
+  try {
+    await fh.writeFile(`${line}\n`, 'utf8')
+    await fh.sync()
+  } finally {
+    await fh.close()
+  }
+  if (process.platform !== 'win32') {
+    await chmod(filePath, 0o600).catch(() => undefined)
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    return code === 'EPERM'
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Machine [plans] UsageGate & per-automation policy clamping
+// ---------------------------------------------------------------------------
+
+export interface EffectiveAutomationPolicy {
+  readonly interactiveApproval: 'deny'
+  readonly maxTurns: number
+  readonly maxBudgetUsd: number
+  readonly maxRepeatedToolCalls: number
+}
+
+/**
+ * Clamp per-automation `[policy]` against machine `[plans]` defaults:
+ * per-automation values may only tighten, never raise, machine caps.
+ */
+export function resolveEffectiveAutomationPolicy(
+  definition: NormalizedAutomationDefinition,
+  machinePlans?: PlansUsageGateConfig | undefined,
+): EffectiveAutomationPolicy {
+  if (definition.policy.interactiveApproval !== 'deny') {
+    throw new Error(
+      `Automation "${definition.slug}" must set interactiveApproval = "deny".`,
+    )
+  }
+  const machineMaxTurns =
+    machinePlans?.maxTurnsPerRun ?? DEFAULT_MAX_TURNS_PER_RUN
+  const machineMaxBudget =
+    machinePlans?.maxBudgetUsdPerRun ?? DEFAULT_MAX_BUDGET_USD_PER_RUN
+  const maxTurns =
+    definition.policy.maxTurns !== undefined
+      ? Math.min(definition.policy.maxTurns, machineMaxTurns)
+      : machineMaxTurns
+  const maxBudgetUsd =
+    definition.policy.maxBudgetUsd !== undefined
+      ? Math.min(definition.policy.maxBudgetUsd, machineMaxBudget)
+      : machineMaxBudget
+  const maxRepeatedToolCalls =
+    machinePlans?.maxRepeatedToolCalls ?? DEFAULT_MAX_REPEATED_TOOL_CALLS
+  return {
+    interactiveApproval: 'deny',
+    maxTurns,
+    maxBudgetUsd,
+    maxRepeatedToolCalls,
+  }
+}
+
+export interface UsageLedgerEntry {
+  readonly slug: string
+  readonly runId: string
+  readonly costUsd: number
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly recordedAt: string
+}
+
+export async function recordUsageEntry(options: {
+  readonly rootDir: string
+  readonly slug: string
+  readonly runId: string
+  readonly usage: PlanRunUsage
+  readonly recordedAt: string
+}): Promise<void> {
+  const entry: UsageLedgerEntry = {
+    slug: options.slug,
+    runId: options.runId,
+    costUsd: options.usage.costUsd ?? 0,
+    inputTokens: options.usage.inputTokens ?? 0,
+    outputTokens: options.usage.outputTokens ?? 0,
+    recordedAt: options.recordedAt,
+  }
+  await appendPrivateLine(
+    planUsageLedgerPath(options.rootDir),
+    JSON.stringify(entry),
+  )
+}
+
+export type UsageGateCheckResult =
+  | { readonly allowed: true }
+  | {
+      readonly allowed: false
+      readonly limitKind:
+        | 'daily_per_automation'
+        | 'daily_global'
+        | 'weekly_global'
+        | 'daily_tokens_global'
+      readonly reason: string
+    }
+
+export async function checkUsageGate(options: {
+  readonly rootDir: string
+  readonly slug: string
+  readonly machinePlans?: PlansUsageGateConfig | undefined
+  readonly nowMs: number
+}): Promise<UsageGateCheckResult> {
+  const caps = options.machinePlans
+  if (
+    !caps ||
+    (caps.dailyBudgetUsdPerAutomation === undefined &&
+      caps.dailyBudgetUsdGlobal === undefined &&
+      caps.weeklyBudgetUsdGlobal === undefined &&
+      caps.maxTokensDailyGlobal === undefined)
+  ) {
+    return { allowed: true }
+  }
+
+  let raw = ''
+  try {
+    raw = await readFile(planUsageLedgerPath(options.rootDir), 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { allowed: true }
+    }
+    throw err
+  }
+
+  const dayCutoff = options.nowMs - DAY_MS
+  const weekCutoff = options.nowMs - WEEK_MS
+  let dailySlugCost = 0
+  let dailyGlobalCost = 0
+  let weeklyGlobalCost = 0
+  let dailyGlobalTokens = 0
+
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let parsed: UsageLedgerEntry
+    try {
+      parsed = JSON.parse(trimmed) as UsageLedgerEntry
+    } catch {
+      continue
+    }
+    const ts = Date.parse(parsed.recordedAt)
+    if (
+      !Number.isFinite(ts) ||
+      ts < weekCutoff ||
+      ts > options.nowMs + 60_000
+    ) {
+      continue
+    }
+    const cost =
+      typeof parsed.costUsd === 'number' && Number.isFinite(parsed.costUsd)
+        ? Math.max(0, parsed.costUsd)
+        : 0
+    const tokens =
+      (typeof parsed.inputTokens === 'number'
+        ? Math.max(0, parsed.inputTokens)
+        : 0) +
+      (typeof parsed.outputTokens === 'number'
+        ? Math.max(0, parsed.outputTokens)
+        : 0)
+
+    weeklyGlobalCost += cost
+    if (ts >= dayCutoff) {
+      dailyGlobalCost += cost
+      dailyGlobalTokens += tokens
+      if (parsed.slug === options.slug) {
+        dailySlugCost += cost
+      }
+    }
+  }
+
+  if (
+    caps.dailyBudgetUsdPerAutomation !== undefined &&
+    dailySlugCost >= caps.dailyBudgetUsdPerAutomation
+  ) {
+    return {
+      allowed: false,
+      limitKind: 'daily_per_automation',
+      reason: `Automation "${options.slug}" reached daily spend cap ($${dailySlugCost.toFixed(2)} / $${caps.dailyBudgetUsdPerAutomation.toFixed(2)}).`,
+    }
+  }
+  if (
+    caps.dailyBudgetUsdGlobal !== undefined &&
+    dailyGlobalCost >= caps.dailyBudgetUsdGlobal
+  ) {
+    return {
+      allowed: false,
+      limitKind: 'daily_global',
+      reason: `Global daily automation spend cap reached ($${dailyGlobalCost.toFixed(2)} / $${caps.dailyBudgetUsdGlobal.toFixed(2)}).`,
+    }
+  }
+  if (
+    caps.weeklyBudgetUsdGlobal !== undefined &&
+    weeklyGlobalCost >= caps.weeklyBudgetUsdGlobal
+  ) {
+    return {
+      allowed: false,
+      limitKind: 'weekly_global',
+      reason: `Global weekly automation spend cap reached ($${weeklyGlobalCost.toFixed(2)} / $${caps.weeklyBudgetUsdGlobal.toFixed(2)}).`,
+    }
+  }
+  if (
+    caps.maxTokensDailyGlobal !== undefined &&
+    dailyGlobalTokens >= caps.maxTokensDailyGlobal
+  ) {
+    return {
+      allowed: false,
+      limitKind: 'daily_tokens_global',
+      reason: `Global daily automation token cap reached (${dailyGlobalTokens} / ${caps.maxTokensDailyGlobal}).`,
+    }
+  }
+  return { allowed: true }
+}
+
+/**
+ * Circuit breaker that trips when a harness issues the same tool call
+ * (`toolName` + canonicalized args digest) `threshold` consecutive times.
+ */
+export class ToolCallLoopBreaker {
+  readonly #threshold: number
+  #lastKey: string | null = null
+  #consecutive = 0
+  #tripped = false
+
+  constructor(threshold: number = DEFAULT_MAX_REPEATED_TOOL_CALLS) {
+    this.#threshold = Math.max(2, Math.trunc(threshold))
+  }
+
+  record(
+    toolName: string,
+    argsSummary: string,
+  ): {
+    readonly tripped: boolean
+    readonly consecutive: number
+  } {
+    const key = `${toolName}:${createHash('sha256').update(argsSummary).digest('hex').slice(0, 16)}`
+    if (key === this.#lastKey) {
+      this.#consecutive += 1
+    } else {
+      this.#lastKey = key
+      this.#consecutive = 1
+    }
+    if (this.#consecutive >= this.#threshold) {
+      this.#tripped = true
+    }
+    return { tripped: this.#tripped, consecutive: this.#consecutive }
+  }
+
+  get tripped(): boolean {
+    return this.#tripped
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Enforcement lowering: host-narrowed & browser-origin (fail-closed)
+// ---------------------------------------------------------------------------
+
+export interface CompiledHarnessInvocation {
+  readonly backend: DelegationTarget['backend']
+  readonly args: readonly string[]
+  readonly envOverrides: Readonly<Record<string, string>>
+  readonly narrowingNotice: string
+}
+
+const CLAUDE_READ_ONLY_DEFAULT_TOOLS = ['Read', 'Grep', 'Glob'] as const
+const CLAUDE_WRITE_TOOL_NAMES = new Set([
+  'Write',
+  'Edit',
+  'MultiEdit',
+  'NotebookEdit',
+])
+
+function extractBaseToolName(spec: string): string {
+  const idx = spec.indexOf('(')
+  return (idx === -1 ? spec : spec.slice(0, idx)).trim()
+}
+
+/**
+ * Compile Slice 1 `host-narrowed` access & enforcement constraints onto grounded
+ * `glade-worker` harness flags. Fails closed whenever a target backend cannot
+ * honor the restrictions it claims to enforce (RFC 0011 §5).
+ */
+export function compileHostNarrowedHarnessArgs(
+  definition: NormalizedAutomationDefinition,
+  target: DelegationTarget,
+  effectivePolicy: EffectiveAutomationPolicy,
+): CompiledHarnessInvocation {
+  if (definition.enforcement.tier !== 'host-narrowed') {
+    throw new Error(
+      `compileHostNarrowedHarnessArgs requires enforcement.tier === "host-narrowed" (got "${definition.enforcement.tier}").`,
+    )
+  }
+  const enf = definition.enforcement
+  const access = definition.access
+  const wantsReadOnly =
+    access.workspace === 'none' || access.workspace === 'read-only'
+  const args: string[] = []
+  const envOverrides: Record<string, string> = {
+    GLADE_AUTOMATION_RUN: '1',
+    GLADE_ORIGIN_KIND: 'automation',
+  }
+
+  switch (target.backend) {
+    case 'claude': {
+      args.push(
+        '--background-tasks',
+        'disabled',
+        '--max-turns',
+        String(effectivePolicy.maxTurns),
+        '--max-budget-usd',
+        String(effectivePolicy.maxBudgetUsd),
+      )
+      const requestedAllowed =
+        enf.allowedTools && enf.allowedTools.length > 0
+          ? enf.allowedTools
+          : wantsReadOnly
+            ? [...CLAUDE_READ_ONLY_DEFAULT_TOOLS]
+            : undefined
+      if (requestedAllowed && requestedAllowed.length > 0) {
+        if (wantsReadOnly) {
+          for (const spec of requestedAllowed) {
+            const base = extractBaseToolName(spec)
+            if (CLAUDE_WRITE_TOOL_NAMES.has(base)) {
+              throw new Error(
+                `Claude host-narrowed automation "${definition.slug}" with workspace="${access.workspace}" cannot allow write tool "${spec}".`,
+              )
+            }
+          }
+        }
+        // `--tools` takes base tool names (no `(...)` specifiers); `--allowed-tools` preserves scoped rules like `Bash(git status)`.
+        const baseTools = [
+          ...new Set(requestedAllowed.map(extractBaseToolName)),
+        ]
+        args.push(
+          '--tools',
+          baseTools.join(','),
+          '--allowed-tools',
+          requestedAllowed.join(','),
+        )
+      }
+      envOverrides.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1'
+      break
+    }
+    case 'codex': {
+      if (enf.allowedTools && enf.allowedTools.length > 0) {
+        throw new Error(
+          `Codex host-narrowed automation "${definition.slug}" does not support per-tool allowed_tools allowlists in Slice 1; fail closed or choose claude.`,
+        )
+      }
+      const sandboxMode =
+        enf.codexSandbox ?? (wantsReadOnly ? 'read-only' : 'workspace-write')
+      if (wantsReadOnly && sandboxMode !== 'read-only') {
+        throw new Error(
+          `Codex host-narrowed automation "${definition.slug}" with workspace="${access.workspace}" requires codexSandbox="read-only".`,
+        )
+      }
+      // `codex.rs` always passes top-level `-a never`; never emit danger-full-access.
+      args.push('--sandbox', sandboxMode)
+      break
+    }
+    case 'google': {
+      if (enf.allowedTools && enf.allowedTools.length > 0) {
+        throw new Error(
+          `Antigravity (google) host-narrowed automation "${definition.slug}" does not support per-tool allowed_tools allowlists in Slice 1; fail closed or choose claude/codex.`,
+        )
+      }
+      args.push(
+        '--tool-permission',
+        wantsReadOnly ? 'strict' : 'always-proceed',
+      )
+      break
+    }
+    case 'ahp': {
+      if (enf.allowedTools && enf.allowedTools.length > 0) {
+        throw new Error(
+          `VS Code AHP target "${target.name}" does not support per-tool allowed_tools allowlists in Slice 1; fail closed or choose claude.`,
+        )
+      }
+      const colleague = target as ColleagueTarget
+      if (colleague.autoApprove !== 'autoApprove') {
+        throw new Error(
+          `VS Code AHP target "${target.name}" (autoApprove="${colleague.autoApprove ?? 'default'}") cannot suppress interactive prompts for interactive_approval="deny"; fail closed.`,
+        )
+      }
+      if (wantsReadOnly) {
+        throw new Error(
+          `VS Code AHP target "${target.name}" with autoApprove cannot enforce workspace="${access.workspace}" in Slice 1 host-narrowed; fail closed and use claude, codex, google, or scb-sandbox.`,
+        )
+      }
+      break
+    }
+  }
+
+  return {
+    backend: target.backend,
+    args,
+    envOverrides,
+    narrowingNotice: enf.narrowingNotice,
+  }
+}
+
+export interface BrowserOriginAutomationBinding {
+  readonly persona: string
+  readonly grant: DesktopStandingGrant
+  readonly interactiveHandoff: 'deny' | 'allow-interactive-only'
+}
+
+/**
+ * Validate Slice 1 `browser-origin` automation binding against RFC 0008
+ * standing grants in `targets.toml` `[desktop]`.
+ */
+export function validateBrowserOriginAutomation(
+  definition: NormalizedAutomationDefinition,
+  targetsConfig: TargetsConfig,
+  options: { readonly interactive?: boolean | undefined } = {},
+): BrowserOriginAutomationBinding {
+  if (definition.enforcement.tier !== 'browser-origin') {
+    throw new Error(
+      `validateBrowserOriginAutomation requires enforcement.tier === "browser-origin" (got "${definition.enforcement.tier}").`,
+    )
+  }
+  const desktop = targetsConfig.desktop
+  if (!desktop || desktop.mode === 'off') {
+    throw new Error(
+      `Automation "${definition.slug}" requires [desktop] mode "browser" or "desktop" in targets.toml.`,
+    )
+  }
+  const enf = definition.enforcement
+  for (const origin of enf.allowedOrigins) {
+    const deny = checkNonGrantableTarget(origin, desktop.extraDeniedOrigins)
+    if (deny.denied) {
+      throw new Error(
+        `Automation "${definition.slug}" origin "${origin}" is denied by desktop policy: ${deny.reason}`,
+      )
+    }
+  }
+
+  const interactive = options.interactive === true
+  const effectiveHandoff: 'deny' | 'allow-interactive-only' =
+    interactive && enf.interactiveHandoff === 'allow-interactive-only'
+      ? 'allow-interactive-only'
+      : 'deny'
+
+  const matchingGrant = desktop.standingGrants.find((grant) => {
+    if (grant.surface !== 'browser-origin') return false
+    if (grant.profileTier !== 'dedicated') return false
+    if (grant.project !== definition.project && grant.project !== '*') {
+      return false
+    }
+    if (grant.profile !== enf.persona) {
+      return false
+    }
+    return enf.allowedOrigins.every((origin: string) =>
+      grant.allowedOrigins.includes(origin),
+    )
+  })
+  if (!matchingGrant) {
+    throw new Error(
+      `No matching dedicated [desktop.standing_grants] entry for project "${definition.project}" and persona "${enf.persona}" covering origins [${enf.allowedOrigins.join(', ')}].`,
+    )
+  }
+
+  return {
+    persona: enf.persona,
+    grant: matchingGrant,
+    interactiveHandoff: effectiveHandoff,
+  }
+}
+
+export interface AuthRequiredClassification {
+  readonly isAuthRequired: boolean
+  readonly authScope?: string | undefined
+  readonly reconnectCommand?: string | undefined
+}
+
+const AUTH_WALL_PATTERNS = [
+  /auth[_\s-]?required/i,
+  /sso\s+(expired|login|required)/i,
+  /session\s+expired/i,
+  /interactive\s+handoff\s+denied/i,
+  /touch\s*id|passkey|webauthn/i,
+  /sign\s+in\s+required|login\s+wall/i,
+  /http\s*401|unauthorized/i,
+] as const
+
+export function classifyAuthRequiredFailure(
+  message: string,
+  definition: NormalizedAutomationDefinition,
+): AuthRequiredClassification {
+  if (!AUTH_WALL_PATTERNS.some((re) => re.test(message))) {
+    return { isAuthRequired: false }
+  }
+  if (definition.enforcement.tier === 'browser-origin') {
+    const persona = definition.enforcement.persona
+    return {
+      isAuthRequired: true,
+      authScope: `browser:${persona}`,
+      reconnectCommand: `glade-board plan run ${definition.slug} --interactive`,
+    }
+  }
+  const colleague =
+    definition.enforcement.tier === 'host-narrowed'
+      ? definition.enforcement.colleague
+      : 'sandbox'
+  return {
+    isAuthRequired: true,
+    authScope: `colleague:${colleague}`,
+    reconnectCommand: `glade-board doctor`,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `auth_required` deduplication and bounded exponential backoff
+// ---------------------------------------------------------------------------
+
+export interface AuthRequiredStateRecord {
+  readonly automationSlug: string
+  readonly authScope: string
+  readonly failureCount: number
+  readonly firstSeenAt: string
+  readonly lastSeenAt: string
+  readonly nextNotifyAt: string
+  readonly reconnectCommand?: string | undefined
+  readonly lastSummary: string
+}
+
+interface AuthRequiredStoreFile {
+  readonly schema: 1
+  readonly records: Record<string, AuthRequiredStateRecord>
+}
+
+function authRequiredKey(slug: string, authScope: string): string {
+  return `${slug}::${authScope}`
+}
+
+export async function loadAuthRequiredRecords(
+  rootDir: string,
+): Promise<readonly AuthRequiredStateRecord[]> {
+  try {
+    const raw = await readFile(planAuthRequiredPath(rootDir), 'utf8')
+    const parsed = JSON.parse(raw) as Partial<AuthRequiredStoreFile>
+    if (
+      parsed.schema !== 1 ||
+      typeof parsed.records !== 'object' ||
+      parsed.records === null ||
+      Array.isArray(parsed.records)
+    ) {
+      return []
+    }
+    return Object.values(parsed.records)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw err
+  }
+}
+
+export async function recordAuthRequiredFailure(options: {
+  readonly rootDir: string
+  readonly automationSlug: string
+  readonly authScope: string
+  readonly reconnectCommand?: string | undefined
+  readonly summary: string
+  readonly nowMs: number
+}): Promise<{
+  readonly record: AuthRequiredStateRecord
+  readonly shouldNotify: boolean
+}> {
+  const existingList = await loadAuthRequiredRecords(options.rootDir)
+  const records: Record<string, AuthRequiredStateRecord> = Object.create(null)
+  for (const r of existingList) {
+    records[authRequiredKey(r.automationSlug, r.authScope)] = r
+  }
+  const key = authRequiredKey(options.automationSlug, options.authScope)
+  const prev = Object.hasOwn(records, key) ? records[key] : undefined
+  const nowIso = new Date(options.nowMs).toISOString()
+
+  const failureCount = (prev?.failureCount ?? 0) + 1
+  const prevNotifyMs = prev ? Date.parse(prev.nextNotifyAt) : 0
+  const shouldNotify =
+    !prev || !Number.isFinite(prevNotifyMs) || options.nowMs >= prevNotifyMs
+  const backoffIdx = Math.min(
+    Math.max(0, failureCount - 1),
+    AUTH_BACKOFF_SCHEDULE_MS.length - 1,
+  )
+  const nextNotifyAt = shouldNotify
+    ? new Date(
+        options.nowMs + AUTH_BACKOFF_SCHEDULE_MS[backoffIdx]!,
+      ).toISOString()
+    : prev.nextNotifyAt
+
+  const next: AuthRequiredStateRecord = {
+    automationSlug: options.automationSlug,
+    authScope: options.authScope,
+    failureCount,
+    firstSeenAt: prev?.firstSeenAt ?? nowIso,
+    lastSeenAt: nowIso,
+    nextNotifyAt,
+    ...(options.reconnectCommand !== undefined
+      ? { reconnectCommand: options.reconnectCommand }
+      : prev?.reconnectCommand !== undefined
+        ? { reconnectCommand: prev.reconnectCommand }
+        : {}),
+    lastSummary: options.summary,
+  }
+  records[key] = next
+  await writePrivateFileAtomic(
+    planAuthRequiredPath(options.rootDir),
+    `${JSON.stringify({ schema: 1, records }, null, 2)}\n`,
+  )
+  return { record: next, shouldNotify }
+}
+
+export async function clearAuthRequiredForSlug(
+  rootDir: string,
+  automationSlug: string,
+  authScope?: string | undefined,
+): Promise<boolean> {
+  const existingList = await loadAuthRequiredRecords(rootDir)
+  if (existingList.length === 0) return false
+  const records: Record<string, AuthRequiredStateRecord> = Object.create(null)
+  let removed = false
+  for (const r of existingList) {
+    if (
+      r.automationSlug === automationSlug &&
+      (authScope === undefined || r.authScope === authScope)
+    ) {
+      removed = true
+      continue
+    }
+    records[authRequiredKey(r.automationSlug, r.authScope)] = r
+  }
+  if (!removed) return false
+  await writePrivateFileAtomic(
+    planAuthRequiredPath(rootDir),
+    `${JSON.stringify({ schema: 1, records }, null, 2)}\n`,
+  )
+  return true
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic `pre_steps` execution with `sanitizedAutomationEnv()`
+// ---------------------------------------------------------------------------
+
+export interface PreStepsRunResult {
+  readonly steps: readonly GladePlanStepV1[]
+  readonly skipAgent: boolean
+  readonly failed: boolean
+  readonly failureReason?: string | undefined
+}
+
+export async function runAutomationPreSteps(options: {
+  readonly runId: string
+  readonly preSteps: readonly AutomationPreStepConfig[]
+  readonly cwd?: string | undefined
+  readonly preserveEnvKeys?: readonly string[] | undefined
+  readonly baseEnv?: NodeJS.ProcessEnv | undefined
+  readonly stepTimeoutMs?: number | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly now?: (() => number) | undefined
+  readonly onStep?:
+    | ((step: GladePlanStepV1) => Promise<void> | void)
+    | undefined
+}): Promise<PreStepsRunResult> {
+  const now = options.now ?? (() => Date.now())
+  const stepTimeoutMs = options.stepTimeoutMs ?? DEFAULT_PRE_STEP_TIMEOUT_MS
+  const env = sanitizedAutomationEnv({
+    baseEnv: options.baseEnv,
+    preserveKeys: options.preserveEnvKeys,
+  })
+  const completedSteps: GladePlanStepV1[] = []
+
+  for (const step of options.preSteps) {
+    if (options.signal?.aborted) {
+      return {
+        steps: completedSteps,
+        skipAgent: false,
+        failed: true,
+        failureReason: `Aborted before pre_step "${step.id}".`,
+      }
+    }
+    const [cmd, ...args] = step.command
+    if (!cmd) {
+      return {
+        steps: completedSteps,
+        skipAgent: false,
+        failed: true,
+        failureReason: `Empty command for pre_step "${step.id}".`,
+      }
+    }
+
+    const startedMs = now()
+    const stepController = new AbortController()
+    const onParentAbort = () => stepController.abort()
+    options.signal?.addEventListener('abort', onParentAbort, { once: true })
+    const effectiveTimeoutMs = step.timeoutMs ?? stepTimeoutMs
+    const timer = setTimeout(() => stepController.abort(), effectiveTimeoutMs)
+
+    let execResult
+    try {
+      execResult = await runSubprocess(cmd, args, {
+        cwd: options.cwd,
+        env,
+        signal: stepController.signal,
+      })
+    } finally {
+      clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onParentAbort)
+    }
+
+    const finishedMs = now()
+    const exitCode = execResult.code ?? (execResult.signal ? 128 : 1)
+    const skippedAgent = step.skipAgentIfExitZero && exitCode === 0
+    const rawOut = (execResult.stderr || execResult.stdout).trim()
+    const summary =
+      rawOut.length > 0
+        ? rawOut.slice(0, 1024)
+        : `pre_step "${step.id}" exited with code ${exitCode}.`
+
+    const stepFrame: GladePlanStepV1 = {
+      runId: options.runId,
+      stepId: step.id,
+      kind: 'pre-step',
+      exitCode,
+      durationMs: Math.max(0, finishedMs - startedMs),
+      ...(skippedAgent ? { skippedAgent: true } : {}),
+      summary,
+      completedAt: new Date(finishedMs).toISOString(),
+    }
+    completedSteps.push(stepFrame)
+    if (options.onStep) {
+      await options.onStep(stepFrame)
+    }
+
+    if (skippedAgent) {
+      return {
+        steps: completedSteps,
+        skipAgent: true,
+        failed: false,
+      }
+    }
+    if (exitCode !== 0 && !step.continueOnNonzero) {
+      return {
+        steps: completedSteps,
+        skipAgent: false,
+        failed: true,
+        failureReason: `pre_step "${step.id}" failed with exit code ${exitCode}.`,
+      }
+    }
+  }
+
+  return {
+    steps: completedSteps,
+    skipAgent: false,
+    failed: false,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Overlap locking (`local` lockfile + `board` singleton lock task) & sweep
+// ---------------------------------------------------------------------------
+
+export interface LocalAutomationLock {
+  readonly kind: 'local'
+  readonly path: string
+  readonly slug: string
+  readonly runId: string
+}
+
+interface LocalLockPayload {
+  readonly slug: string
+  readonly runId: string
+  readonly pid: number
+  readonly startedAt: string
+}
+
+export async function acquireLocalAutomationLock(
+  rootDir: string,
+  slug: string,
+  runId: string,
+  nowIso: string,
+): Promise<
+  | { readonly acquired: true; readonly lock: LocalAutomationLock }
+  | { readonly acquired: false; readonly holderRunId?: string | undefined }
+> {
+  const dir = planLocksDir(rootDir)
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const lockPath = join(dir, `${slug}.lock`)
+  const payload: LocalLockPayload = {
+    slug,
+    runId,
+    pid: process.pid,
+    startedAt: nowIso,
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fh = await open(lockPath, 'wx', 0o600)
+      try {
+        await fh.writeFile(`${JSON.stringify(payload)}\n`, 'utf8')
+        await fh.sync()
+      } finally {
+        await fh.close()
+      }
+      return {
+        acquired: true,
+        lock: { kind: 'local', path: lockPath, slug, runId },
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw err
+      }
+      // Inspect existing lock for stale dead PID before failing overlap.
+      try {
+        const existingRaw = await readFile(lockPath, 'utf8')
+        const existing = JSON.parse(existingRaw) as Partial<LocalLockPayload>
+        if (
+          typeof existing.pid === 'number' &&
+          !isProcessAlive(existing.pid) &&
+          attempt === 0
+        ) {
+          // Atomically claim the stale file via unique rename before unlinking,
+          // so two concurrent reclaimers can never delete a freshly acquired live lock.
+          const stalePath = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString('hex')}`
+          try {
+            await rename(lockPath, stalePath)
+            const movedRaw = await readFile(stalePath, 'utf8').catch(() => '')
+            if (movedRaw === existingRaw) {
+              await rm(stalePath, { force: true }).catch(() => undefined)
+              continue
+            }
+            // Another process replaced the lock between readFile and rename; restore if possible.
+            await rename(stalePath, lockPath).catch(() => undefined)
+          } catch {
+            // Another process already moved/replaced it; retry open once.
+          }
+          continue
+        }
+        return {
+          acquired: false,
+          holderRunId:
+            typeof existing.runId === 'string' ? existing.runId : undefined,
+        }
+      } catch {
+        return { acquired: false }
+      }
+    }
+  }
+  return { acquired: false }
+}
+
+export async function releaseLocalAutomationLock(
+  lock: LocalAutomationLock,
+): Promise<void> {
+  try {
+    const raw = await readFile(lock.path, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<LocalLockPayload>
+    if (parsed.runId !== lock.runId) return
+  } catch {
+    return
+  }
+  await rm(lock.path, { force: true }).catch(() => undefined)
+}
+
+export interface PersistedAutomationClaim {
+  readonly version: 1
+  readonly slug: string
+  readonly runId: string
+  readonly templateId: string
+  readonly definitionDigest: string
+  readonly machineId: string
+  readonly channel: string
+  readonly taskId: string
+  readonly epoch: number
+  readonly token: string
+  readonly claimedAt: string
+}
+
+export interface BoardAutomationLock {
+  readonly kind: 'board'
+  readonly claimPath: string
+  readonly claim: PersistedAutomationClaim
+}
+
+export type AcquireBoardLockResult =
+  | { readonly status: 'acquired'; readonly lock: BoardAutomationLock }
+  | { readonly status: 'overlap' }
+  | { readonly status: 'board_unreachable'; readonly error: string }
+
+function claimFilePath(rootDir: string, slug: string): string {
+  return join(planClaimsDir(rootDir), `${slug}.json`)
+}
+
+/**
+ * Acquire the singleton overlap lock task on `automations/<slug>` for
+ * `coordination: 'board'` automations.
+ *
+ * Uses a single stable idempotency key (`plan-lock:<slug>:v1`) per slug so
+ * concurrent peers can never create duplicate ready tasks, claims that exact
+ * singleton task ID, and releases it back to `ready` via `.release()` on exit.
+ * Fails closed when Board is unreachable.
+ */
+export async function acquireBoardAutomationLock(options: {
+  readonly board: Board | null | undefined
+  readonly rootDir: string
+  readonly slug: string
+  readonly runId: string
+  readonly templateId: string
+  readonly definitionDigest: string
+  readonly machineId: string
+  readonly leaseTtlSeconds?: number | undefined
+  readonly nowIso: string
+}): Promise<AcquireBoardLockResult> {
+  if (!options.board) {
+    return {
+      status: 'board_unreachable',
+      error:
+        'Board client is unavailable; coordination="board" automations fail closed offline.',
+    }
+  }
+  const channel = automationChannel(options.slug)
+  const singletonKey = `plan-lock:${options.slug}:v1`
+  const leaseSeconds = options.leaseTtlSeconds ?? 600
+
+  let claimedTask: {
+    readonly id: string
+    readonly epoch: number
+    readonly token: string
+  } | null = null
+
+  try {
+    // Idempotently obtain the single stable lock task ID for this slug.
+    const created = await options.board.tasks.create(channel, {
+      text: `Automation overlap lock for ${options.slug}`,
+      id: singletonKey,
+      noSync: true,
+    })
+    const lockTaskId = created.task.id
+
+    // Attempt to claim THAT exact singleton task. Any conflict / already-claimed
+    // / non-ready state maps cleanly to `{ status: 'overlap' }`.
+    let claimed
+    try {
+      claimed = await options.board.tasks.claim(lockTaskId, {
+        lease: leaseSeconds,
+      })
+    } catch (claimErr) {
+      const errObj = claimErr as {
+        readonly code?: unknown
+        readonly status?: unknown
+      }
+      const code = typeof errObj?.code === 'string' ? errObj.code : ''
+      const status = typeof errObj?.status === 'number' ? errObj.status : 0
+      const msg =
+        claimErr instanceof Error ? claimErr.message : String(claimErr)
+      if (
+        status === 409 ||
+        code === 'task_claimed' ||
+        code === 'conflict' ||
+        code === 'not_ready' ||
+        code === 'already_claimed' ||
+        /\bis\s+claimed\b|already\s+claimed|not\s+ready|conflict|409/i.test(msg)
+      ) {
+        return { status: 'overlap' }
+      }
+      throw claimErr
+    }
+    if (!claimed) {
+      return { status: 'overlap' }
+    }
+
+    claimedTask = {
+      id: claimed.task.id,
+      epoch: claimed.epoch,
+      token: claimed.token,
+    }
+
+    const persisted: PersistedAutomationClaim = {
+      version: 1,
+      slug: options.slug,
+      runId: options.runId,
+      templateId: options.templateId,
+      definitionDigest: options.definitionDigest,
+      machineId: options.machineId,
+      channel,
+      taskId: claimed.task.id,
+      epoch: claimed.epoch,
+      token: claimed.token,
+      claimedAt: options.nowIso,
+    }
+    const cPath = claimFilePath(options.rootDir, options.slug)
+    await writePrivateFileAtomic(
+      cPath,
+      `${JSON.stringify(persisted, null, 2)}\n`,
+    )
+    return {
+      status: 'acquired',
+      lock: { kind: 'board', claimPath: cPath, claim: persisted },
+    }
+  } catch (err) {
+    // If local persistence threw AFTER claiming the singleton task on Board,
+    // immediately release the lease so the singleton lock isn't stranded.
+    if (claimedTask && options.board) {
+      await options.board.tasks
+        .held(claimedTask.id, {
+          epoch: claimedTask.epoch,
+          token: claimedTask.token,
+        })
+        .release()
+        .catch(() => undefined)
+    }
+    return {
+      status: 'board_unreachable',
+      error: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
+export async function releaseBoardAutomationLock(
+  board: Board,
+  lock: BoardAutomationLock,
+): Promise<void> {
+  try {
+    await board.tasks
+      .held(lock.claim.taskId, {
+        epoch: lock.claim.epoch,
+        token: lock.claim.token,
+      })
+      .release()
+  } catch {
+    // Best-effort release; startup sweepAutomationClaims() reconciles orphans.
+  } finally {
+    await rm(lock.claimPath, { force: true }).catch(() => undefined)
+  }
+}
+
+export interface SweepAutomationClaimsResult {
+  readonly swept: number
+  readonly recordedFailed: number
+  readonly alreadyCompleted: number
+  readonly errors: readonly string[]
+}
+
+/**
+ * Dedicated RFC 0011 startup claim sweep over `glade-plan.*@1` frames
+ * (separate from `worker.ts`'s `glade@1` `sweepPersistedClaims()`).
+ * Reconciles orphaned automation lock claims with `replay: 'never'`.
+ */
+export function toProtocolBoardMessage(m: MessageView): BoardMessage {
+  const rawBlocks = (m as { readonly blocks?: readonly BoardBlock[] }).blocks
+  return {
+    id: m.id,
+    channel: m.channel,
+    re: m.re,
+    text: m.text,
+    noSync: Boolean(m.noSync),
+    labels: { ...m.labels },
+    blocks: Array.isArray(rawBlocks)
+      ? rawBlocks.map((b) => ({
+          schema: b.schema,
+          version: b.version,
+          data: b.data,
+        }))
+      : [],
+    createdAt: m.createdAt,
+    by: {
+      actor: m.by.actor,
+      principal: m.by.principal,
+      ...(m.by.profile !== null && m.by.profile !== undefined
+        ? { profile: m.by.profile }
+        : {}),
+    },
+  }
+}
+
+export async function sweepAutomationClaims(options: {
+  readonly board: Board
+  readonly rootDir: string
+  readonly nowIso?: string | undefined
+}): Promise<SweepAutomationClaimsResult> {
+  const dir = planClaimsDir(options.rootDir)
+  let entries: string[]
+  try {
+    entries = (await readdir(dir)).filter((f) => f.endsWith('.json'))
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { swept: 0, recordedFailed: 0, alreadyCompleted: 0, errors: [] }
+    }
+    throw err
+  }
+
+  const nowIso = options.nowIso ?? new Date().toISOString()
+  let swept = 0
+  let recordedFailed = 0
+  let alreadyCompleted = 0
+  const errors: string[] = []
+
+  for (const name of entries) {
+    const filePath = join(dir, name)
+    let claim: PersistedAutomationClaim
+    try {
+      claim = JSON.parse(
+        await readFile(filePath, 'utf8'),
+      ) as PersistedAutomationClaim
+    } catch (err) {
+      errors.push(
+        `Invalid automation claim file ${name}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      await rm(filePath, { force: true }).catch(() => undefined)
+      continue
+    }
+
+    try {
+      // Paginate channel messages forward via `after` so busy channels (>200
+      // messages) still detect an already-recorded terminal `glade-plan.run@1`.
+      const allProtoMessages: BoardMessage[] = []
+      let afterCursor: string | undefined
+      for (let pageIdx = 0; pageIdx < 10; pageIdx++) {
+        const page = await options.board
+          .channel(claim.channel)
+          .messages(
+            afterCursor ? { limit: 200, after: afterCursor } : { limit: 200 },
+          )
+        const batch = page.messages.map(toProtocolBoardMessage)
+        if (batch.length === 0) break
+        allProtoMessages.push(...batch)
+        // Quick exit once we've seen the completed frame for this runId.
+        const sawTerminal = batch.some((msg) =>
+          msg.blocks.some(
+            (b) =>
+              b.schema === 'glade-plan.run' &&
+              typeof b.data === 'object' &&
+              b.data !== null &&
+              (b.data as { readonly runId?: unknown }).runId === claim.runId &&
+              (b.data as { readonly phase?: unknown }).phase === 'completed',
+          ),
+        )
+        if (sawTerminal || batch.length < 200) break
+        afterCursor = batch[batch.length - 1]?.id
+        if (!afterCursor) break
+      }
+      const reduced = reduceProtocolThread(gladePlanProtocol, {
+        root: allProtoMessages[0] ?? {
+          id: claim.taskId,
+          channel: claim.channel,
+          re: null,
+          text: '',
+          noSync: false,
+          labels: {},
+          blocks: [],
+          by: { actor: 'unknown', principal: 'unknown' },
+          createdAt: claim.claimedAt,
+        },
+        replies: allProtoMessages.slice(1),
+      })
+      const runRecord = reduced.state.latestRunById[claim.runId]
+      const isTerminal = runRecord?.data.phase === 'completed'
+
+      if (isTerminal) {
+        alreadyCompleted += 1
+      } else {
+        const failedFrame: GladePlanRunV1 = {
+          runId: claim.runId,
+          templateId: claim.templateId,
+          definitionDigest: claim.definitionDigest,
+          slug: claim.slug,
+          machineId: claim.machineId,
+          phase: 'completed',
+          status: 'failed',
+          recordedAt: nowIso,
+        }
+        await options.board.post(claim.channel, {
+          text: formatPlanRunBlock(failedFrame),
+          id: planRunIdempotencyKey({ runId: claim.runId, phase: 'completed' }),
+          noSync: true,
+        })
+        recordedFailed += 1
+      }
+
+      try {
+        await options.board.tasks
+          .held(claim.taskId, {
+            epoch: claim.epoch,
+            token: claim.token,
+          })
+          .release()
+      } catch {
+        // Lease may already have expired on Board; remove local orphan file anyway.
+      }
+      await rm(filePath, { force: true })
+      swept += 1
+    } catch (err) {
+      errors.push(
+        `Failed to sweep automation claim "${claim.slug}" (${claim.runId}): ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  return { swept, recordedFailed, alreadyCompleted, errors }
+}
+
+// ---------------------------------------------------------------------------
+// Broker-verified `proposal-candidate.json` ingestion, hydration & preflight
+// ---------------------------------------------------------------------------
+
+export interface ProposalCandidateFile {
+  readonly intent: {
+    readonly title: string
+    readonly summary: string
+  }
+  readonly access: PlanAccessSpec
+  readonly execution: {
+    readonly kind: 'delegation'
+    readonly colleague?: string | undefined
+    readonly workspaceMode?: 'worktree' | 'required' | 'none' | undefined
+    readonly prompt: string
+  }
+}
+
+export interface StoredLocalProposal {
+  readonly version: 1
+  readonly proposal: GladePlanProposalV1
+  readonly proposalDigest: string
+  readonly warmResourceId?: string | undefined
+  readonly warmExpiresAt?: string | undefined
+  readonly repoDir?: string | undefined
+  readonly branch?: string | undefined
+  readonly storedAt: string
+}
+
+export interface ProposalHydrationHint {
+  readonly mode: 'warm-worktree' | 'cold-checkpoint' | 'fresh'
+  readonly warmResourceId?: string | undefined
+  readonly warmExpiresAt?: string | undefined
+}
+
+/**
+ * In-memory brokerNonce registry for locally verified `Proposed Plans`.
+ * Nonces are NEVER read from raw `@vercel/board` messages.
+ */
+export class LocalProposalNonceStore {
+  readonly #byProposalId = new Map<string, string>()
+
+  mint(proposalId: string): string {
+    const existing = this.#byProposalId.get(proposalId)
+    if (existing) return existing
+    const nonce = randomBytes(16).toString('hex')
+    this.#byProposalId.set(proposalId, nonce)
+    return nonce
+  }
+
+  verify(proposalId: string, candidateNonce: string): boolean {
+    const expected = this.#byProposalId.get(proposalId)
+    if (!expected || expected.length !== candidateNonce.length) return false
+    return verifyPlanDigest(
+      createHash('sha256').update(expected).digest('hex'),
+      createHash('sha256').update(candidateNonce).digest('hex'),
+    )
+  }
+
+  get(proposalId: string): string | undefined {
+    return this.#byProposalId.get(proposalId)
+  }
+
+  delete(proposalId: string): void {
+    this.#byProposalId.delete(proposalId)
+  }
+}
+
+export type GitCommandRunner = (
+  args: readonly string[],
+  cwd: string,
+) => Promise<{
+  readonly code: number
+  readonly stdout: string
+  readonly stderr: string
+}>
+
+export const DEFAULT_BROKER_GIT_TIMEOUT_MS = 15_000
+
+/**
+ * Trusted broker-side git runner for `work` inspection and remote `ls-remote`
+ * preflight. Preserves SSH/askpass auth needed for private repos while forcing
+ * non-interactive execution (`GIT_TERMINAL_PROMPT=0`) and a bounded timeout.
+ */
+export const defaultGitRunner: GitCommandRunner = async (args, cwd) => {
+  const controller = new AbortController()
+  const timer = setTimeout(
+    () => controller.abort(),
+    DEFAULT_BROKER_GIT_TIMEOUT_MS,
+  )
+  try {
+    const res = await runSubprocess('git', args, {
+      cwd,
+      env: {
+        ...sanitizedAutomationEnv({
+          preserveKeys: [
+            'SSH_AUTH_SOCK',
+            'GIT_ASKPASS',
+            'GH_TOKEN',
+            'GITHUB_TOKEN',
+          ],
+        }),
+        GIT_TERMINAL_PROMPT: '0',
+      },
+      signal: controller.signal,
+    })
+    return {
+      code: res.code ?? 1,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function inspectGitWorkFacts(options: {
+  readonly worktreeDir?: string | undefined
+  readonly repoDir?: string | undefined
+  readonly branch?: string | undefined
+  readonly baseOid?: string | undefined
+  readonly gitRunner: GitCommandRunner
+}): Promise<{
+  readonly diffstat?: string | undefined
+  readonly files?: readonly string[] | undefined
+  readonly expectedHeadOid?: string | undefined
+}> {
+  const inspectDir = options.worktreeDir ?? options.repoDir
+  if (!inspectDir) return {}
+
+  let diffstat: string | undefined
+  const fileSet = new Set<string>()
+  if (options.worktreeDir) {
+    const statArgs = options.baseOid
+      ? ['diff', '--stat', options.baseOid]
+      : ['diff', '--stat']
+    const statRes = await options.gitRunner(statArgs, options.worktreeDir)
+    if (statRes.code === 0 && statRes.stdout.trim().length > 0) {
+      diffstat = statRes.stdout.trim().slice(0, 8192)
+    }
+    const nameArgs = options.baseOid
+      ? ['diff', '--name-only', options.baseOid]
+      : ['diff', '--name-only']
+    const nameRes = await options.gitRunner(nameArgs, options.worktreeDir)
+    if (nameRes.code === 0 && nameRes.stdout.trim().length > 0) {
+      for (const line of nameRes.stdout.trim().split('\n')) {
+        const trimmed = line.trim()
+        if (trimmed.length > 0) fileSet.add(trimmed)
+      }
+    }
+    // Also surface untracked files so newly created files cannot hide from broker-verified `work.files`.
+    const statusRes = await options.gitRunner(
+      ['status', '--porcelain', '--untracked-files=all'],
+      options.worktreeDir,
+    )
+    if (statusRes.code === 0 && statusRes.stdout.length > 0) {
+      for (const line of statusRes.stdout.split('\n')) {
+        if (line.startsWith('?? ')) {
+          const rel = line.slice(3).trim()
+          if (rel.length > 0) fileSet.add(rel)
+        }
+      }
+    }
+  }
+
+  const files = fileSet.size > 0 ? [...fileSet].sort().slice(0, 500) : undefined
+
+  let expectedHeadOid = options.baseOid
+  if (!expectedHeadOid && options.repoDir) {
+    const headRes = await options.gitRunner(
+      ['rev-parse', 'HEAD'],
+      options.repoDir,
+    )
+    if (headRes.code === 0 && /^[0-9a-f]{40,64}$/.test(headRes.stdout.trim())) {
+      expectedHeadOid = headRes.stdout.trim()
+    }
+  }
+
+  return {
+    ...(diffstat !== undefined ? { diffstat } : {}),
+    ...(files !== undefined && files.length > 0 ? { files } : {}),
+    ...(expectedHeadOid !== undefined ? { expectedHeadOid } : {}),
+  }
+}
+
+export interface IngestProposalResult {
+  readonly stored: StoredLocalProposal
+  readonly brokerNonce: string
+}
+
+const CANDIDATE_TOP_KEYS = new Set(['intent', 'access', 'execution'])
+const CANDIDATE_DELEGATION_EXEC_KEYS = new Set([
+  'kind',
+  'colleague',
+  'workspaceMode',
+  'prompt',
+])
+
+function checkProjectPolicyCeilings(options: {
+  readonly project: string
+  readonly enforcement: PlanEnforcementSpec
+  readonly execution: ProposedPlanExecution
+  readonly targetsConfig?: TargetsConfig | undefined
+}): string | null {
+  if (!options.targetsConfig) return null
+  const cfg = options.targetsConfig
+  const colleagueName =
+    options.execution.kind === 'delegation' && options.execution.colleague
+      ? options.execution.colleague
+      : options.enforcement.tier === 'host-narrowed'
+        ? options.enforcement.colleague
+        : undefined
+  if (colleagueName) {
+    const target = cfg.targets.find((t) => t.name === colleagueName)
+    if (!target) {
+      return `Target colleague "${colleagueName}" is not configured in targets.toml.`
+    }
+    const projectPolicy = cfg.projects.find(
+      (p) => p.pattern === options.project || p.repo === options.project,
+    )
+    if (projectPolicy) {
+      if (
+        projectPolicy.allowedColleagues &&
+        projectPolicy.allowedColleagues.length > 0 &&
+        !projectPolicy.allowedColleagues.includes(colleagueName)
+      ) {
+        return `Target colleague "${colleagueName}" is not allowed for project "${options.project}".`
+      }
+      if (
+        target.domain &&
+        projectPolicy.allowedDomains.length > 0 &&
+        !projectPolicy.allowedDomains.includes(target.domain)
+      ) {
+        return `Target colleague "${colleagueName}" (domain="${target.domain}") violates allowedDomains for project "${options.project}".`
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Parse and broker-verify `<runDir>/proposal-candidate.json` at turn exit
+ * (RFC 0011 §2). Strictly whitelists untrusted candidate fields, independently
+ * computes `work`, `preflight`, `effectsDigest`, and `proposalDigest`, stores
+ * in local mode-`0600` state, transitions warm worktree to `transfer_pending`
+ * (`pendingProposalId`), and mirrors to Board.
+ */
+export async function ingestProposalCandidate(options: {
+  readonly runDir: string
+  readonly rootDir: string
+  readonly definition: NormalizedAutomationDefinition
+  readonly targetsConfig?: TargetsConfig | undefined
+  readonly runId: string
+  readonly machineId: string
+  readonly worktreeDir?: string | undefined
+  readonly repoDir?: string | undefined
+  readonly branch?: string | undefined
+  readonly baseOid?: string | undefined
+  readonly checkpoint?: GladePlanProposalV1['work']['checkpoint'] | undefined
+  readonly warmResource?:
+    | {
+        readonly resourceId: string
+        readonly generation: number
+      }
+    | undefined
+  readonly board?: Board | null | undefined
+  readonly nonceStore: LocalProposalNonceStore
+  readonly gitRunner?: GitCommandRunner | undefined
+  readonly proposalTtlMs?: number | undefined
+  readonly nowMs?: number | undefined
+}): Promise<IngestProposalResult | null> {
+  const candidatePath = join(options.runDir, 'proposal-candidate.json')
+  let raw: string
+  try {
+    raw = await readFile(candidatePath, 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null
+    }
+    throw err
+  }
+
+  if (!options.definition.agent?.canProposePlans) {
+    throw new Error(
+      `Automation "${options.definition.slug}" emitted proposal-candidate.json but agent.can_propose_plans is false; rejecting fail-closed.`,
+    )
+  }
+
+  let parsed: Record<string, unknown>
+  try {
+    const json = JSON.parse(raw) as unknown
+    if (typeof json !== 'object' || json === null || Array.isArray(json)) {
+      throw new Error('proposal-candidate.json must be a JSON object.')
+    }
+    parsed = json as Record<string, unknown>
+  } catch (err) {
+    throw new Error(
+      `Invalid proposal-candidate.json: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+
+  // Strictly whitelist top-level candidate keys so untrusted runs cannot forge
+  // broker-owned fields (`effectsDigest`, `work`, `workSummary`, `preflight`, `enforcement`, etc.).
+  for (const key of Object.keys(parsed)) {
+    if (!CANDIDATE_TOP_KEYS.has(key)) {
+      throw new Error(
+        `proposal-candidate.json must not supply broker-owned or unknown field "${key}".`,
+      )
+    }
+  }
+
+  const rawExec = parsed.execution
+  if (
+    typeof rawExec !== 'object' ||
+    rawExec === null ||
+    Array.isArray(rawExec)
+  ) {
+    throw new Error('proposal-candidate.json execution must be an object.')
+  }
+  const execObj = rawExec as Record<string, unknown>
+  if (execObj.kind !== 'delegation') {
+    throw new Error(
+      `proposal-candidate.json execution.kind "${String(execObj.kind)}" is not permitted in Slice 1 (expected "delegation").`,
+    )
+  }
+  for (const key of Object.keys(execObj)) {
+    if (!CANDIDATE_DELEGATION_EXEC_KEYS.has(key)) {
+      throw new Error(
+        `proposal-candidate.json execution must not supply broker-owned or unknown field "${key}".`,
+      )
+    }
+  }
+
+  const candidate = parsed as unknown as ProposalCandidateFile
+  const nowMs = options.nowMs ?? Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+  const ttlMs = options.proposalTtlMs ?? DEFAULT_PROPOSAL_TTL_MS
+  const expiresAt = new Date(nowMs + ttlMs).toISOString()
+  const proposalId = `prop_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+
+  const gitRunner = options.gitRunner ?? defaultGitRunner
+  const gitFacts = await inspectGitWorkFacts({
+    worktreeDir: options.worktreeDir,
+    repoDir: options.repoDir,
+    branch: options.branch,
+    baseOid: options.baseOid,
+    gitRunner,
+  })
+
+  // Always inherit broker-verified enforcement from the approved automation definition.
+  const enforcement: PlanEnforcementSpec = options.definition.enforcement
+  if (enforcement.tier === 'scb-sandbox') {
+    throw new Error('Enforcement tier "scb-sandbox" is scheduled for Slice 2.')
+  }
+
+  const preliminaryExecution: ProposedPlanExecution = {
+    kind: 'delegation',
+    ...(candidate.execution.colleague !== undefined
+      ? { colleague: candidate.execution.colleague }
+      : {}),
+    ...(candidate.execution.workspaceMode !== undefined
+      ? { workspaceMode: candidate.execution.workspaceMode }
+      : {}),
+    ...(options.checkpoint !== undefined
+      ? { inputCheckpoint: options.checkpoint }
+      : {}),
+    prompt: candidate.execution.prompt,
+  }
+
+  const policyViolation = checkProjectPolicyCeilings({
+    project: options.definition.project,
+    enforcement,
+    execution: preliminaryExecution,
+    targetsConfig: options.targetsConfig,
+  })
+  if (policyViolation) {
+    throw new Error(
+      `proposal-candidate.json rejected by local policy ceiling: ${policyViolation}`,
+    )
+  }
+
+  // Transition warm worktree first and verify generation check succeeded before
+  // embedding `warmResourceId` into the signed proposal.
+  let confirmedWarmResourceId: string | undefined
+  let warmExpiresAt: string | undefined
+  if (options.warmResource) {
+    const transitioned = await markResourceTransferPending(
+      options.rootDir,
+      options.warmResource.resourceId,
+      options.warmResource.generation,
+      { pendingProposalId: proposalId },
+      nowIso,
+    )
+    if (transitioned) {
+      confirmedWarmResourceId = options.warmResource.resourceId
+      warmExpiresAt = new Date(
+        nowMs + DEFAULT_WARM_WORKTREE_TTL_MS,
+      ).toISOString()
+    }
+  }
+
+  const execution: ProposedPlanExecution = {
+    ...preliminaryExecution,
+    ...(confirmedWarmResourceId !== undefined
+      ? { warmResourceId: confirmedWarmResourceId }
+      : {}),
+  }
+
+  // Derive broker-verified `work.summary` exclusively from broker-computed facts.
+  const work: GladePlanProposalV1['work'] = {
+    summary:
+      gitFacts.files && gitFacts.files.length > 0
+        ? `${gitFacts.files.length} modified or created file(s) verified in isolated worktree.`
+        : 'No worktree file changes detected; proposed action verified by local supervisor.',
+    ...(gitFacts.diffstat !== undefined ? { diffstat: gitFacts.diffstat } : {}),
+    ...(gitFacts.files !== undefined ? { files: gitFacts.files } : {}),
+    ...(options.checkpoint !== undefined
+      ? { checkpoint: options.checkpoint }
+      : {}),
+  }
+
+  const preflight: PlanPreflightExpectation = {
+    repo: options.definition.project,
+    ...(options.branch !== undefined ? { branch: options.branch } : {}),
+    ...(gitFacts.expectedHeadOid !== undefined
+      ? { expectedHeadOid: gitFacts.expectedHeadOid }
+      : {}),
+    ...(options.checkpoint !== undefined
+      ? { inputCheckpointSha256: options.checkpoint.sha256 }
+      : {}),
+    requiredTemplateDigest: options.definition.definitionDigest,
+  }
+
+  const effectsDigest = await computePlanEffectsDigest({
+    work,
+    access: candidate.access,
+    enforcement,
+    preflight,
+    execution,
+  })
+
+  const draftProposal: GladePlanProposalV1 = {
+    proposalId,
+    machineId: options.machineId,
+    project: options.definition.project,
+    origin: {
+      kind: 'automation',
+      automationSlug: options.definition.slug,
+      templateId: options.definition.templateId,
+      runId: options.runId,
+    },
+    intent: candidate.intent,
+    work,
+    access: candidate.access,
+    enforcement,
+    preflight,
+    effectsDigest,
+    execution,
+    createdAt: nowIso,
+    expiresAt,
+  }
+
+  // Validate against strict `glade-plan.proposal@1` Standard Schema before storing.
+  const validated = gladePlanProposalSchema['~standard'].validate(draftProposal)
+  if (
+    'issues' in validated &&
+    validated.issues &&
+    validated.issues.length > 0
+  ) {
+    throw new Error(
+      `proposal-candidate.json failed glade-plan.proposal@1 validation: ${validated.issues.map((i) => i.message).join('; ')}`,
+    )
+  }
+  const proposal = (validated as { readonly value: GladePlanProposalV1 }).value
+  const proposalDigest = await computePlanProposalDigest(proposal)
+
+  const stored: StoredLocalProposal = {
+    version: 1,
+    proposal,
+    proposalDigest,
+    ...(confirmedWarmResourceId !== undefined
+      ? { warmResourceId: confirmedWarmResourceId }
+      : {}),
+    ...(warmExpiresAt !== undefined ? { warmExpiresAt } : {}),
+    ...(options.repoDir !== undefined ? { repoDir: options.repoDir } : {}),
+    ...(options.branch !== undefined ? { branch: options.branch } : {}),
+    storedAt: nowIso,
+  }
+
+  const dir = planProposalsDir(options.rootDir)
+  await writePrivateFileAtomic(
+    join(dir, `${proposalId}.json`),
+    `${JSON.stringify(stored, null, 2)}\n`,
+  )
+  const brokerNonce = options.nonceStore.mint(proposalId)
+
+  // Mirror to Board best-effort after durable local commit so a transient Board
+  // error never triggers warm worktree deletion in the caller's `finally` block.
+  if (options.board) {
+    await options.board
+      .post(automationChannel(options.definition.slug), {
+        text: formatPlanProposalBlock(proposal),
+        id: planProposalIdempotencyKey({ runId: options.runId, proposalId }),
+        noSync: true,
+      })
+      .catch(() => undefined)
+  }
+
+  return { stored, brokerNonce }
+}
+
+export async function loadStoredLocalProposal(
+  rootDir: string,
+  proposalId: string,
+): Promise<StoredLocalProposal | null> {
+  if (!/^[a-zA-Z0-9_-]+$/.test(proposalId)) return null
+  try {
+    const raw = await readFile(
+      join(planProposalsDir(rootDir), `${proposalId}.json`),
+      'utf8',
+    )
+    return JSON.parse(raw) as StoredLocalProposal
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw err
+  }
+}
+
+/**
+ * Compute live warm-worktree vs. cold-checkpoint hydration state for a stored
+ * `Proposed Plan` (excluded from `proposalDigest` per RFC 0011 §6).
+ */
+export async function computeProposalHydrationHint(options: {
+  readonly rootDir: string
+  readonly stored: StoredLocalProposal
+  readonly nowMs?: number | undefined
+}): Promise<ProposalHydrationHint> {
+  const nowMs = options.nowMs ?? Date.now()
+  const warmId = options.stored.warmResourceId
+  if (warmId) {
+    const manifest = await loadResourceManifest(options.rootDir, warmId)
+    const warmExpiresMs = options.stored.warmExpiresAt
+      ? Date.parse(options.stored.warmExpiresAt)
+      : NaN
+    const stillWarm =
+      manifest !== null &&
+      manifest.owner.leaseState === 'transfer_pending' &&
+      manifest.owner.pendingProposalId === options.stored.proposal.proposalId &&
+      (!Number.isFinite(warmExpiresMs) || nowMs < warmExpiresMs)
+    if (stillWarm && manifest.ownedPath) {
+      try {
+        const st = await stat(manifest.ownedPath)
+        if (st.isDirectory()) {
+          return {
+            mode: 'warm-worktree',
+            warmResourceId: warmId,
+            ...(options.stored.warmExpiresAt !== undefined
+              ? { warmExpiresAt: options.stored.warmExpiresAt }
+              : {}),
+          }
+        }
+      } catch {
+        // Warm worktree was reaped; fall through to cold checkpoint check.
+      }
+    }
+  }
+
+  if (options.stored.proposal.work.checkpoint) {
+    return { mode: 'cold-checkpoint' }
+  }
+  return { mode: 'fresh' }
+}
+
+// ---------------------------------------------------------------------------
+// Fresh preflight (`effects_changed` / `policy_denied`) & atomic execution claims
+// ---------------------------------------------------------------------------
+
+export type ProposalPreflightResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false
+      readonly errorCode: PlanExecutionRefusalCode
+      readonly reason: string
+    }
+
+/**
+ * Re-verify a `Proposed Plan` immediately before executing an approved decision:
+ * checks constant-time `proposalDigest`, expiry (`proposal_expired`), local
+ * policy ceilings (`policy_denied`), canonical `effectsDigest`, template digest,
+ * checkpoint SHA-256, local `HEAD` OID, and remote `git ls-remote` ref
+ * (`effects_changed` fail-closed on any drift or missing verification input).
+ */
+export async function verifyProposalPreflight(options: {
+  readonly proposal: GladePlanProposalV1
+  readonly expectedProposalDigest: string
+  readonly targetsConfig?: TargetsConfig | undefined
+  readonly currentTemplateDigest?: string | undefined
+  readonly currentCheckpointSha256?: string | undefined
+  readonly repoDir?: string | undefined
+  /**
+   * Verify remote `origin/<branch>` via `git ls-remote` when `preflight.branch`
+   * is declared. Defaults to `true` (fail-closed); pass `false` explicitly for
+   * strictly local-only repositories with no `origin` remote.
+   */
+  readonly checkRemote?: boolean | undefined
+  readonly gitRunner?: GitCommandRunner | undefined
+  readonly nowMs?: number | undefined
+}): Promise<ProposalPreflightResult> {
+  const nowMs = options.nowMs ?? Date.now()
+  const actualProposalDigest = await computePlanProposalDigest(options.proposal)
+  if (!verifyPlanDigest(actualProposalDigest, options.expectedProposalDigest)) {
+    return {
+      ok: false,
+      errorCode: 'effects_changed',
+      reason: 'Proposal digest does not match the approved targetDigest.',
+    }
+  }
+
+  const expiresMs = Date.parse(options.proposal.expiresAt)
+  if (!Number.isFinite(expiresMs) || nowMs > expiresMs) {
+    return {
+      ok: false,
+      errorCode: 'proposal_expired',
+      reason: `Proposal "${options.proposal.proposalId}" expired at ${options.proposal.expiresAt}.`,
+    }
+  }
+
+  const policyViolation = checkProjectPolicyCeilings({
+    project: options.proposal.project,
+    enforcement: options.proposal.enforcement,
+    execution: options.proposal.execution,
+    targetsConfig: options.targetsConfig,
+  })
+  if (policyViolation) {
+    return {
+      ok: false,
+      errorCode: 'policy_denied',
+      reason: policyViolation,
+    }
+  }
+
+  const recomputedEffects = await computePlanEffectsDigest({
+    work: options.proposal.work,
+    access: options.proposal.access,
+    enforcement: options.proposal.enforcement,
+    preflight: options.proposal.preflight,
+    execution: options.proposal.execution,
+  })
+  if (!verifyPlanDigest(recomputedEffects, options.proposal.effectsDigest)) {
+    return {
+      ok: false,
+      errorCode: 'effects_changed',
+      reason: 'Recomputed effectsDigest drifted from proposal.effectsDigest.',
+    }
+  }
+
+  if (options.proposal.preflight.requiredTemplateDigest) {
+    if (
+      !options.currentTemplateDigest ||
+      !verifyPlanDigest(
+        options.currentTemplateDigest,
+        options.proposal.preflight.requiredTemplateDigest,
+      )
+    ) {
+      return {
+        ok: false,
+        errorCode: 'effects_changed',
+        reason: options.currentTemplateDigest
+          ? 'Automation template definitionDigest changed since proposal was created.'
+          : 'Cannot verify requiredTemplateDigest: currentTemplateDigest is missing.',
+      }
+    }
+  }
+
+  if (options.proposal.preflight.inputCheckpointSha256) {
+    const actualCheckpointSha =
+      options.currentCheckpointSha256 ??
+      options.proposal.work.checkpoint?.sha256
+    if (
+      !actualCheckpointSha ||
+      !verifyPlanDigest(
+        actualCheckpointSha,
+        options.proposal.preflight.inputCheckpointSha256,
+      )
+    ) {
+      return {
+        ok: false,
+        errorCode: 'effects_changed',
+        reason:
+          'Checkpoint SHA-256 missing or drifted from preflight expectation.',
+      }
+    }
+  }
+
+  const expectedHead = options.proposal.preflight.expectedHeadOid
+  if (expectedHead) {
+    if (!options.repoDir) {
+      return {
+        ok: false,
+        errorCode: 'effects_changed',
+        reason: 'Cannot verify expectedHeadOid: repoDir is missing.',
+      }
+    }
+    const gitRunner = options.gitRunner ?? defaultGitRunner
+    const localHead = await gitRunner(['rev-parse', 'HEAD'], options.repoDir)
+    if (localHead.code !== 0 || localHead.stdout.trim() !== expectedHead) {
+      return {
+        ok: false,
+        errorCode: 'effects_changed',
+        reason: `Local HEAD drifted (expected ${expectedHead}, got ${localHead.stdout.trim() || 'error'}).`,
+      }
+    }
+
+    const shouldCheckRemote =
+      options.checkRemote ?? Boolean(options.proposal.preflight.branch)
+    if (shouldCheckRemote && options.proposal.preflight.branch) {
+      const remoteRef = await gitRunner(
+        [
+          'ls-remote',
+          'origin',
+          `refs/heads/${options.proposal.preflight.branch}`,
+        ],
+        options.repoDir,
+      )
+      if (remoteRef.code !== 0) {
+        return {
+          ok: false,
+          errorCode: 'effects_changed',
+          reason: `Failed fresh remote preflight for origin/${options.proposal.preflight.branch}: ${remoteRef.stderr.trim() || 'git ls-remote failed'}.`,
+        }
+      }
+      const remoteOid = remoteRef.stdout.trim().split(/\s+/)[0] ?? ''
+      if (remoteOid !== expectedHead) {
+        return {
+          ok: false,
+          errorCode: 'effects_changed',
+          reason: `Remote origin/${options.proposal.preflight.branch} drifted (expected ${expectedHead}, got ${remoteOid || 'missing'}).`,
+        }
+      }
+    }
+  }
+
+  return { ok: true }
+}
+
+export interface ExecutionClaimRecord {
+  readonly proposalId: string
+  readonly status: 'in_flight' | 'executed'
+  readonly claimedAt: string
+  readonly completedAt?: string | undefined
+  readonly decisionMessageId?: string | undefined
+}
+
+export type ClaimProposalExecutionResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false
+      readonly httpStatus: 409
+      readonly code: 'proposal_already_executed' | 'proposal_in_flight'
+      readonly errorCode: 'already_executed'
+    }
+
+function executionClaimFilePath(rootDir: string, proposalId: string): string {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(proposalId)) {
+    throw new Error(`Invalid proposalId "${proposalId}".`)
+  }
+  return join(planExecutionClaimsDir(rootDir), `${proposalId}.json`)
+}
+
+/**
+ * Atomic, OS-enforced (`O_CREAT | O_EXCL`, mode `0600`) per-proposal
+ * at-most-once execution claim ledger keyed by `proposalId`.
+ * Concurrent calls for the same `proposalId` are serialized by the kernel
+ * filesystem and never race or overwrite other proposals.
+ */
+export async function claimProposalExecutionOnce(
+  rootDir: string,
+  proposalId: string,
+  nowIso: string,
+): Promise<ClaimProposalExecutionResult> {
+  const filePath = executionClaimFilePath(rootDir, proposalId)
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
+  const record: ExecutionClaimRecord = {
+    proposalId,
+    status: 'in_flight',
+    claimedAt: nowIso,
+  }
+  try {
+    const fh = await open(filePath, 'wx', 0o600)
+    try {
+      await fh.writeFile(`${JSON.stringify(record, null, 2)}\n`, 'utf8')
+      await fh.sync()
+    } finally {
+      await fh.close()
+    }
+    if (process.platform !== 'win32') {
+      await chmod(filePath, 0o600).catch(() => undefined)
+    }
+    return { ok: true }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+      throw err
+    }
+    let existingStatus: 'in_flight' | 'executed' = 'executed'
+    try {
+      const raw = await readFile(filePath, 'utf8')
+      const parsed = JSON.parse(raw) as Partial<ExecutionClaimRecord>
+      if (parsed.status === 'in_flight') {
+        existingStatus = 'in_flight'
+      }
+    } catch {
+      // Fail closed as already executed if file cannot be read mid-transition.
+    }
+    return {
+      ok: false,
+      httpStatus: 409,
+      code:
+        existingStatus === 'in_flight'
+          ? 'proposal_in_flight'
+          : 'proposal_already_executed',
+      errorCode: 'already_executed',
+    }
+  }
+}
+
+export async function finalizeProposalExecutionClaim(
+  rootDir: string,
+  proposalId: string,
+  nowIso: string,
+  decisionMessageId?: string | undefined,
+): Promise<void> {
+  const filePath = executionClaimFilePath(rootDir, proposalId)
+  let claimedAt = nowIso
+  try {
+    const raw = await readFile(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<ExecutionClaimRecord>
+    if (typeof parsed.claimedAt === 'string') {
+      claimedAt = parsed.claimedAt
+    }
+  } catch {
+    // Initialize fresh if missing
+  }
+  const finalized: ExecutionClaimRecord = {
+    proposalId,
+    status: 'executed',
+    claimedAt,
+    completedAt: nowIso,
+    ...(decisionMessageId !== undefined ? { decisionMessageId } : {}),
+  }
+  await writePrivateFileAtomic(
+    filePath,
+    `${JSON.stringify(finalized, null, 2)}\n`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler watermark persistence (for macOS wake / restart missed_window)
+// ---------------------------------------------------------------------------
+
+interface SchedulerStateFile {
+  readonly schema: 1
+  readonly watermarks: Record<string, number>
+}
+
+export async function loadSchedulerWatermarks(
+  rootDir: string,
+): Promise<Record<string, number>> {
+  const out: Record<string, number> = Object.create(null)
+  try {
+    const raw = await readFile(planSchedulerStatePath(rootDir), 'utf8')
+    const parsed = JSON.parse(raw) as Partial<SchedulerStateFile>
+    if (
+      parsed.schema === 1 &&
+      typeof parsed.watermarks === 'object' &&
+      parsed.watermarks !== null &&
+      !Array.isArray(parsed.watermarks)
+    ) {
+      for (const [slug, ms] of Object.entries(parsed.watermarks)) {
+        if (typeof ms === 'number' && Number.isFinite(ms)) {
+          out[slug] = ms
+        }
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+  }
+  return out
+}
+
+export async function saveSchedulerWatermark(
+  rootDir: string,
+  slug: string,
+  evaluatedAtMs: number,
+): Promise<void> {
+  const watermarks = await loadSchedulerWatermarks(rootDir)
+  watermarks[slug] = evaluatedAtMs
+  await writePrivateFileAtomic(
+    planSchedulerStatePath(rootDir),
+    `${JSON.stringify({ schema: 1, watermarks }, null, 2)}\n`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end automation run orchestrator
+// ---------------------------------------------------------------------------
+
+export interface AutomationAgentTurnInput {
+  readonly runId: string
+  readonly runDir: string
+  readonly definition: NormalizedAutomationDefinition
+  readonly effectivePolicy: EffectiveAutomationPolicy
+  readonly harnessInvocation?: CompiledHarnessInvocation | undefined
+  readonly browserBinding?: BrowserOriginAutomationBinding | undefined
+  readonly workspaceDir?: string | undefined
+  readonly loopBreaker: ToolCallLoopBreaker
+  readonly signal?: AbortSignal | undefined
+}
+
+export interface AutomationAgentTurnOutput {
+  readonly status: Exclude<PlanRunStatus, 'running' | 'skipped_overlap'>
+  readonly summary: string
+  readonly usage?: PlanRunUsage | undefined
+  readonly errorMessage?: string | undefined
+  readonly warmResource?:
+    | {
+        readonly resourceId: string
+        readonly generation: number
+      }
+    | undefined
+  readonly checkpoint?: GladePlanProposalV1['work']['checkpoint'] | undefined
+  readonly baseOid?: string | undefined
+  readonly branch?: string | undefined
+}
+
+export interface ExecuteAutomationRunOptions {
+  readonly automation: DiscoveredAutomation
+  readonly targetsConfig: TargetsConfig
+  readonly rootDir: string
+  readonly machineId: string
+  readonly triggerKind: 'cron' | 'manual' | 'board'
+  readonly triggerKey: string
+  readonly scheduledAt?: string | undefined
+  readonly missedWindowDisposition?: PlanMissedWindowDisposition | undefined
+  readonly surface?: 'cli-local' | 'workbench-local' | 'scheduler' | undefined
+  readonly interactive?: boolean | undefined
+  readonly board?: Board | null | undefined
+  readonly nonceStore: LocalProposalNonceStore
+  readonly repoDir?: string | undefined
+  readonly workspaceDir?: string | undefined
+  readonly prepareWorktree?:
+    | (() => Promise<{
+        readonly worktreeDir: string
+        readonly baseOid?: string | undefined
+        readonly dispose: () => Promise<void>
+      }>)
+    | undefined
+  readonly agentExecutor: (
+    input: AutomationAgentTurnInput,
+  ) => Promise<AutomationAgentTurnOutput>
+  readonly gitRunner?: GitCommandRunner | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly now?: (() => number) | undefined
+}
+
+export interface ExecuteAutomationRunResult {
+  readonly runId: string
+  readonly status: PlanRunStatus
+  readonly skippedAgent: boolean
+  readonly boardUnreachable?: boolean | undefined
+  readonly proposal?: IngestProposalResult | undefined
+  readonly worktreeDisposedImmediately: boolean
+  readonly authRequired?:
+    | {
+        readonly record: AuthRequiredStateRecord
+        readonly shouldNotify: boolean
+      }
+    | undefined
+  readonly error?: string | undefined
+}
+
+/**
+ * Execute one approved automation run with full Slice 1b lifecycle guarantees:
+ * digest approval check, `UsageGate`, local/Board overlap lock, `pre_steps` with
+ * `sanitizedAutomationEnv()`, `host-narrowed`/`browser-origin` enforcement,
+ * `proposal-candidate.json` broker verification, immediate worktree cleanup on
+ * non-proposal runs vs. `transfer_pending` (`pendingProposalId`) on proposals,
+ * and `auth_required` collapse/backoff.
+ */
+export async function executeAutomationRun(
+  options: ExecuteAutomationRunOptions,
+): Promise<ExecuteAutomationRunResult> {
+  const now = options.now ?? (() => Date.now())
+  const def = options.automation.definition
+  const runId = `run_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+  const startedMs = now()
+  const startedIso = new Date(startedMs).toISOString()
+  const channel = automationChannel(def.slug)
+
+  // 1. Fail closed unless template is explicitly approved at its current digest.
+  if (options.automation.approvalState !== 'approved') {
+    throw new Error(
+      `Automation "${def.slug}" is not approved at current definitionDigest (state=${options.automation.approvalState}).`,
+    )
+  }
+  if (!options.automation.enabled && options.triggerKind === 'cron') {
+    throw new Error(
+      `Automation "${def.slug}" is paused; scheduled cron execution refused.`,
+    )
+  }
+
+  const effectivePolicy = resolveEffectiveAutomationPolicy(
+    def,
+    options.targetsConfig.plans,
+  )
+
+  // 2. Compile enforcement eagerly so invalid harness/grant pairings fail closed before locking.
+  let harnessInvocation: CompiledHarnessInvocation | undefined
+  let browserBinding: BrowserOriginAutomationBinding | undefined
+  if (def.enforcement.tier === 'host-narrowed') {
+    const colleagueName = def.enforcement.colleague
+    const target = options.targetsConfig.targets.find(
+      (t) => t.name === colleagueName,
+    )
+    if (!target) {
+      throw new Error(
+        `Automation "${def.slug}" references unknown colleague "${colleagueName}" in targets.toml.`,
+      )
+    }
+    harnessInvocation = compileHostNarrowedHarnessArgs(
+      def,
+      target,
+      effectivePolicy,
+    )
+  } else if (def.enforcement.tier === 'browser-origin') {
+    browserBinding = validateBrowserOriginAutomation(
+      def,
+      options.targetsConfig,
+      { interactive: options.interactive },
+    )
+  } else {
+    throw new Error(
+      `Enforcement tier "${def.enforcement.tier}" is scheduled for Slice 2 (scb-sandbox).`,
+    )
+  }
+
+  const postRunFrame = async (frame: GladePlanRunV1) => {
+    if (!options.board) return
+    await options.board.post(channel, {
+      text: formatPlanRunBlock(frame),
+      id: planRunIdempotencyKey({ runId: frame.runId, phase: frame.phase }),
+      noSync: true,
+    })
+  }
+
+  // 3. Acquire overlap lock (`local` lockfile vs. `board` singleton lock task).
+  let localLock: LocalAutomationLock | undefined
+  let boardLock: BoardAutomationLock | undefined
+  if (def.coordination === 'local') {
+    const res = await acquireLocalAutomationLock(
+      options.rootDir,
+      def.slug,
+      runId,
+      startedIso,
+    )
+    if (!res.acquired) {
+      await postRunFrame({
+        runId,
+        templateId: def.templateId,
+        definitionDigest: def.definitionDigest,
+        slug: def.slug,
+        machineId: options.machineId,
+        phase: 'completed',
+        status: 'skipped_overlap',
+        recordedAt: startedIso,
+      })
+      return {
+        runId,
+        status: 'skipped_overlap',
+        skippedAgent: true,
+        worktreeDisposedImmediately: false,
+      }
+    }
+    localLock = res.lock
+  } else {
+    const res = await acquireBoardAutomationLock({
+      board: options.board,
+      rootDir: options.rootDir,
+      slug: def.slug,
+      runId,
+      templateId: def.templateId,
+      definitionDigest: def.definitionDigest,
+      machineId: options.machineId,
+      nowIso: startedIso,
+    })
+    if (res.status === 'overlap') {
+      await postRunFrame({
+        runId,
+        templateId: def.templateId,
+        definitionDigest: def.definitionDigest,
+        slug: def.slug,
+        machineId: options.machineId,
+        phase: 'completed',
+        status: 'skipped_overlap',
+        recordedAt: startedIso,
+      })
+      return {
+        runId,
+        status: 'skipped_overlap',
+        skippedAgent: true,
+        worktreeDisposedImmediately: false,
+      }
+    }
+    if (res.status === 'board_unreachable') {
+      return {
+        runId,
+        status: 'failed',
+        skippedAgent: true,
+        boardUnreachable: true,
+        worktreeDisposedImmediately: false,
+        error: res.error,
+      }
+    }
+    boardLock = res.lock
+  }
+
+  let preparedWorktree:
+    | {
+        readonly worktreeDir: string
+        readonly baseOid?: string | undefined
+        readonly dispose: () => Promise<void>
+      }
+    | undefined
+  let worktreeDisposedImmediately = false
+  let emittedProposal: IngestProposalResult | undefined
+  let outcome: ExecuteAutomationRunResult | undefined
+  let postedStarted = false
+  let postedTerminal = false
+
+  // Periodically renew the singleton Board overlap lease while the run executes.
+  const leaseRenewTimer =
+    boardLock && options.board
+      ? setInterval(() => {
+          void options
+            .board!.tasks.held(boardLock!.claim.taskId, {
+              epoch: boardLock!.claim.epoch,
+              token: boardLock!.claim.token,
+            })
+            .renew(600)
+            .catch(() => undefined)
+        }, 200_000)
+      : undefined
+  leaseRenewTimer?.unref?.()
+
+  try {
+    // Emit trigger + started run frames.
+    if (options.board) {
+      const triggerFrame: GladePlanTriggerV1 = {
+        runId,
+        templateId: def.templateId,
+        slug: def.slug,
+        machineId: options.machineId,
+        triggerKind: options.triggerKind,
+        triggerKey: options.triggerKey,
+        ...(options.scheduledAt !== undefined
+          ? { scheduledAt: options.scheduledAt }
+          : {}),
+        ...(options.missedWindowDisposition !== undefined
+          ? { missedWindowDisposition: options.missedWindowDisposition }
+          : {}),
+        origin: {
+          kind: 'automation',
+          surface:
+            options.surface ??
+            (options.triggerKind === 'cron' ? 'scheduler' : 'cli-local'),
+        },
+        triggeredAt: startedIso,
+      }
+      await options.board.post(channel, {
+        text: formatPlanTriggerBlock(triggerFrame),
+        id: planTriggerIdempotencyKey({
+          slug: def.slug,
+          triggerKey: options.triggerKey,
+        }),
+        noSync: true,
+      })
+    }
+
+    await postRunFrame({
+      runId,
+      templateId: def.templateId,
+      definitionDigest: def.definitionDigest,
+      slug: def.slug,
+      machineId: options.machineId,
+      phase: 'started',
+      status: 'running',
+      recordedAt: startedIso,
+    })
+    postedStarted = true
+
+    // 4. Materialize isolated run dir + optional temporary worktree.
+    const runDir = join(options.rootDir, 'runs', runId)
+    await mkdir(runDir, { recursive: true, mode: 0o700 })
+    if (options.prepareWorktree) {
+      preparedWorktree = await options.prepareWorktree()
+    }
+    const effectiveCwd =
+      preparedWorktree?.worktreeDir ?? options.workspaceDir ?? options.repoDir
+
+    // 5. Run deterministic `pre_steps` with `sanitizedAutomationEnv()`.
+    if (def.preSteps.length > 0) {
+      const preRes = await runAutomationPreSteps({
+        runId,
+        preSteps: def.preSteps,
+        cwd: effectiveCwd,
+        signal: options.signal,
+        now,
+        onStep: async (step) => {
+          if (!options.board) return
+          await options.board.post(channel, {
+            text: formatPlanStepBlock(step),
+            id: planStepIdempotencyKey({ runId, stepId: step.stepId }),
+            noSync: true,
+          })
+        },
+      })
+      if (preRes.skipAgent) {
+        const doneIso = new Date(now()).toISOString()
+        await postRunFrame({
+          runId,
+          templateId: def.templateId,
+          definitionDigest: def.definitionDigest,
+          slug: def.slug,
+          machineId: options.machineId,
+          phase: 'completed',
+          status: 'ok',
+          recordedAt: doneIso,
+        })
+        postedTerminal = true
+        await clearAuthRequiredForSlug(options.rootDir, def.slug)
+        outcome = {
+          runId,
+          status: 'ok',
+          skippedAgent: true,
+          worktreeDisposedImmediately: false,
+        }
+      } else if (preRes.failed) {
+        const doneIso = new Date(now()).toISOString()
+        await postRunFrame({
+          runId,
+          templateId: def.templateId,
+          definitionDigest: def.definitionDigest,
+          slug: def.slug,
+          machineId: options.machineId,
+          phase: 'completed',
+          status: 'failed',
+          recordedAt: doneIso,
+        })
+        postedTerminal = true
+        outcome = {
+          runId,
+          status: 'failed',
+          skippedAgent: true,
+          worktreeDisposedImmediately: false,
+          error: preRes.failureReason,
+        }
+      }
+    }
+
+    // Short-circuit cleanly when `[agent]` is omitted (pure pre_steps automation).
+    if (!outcome && !def.agent) {
+      const doneIso = new Date(now()).toISOString()
+      await postRunFrame({
+        runId,
+        templateId: def.templateId,
+        definitionDigest: def.definitionDigest,
+        slug: def.slug,
+        machineId: options.machineId,
+        phase: 'completed',
+        status: 'ok',
+        recordedAt: doneIso,
+      })
+      postedTerminal = true
+      await clearAuthRequiredForSlug(options.rootDir, def.slug)
+      outcome = {
+        runId,
+        status: 'ok',
+        skippedAgent: true,
+        worktreeDisposedImmediately: false,
+      }
+    }
+
+    // 6. Check machine-level `UsageGate` before spending LLM tokens.
+    if (!outcome) {
+      const gate = await checkUsageGate({
+        rootDir: options.rootDir,
+        slug: def.slug,
+        machinePlans: options.targetsConfig.plans,
+        nowMs: now(),
+      })
+      if (!gate.allowed) {
+        const doneIso = new Date(now()).toISOString()
+        await postRunFrame({
+          runId,
+          templateId: def.templateId,
+          definitionDigest: def.definitionDigest,
+          slug: def.slug,
+          machineId: options.machineId,
+          phase: 'completed',
+          status: 'degraded',
+          recordedAt: doneIso,
+        })
+        postedTerminal = true
+        outcome = {
+          runId,
+          status: 'degraded',
+          skippedAgent: true,
+          worktreeDisposedImmediately: false,
+          error: gate.reason,
+        }
+      }
+    }
+
+    // 7. Execute bounded agent turn.
+    if (!outcome) {
+      const loopBreaker = new ToolCallLoopBreaker(
+        effectivePolicy.maxRepeatedToolCalls,
+      )
+      const turnStartedMs = now()
+      const turnOut = await options.agentExecutor({
+        runId,
+        runDir,
+        definition: def,
+        effectivePolicy,
+        harnessInvocation,
+        browserBinding,
+        workspaceDir: effectiveCwd,
+        loopBreaker,
+        signal: options.signal,
+      })
+      const turnFinishedMs = now()
+
+      if (options.board) {
+        const agentStep: GladePlanStepV1 = {
+          runId,
+          stepId: 'agent-turn',
+          kind: 'agent-turn',
+          durationMs: Math.max(0, turnFinishedMs - turnStartedMs),
+          summary: turnOut.summary.slice(0, 4096) || 'Agent turn finished.',
+          completedAt: new Date(turnFinishedMs).toISOString(),
+        }
+        await options.board.post(channel, {
+          text: formatPlanStepBlock(agentStep),
+          id: planStepIdempotencyKey({ runId, stepId: 'agent-turn' }),
+          noSync: true,
+        })
+      }
+
+      if (turnOut.usage) {
+        await recordUsageEntry({
+          rootDir: options.rootDir,
+          slug: def.slug,
+          runId,
+          usage: turnOut.usage,
+          recordedAt: new Date(turnFinishedMs).toISOString(),
+        })
+      }
+
+      // Detect auth_required wall (explicit or classified from error message).
+      let finalStatus: PlanRunStatus = loopBreaker.tripped
+        ? 'degraded'
+        : turnOut.status
+      let authResult:
+        | {
+            readonly record: AuthRequiredStateRecord
+            readonly shouldNotify: boolean
+          }
+        | undefined
+
+      const authCheck: AuthRequiredClassification =
+        finalStatus === 'auth_required'
+          ? {
+              ...classifyAuthRequiredFailure('auth_required', def),
+              isAuthRequired: true,
+            }
+          : turnOut.errorMessage
+            ? classifyAuthRequiredFailure(turnOut.errorMessage, def)
+            : { isAuthRequired: false }
+
+      if (authCheck.isAuthRequired) {
+        finalStatus = 'auth_required'
+        authResult = await recordAuthRequiredFailure({
+          rootDir: options.rootDir,
+          automationSlug: def.slug,
+          authScope: authCheck.authScope ?? `automation:${def.slug}`,
+          reconnectCommand: authCheck.reconnectCommand,
+          summary: turnOut.errorMessage ?? turnOut.summary,
+          nowMs: turnFinishedMs,
+        })
+      } else if (finalStatus === 'ok') {
+        await clearAuthRequiredForSlug(options.rootDir, def.slug)
+      }
+
+      // 8. Ingest broker-verified `proposal-candidate.json` (if emitted).
+      if (finalStatus === 'ok' || finalStatus === 'degraded') {
+        const maybeProposal = await ingestProposalCandidate({
+          runDir,
+          rootDir: options.rootDir,
+          definition: def,
+          targetsConfig: options.targetsConfig,
+          runId,
+          machineId: options.machineId,
+          worktreeDir: preparedWorktree?.worktreeDir,
+          repoDir: options.repoDir,
+          branch: turnOut.branch,
+          baseOid: turnOut.baseOid ?? preparedWorktree?.baseOid,
+          checkpoint: turnOut.checkpoint,
+          warmResource: turnOut.warmResource,
+          board: options.board,
+          nonceStore: options.nonceStore,
+          gitRunner: options.gitRunner,
+          nowMs: turnFinishedMs,
+        })
+        if (maybeProposal) {
+          emittedProposal = maybeProposal
+        }
+      }
+
+      // 9. Emit terminal run frame.
+      await postRunFrame({
+        runId,
+        templateId: def.templateId,
+        definitionDigest: def.definitionDigest,
+        slug: def.slug,
+        machineId: options.machineId,
+        phase: 'completed',
+        status: finalStatus,
+        ...(authResult?.record.authScope
+          ? { authScope: authResult.record.authScope }
+          : {}),
+        ...(authResult?.record.reconnectCommand
+          ? { reconnectCommand: authResult.record.reconnectCommand }
+          : {}),
+        ...(turnOut.usage !== undefined ? { usage: turnOut.usage } : {}),
+        recordedAt: new Date(turnFinishedMs).toISOString(),
+      })
+      postedTerminal = true
+
+      outcome = {
+        runId,
+        status: finalStatus,
+        skippedAgent: false,
+        ...(emittedProposal !== undefined ? { proposal: emittedProposal } : {}),
+        worktreeDisposedImmediately: false,
+        ...(authResult !== undefined ? { authRequired: authResult } : {}),
+        ...(turnOut.errorMessage !== undefined
+          ? { error: turnOut.errorMessage }
+          : {}),
+      }
+    }
+  } catch (err) {
+    // Ensure a started run never sticks in `running` forever on Board when an
+    // unexpected error (e.g. malformed proposal-candidate.json or executor throw) occurs.
+    if (postedStarted && !postedTerminal) {
+      await postRunFrame({
+        runId,
+        templateId: def.templateId,
+        definitionDigest: def.definitionDigest,
+        slug: def.slug,
+        machineId: options.machineId,
+        phase: 'completed',
+        status: 'failed',
+        recordedAt: new Date(now()).toISOString(),
+      }).catch(() => undefined)
+      postedTerminal = true
+    }
+    throw err
+  } finally {
+    if (leaseRenewTimer) {
+      clearInterval(leaseRenewTimer)
+    }
+    // Dispose temporary automation worktree immediately whenever NO Proposed Plan was committed.
+    if (preparedWorktree && !emittedProposal) {
+      await preparedWorktree.dispose().catch(() => undefined)
+      worktreeDisposedImmediately = true
+    }
+    if (localLock) {
+      await releaseLocalAutomationLock(localLock)
+    }
+    if (boardLock && options.board) {
+      await releaseBoardAutomationLock(options.board, boardLock)
+    }
+  }
+
+  return {
+    ...outcome!,
+    worktreeDisposedImmediately,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor scheduler tick & wall-clock wake/sleep jump detector
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_WAKE_JUMP_THRESHOLD_MS = 30_000
+
+/**
+ * Compares wall-clock elapsed time against monotonic clock elapsed time to
+ * detect system sleep / macOS dark-wake jumps cleanly without native FFI.
+ */
+export class WallClockWakeDetector {
+  #lastWallMs: number
+  #lastMonoMs: number
+  readonly #thresholdMs: number
+
+  constructor(options?: {
+    readonly thresholdMs?: number | undefined
+    readonly wallNowMs?: number | undefined
+    readonly monoNowMs?: number | undefined
+  }) {
+    this.#thresholdMs = options?.thresholdMs ?? DEFAULT_WAKE_JUMP_THRESHOLD_MS
+    this.#lastWallMs = options?.wallNowMs ?? Date.now()
+    this.#lastMonoMs = options?.monoNowMs ?? performance.now()
+  }
+
+  sample(
+    wallNowMs: number = Date.now(),
+    monoNowMs: number = performance.now(),
+  ): { readonly woke: boolean; readonly sleepGapMs: number } {
+    const wallDelta = wallNowMs - this.#lastWallMs
+    const monoDelta = monoNowMs - this.#lastMonoMs
+    this.#lastWallMs = wallNowMs
+    this.#lastMonoMs = monoNowMs
+    const gap = Math.max(0, wallDelta - Math.max(0, monoDelta))
+    return {
+      woke: gap >= this.#thresholdMs,
+      sleepGapMs: gap,
+    }
+  }
+}
+
+export interface PlanSchedulerTickResult {
+  readonly evaluated: number
+  readonly fired: readonly {
+    readonly slug: string
+    readonly disposition: 'on-time' | 'coalesced-wake'
+    readonly result: ExecuteAutomationRunResult
+  }[]
+  readonly skippedOutsideWindow: readonly {
+    readonly slug: string
+    readonly scheduledAt: string
+    readonly missedCount: number
+  }[]
+  readonly errors: readonly string[]
+}
+
+/**
+ * Evaluate all approved, enabled automations once at `nowMs`, enforcing IANA
+ * DST rules and `missed_window` wake coalescing (at most one coalesced run).
+ */
+export async function runPlanSchedulerTick(options: {
+  readonly automations: readonly DiscoveredAutomation[]
+  readonly targetsConfig: TargetsConfig
+  readonly rootDir: string
+  readonly machineId: string
+  readonly board?: Board | null | undefined
+  readonly nonceStore: LocalProposalNonceStore
+  readonly agentExecutor: (
+    input: AutomationAgentTurnInput,
+  ) => Promise<AutomationAgentTurnOutput>
+  readonly resolveRepoDir?: (
+    automation: DiscoveredAutomation,
+  ) => string | undefined
+  readonly prepareWorktreeFor?: (automation: DiscoveredAutomation) => Promise<{
+    readonly worktreeDir: string
+    readonly baseOid?: string | undefined
+    readonly dispose: () => Promise<void>
+  }>
+  readonly gitRunner?: GitCommandRunner | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly nowMs?: number | undefined
+}): Promise<PlanSchedulerTickResult> {
+  const nowMs = options.nowMs ?? Date.now()
+  const watermarks = await loadSchedulerWatermarks(options.rootDir)
+  let evaluated = 0
+  const fired: {
+    readonly slug: string
+    readonly disposition: 'on-time' | 'coalesced-wake'
+    readonly result: ExecuteAutomationRunResult
+  }[] = []
+  const skippedOutsideWindow: {
+    readonly slug: string
+    readonly scheduledAt: string
+    readonly missedCount: number
+  }[] = []
+  const errors: string[] = []
+
+  for (const auto of options.automations) {
+    if (auto.approvalState !== 'approved' || !auto.enabled) continue
+    const def = auto.definition
+    evaluated += 1
+
+    const prevWatermark = Object.hasOwn(watermarks, def.slug)
+      ? watermarks[def.slug]!
+      : undefined
+    if (prevWatermark === undefined) {
+      // First observation of an enabled automation: anchor watermark to nowMs
+      // so newly approved schedules wait for their next real cron tick.
+      await saveSchedulerWatermark(options.rootDir, def.slug, nowMs)
+      continue
+    }
+
+    let evalRes
+    try {
+      evalRes = evaluateMissedWindow({
+        cron: def.schedule.cron,
+        timeZone: def.schedule.timezone,
+        lastEvaluatedAtMs: prevWatermark,
+        nowMs,
+        missedWindowMs: def.schedule.missedWindowMs ?? 0,
+      })
+    } catch (err) {
+      errors.push(
+        `Cron evaluation failed for "${def.slug}": ${err instanceof Error ? err.message : String(err)}`,
+      )
+      continue
+    }
+
+    const nextWatermark = Math.max(prevWatermark, nowMs)
+    if (evalRes.action === 'none') {
+      if (nextWatermark > prevWatermark) {
+        await saveSchedulerWatermark(options.rootDir, def.slug, nextWatermark)
+      }
+      continue
+    }
+
+    const scheduledAt = new Date(evalRes.scheduledAtMs).toISOString()
+    const triggerKey = `cron:${scheduledAt}`
+
+    if (evalRes.action === 'skip') {
+      await saveSchedulerWatermark(options.rootDir, def.slug, nextWatermark)
+      if (options.board) {
+        const skipRunId = `skip_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+        await options.board
+          .post(automationChannel(def.slug), {
+            text: formatPlanTriggerBlock({
+              runId: skipRunId,
+              templateId: def.templateId,
+              slug: def.slug,
+              machineId: options.machineId,
+              triggerKind: 'cron',
+              triggerKey,
+              scheduledAt,
+              missedWindowDisposition: 'skipped-outside-window',
+              origin: { kind: 'automation', surface: 'scheduler' },
+              triggeredAt: new Date(nowMs).toISOString(),
+            }),
+            id: planTriggerIdempotencyKey({ slug: def.slug, triggerKey }),
+            noSync: true,
+          })
+          .catch(() => undefined)
+      }
+      skippedOutsideWindow.push({
+        slug: def.slug,
+        scheduledAt,
+        missedCount: evalRes.missedCount,
+      })
+      continue
+    }
+
+    try {
+      const repoDir = options.resolveRepoDir?.(auto)
+      const clockOffsetMs =
+        options.nowMs !== undefined ? options.nowMs - Date.now() : 0
+      const tickingNow = () => Date.now() + clockOffsetMs
+      const result = await executeAutomationRun({
+        automation: auto,
+        targetsConfig: options.targetsConfig,
+        rootDir: options.rootDir,
+        machineId: options.machineId,
+        triggerKind: 'cron',
+        triggerKey,
+        scheduledAt,
+        missedWindowDisposition: evalRes.disposition,
+        surface: 'scheduler',
+        board: options.board,
+        nonceStore: options.nonceStore,
+        repoDir,
+        prepareWorktree: options.prepareWorktreeFor
+          ? () => options.prepareWorktreeFor!(auto)
+          : undefined,
+        agentExecutor: options.agentExecutor,
+        gitRunner: options.gitRunner,
+        signal: options.signal,
+        now: tickingNow,
+      })
+      // Keep the prior watermark when `coordination: 'board'` failed closed
+      // due to transient offline wake so the tick can still fire inside `missed_window`.
+      if (!result.boardUnreachable) {
+        await saveSchedulerWatermark(options.rootDir, def.slug, nextWatermark)
+      }
+      fired.push({
+        slug: def.slug,
+        disposition: evalRes.disposition,
+        result,
+      })
+    } catch (err) {
+      await saveSchedulerWatermark(options.rootDir, def.slug, nextWatermark)
+      errors.push(
+        `Automation "${def.slug}" failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  return { evaluated, fired, skippedOutsideWindow, errors }
+}

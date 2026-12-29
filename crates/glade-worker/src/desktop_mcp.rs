@@ -299,8 +299,14 @@ impl DesktopMcpServerConfig {
 
     /// JSON object for Antigravity CLI (`agy --settings <file>`, written mode `0600`).
     pub fn agy_settings_json(&self) -> Value {
+        self.agy_settings_json_with_permission("request-review")
+    }
+
+    /// JSON object for Antigravity CLI (`agy --settings <file>`, written mode `0600`)
+    /// with an explicit validated `toolPermission` mode.
+    pub fn agy_settings_json_with_permission(&self, tool_permission: &str) -> Value {
         json!({
-            "toolPermission": "request-review",
+            "toolPermission": tool_permission,
             "mcpServers": self.mcp_servers_map_json(),
         })
     }
