@@ -1345,6 +1345,12 @@ const planCapabilitiesJsonSchema = {
     'canApproveLocally',
     'canEditScheduleInUi',
   ],
+  properties: {
+    canRunNow: { type: 'boolean' },
+    canToggleEnabled: { type: 'boolean' },
+    canApproveLocally: { type: 'boolean' },
+    canEditScheduleInUi: { type: 'boolean' },
+  },
 } as const
 
 const planPreflightJsonSchema = {
@@ -2058,10 +2064,17 @@ export const gladePlanProposalSchema = makeSchema<GladePlanProposalV1>(
       intent: {
         type: 'object',
         required: ['title', 'summary'],
+        properties: {
+          title: { type: 'string', minLength: 1, maxLength: 256 },
+          summary: { type: 'string', minLength: 1, maxLength: 4096 },
+        },
       },
       work: {
         type: 'object',
         required: ['summary'],
+        properties: {
+          summary: { type: 'string', minLength: 1, maxLength: 4096 },
+        },
       },
       access: planAccessJsonSchema,
       enforcement: planEnforcementJsonSchema,
