@@ -132,6 +132,24 @@ workspace = "/projects/app"
 
 Keep `targets.toml` local and out of Git. Pass `--config <path>` or set `AGENT_DELEGATION_CONFIG` to override its location.
 
+### Colleague observations
+
+Add an optional `[targets.<name>.observed]` table to record what you saw a colleague do. Use the model and reasoning setting from the run you observed, even if the target has since changed.
+
+```toml
+[targets.personal-codex.observed]
+model = "gpt-5.3-codex"
+at = "2026-12-28"
+best_for = ["implementation", "cross-project-review"]
+strengths = ["Traced a protocol change through both clients"]
+cautions = ["Needed a reminder to check older clients"]
+evidence = ["https://example.org/reviews/42"]
+```
+
+Only `model` and `at` (a quoted `YYYY-MM-DD` calendar date) are required. Optional `reasoning` is a string. The four lists accept non-empty strings; `best_for` IDs are open-ended, and `evidence` can include Board thread references or URLs. Blank strings and unknown keys are rejected.
+
+`glade-worker config load --json` and `board_list_colleagues` return `observed` (with `bestFor`) and `observationStatus` on each annotated target. The first match wins: `model_changed`, `reasoning_changed` (missing and empty target reasoning are equivalent), `aging` (more than 90 days old in UTC), otherwise `current`. Observations don't change routing or execution.
+
 ### Host provenance identifiers
 
 When wiring `glade-board mcp` into an editor or agent harness, set `GLADE_ORIGIN_HOST` to the canonical provider host ID so delegated threads nest cleanly under their parent session:

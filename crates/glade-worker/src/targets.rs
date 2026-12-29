@@ -1,3 +1,4 @@
+use crate::config::TargetObserved;
 use crate::invocation::{
     ActionCommand, AdmissionCommand, AssignmentCommand, ChatAction, ChatCommand, Editor, HelpTopic,
     Invocation, MigrationCommand, ProviderArgs, UsageError,
@@ -32,12 +33,23 @@ struct Config {
     projects: BTreeMap<String, toml::Value>,
 }
 
+fn deserialize_observed<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<TargetObserved>, D::Error> {
+    TargetObserved::parse(toml::Value::deserialize(de)?)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 enum Target {
     Ahp(AhpTarget),
     Claude {
         model: String,
+        #[serde(default, deserialize_with = "deserialize_observed")]
+        #[allow(dead_code)]
+        observed: Option<TargetObserved>,
         #[serde(default)]
         #[allow(dead_code)]
         domain: Option<String>,
@@ -59,6 +71,9 @@ enum Target {
     },
     Google {
         model: String,
+        #[serde(default, deserialize_with = "deserialize_observed")]
+        #[allow(dead_code)]
+        observed: Option<TargetObserved>,
         #[serde(default)]
         #[allow(dead_code)]
         domain: Option<String>,
@@ -77,6 +92,9 @@ enum Target {
     },
     Codex {
         model: String,
+        #[serde(default, deserialize_with = "deserialize_observed")]
+        #[allow(dead_code)]
+        observed: Option<TargetObserved>,
         #[serde(default)]
         #[allow(dead_code)]
         domain: Option<String>,
@@ -118,6 +136,9 @@ enum AhpTarget {
 #[serde(deny_unknown_fields)]
 struct ColleagueAhpTarget {
     model: String,
+    #[serde(default, deserialize_with = "deserialize_observed")]
+    #[allow(dead_code)]
+    observed: Option<TargetObserved>,
     #[serde(default)]
     #[allow(dead_code)]
     domain: Option<String>,
@@ -643,6 +664,34 @@ mod tests {
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn colleague_observations_are_validated_but_do_not_select_the_model() {
+        for backend in ["ahp", "claude", "google", "codex"] {
+            let source = format!(
+                r#"[targets.example]
+backend = "{backend}"
+model = "configured"
+[targets.example.observed]
+model = "attested"
+at = "2024-02-29"
+reasoning = "high"
+best_for = ["future-archetype"]
+"#
+            );
+            let config: Config = toml::from_str(&source).unwrap();
+            assert_eq!(
+                config.targets["example"].model(Path::new(".")).unwrap(),
+                "configured"
+            );
+            for extra in ["typo = true", "evidence = [\" \"]"] {
+                assert!(
+                    toml::from_str::<Config>(&format!("{source}{extra}")).is_err(),
+                    "{backend}: {extra}"
+                );
+            }
+        }
     }
 
     #[test]
