@@ -32,6 +32,7 @@ import {
 import { resolveManagedInstallPaths } from './install.ts'
 import { connectBoardAtUrl, resolveLocalBoardPaths } from './local.ts'
 import { discoverAutomations } from './plan-config.ts'
+import { PlanControlHub } from './plan-control.ts'
 import {
   LocalProposalNonceStore,
   runPlanSchedulerTick,
@@ -40,6 +41,7 @@ import {
   type AutomationAgentTurnInput,
   type AutomationAgentTurnOutput,
 } from './plan-runner.ts'
+import { createBoardHandlePlanPoster } from './plan-wal.ts'
 import { readBoardProjectPolicies } from './policies.ts'
 import {
   DEFAULT_PRESENCE_TTL_MS,
@@ -308,6 +310,7 @@ export interface RunSupervisedWorkersOptions {
         readonly enabled?: boolean | undefined
         readonly tickIntervalMs?: number | undefined
         readonly nonceStore?: LocalProposalNonceStore | undefined
+        readonly controlHub?: PlanControlHub | undefined
         readonly agentExecutor?: (
           input: AutomationAgentTurnInput,
         ) => Promise<AutomationAgentTurnOutput>
@@ -510,6 +513,26 @@ export async function runSupervisedWorkers(
     localProjects: [],
     reconcileInFlight: false,
   }
+  const planNonceStore =
+    opts.planScheduler?.controlHub?.nonceStore ??
+    opts.planScheduler?.nonceStore ??
+    new LocalProposalNonceStore()
+  const ownsPlanHub = !opts.planScheduler?.controlHub
+  const planControlHub =
+    opts.planScheduler?.controlHub ??
+    new PlanControlHub({
+      rootDir: paths.rootDir,
+      configPath: opts.configPath,
+      binaryPath: opts.binaryPath,
+      machineId,
+      poster: createBoardHandlePlanPoster(handle),
+      board: raw,
+      boardHandle: handle,
+      nonceStore: planNonceStore,
+      ...(opts.planScheduler?.agentExecutor
+        ? { agentExecutor: opts.planScheduler.agentExecutor }
+        : {}),
+    })
   const ownsDesktopHost = !opts.desktopHost
   const desktopHost =
     opts.desktopHost ??
@@ -518,6 +541,7 @@ export async function runSupervisedWorkers(
       configPath: opts.configPath,
       binaryPath: opts.binaryPath,
       boardPoster: createBoardHandleControlPoster(handle),
+      planHub: planControlHub,
       ...(opts.loadDesktopBroker ? { loadBroker: opts.loadDesktopBroker } : {}),
     })
 
@@ -1058,6 +1082,7 @@ export async function runSupervisedWorkers(
       }
       if (isShuttingDown()) return
       state.lastConfig = config
+      planControlHub.setTargetsConfig(config)
       state.machineName = config.board?.name
       const prevSessionShare = state.sessionShare
       const prevAgentReads = state.sessionAgentReads
@@ -1683,6 +1708,9 @@ export async function runSupervisedWorkers(
       if (ownsDesktopHost) {
         await desktopHost.close().catch(() => undefined)
       }
+      if (ownsPlanHub) {
+        planControlHub.close()
+      }
     }
   }
 
@@ -1701,8 +1729,6 @@ export async function runSupervisedWorkers(
     let reaperTimer: ReturnType<typeof setInterval> | undefined
     let planSchedulerTimer: ReturnType<typeof setInterval> | undefined
     const wakeDetector = new WallClockWakeDetector()
-    const planNonceStore =
-      opts.planScheduler?.nonceStore ?? new LocalProposalNonceStore()
     let planTickInFlight = false
 
     const runPlanTickPass = async () => {
@@ -1965,6 +1991,9 @@ export async function runSupervisedWorkers(
 
   if (ownsDesktopHost) {
     await desktopHost.close().catch(() => undefined)
+  }
+  if (ownsPlanHub) {
+    planControlHub.close()
   }
 
   return fleetUpdateResult

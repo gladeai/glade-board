@@ -30,6 +30,7 @@ import { formatGcReport, parseGcCliArgs, runAhpGc } from './gc.ts'
 import { createVercelBoardHandle, ensureCollaborationSchemas } from './index.ts'
 import { runHandoffCliCommand } from './handoff-cli.ts'
 import { startDelegationInspector } from './inspect.ts'
+import { runPlanCliCommand } from './plan-cli.ts'
 import {
   acquireRuntimeVersionLease,
   classifyRuntimeOrigin,
@@ -1520,6 +1521,10 @@ async function main(): Promise<void> {
     }
     case 'handoff': {
       await runHandoffCliCommand(args.slice(1), { rootDir })
+      break
+    }
+    case 'plan': {
+      await runPlanCliCommand(args.slice(1), { rootDir })
       break
     }
     case 'gc': {
