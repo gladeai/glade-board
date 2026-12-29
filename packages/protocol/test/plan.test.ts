@@ -25,6 +25,7 @@ import {
   gladePlanTemplateSchema,
   hasProposalExecutionAttempt,
   isValidAutomationSlug,
+  PLAN_BOARD_SCHEMAS,
   planDecisionIdempotencyKey,
   planDecisionTargetKey,
   planExecutionIdempotencyKey,
@@ -415,6 +416,46 @@ describe('glade-plan.*@1 protocol (RFC 0011)', () => {
       }),
       { tier: 'pending-plan', approvalReason: 'local-initial' },
     )
+  })
+
+  it('satisfies Ajv strictRequired and @vercel/board 64-subschema limit for all PLAN_BOARD_SCHEMAS', () => {
+    const walk = (node: unknown, path: string, issues: string[]): number => {
+      if (!node || typeof node !== 'object') return 0
+      const obj = node as Record<string, unknown>
+      let count = 1
+      if (Array.isArray(obj.required)) {
+        const props =
+          obj.properties && typeof obj.properties === 'object'
+            ? (obj.properties as Record<string, unknown>)
+            : {}
+        for (const req of obj.required) {
+          if (typeof req === 'string' && !(req in props)) {
+            issues.push(`${path} missing property for required "${req}"`)
+          }
+        }
+      }
+      if (obj.properties && typeof obj.properties === 'object') {
+        for (const [k, v] of Object.entries(
+          obj.properties as Record<string, unknown>,
+        )) {
+          count += walk(v, `${path}.properties.${k}`, issues)
+        }
+      }
+      if (obj.items && typeof obj.items === 'object') {
+        count += walk(obj.items, `${path}.items`, issues)
+      }
+      return count
+    }
+
+    for (const entry of PLAN_BOARD_SCHEMAS) {
+      const issues: string[] = []
+      const subschemas = walk(entry.jsonSchema, entry.schema, issues)
+      assert.deepEqual(issues, [], `strictRequired issues in ${entry.schema}`)
+      assert.ok(
+        subschemas <= 64,
+        `${entry.schema} exceeded 64-subschema limit (${String(subschemas)})`,
+      )
+    }
   })
 
   it('reduces all 7 frames and preserves strict namespace isolation with glade@1 and glade-desktop@1', async () => {
