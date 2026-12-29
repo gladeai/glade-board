@@ -412,7 +412,22 @@ class GitHubApi {
     return res.data?.jobs ?? []
   }
 
-  async cancelRun(runId: number): Promise<void> {
+  async forceCancelRun(runId: number): Promise<void> {
+    try {
+      await this.request<unknown>(
+        'POST',
+        `/repos/${this.repo}/actions/runs/${String(runId)}/force-cancel`,
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('(409)')) return
+      console.warn(
+        `[darwin-hedge] warning: force-cancel run #${String(runId)} returned: ${msg}`,
+      )
+    }
+  }
+
+  async cancelRun(runId: number, graceMs = 3_000): Promise<void> {
     try {
       await this.request<unknown>(
         'POST',
@@ -424,6 +439,28 @@ class GitHubApi {
       if (msg.includes('(409)')) return
       console.warn(
         `[darwin-hedge] warning: cancel run #${String(runId)} returned: ${msg}`,
+      )
+    }
+
+    // Standard `/cancel` returns 202 on queued macOS runs without removing them
+    // from the runner queue immediately. Escalate to `/force-cancel` if the run
+    // has not completed after a brief grace window so it neither burns minutes
+    // later nor lingers as `queued` in streak history.
+    if (graceMs > 0) {
+      await delay(graceMs)
+    }
+    try {
+      const current = await this.getRun(runId)
+      if (current.status !== 'completed') {
+        console.log(
+          `[darwin-hedge] run #${String(runId)} still ${current.status ?? 'pending'} after /cancel; escalating to /force-cancel`,
+        )
+        await this.forceCancelRun(runId)
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.warn(
+        `[darwin-hedge] warning: post-cancel status check for #${String(runId)} failed: ${msg}`,
       )
     }
   }
