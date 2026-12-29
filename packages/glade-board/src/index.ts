@@ -30,6 +30,7 @@ import {
   readCollaborationThread,
 } from '@gladeai/glade-board-protocol/collaboration'
 import { DESKTOP_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/desktop'
+import { PLAN_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/plan'
 import { SESSION_BOARD_SCHEMAS } from '@gladeai/glade-board-protocol/sessions'
 
 function toAuthor(message: MessageView): BoardAuthor {
@@ -202,6 +203,7 @@ export async function ensureCollaborationSchemas(
     ...COLLABORATION_BOARD_SCHEMAS,
     ...SESSION_BOARD_SCHEMAS,
     ...DESKTOP_BOARD_SCHEMAS,
+    ...PLAN_BOARD_SCHEMAS,
   ]) {
     if (existingKeys.has(def.schema)) continue
     const { name, version } = splitSchemaId(def.schema)
