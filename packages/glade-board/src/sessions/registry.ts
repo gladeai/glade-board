@@ -12,11 +12,12 @@ import {
   GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA,
   GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA,
   GLADE_SESSION_TRIAGE_SCHEMA,
-  GLADE_SESSIONS_SCHEMA,
+  GLADE_SESSIONS_V2_SCHEMA,
   gladeFocusDeckSchema,
   gladeSessionInspectRequestSchema,
   gladeSessionInspectResponseSchema,
   gladeSessionsFrameSchema,
+  gladeSessionsV2FrameSchema,
   gladeSessionTranscriptPageSchema,
   gladeSessionTranscriptRequestSchema,
   gladeSessionTriageSchema,
@@ -40,6 +41,7 @@ import {
   type GladeSessionInspectRequestV1,
   type GladeSessionInspectResponseV1,
   type GladeSessionsV1,
+  type GladeSessionsV2,
   type GladeSessionTranscriptAttachment,
   type GladeSessionTranscriptPageV1,
   type GladeSessionTranscriptRequestV1,
@@ -1570,11 +1572,12 @@ function extractValidatedBlockData<T>(
   },
   schemaPrefix: string,
   schema: ProtocolSchema<T>,
+  version = 1,
 ): T | null {
   const blocks = Array.isArray(msg.blocks) ? msg.blocks : []
   for (const b of blocks) {
     if (b.schema !== schemaPrefix) continue
-    if (b.version !== 1) continue
+    if (b.version !== version) continue
     const result = schema['~standard'].validate(b.data)
     if (result instanceof Promise) continue
     if (!('issues' in result) || !result.issues) {
@@ -1978,6 +1981,22 @@ function trimSingleTurnToFit(
   return { ...candidate, text: '[truncated]' }
 }
 
+async function postSessionPresence(
+  raw: VercelBoard,
+  text: string,
+): Promise<void> {
+  const post = () => raw.post(SESSIONS_PRESENCE_CHANNEL, { text, noSync: true })
+  try {
+    await post()
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err ? err.code : undefined
+    if (code !== 'schema_not_found') throw err
+    await ensureSessionBoardSchema(raw, GLADE_SESSIONS_V2_SCHEMA)
+    await post()
+  }
+}
+
 export async function publishSessionPresenceTombstone(
   raw: VercelBoard,
   opts: {
@@ -1986,16 +2005,16 @@ export async function publishSessionPresenceTombstone(
   },
 ): Promise<void> {
   const nowMs = opts.nowMs ?? Date.now()
-  const payload: GladeSessionsV1 = {
+  const payload: GladeSessionsV2 = {
     machineId: opts.machineId,
     publishedAt: new Date(nowMs).toISOString(),
     ttlMs: TOMBSTONE_PRESENCE_TTL_MS,
     sessions: [],
   }
-  await raw.post(SESSIONS_PRESENCE_CHANNEL, {
-    text: formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload),
-    noSync: true,
-  })
+  await postSessionPresence(
+    raw,
+    formatBoardBlock(GLADE_SESSIONS_V2_SCHEMA, payload),
+  )
 }
 
 export async function publishMachineSessionPresence(
@@ -2033,25 +2052,17 @@ export async function publishMachineSessionPresence(
       scrubWireSessionSummary(redactSessionSummaryForWire(s, { tier })),
     )
 
-  const publishedAtIso = new Date(nowMs).toISOString()
-  let payload: GladeSessionsV1 = {
+  const payload: GladeSessionsV2 = {
     machineId: opts.machineId,
-    publishedAt: publishedAtIso,
+    publishedAt: new Date(nowMs).toISOString(),
     ttlMs,
     agentReads: effectiveAgentReads,
     sessions: wireSessions,
   }
-  let block = formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload)
+  let block = formatBoardBlock(GLADE_SESSIONS_V2_SCHEMA, payload)
   while (wireSessions.length > 0 && block.length > MAX_BOARD_MESSAGE_CHARS) {
     wireSessions.pop()
-    payload = {
-      machineId: opts.machineId,
-      publishedAt: publishedAtIso,
-      ttlMs,
-      agentReads: effectiveAgentReads,
-      sessions: wireSessions,
-    }
-    block = formatBoardBlock(GLADE_SESSIONS_SCHEMA, payload)
+    block = formatBoardBlock(GLADE_SESSIONS_V2_SCHEMA, payload)
   }
 
   const digest = createHash('sha256')
@@ -2085,7 +2096,7 @@ export async function publishMachineSessionPresence(
     }
   }
 
-  await raw.post(SESSIONS_PRESENCE_CHANNEL, { text: block, noSync: true })
+  await postSessionPresence(raw, block)
   return { published: true, digest, publishedAtMs: nowMs }
 }
 
@@ -2279,16 +2290,26 @@ export function createBoardSessionBridge(
       )
       const newestByMachine = new Map<
         string,
-        { readonly createdMs: number; readonly data: GladeSessionsV1 }
+        {
+          readonly createdMs: number
+          readonly data: GladeSessionsV1 | GladeSessionsV2
+        }
       >()
       for (const msg of messages) {
         const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
         if (createdMs === null) continue
-        const data = extractValidatedBlockData(
-          msg,
-          'glade.sessions',
-          gladeSessionsFrameSchema,
-        )
+        const data =
+          extractValidatedBlockData(
+            msg,
+            'glade.sessions',
+            gladeSessionsV2FrameSchema,
+            2,
+          ) ??
+          extractValidatedBlockData(
+            msg,
+            'glade.sessions',
+            gladeSessionsFrameSchema,
+          )
         if (!data || data.machineId === localMachineId) {
           continue
         }

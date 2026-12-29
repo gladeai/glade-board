@@ -36,7 +36,7 @@ share = "transcripts"
 
 ## How remoting works
 
-1. **Presence snapshots (`sessions/presence`).** Each participating supervisor periodically scans its local providers, strips all machine-local paths (`local.cwd`, `local.workspacePaths`, `local.nativeHref`), and publishes a TTL-bounded `glade.sessions@1` snapshot (5-minute default TTL).
+1. **Presence snapshots (`sessions/presence`).** Each participating supervisor periodically scans its local providers, strips all machine-local paths (`local.cwd`, `local.workspacePaths`, `local.nativeHref`), and publishes a TTL-bounded `glade.sessions@2` snapshot (5-minute default TTL). Readers also accept `glade.sessions@1` snapshots. Missing `agentReads` defaults to `off` for agent discovery.
 2. **On-demand transcript RPC (`sessions/rpc`).** When a remote client calls `readRemoteTranscript` through `createBoardSessionBridge`, it posts a `glade.session-transcript-request@1` frame targeting a specific `machineId` and `SessionRef`. The destination supervisor polls `sessions/rpc`, reads the requested page from its local provider, scrubs obvious secret patterns, and replies with `glade.session-transcript-page@1`.
 3. **Attachment spill for large pages.** Small pages (up to **6 KiB**) travel inline in the reply frame. Larger pages are gzip-compressed and uploaded as a board attachment (up to **2 MiB** compressed), keeping every message under the board's message-size limit.
 4. **Cross-machine triage (`sessions/triage`).** Archive and restore markers travel on `sessions/triage` as `glade.session-triage@1` frames so clients can keep session lists tidy across machines.

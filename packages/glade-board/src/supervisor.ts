@@ -334,6 +334,17 @@ export async function runSupervisedWorkers(
   )
 
   const activeWorkers = new Map<string, ActiveWorkerHandle>()
+  // Replaced or removed loops still own claims until their last turn settles.
+  const workerLoops = new Set<
+    ActiveWorkerHandle & {
+      target: string
+      inFlight: Map<string, Promise<void>>
+    }
+  >()
+  const activeTasks = () =>
+    [...workerLoops].flatMap(({ target, inFlight }) =>
+      [...inFlight.keys()].map((threadId) => ({ threadId, target })),
+    )
   const consecutiveUnreadyCounts = new Map<string, number>()
   const lastReadyHealth = new Map<string, DoctorTargetHealth>()
   // Machine-wide mutual exclusion for direct (non-worktree) tasks targeting
@@ -579,8 +590,6 @@ export async function runSupervisedWorkers(
   let loggedSessionPresenceError = false
   let loggedSessionRpcError = false
   let pendingFleetUpdate: FleetUpdateDirective | null = null
-  let triggerFleetDrain: ((directive: FleetUpdateDirective) => void) | null =
-    null
   let fleetUpdateResult: RunSupervisedWorkersResult = {}
   let supervisorSettled = false
   let reconcilePromise: Promise<void> | null = null
@@ -610,7 +619,21 @@ export async function runSupervisedWorkers(
       ...(state.doctorDesktop
         ? { desktop: toWorkerDesktopPresence(state.doctorDesktop) }
         : {}),
-      targets,
+      ...(pendingFleetUpdate
+        ? {
+            status: 'draining' as const,
+            drainReason: 'fleet_update' as const,
+            updateId: pendingFleetUpdate.data.updateId,
+            targetVersion: pendingFleetUpdate.data.targetVersion,
+            activeTasks: activeTasks(),
+            targets: targets.map((t) => ({
+              ...t,
+              ready: false,
+              status: 'degraded' as const,
+              reason: 'fleet_update',
+            })),
+          }
+        : { targets }),
     }).catch(() => undefined)
   }
 
@@ -632,7 +655,10 @@ export async function runSupervisedWorkers(
     const done = new Promise<void>((r) => {
       resolveDone = r
     })
-    const entry: ActiveWorkerHandle = {
+    const inFlight = new Map<string, Promise<void>>()
+    const entry = {
+      target: target.name,
+      inFlight,
       configHash,
       drain: () => {
         draining = true
@@ -646,6 +672,7 @@ export async function runSupervisedWorkers(
       done,
     }
     activeWorkers.set(target.name, entry)
+    workerLoops.add(entry)
 
     const onParentAbort = () => entry.abort()
     if (opts.signal.aborted) {
@@ -701,7 +728,6 @@ export async function runSupervisedWorkers(
 
     void (async () => {
       let backoffMs = 1000
-      const inFlight = new Set<Promise<void>>()
       const taskCooldownUntil = new Map<string, number>()
       let pendingWake = false
       let wakeResolve: (() => void) | null = null
@@ -790,9 +816,9 @@ export async function runSupervisedWorkers(
             }
           }
         })()
-        inFlight.add(taskPromise)
+        inFlight.set(taskId, taskPromise)
         void taskPromise.finally(() => {
-          inFlight.delete(taskPromise)
+          inFlight.delete(taskId)
           wakeAllWorkers()
         })
       }
@@ -815,7 +841,7 @@ export async function runSupervisedWorkers(
               })
             })
             try {
-              await Promise.race([...inFlight, abortPromise])
+              await Promise.race([...inFlight.values(), abortPromise])
             } finally {
               if (onClaimAbort) {
                 claimCtrl.signal.removeEventListener('abort', onClaimAbort)
@@ -903,8 +929,10 @@ export async function runSupervisedWorkers(
                   ReturnType<typeof scopedClient.tasks.claim>
                 >
                 try {
+                  // Once sent, let the claim resolve on graceful drain: the
+                  // Board may already have granted it before we see the reply.
                   claimed = await scopedClient.tasks.claim(taskId, {
-                    signal: claimCtrl.signal,
+                    signal: runCtrl.signal,
                   })
                 } catch (claimErr) {
                   inFlightTaskIds.delete(taskId)
@@ -981,9 +1009,10 @@ export async function runSupervisedWorkers(
           }
         }
         if (inFlight.size > 0) {
-          await Promise.allSettled(inFlight)
+          await Promise.allSettled(inFlight.values())
         }
       } finally {
+        workerLoops.delete(entry)
         workerWakers.delete(signalWake)
         opts.signal.removeEventListener('abort', onParentAbort)
         if (activeWorkers.get(target.name) === entry) {
@@ -1041,6 +1070,7 @@ export async function runSupervisedWorkers(
         startSessionPresenceWatcher()
         startSessionRpcEvents()
       }
+      if (isShuttingDown()) return
       state.localProjects = config.projects
         .filter((p) => Boolean(p.workspace))
         .map((p) => p.pattern)
@@ -1539,31 +1569,6 @@ export async function runSupervisedWorkers(
     })()
   }
 
-  const checkFleetUpdates = async () => {
-    if (
-      opts.disableFleetUpdate ||
-      opts.once ||
-      pendingFleetUpdate ||
-      opts.signal.aborted ||
-      opts.drainSignal?.aborted
-    ) {
-      return
-    }
-    const directive = await findPendingFleetUpdate({
-      board: raw,
-      rootDir: opts.rootDir,
-      machineId,
-      machineName: state.machineName,
-      currentVersion: opts.boardVersion,
-    }).catch(() => null)
-    if (!directive) return
-    pendingFleetUpdate = directive
-    logInfo(
-      `[glade-board] authorized fleet update ${directive.data.updateId}: ${opts.boardVersion ?? 'unknown'} -> ${directive.data.targetVersion}`,
-    )
-    triggerFleetDrain?.(directive)
-  }
-
   let reaperInFlight = false
   const runReaperPass = async (startupRecovery: boolean) => {
     if (
@@ -1632,8 +1637,6 @@ export async function runSupervisedWorkers(
       .catch(() => undefined)
   }
   await reconcile(true)
-  await checkFleetUpdates()
-  void pollSessionPresence()
 
   if (opts.once) {
     try {
@@ -1659,16 +1662,19 @@ export async function runSupervisedWorkers(
     let settled = false
     let timer: ReturnType<typeof setInterval> | undefined
     let fleetTimer: ReturnType<typeof setInterval> | undefined
+    let drainTimer: ReturnType<typeof setInterval> | undefined
     let sessionRpcTimer: ReturnType<typeof setInterval> | undefined
     let reaperTimer: ReturnType<typeof setInterval> | undefined
 
     const clearIntervalsOnly = () => {
       if (timer) clearInterval(timer)
       if (fleetTimer) clearInterval(fleetTimer)
+      if (drainTimer) clearInterval(drainTimer)
       if (sessionRpcTimer) clearInterval(sessionRpcTimer)
       if (reaperTimer) clearInterval(reaperTimer)
       timer = undefined
       fleetTimer = undefined
+      drainTimer = undefined
       sessionRpcTimer = undefined
       reaperTimer = undefined
     }
@@ -1723,25 +1729,19 @@ export async function runSupervisedWorkers(
       resolve()
     }
 
-    startTimers()
-
     const drainAllWorkers = async () => {
-      activeDoctorCtrl?.abort(new Error('supervisor draining'))
-      if (reconcilePromise) {
-        await reconcilePromise.catch(() => undefined)
+      // Close admission synchronously, before waiting on reconcile or Board I/O.
+      const pending = [...workerLoops]
+      for (const entry of pending) entry.drain()
+      if (pending.length > 0) {
+        logInfo(
+          `[glade-board] draining ${String(pending.length)} worker(s) cleanly before exit...`,
+        )
       }
-      let loggedDrain = false
-      while (activeWorkers.size > 0) {
-        const pending = [...activeWorkers.values()]
-        if (!loggedDrain) {
-          loggedDrain = true
-          logInfo(
-            `[glade-board] draining ${String(pending.length)} worker(s) cleanly before exit...`,
-          )
-        }
-        for (const entry of pending) entry.drain()
-        await Promise.all(pending.map((e) => e.done))
-      }
+      await Promise.all([
+        reconcilePromise?.catch(() => undefined),
+        ...pending.map((entry) => entry.done),
+      ])
     }
 
     const beginDrain = () => {
@@ -1749,34 +1749,60 @@ export async function runSupervisedWorkers(
       void drainAllWorkers().then(finish)
     }
 
-    const beginFleetUpdate = (directive: FleetUpdateDirective) => {
+    let fleetPollInFlight = false
+    const checkFleetUpdates = async () => {
+      if (opts.disableFleetUpdate || fleetPollInFlight || isShuttingDown())
+        return
+      fleetPollInFlight = true
+      const directive = await findPendingFleetUpdate({
+        board: raw,
+        rootDir: opts.rootDir,
+        machineId,
+        machineName: state.machineName,
+        currentVersion: opts.boardVersion,
+      }).catch(() => null)
+      fleetPollInFlight = false
+      if (!directive || isShuttingDown()) return
+      pendingFleetUpdate = directive
+      logInfo(
+        `[glade-board] authorized fleet update ${directive.data.updateId}: ${opts.boardVersion ?? 'unknown'} -> ${directive.data.targetVersion}`,
+      )
       stopTimers()
-      void (async () => {
-        const activeCount = activeWorkers.size
-        await postFleetUpdateStatus(raw, directive.threadId, {
-          updateId: directive.data.updateId,
-          machineId,
-          machineName: state.machineName,
-          platform: process.platform,
-          phase: activeCount > 0 ? 'draining' : 'seen',
-          fromVersion: opts.boardVersion,
-          targetVersion: directive.data.targetVersion,
-          ...(activeCount > 0
-            ? {
-                detail: `draining ${String(activeCount)} active worker loop(s)`,
-              }
-            : {}),
-        }).catch(() => undefined)
+      const drained = drainAllWorkers()
+      const activeCount = activeTasks().length
+      let heartbeat: Promise<void> | undefined
+      const refresh = () => {
+        heartbeat ??= publishPresence(state.doctorTargets).finally(() => {
+          heartbeat = undefined
+        })
+      }
+      refresh()
+      drainTimer = setInterval(
+        refresh,
+        Math.min(reprobeIntervalMs, DEFAULT_PRESENCE_TTL_MS / 2),
+      )
+      await postFleetUpdateStatus(raw, directive.threadId, {
+        updateId: directive.data.updateId,
+        machineId,
+        machineName: state.machineName,
+        platform: process.platform,
+        phase: activeCount > 0 ? 'draining' : 'seen',
+        fromVersion: opts.boardVersion,
+        targetVersion: directive.data.targetVersion,
+        ...(activeCount > 0
+          ? {
+              detail: `draining ${String(activeCount)} active task(s)`,
+            }
+          : {}),
+      }).catch(() => undefined)
 
-        await drainAllWorkers()
-        if (opts.signal.aborted) {
-          finish()
-          return
-        }
+      await drained
+      if (settled || opts.signal.aborted || opts.drainSignal?.aborted) return
 
-        const applied = opts.applyFleetUpdate
-          ? await opts.applyFleetUpdate(directive)
-          : await executeFleetUpdate({
+      const applied = await (
+        opts.applyFleetUpdate
+          ? opts.applyFleetUpdate(directive)
+          : executeFleetUpdate({
               board: raw,
               directive,
               rootDir: opts.rootDir,
@@ -1784,35 +1810,36 @@ export async function runSupervisedWorkers(
               machineName: state.machineName,
               currentVersion: opts.boardVersion,
             })
+      ).catch((err: unknown) => ({
+        ok: false as const,
+        error: err instanceof Error ? err.message : String(err),
+      }))
+      clearInterval(drainTimer)
+      await heartbeat
+      if (settled) return
 
-        if (applied.ok) {
-          fleetUpdateResult = {
-            restartRequested: true,
-            updatedToVersion: applied.version ?? directive.data.targetVersion,
-          }
-          finish()
-          return
+      if (applied.ok) {
+        fleetUpdateResult = {
+          restartRequested: true,
+          updatedToVersion: applied.version ?? directive.data.targetVersion,
         }
+        finish()
+        return
+      }
 
-        // Update failed cleanly (status reply already posted). Resume normal
-        // supervision instead of crashing the daemon; the updateId is already
-        // recorded so we will not retry it in a tight loop.
-        logError(
-          `[glade-board] fleet update ${directive.data.updateId} failed: ${applied.error ?? 'unknown error'}`,
-        )
-        pendingFleetUpdate = null
-        await reconcile(false)
-        if (!settled && !opts.signal.aborted && !opts.drainSignal?.aborted) {
-          startTimers()
-        }
-      })()
+      // A failed install must not leave a live machine stuck in drain mode.
+      logError(
+        `[glade-board] fleet update ${directive.data.updateId} failed: ${applied.error ?? 'unknown error'}`,
+      )
+      pendingFleetUpdate = null
+      await reconcile(false)
+      if (opts.skipDoctor) await publishPresence(state.doctorTargets)
+      if (!isShuttingDown()) startTimers()
     }
-
-    triggerFleetDrain = beginFleetUpdate
 
     const forceAbort = () => {
       stopTimers()
-      for (const entry of activeWorkers.values()) entry.abort()
+      for (const entry of workerLoops) entry.abort()
       activeWorkers.clear()
       finish()
     }
@@ -1825,12 +1852,11 @@ export async function runSupervisedWorkers(
       beginDrain()
       return
     }
-    if (pendingFleetUpdate) {
-      beginFleetUpdate(pendingFleetUpdate)
-      return
-    }
     opts.drainSignal?.addEventListener('abort', beginDrain, { once: true })
     opts.signal.addEventListener('abort', forceAbort, { once: true })
+    startTimers()
+    void checkFleetUpdates()
+    void pollSessionPresence()
   })
 
   if (ownsDesktopHost) {

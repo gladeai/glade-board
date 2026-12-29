@@ -825,6 +825,69 @@ pub struct ExportInput<'a> {
     pub pin_ref: Option<&'a str>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportFailure {
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_export_tree_oid: Option<String>,
+}
+
+impl From<String> for ExportFailure {
+    fn from(error: String) -> Self {
+        Self {
+            error,
+            failed_export_tree_oid: None,
+        }
+    }
+}
+
+// Use the snapshot's blobs, not paths in the mutable checkout. A failed size
+// lookup (e.g. too many paths for argv) must not mask the original refusal.
+fn largest_changed_files(bare: &str, tree: &str, files: &[String]) -> String {
+    let mut args = vec![
+        "--git-dir",
+        bare,
+        "--literal-pathspecs",
+        "ls-tree",
+        "-lz",
+        tree,
+        "--",
+    ];
+    args.extend(files.iter().map(String::as_str));
+    let Ok(listing) = run_hardened_git(&args, None, &[]) else {
+        return String::new();
+    };
+    let mut sizes: Vec<_> = listing
+        .split_terminator('\0')
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            let size = meta
+                .split_ascii_whitespace()
+                .next_back()?
+                .parse::<u64>()
+                .ok()?;
+            Some((size, path))
+        })
+        .collect();
+    if sizes.is_empty() {
+        return String::new();
+    }
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let files = sizes
+        .iter()
+        .take(3)
+        .map(|(size, path)| {
+            let path: String = path.chars().take(160).collect();
+            format!("{path:?} ({size} bytes)")
+        })
+        .collect::<Vec<_>>();
+    format!(
+        " Largest changed files (uncompressed): {}.",
+        files.join(", ")
+    )
+}
+
 /// Snapshot all changes in `attempt_dir` relative to `base_commit` using a
 /// temporary `GIT_INDEX_FILE` (`git read-tree` + `git add -A` + `git commit-tree`)
 /// and write a thin Git bundle (`base..snap`) to `bundle_out`.
@@ -835,7 +898,7 @@ pub struct ExportInput<'a> {
 /// gitlinks, blocked secret paths, and bundles exceeding `max_bytes`.
 pub fn export_worktree_checkpoint(
     input: &ExportInput<'_>,
-) -> Result<ExportedCheckpointMeta, String> {
+) -> Result<ExportedCheckpointMeta, ExportFailure> {
     if let Some(pin_ref) = input.pin_ref {
         validate_checkpoint_pin_ref(pin_ref)?;
     }
@@ -857,6 +920,7 @@ pub fn export_worktree_checkpoint(
         ("GIT_COMMITTER_EMAIL", "glade-board@local"),
     ];
 
+    let mut failed_export_tree_oid = None;
     let result = (|| -> Result<ExportedCheckpointMeta, String> {
         run_hardened_git(
             &["--git-dir", bare_s, "read-tree", input.base_commit],
@@ -869,6 +933,8 @@ pub fn export_worktree_checkpoint(
             &git_env,
         )?;
         let tree_oid = run_hardened_git(&["--git-dir", bare_s, "write-tree"], None, &git_env)?;
+        // Report the exact snapshot that failed, never a later rescan of the checkout.
+        failed_export_tree_oid = Some(tree_oid.clone());
         let base_tree_ref = format!("{}^{{tree}}", input.base_commit);
         let base_tree_oid = run_hardened_git(
             &["--git-dir", bare_s, "rev-parse", &base_tree_ref],
@@ -1010,9 +1076,10 @@ pub fn export_worktree_checkpoint(
             })?;
             if bytes.len() > input.max_bytes {
                 return Err(format!(
-                    "Checkpoint bundle ({} bytes) exceeds v1 4 MB attachment limit (max {} bytes).",
+                    "Checkpoint bundle ({} bytes) exceeds v1 4 MB attachment limit (max {} bytes).{}",
                     bytes.len(),
-                    input.max_bytes
+                    input.max_bytes,
+                    largest_changed_files(bare_s, &tree_oid, &files)
                 ));
             }
             let sha256 = sha256_hex(&bytes);
@@ -1069,7 +1136,10 @@ pub fn export_worktree_checkpoint(
 
     let _ = fs::remove_file(&tmp_index);
     let _ = fs::remove_file(&tmp_bundle);
-    result
+    result.map_err(|error| ExportFailure {
+        error,
+        failed_export_tree_oid,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1664,6 +1734,11 @@ pub fn verify_worktree_tree(
     let git_env: [(&str, &str); 1] = [("GIT_INDEX_FILE", &tmp_index_s)];
 
     let actual_res = (|| -> Result<String, String> {
+        // Match export's starting index: tracked files remain tracked even if
+        // the turn added a matching .gitignore rule.
+        if let Some(commit) = base_commit.map(str::trim).filter(|s| !s.is_empty()) {
+            run_hardened_git(&["--git-dir", bare_s, "read-tree", commit], None, &git_env)?;
+        }
         run_hardened_git(
             &["--git-dir", bare_s, "--work-tree", wt_s, "add", "-A"],
             None,
@@ -2006,6 +2081,13 @@ fn cmd_export(args: &[String]) -> Result<String, String> {
         message: msg,
         max_bytes,
         pin_ref: pin_ref.as_deref(),
+    })
+    .map_err(|failure| {
+        if json_output {
+            serde_json::to_string(&failure).unwrap_or(failure.error)
+        } else {
+            failure.error
+        }
     })?;
 
     if json_output {

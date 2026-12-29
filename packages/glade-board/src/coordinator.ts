@@ -597,6 +597,20 @@ export function createBoardCoordinator(
             'Cancellation pending; retry with the same assignment and reason to confirm Board cancellation.',
         })
       const latestAssignment = current.assignment?.data
+      const machine = latestAssignment?.target.constraints.machine
+      if (view.taskState?.state === 'ready' && machine) {
+        const worker = (await readWorkerPresence(raw)).find(
+          (w) => w.machineId === machine && w.status === 'draining',
+        )
+        if (worker) {
+          const count = worker.activeTasks?.length ?? 0
+          extraDiagnostics.push({
+            messageId: current.assignment?.messageId ?? threadId,
+            code: 'machine_draining',
+            detail: `${machine} is draining for ${worker.boardVersion ?? 'unknown'} -> ${worker.targetVersion ?? 'unknown'}, waiting on ${String(count)} active task${count === 1 ? '' : 's'}. This delegation is queued.`,
+          })
+        }
+      }
       const latestDelivery = current.deliveries.at(-1)?.data
       const startedDelivery = current.deliveries.findLast(
         (d) =>

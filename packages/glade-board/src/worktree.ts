@@ -57,6 +57,15 @@ function nextTmpPath(prefix: string, suffix: string): string {
   return join(tmpdir(), `${prefix}-${id}${suffix}`)
 }
 
+export class CheckpointExportError extends Error {
+  readonly failedExportTreeOid: string
+
+  constructor(message: string, failedExportTreeOid: string) {
+    super(message)
+    this.failedExportTreeOid = failedExportTreeOid
+  }
+}
+
 async function runWorkerWorktree<T>(
   args: readonly string[],
   opts: {
@@ -72,6 +81,25 @@ async function runWorkerWorktree<T>(
     signal: opts.signal,
   })
   if (res.code !== 0) {
+    if (args[0] === 'export') {
+      let failure:
+        | { error?: unknown; failedExportTreeOid?: unknown }
+        | undefined
+      try {
+        failure = JSON.parse(res.stderr) as typeof failure
+      } catch {
+        // Older workers and early CLI failures return plain text.
+      }
+      if (typeof failure?.error === 'string') {
+        if (typeof failure.failedExportTreeOid === 'string') {
+          throw new CheckpointExportError(
+            failure.error,
+            failure.failedExportTreeOid,
+          )
+        }
+        throw new Error(failure.error)
+      }
+    }
     throw new Error(
       res.stderr.trim() ||
         res.stdout.trim() ||

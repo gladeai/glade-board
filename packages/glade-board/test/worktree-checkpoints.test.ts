@@ -531,6 +531,8 @@ test('fetchThreadCheckpoint and publishThreadCheckpoint honor publish policy and
     })
     assert.equal(published.branch, 'glade/test-promote')
     const remoteRef = await git(
+      root,
+      '--git-dir',
       bareOrigin,
       'rev-parse',
       'refs/heads/glade/test-promote',

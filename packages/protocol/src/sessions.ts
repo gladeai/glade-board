@@ -361,6 +361,7 @@ export const SESSIONS_TRIAGE_CHANNEL = 'sessions/triage' as const
 export const SESSIONS_FOCUS_DECK_CHANNEL = 'sessions/focus-deck' as const
 
 export const GLADE_SESSIONS_SCHEMA = 'glade.sessions@1' as const
+export const GLADE_SESSIONS_V2_SCHEMA = 'glade.sessions@2' as const
 export const GLADE_SESSION_TRANSCRIPT_REQUEST_SCHEMA =
   'glade.session-transcript-request@1' as const
 export const GLADE_SESSION_TRANSCRIPT_PAGE_SCHEMA =
@@ -736,6 +737,9 @@ export interface GladeSessionsV1 {
   readonly agentReads?: SessionShareMode | undefined
   readonly sessions: readonly WireSessionSummary[]
 }
+
+/** Same known fields as late @1 peers, with an open Board registration. */
+export type GladeSessionsV2 = GladeSessionsV1
 
 export interface GladeSessionTranscriptRequestV1 {
   readonly requestId: string
@@ -1248,10 +1252,10 @@ const sessionRefJsonSchema = {
   },
 } as const
 
-export const gladeSessionsFrameSchema = makeSchema<GladeSessionsV1>(
-  {
+function makeSessionsFrameSchema(version: 1 | 2) {
+  const jsonSchema = {
     type: 'object',
-    additionalProperties: false,
+    additionalProperties: version === 2,
     required: ['machineId', 'publishedAt', 'ttlMs', 'sessions'],
     properties: {
       machineId: { type: 'string', minLength: 1, maxLength: 128 },
@@ -1268,13 +1272,17 @@ export const gladeSessionsFrameSchema = makeSchema<GladeSessionsV1>(
       sessions: {
         type: 'array',
         maxItems: MAX_SESSION_PRESENCE_ITEMS,
-        items: { type: 'object' },
+        items:
+          version === 2
+            ? { type: 'object', additionalProperties: true }
+            : { type: 'object' },
       },
     },
-  },
-  (input) => {
+  }
+
+  function validate(input: unknown): GladeSessionsV1 | string {
     const o = asObj(input)
-    if (!o) return 'Expected glade.sessions@1 object.'
+    if (!o) return `Expected glade.sessions@${version} object.`
     const machineId = reqBoundedStr(o, 'machineId', 1, 128)
     const publishedAt = reqBoundedStr(o, 'publishedAt', 10, 64)
     const ttlMs = o.ttlMs
@@ -1382,8 +1390,13 @@ export const gladeSessionsFrameSchema = makeSchema<GladeSessionsV1>(
       ...(agentReads !== undefined ? { agentReads } : {}),
       sessions: cleanSessions,
     }
-  },
-)
+  }
+
+  return makeSchema<GladeSessionsV1>(jsonSchema, validate)
+}
+
+export const gladeSessionsFrameSchema = makeSessionsFrameSchema(1)
+export const gladeSessionsV2FrameSchema = makeSessionsFrameSchema(2)
 
 export const gladeSessionTranscriptRequestSchema =
   makeSchema<GladeSessionTranscriptRequestV1>(
@@ -2857,4 +2870,21 @@ export const gladeSessionsProtocol = defineProtocol({
   reduce: (state) => ({ frames: state.frames + 1 }),
 })
 
-export const SESSION_BOARD_SCHEMAS = protocolBoardSchemas(gladeSessionsProtocol)
+// Only presence advances to @2; RPC, triage and focus-deck stay on @1.
+export const gladeSessionsV2Protocol = defineProtocol({
+  name: 'glade',
+  version: 2,
+  frames: {
+    sessions: {
+      ...gladeSessionsProtocol.frames.sessions,
+      schema: gladeSessionsV2FrameSchema,
+    },
+  },
+  initial: gladeSessionsProtocol.initial,
+  reduce: (state) => ({ frames: state.frames + 1 }),
+})
+
+export const SESSION_BOARD_SCHEMAS = Object.freeze([
+  ...protocolBoardSchemas(gladeSessionsProtocol),
+  ...protocolBoardSchemas(gladeSessionsV2Protocol),
+])

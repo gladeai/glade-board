@@ -57,6 +57,7 @@ import type {
 } from './worker.ts'
 import { resolveGladeWorkerBinary } from './worker-bin.ts'
 import {
+  CheckpointExportError,
   checkpointPinRefForKey,
   exportWorktreeCheckpoint,
   materializeAttemptWorktree,
@@ -608,13 +609,27 @@ export function createAgentDelegationExecutor(
           }
           const expectedCommit =
             assignment.project.inputCheckpoint?.commitOid ?? priorWt.baseOid
-          const expectedTree =
+          const checkpointTree =
             assignment.project.inputCheckpoint?.treeOid ?? priorWt.treeOid
+          if (
+            priorWt.failedExportTreeOid &&
+            (expectedCommit !== priorWt.baseOid ||
+              checkpointTree !== priorWt.treeOid)
+          ) {
+            return {
+              kind: 'not_sent',
+              outcome: 'failed',
+              hasWrittenReply: false,
+              summary:
+                'Retained local changes belong to a different checkpoint base (fail-closed).',
+              error: 'worktree_drift_detected',
+            }
+          }
           try {
             const verified = await verifyWorktreeTree({
               bareDir: priorWt.bareDir,
               worktreeDir: priorWt.worktreeDir,
-              expectedTreeOid: expectedTree,
+              expectedTreeOid: priorWt.failedExportTreeOid ?? checkpointTree,
               baseCommit: expectedCommit,
               signal,
             })
@@ -623,7 +638,7 @@ export function createAgentDelegationExecutor(
                 kind: 'not_sent',
                 outcome: 'failed',
                 hasWrittenReply: false,
-                summary: `Retained warm worktree drifted from expected checkpoint tree (expected ${verified.expectedTreeOid}, got ${verified.actualTreeOid}; fail-closed).`,
+                summary: `Retained warm worktree drifted from the expected tree (expected ${verified.expectedTreeOid}, got ${verified.actualTreeOid}; fail-closed).`,
                 error: 'worktree_drift_detected',
               }
             }
@@ -631,7 +646,7 @@ export function createAgentDelegationExecutor(
               bareDir: priorWt.bareDir,
               worktreeDir: priorWt.worktreeDir,
               baseOid: expectedCommit,
-              treeOid: verified.actualTreeOid,
+              treeOid: checkpointTree,
               ...(priorWt.pinnedRef ? { pinnedRef: priorWt.pinnedRef } : {}),
             }
             reusedWarmWorktree = true
@@ -937,6 +952,7 @@ export function createAgentDelegationExecutor(
               : {}),
             ...(handle?.baseOid ? { lastBaseOid: handle.baseOid } : {}),
             ...(handle?.treeOid ? { lastTreeOid: handle.treeOid } : {}),
+            failedExportTreeOid: handle?.failedExportTreeOid,
             hostHandle: {
               ...m.hostHandle,
               ...resolvedHandle,
@@ -959,6 +975,7 @@ export function createAgentDelegationExecutor(
         overrides?: {
           readonly baseOid?: string
           readonly treeOid?: string
+          readonly failedExportTreeOid?: string | undefined
           readonly pinnedRef?: string
         },
       ): WorktreeRetentionHandle | undefined => {
@@ -969,6 +986,7 @@ export function createAgentDelegationExecutor(
           worktreeDir: materialized.worktreeDir,
           baseOid: overrides?.baseOid ?? materialized.baseOid,
           treeOid: overrides?.treeOid ?? materialized.treeOid,
+          failedExportTreeOid: overrides?.failedExportTreeOid,
           ...(pinnedRef ? { pinnedRef } : {}),
           retain,
         }
@@ -1025,6 +1043,7 @@ export function createAgentDelegationExecutor(
             worktreeDir: handle.worktreeDir,
             baseOid: handle.baseOid,
             treeOid: handle.treeOid,
+            failedExportTreeOid: handle.failedExportTreeOid,
             ...(handle.pinnedRef ? { pinnedRef: handle.pinnedRef } : {}),
           })
         }
@@ -1067,7 +1086,12 @@ export function createAgentDelegationExecutor(
               }
             }
           } catch (err) {
-            const worktree = makeWorktreeHandle(true)
+            const worktree = makeWorktreeHandle(true, {
+              failedExportTreeOid:
+                err instanceof CheckpointExportError
+                  ? err.failedExportTreeOid
+                  : undefined,
+            })
             await persistWorktreeForWarmFollowUp(
               worktree,
               turnResult.conversationRef,
@@ -1077,12 +1101,9 @@ export function createAgentDelegationExecutor(
               turnResult.conversationRef,
             )
             return {
-              kind: 'terminal',
+              ...turnResult,
               outcome: 'failed',
-              hasWrittenReply: turnResult.hasWrittenReply,
-              summary: `Worker completed turn but checkpoint export was refused: ${err instanceof Error ? err.message : String(err)}`,
-              conversationRef: turnResult.conversationRef,
-              artifactRefs: turnResult.artifactRefs,
+              summary: `Worker completed turn but checkpoint export was refused: ${err instanceof Error ? err.message : String(err)}\n\n${turnResult.summary}`,
               worktree,
               ...(resource ? { resource } : {}),
               error: 'checkpoint_export_failed',

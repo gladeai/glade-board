@@ -11,7 +11,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { describe, it } from 'node:test'
+import { describe, it, type TestContext } from 'node:test'
 import { promisify } from 'node:util'
 import { parseSchema } from '@gladeai/glade-board-protocol/board'
 import {
@@ -24,6 +24,7 @@ import { createBoardCoordinator } from '../src/coordinator.ts'
 import { createAgentDelegationExecutor } from '../src/executor.ts'
 import {
   formatAssignmentPrompt,
+  loadWarmWorktreeState,
   verifyColdStartPredecessor,
   verifyNativeWarmPredecessor,
 } from '../src/predecessor.ts'
@@ -60,7 +61,8 @@ async function createSampleRepo(dir: string): Promise<string> {
 async function makeFakeClaudeBinary(dir: string): Promise<string> {
   const scriptPath = join(dir, 'fake-glade-worker.mjs')
   const body = [
-    `import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'`,
+    `import { randomBytes } from 'node:crypto'`,
+    `import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'`,
     `import { join } from 'node:path'`,
     `const args = process.argv.slice(2)`,
     `const val = (flag) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1] }`,
@@ -73,11 +75,17 @@ async function makeFakeClaudeBinary(dir: string): Promise<string> {
     `writeFileSync(join(runDir, 'invoked.json'), JSON.stringify({ cwd, resumeFrom: resumeFrom ?? null, prompt }), 'utf8')`,
     `if (prompt.includes('EDIT_ROUND_1')) {`,
     `  writeFileSync(join(cwd, 'hello.txt'), 'line 1\\nround 1 edit\\n', 'utf8')`,
+    `} else if (prompt.includes('ADD_SCREENSHOT')) {`,
+    `  writeFileSync(join(cwd, 'preview.png'), randomBytes(4400000))`,
+    `  writeFileSync(join(cwd, 'notes.txt'), 'keep these edits')`,
+    `} else if (prompt.includes('REMOVE_SCREENSHOT')) {`,
+    `  rmSync(join(cwd, 'preview.png'))`,
     `} else if (prompt.includes('EDIT_ROUND_2')) {`,
     `  const prev = readFileSync(join(cwd, 'hello.txt'), 'utf8')`,
     `  writeFileSync(join(cwd, 'hello.txt'), prev + 'round 2 edit\\n', 'utf8')`,
     `}`,
-    `writeFileSync(join(runDir, 'final.txt'), 'Done in ' + cwd + (resumeFrom ? ' (warm)' : ' (cold)'), 'utf8')`,
+    `const reply = prompt.includes('ADD_SCREENSHOT') ? 'The preview shows a missing label.' : 'Done in ' + cwd`,
+    `writeFileSync(join(runDir, 'final.txt'), reply + (resumeFrom ? ' (warm)' : ' (cold)'), 'utf8')`,
     `process.stdout.write('ok\\n')`,
   ].join('\n')
   if (process.platform === 'win32') {
@@ -235,22 +243,18 @@ describe('RFC 0009 Slice 2: explicit cold-start disposition & warm worktree reus
     assert.equal(badCold.code, 'contradictory_cold_start_ref')
   })
 
-  it('runs warm Round 2 in the exact retained worktree, detects drift/reaped worktrees fail-closed, and runs explicit --cold / cross-machine Round 3 cleanly', async (t) => {
+  async function firstRound(t: TestContext) {
     const srv = await httpBoard(t)
     const root = await mkdtemp(join(tmpdir(), 'glade-slice2-e2e-'))
     t.after(() => rm(root, { recursive: true, force: true }))
 
     const repoA = join(root, 'repo-machine-a')
-    const repoB = join(root, 'repo-machine-b')
     const gladeA = join(root, 'glade-a')
-    const gladeB = join(root, 'glade-b')
     const runsA = join(gladeA, 'runs')
-    const runsB = join(gladeB, 'runs')
     const configPath = join(root, 'targets.toml')
     const fakeBin = await makeFakeClaudeBinary(root)
 
     const originOid = await createSampleRepo(repoA)
-    await execFile('git', ['-c', 'core.autocrlf=false', 'clone', repoA, repoB])
 
     await writeFile(
       configPath,
@@ -331,10 +335,171 @@ describe('RFC 0009 Slice 2: explicit cold-start disposition & warm worktree reus
       'line 1\nround 1 edit\n',
     )
 
-    // 2. Warm Round 2 (same machine, default warm_resume) reuses EXACT same worktreeDir!
-    const r2Review = await coordinator.review({
+    return {
+      root,
+      repoA,
+      runsA,
+      target,
+      fakeBin,
+      executorA,
+      coordinator,
+      srv,
       threadId: delegated.threadId,
       verdictMessageId: r1Outcome.verdictMessageId,
+      r1WorktreeDir,
+    }
+  }
+
+  it('keeps a refused tree local, rejects external drift, then exports a pruned warm follow-up against the prior checkpoint', async (t) => {
+    const {
+      coordinator,
+      srv,
+      executorA,
+      runsA,
+      threadId,
+      verdictMessageId,
+      r1WorktreeDir,
+    } = await firstRound(t)
+    async function oversizedRound(threadId: string, verdictMessageId: string) {
+      const edit = await coordinator.review({
+        threadId,
+        verdictMessageId,
+        decision: 'needs_followup',
+        notes: 'Add a preview',
+        followUpSummary: 'ADD_SCREENSHOT',
+      })
+      assert.equal(edit.status, 'continued')
+      const failed = await runWorkerTask({
+        board: srv.handle,
+        taskId: edit.nextThreadId,
+        executor: executorA,
+      })
+      assert.equal(failed.status, 'verdict_posted')
+      assert.ok(failed.verdictMessageId)
+      const raw = await srv.handle.readThread(edit.nextThreadId)
+      const view = readCollaborationThread(raw)
+      const verdict = view.verdicts.at(-1)!.data
+      assert.equal(verdict.outcome, 'failed')
+      assert.equal(verdict.error, 'checkpoint_export_failed')
+      assert.equal(verdict.hasWrittenReply, true)
+      assert.equal(verdict.checkpoint, undefined)
+      const message = raw.replies.find((m) => m.id === failed.verdictMessageId)!
+      assert.match(message.text, /exceeds v1 4 MB attachment limit/)
+      assert.match(message.text, /preview\.png/)
+      assert.ok(
+        view.verdicts
+          .at(-1)
+          ?.body?.includes('The preview shows a missing label. (warm)'),
+      )
+      const input = view.assignments.at(-1)!.data.project.inputCheckpoint!
+      const state = await loadWarmWorktreeState(
+        runsA,
+        view.deliveries.at(-1)!.data.conversationRef,
+      )
+      assert.ok(state?.failedExportTreeOid)
+      assert.notEqual(state.failedExportTreeOid, input.treeOid)
+      assert.equal(state.baseOid, input.commitOid)
+      assert.equal(state.treeOid, input.treeOid)
+      assert.ok(!message.text.includes(state.failedExportTreeOid))
+      return {
+        threadId: edit.nextThreadId,
+        verdictMessageId: failed.verdictMessageId,
+        state,
+        input,
+      }
+    }
+    const first = await oversizedRound(threadId, verdictMessageId)
+    const retry = await oversizedRound(first.threadId, first.verdictMessageId)
+    const { input } = first
+    assert.notEqual(
+      first.state.failedExportTreeOid,
+      retry.state.failedExportTreeOid,
+    )
+    assert.equal(retry.state.baseOid, input.commitOid)
+    assert.equal(retry.state.treeOid, input.treeOid)
+
+    const prune = await coordinator.review({
+      threadId: retry.threadId,
+      verdictMessageId: retry.verdictMessageId,
+      decision: 'needs_followup',
+      notes: 'Drop the large asset',
+      followUpSummary: 'REMOVE_SCREENSHOT',
+    })
+    assert.equal(prune.status, 'continued')
+    const followup = readCollaborationThread(
+      await srv.handle.readThread(prune.nextThreadId),
+    )
+    const assignment = followup.assignments.at(-1)!.data
+    const probe = (attemptId: string, project: GladeAssignmentV1['project']) =>
+      executorA.executeTurn({
+        thread: followup,
+        threadId: prune.nextThreadId,
+        attemptId,
+        assignment: { ...assignment, project },
+        readThread: async (id) =>
+          readCollaborationThread(await srv.handle.readThread(id)),
+        signal: new AbortController().signal,
+      })
+    const wrongBase = await probe('att-base-check', {
+      ...assignment.project,
+      inputCheckpoint: { ...input, commitOid: input.baseOid },
+    })
+    assert.equal(wrongBase.kind, 'not_sent')
+    assert.equal(wrongBase.error, 'worktree_drift_detected')
+    const external = join(r1WorktreeDir, 'external.txt')
+    await writeFile(external, 'unexpected edit')
+    const drift = await probe('att-drift-check', assignment.project)
+    assert.equal(drift.kind, 'not_sent')
+    assert.equal(drift.error, 'worktree_drift_detected')
+    await rm(external)
+    const recovered = await runWorkerTask({
+      board: srv.handle,
+      taskId: prune.nextThreadId,
+      executor: executorA,
+    })
+    assert.equal(recovered.status, 'verdict_posted')
+    const after = readCollaborationThread(
+      await srv.handle.readThread(prune.nextThreadId),
+    )
+    const result = after.verdicts.at(-1)!.data
+    assert.equal(result.outcome, 'completed_turn', result.summary)
+    assert.equal(result.checkpoint?.baseOid, input.commitOid)
+    assert.deepEqual(result.checkpoint?.files, ['notes.txt'])
+    const retained = await loadWarmWorktreeState(
+      runsA,
+      after.deliveries.at(-1)!.data.conversationRef,
+    )
+    assert.ok(retained)
+    assert.equal(
+      await realpath(retained.worktreeDir),
+      await realpath(r1WorktreeDir),
+    )
+    assert.equal(retained?.failedExportTreeOid, undefined)
+    assert.equal(retained?.treeOid, result.checkpoint?.treeOid)
+  })
+
+  it('runs warm Round 2 in the exact retained worktree, detects reaped worktrees fail-closed, and runs explicit --cold / cross-machine Round 3 cleanly', async (t) => {
+    const {
+      root,
+      repoA,
+      runsA,
+      target,
+      fakeBin,
+      executorA,
+      coordinator,
+      srv,
+      threadId,
+      verdictMessageId,
+      r1WorktreeDir,
+    } = await firstRound(t)
+    const repoB = join(root, 'repo-machine-b')
+    const gladeB = join(root, 'glade-b')
+    const runsB = join(gladeB, 'runs')
+    await execFile('git', ['-c', 'core.autocrlf=false', 'clone', repoA, repoB])
+    // 2. Warm Round 2 (same machine, default warm_resume) reuses EXACT same worktreeDir!
+    const r2Review = await coordinator.review({
+      threadId,
+      verdictMessageId,
       decision: 'needs_followup',
       notes: 'Add round 2 edit',
       followUpSummary: 'EDIT_ROUND_2 add a second line',

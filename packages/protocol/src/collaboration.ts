@@ -1031,6 +1031,16 @@ export function canDispatchAssignment(
 
 // --- Board-mediated protocol operations (idempotent, fenced, thread-verified) ---
 
+function assignmentHeadline(summary: string): string {
+  const firstLine = summary.trimStart().split(/[\r\n]/, 1)[0] ?? ''
+  // A brief can start with a code fence whose closing line is omitted here.
+  return firstLine
+    .replace(/^(```|~~~)/, '\\$1')
+    .slice(0, 240)
+    .replace(/[\uD800-\uDBFF]$/, '')
+    .trimEnd()
+}
+
 export async function createAssignment(
   board: BoardHandle,
   channel: string,
@@ -1043,7 +1053,7 @@ export async function createAssignment(
   },
 ): Promise<BoardMessage> {
   const valid = await parseSchema(gladeAssignmentV1Schema, assignment)
-  const headline = opts?.headline ?? valid.brief.summary
+  const headline = opts?.headline ?? assignmentHeadline(valid.brief.summary)
   const block = board.block(GLADE_ASSIGNMENT_SCHEMA, valid)
   return board.tasks.create(channel, {
     text: `${headline}\n\n${block}`,
@@ -1566,7 +1576,7 @@ export async function continueOnThread(
     idempotencyKey: `${validReview.assignmentId}:${validReview.verdictMessageId}:review`,
   })
   assertNotCanceling(readCollaborationThread(await board.readThread(threadId)))
-  const headline = opts?.headline ?? validNext.brief.summary
+  const headline = opts?.headline ?? assignmentHeadline(validNext.brief.summary)
   const existingAssignment = existingView.assignments.find(
     (a) => a.data.assignmentId === validNext.assignmentId,
   )
@@ -1720,7 +1730,7 @@ export async function continueInLinkedTask(
 
   const channel = opts?.channel?.trim() || latestBefore.root.channel
   const assignmentMessage = await createAssignment(board, channel, validNext, {
-    headline: opts?.headline ?? validNext.brief.summary,
+    headline: opts?.headline,
     labels: opts?.labels,
     attachments: opts?.attachments,
   })
@@ -1768,6 +1778,7 @@ export interface CollaborationDiagnostic {
     | 'self_review'
     | 'settlement_error'
     | 'cancellation_pending'
+    | 'machine_draining'
     | 'verdict_attachment_error'
   readonly detail: string
 }

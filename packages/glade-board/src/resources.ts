@@ -68,6 +68,8 @@ export interface LocalResourceManifest {
   readonly pinnedCheckpointRef?: string | undefined
   readonly lastBaseOid?: string | undefined
   readonly lastTreeOid?: string | undefined
+  /** Unexported tree observed locally, separate from the pinned checkpoint. */
+  readonly failedExportTreeOid?: string | undefined
   readonly hostHandle: {
     readonly nativeSessionId?: string | undefined
     readonly actionStore?: string | undefined

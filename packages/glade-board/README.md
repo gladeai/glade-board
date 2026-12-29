@@ -96,7 +96,11 @@ glade-board fleet status <threadId>                 # inspect per-machine rollou
 Each connected supervisor polls `delegation/control` and posts transparent
 `noSync` status replies (`seen` / `draining` → `updating` → `restarting`,
 `up_to_date`, or `failed`) on the update thread, draining any in-flight worker
-turns before restarting onto the newly activated version.
+turns before restarting onto the newly activated version. During the drain,
+`board_list_colleagues` continues to show the machine with `status: "draining"`,
+the current and target versions, and active thread IDs and targets. It accepts
+no new claims. `board_inspect` explains the delay for ready delegations pinned
+to that machine while its heartbeat is fresh.
 
 Fleet updates fail closed on every security boundary:
 
