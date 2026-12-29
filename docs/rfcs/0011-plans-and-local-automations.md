@@ -1,14 +1,19 @@
 ---
-stage: proposal
+stage: accepted
 ---
 
 # RFC 0011: Plans and Local Automations
 
 ## Summary
 
-Introduce a typed **Plan substrate** and supervisor-hosted **Local Automations** runtime across `@gladeai/glade-board-protocol`, `@gladeai/glade-board`, `glade-worker`, and Workbench. Instead of scattering recurring agent workflows across brittle per-machine `launchd` plists, ad-hoc cron jobs, local lockfiles, and blanket ambient credentials, `glade-board` separates **standing authorization** (`PlanTemplate`) from **per-run execution** (`Execution Plan`) and **single-use follow-up escalations** (`Proposed Plan`), governed over a new `glade-plan` protocol namespace (`glade-plan.*@1` via [RFC 0004](0004-board-protocols.md)'s `defineProtocol`, keeping `glade@1` and `glade-desktop@1` immutable) and confirmed strictly through [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)'s local-only `control.sock` IPC boundary.
+Introduce a typed **Plan substrate** and supervisor-hosted **Local Automations** runtime across `@gladeai/glade-board-protocol`, `@gladeai/glade-board`, `glade-worker`, and Workbench. Instead of scattering recurring agent workflows across per-machine `launchd` plists, ad-hoc cron jobs, local lockfiles, and ambient host credentials, `glade-board` separates **standing authorization** (`PlanTemplate`) from **per-run execution** (`Execution Plan`) and **single-use follow-up escalations** (`Proposed Plan`). All Plan frames live in a dedicated `glade-plan` protocol namespace (`glade-plan.*@1` via [RFC 0004](0004-board-protocols.md)'s `defineProtocol`, keeping `glade@1` and `glade-desktop@1` immutable), and local confirmation flows strictly through [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)'s mode-`0600` `control.sock` IPC boundary.
 
-Four load-bearing architectural decisions organize the design. First, unattended automations **never pause mid-turn for human-in-the-loop approval** (`interactiveApproval: 'deny'`): when an automation encounters work beyond its standing template, it gathers evidence within baseline scopes, finishes cleanly, and emits a single-use `Proposed Plan` into the human's inbox without widening its standing template. Second, Workbench generalizes its shipped RFC 0008 `DesktopHandoffPanel` into one **Unified Plan Inbox** backed by a pluggable `PlanSource` interface—unifying presentation and correlation (Verified Principal Header, Two-Part Seal, and 4-part `Intent` / `Work` / `Access` / `Enforcement` grammar) while keeping authority strictly with each underlying substrate. Third, execution enforcement uses an honest three-tier union (`host-narrowed` | `browser-origin` | `scb-sandbox`) that labels same-user harness narrowing plainly in Slice 1 and composes with `vercel-labs/guest-sandbox` microVMs and **Sandbox Credential Binding (SCB v0.1)** (`@scb/core`) in Slice 2. Fourth, **Approval** (`glade-plan.decision@1`) is always separate from **Execution** (`glade-plan.execution@1`), with fresh local preflight checks (`effects_changed` fail-closed on drift) and a discriminated `Proposed Plan` execution union (`delegation` in Slice 1, non-LLM `deterministic` actions in Slice 2).
+Four load-bearing architectural decisions organize the design:
+
+- **Non-interactive unattended runs with single-use escalations:** Unattended automations never pause mid-turn for human approval (`interactiveApproval: 'deny'`). When a run encounters work beyond its standing template, it gathers evidence within baseline scopes, finishes cleanly, and emits a single-use `Proposed Plan` without widening its standing template.
+- **Unified presentation and correlation, never unified authority:** Workbench generalizes its local approval inbox behind a pluggable `PlanSource` model and a tiered top-bar **Approvals & Plans tray**, sharing one visual grammar (Verified Principal Header, Two-Part Seal, and 4-part `Intent` / `Work` / `Access` / `Enforcement`) while leaving enforcement, drift preflight, and confirmation strictly with each underlying substrate.
+- **Honest three-tier `Enforcement`:** Every template and proposal declares one variant of `host-narrowed | browser-origin | scb-sandbox`, labeling same-user harness narrowing plainly in Slice 1 and upgrading to `vercel-labs/guest-sandbox` microVMs plus **Sandbox Credential Binding (SCB v0.1)** in Slice 2.
+- **Approval separated from execution:** Local human approval records intent only; fresh local and remote preflight checks run immediately before dispatch (failing closed with `effects_changed` on drift), feeding a discriminated `Proposed Plan` execution union (`delegation` in Slice 1, non-LLM `deterministic` actions in Slice 2).
 
 Today, recurring local agent tasks force a broken choice between unmonitored LaunchAgents with ambient credentials and headless runs that stall invisibly waiting on interactive prompts:
 
@@ -18,14 +23,134 @@ Today, recurring local agent tasks force a broken choice between unmonitored Lau
 # 0 7 * * 1-5 claude -p "$(cat ~/scripts/audit-prompt.txt)" --dangerously-skip-permissions
 ```
 
-After this RFC, automations live as declarative local or repository TOML definitions backed by digest-pinned `PlanTemplate` approvals, deterministic `pre_steps`, lease-fenced `supervisor.ts` scheduling, and single-use `Proposed Plan` escalations:
+After this RFC, automations live as declarative TOML definitions backed by digest-pinned `PlanTemplate` approvals, deterministic `pre_steps`, lease-fenced scheduling, and single-use `Proposed Plan` escalations:
 
 ```toml
-# After: .glade/automations/nightly-dependency-audit.toml (source = "repository")
+# After: .glade/automations/nightly-dependency-audit.toml (digest-pinned, non-interactive)
+schema = 1
+slug = "nightly-dependency-audit"
+project = "acme/web"
+
+[schedule]
+cron = "0 7 * * 1-5"
+timezone = "America/Los_Angeles"
+missed_window = "2h"
+
+[policy]
+interactive_approval = "deny"
+
+[enforcement]
+tier = "host-narrowed"        # Slice 1; upgrades to "scb-sandbox" in Slice 2
+colleague = "work-claude"
+workspace_mode = "worktree"
+
+[access]
+workspace = "worktree-write"
+credentials = []              # Elevated pushes/PRs emit a single-use Proposed Plan
+```
+
+## Motivation
+
+Developers already use coding agents to handle recurring operational and maintenance work: weekday morning briefings, scheduled dependency and lockfile audits, repository hygiene checks, or periodic billing and deployment verification. Yet running those workflows reliably across a workstation fleet today forces operators out of `glade-board` and back into brittle machine-local scripts: macOS `launchd` plists or cron entries, ad-hoc local JSON status files, PID lockfiles, and single-machine status popovers.
+
+That homegrown layer fails on four fronts at once:
+
+1. **No coherent authority boundary.** Unattended runs currently force an untenable binary. Either the script invokes a harness with blanket ambient host credentials and permissive flags (`--dangerously-skip-permissions`, `danger-full-access`, unscoped shell tokens), in which case editing a prompt file or pulling a repository commit silently widens what executes at 7:30 AM, or the script runs under conservative defaults and stalls invisibly mid-turn waiting for an interactive approval prompt when no human is at the keyboard.
+2. **No cross-machine visibility or overlap fencing.** A `launchd` job running on a laptop leaves no durable run ledger on the Board, cannot coordinate with a second workstation running the same schedule, and degrades into stale lockfiles or catch-up storms when a laptop wakes from sleep.
+3. **No structured path from routine observation to elevated action.** Most valuable scheduled jobs are 95% read-only observation and 5% occasional remediation. Today, there is no way for a read-only background run to prepare verified evidence (such as a tested patch in an isolated worktree) and hand a bounded, single-use escalation back to the operator's inbox without permanently widening the scheduled job's standing permissions.
+4. **Fragmented approval surfaces and top-bar alert fatigue.** Operators increasingly juggle authority requests from multiple substrates: local `glade-board` browser grants ([RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)), local automations and follow-up proposals, and external hosted cloud automations. Meanwhile, Workbench's top bar already sits next to a permanently amber `FleetBar` warning count that mixes broken targets with ambient quota and optional launcher probes. Adding a calm Plans attention surface without consolidating approvals and quieting non-actionable fleet noise would bury real consent requests.
+
+Meanwhile, `glade-board` has already built almost every piece of the underlying runtime needed to solve this cleanly. `packages/glade-board/src/supervisor.ts` runs a persistent login supervisor with health probing and `sweepPersistedClaims()`; `packages/glade-board/src/worker.ts` enforces fenced `HeldBoardTask` claim leases; [RFC 0004](0004-board-protocols.md) provides typed, versioned Board protocols (`defineProtocol`) with strict namespace isolation; [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) manages warm-until-settled worktrees and portable checkpoints; [RFC 0010](0010-agent-mcp-session-tools.md) hardens multi-signal delegated-worker fencing; and [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md) already ships the local-only mode-`0600` confirmation socket (`control.sock`), fsynced `DesktopAuditWal`, `checkLocalDesktopConfirmation()`, and Workbench's `DesktopTray.svelte` / `DesktopHandoffPanel.svelte` with its Two-Part Seal and verified-versus-untrusted provenance separation.
+
+What is missing is the **Plan substrate** itself: a first-class separation between standing authorization (`PlanTemplate`), per-run execution (`Execution Plan`), and single-use follow-up escalations (`Proposed Plan`), paired with a supervisor-hosted scheduler and a tiered Workbench Approvals & Plans tray.
+
+### Relationship to Stage 0 idea `plan-board-delegated-approvals`
+
+This RFC builds directly on and **supersedes the Plan provenance and approval-surface portion** of [ideas/plan-board-delegated-approvals.md](ideas/plan-board-delegated-approvals.md). Where that Stage 0 sketch linked an external Plan surface to Board threads via `{ planRef, planDigest }` and inventoried per-host enforcement flags, RFC 0011 promotes the Plan itself into a typed `glade-plan.*` Board protocol with explicit `PlanTemplate` / `Execution Plan` / `Proposed Plan` lifecycles, honest three-tier enforcement, and local-only `control.sock` confirmation. The other half of that Stage 0 idea (ephemeral mid-turn `attention-request` notifications for stalled *interactive* delegated turns) remains cleanly orthogonal and can project into the same tiered tray when promoted separately, while unattended automations under RFC 0011 strictly refuse mid-turn HITL pauses (`interactiveApproval: 'deny'`).
+
+## Guide-Level Explanation
+
+Four conceptual distinctions organize the architecture. Keeping them explicit avoids silent privilege creep, prevents false security claims, and allows local automations, RFC 0008 desktop grants, and external cloud automations to share one human mental model without blurring trust boundaries.
+
+### Standing `PlanTemplate`, per-run `Execution Plan`, and single-use `Proposed Plan`
+
+Inspired by [Vercel's public Plan contract](https://vercel.com/blog/how-vercel-agent-accesses-production-safely), RFC 0011 splits every automated workflow into three distinct artifacts rather than conflating a schedule, its permissions, and its outputs:
+
+1. **Automation and standing `PlanTemplate` (`kind: 'template'`).** An **Automation** is a declarative local or repository TOML file defining triggers (cron, manual, or Slice 3 Board events), deterministic `pre_steps`, and an optional agent or deterministic workload. Local TOML files plus `supervisor.ts` are the authoritative Automation engine; `@vercel/board`'s `automations/*` channels serve strictly as the cross-machine visibility mirror and singleton overlap ledger. Compiling an automation produces an immutable **`PlanTemplate`**: the standing bundle of schedule, budget caps, work, requested `Access`, `Enforcement` tier, and canonical `definitionDigest` authorizing future runs. Templates **never mutate in place** and **never execute directly**. Editing an automation file produces a new `pending` template revision rather than silently rewriting an approved one.
+2. **Per-run `Execution Plan` (`kind: 'execution'`).** Every triggered run spawns a 1:1 **`Execution Plan`** bound to one approved `PlanTemplate` digest and one overlap claim (a singleton Board lock task for coordinated schedules, or a local lockfile for offline single-machine schedules). It records deterministic `pre_steps` outcomes, bounded agent turn results, secret-free enforcement telemetry, and run status (`running` | `ok` | `degraded` | `failed` | `auth_required` | `skipped_overlap`). Ordinary quiet runs stay in the **Automations ledger** (queried via `glade-board plan` CLI and the Board inspector in Slice 1) and never trigger an approval badge.
+3. **Single-use `Proposed Plan` (`kind: 'proposed'`).** Unattended runs execute strictly non-interactively (`interactiveApproval: 'deny'`). **An unattended automation must never pause mid-turn waiting for a human to click Approve.** When a run discovers useful work beyond its standing `PlanTemplate` (such as pushing a branch and opening a PR, applying an incident remediation, or writing to an external service outside baseline scope), it gathers evidence within its standing scopes, checkpoints its worktree, finishes cleanly, and emits a single-use **`Proposed Plan`** into the Approvals & Plans tray. The protocol schema also supports interactive delegated turns (`origin.kind === 'agent'`) emitting the same `Proposed Plan` shape on their delegation thread; Slice 1 ships automated runs (`origin.kind === 'automation'`) as the first producer.
+
+Approving a `Proposed Plan` authorizes **at most one execution** (concurrent or repeated starts fail closed with a conflict error) and **never widens the standing `PlanTemplate`**. Tomorrow morning's scheduled run still executes with the original minimal standing scope.
+
+#### Strict `definitionDigest` pinning in v1
+
+Silent prompt, schedule, budget, or script drift is the primary supply-chain failure mode of recurring automations. If a repository commit modifies `.glade/automations/nightly-dependency-audit.toml` or its referenced prompt to tighten the cron cadence to every minute, raise spend limits, add a `pre_steps` command, or steer the prompt to exfiltrate local files, the next scheduled tick must not execute unreviewed changes under yesterday's approval.
+
+In v1, **every `PlanTemplate` enforces strict `definitionDigest` pinning** covering every field in the normalized definition that can change execution behavior, scope, or cost (the canonical field list is specified in Reference Section 1). Any edit changes `definitionDigest`, moves the template to `pending`, and pauses scheduled ticks until a human explicitly re-approves the new digest over local `control.sock`. By contrast, toggling a schedule's `enabled` state lives in local approval metadata outside `definitionDigest`, so pausing and resuming an already-approved automation never invalidates its approval and never approves a `pending` template.
+
+Local workstations intentionally keep human-only `control.sock` re-approval even for read-only templates in Slice 1. Under `host-narrowed`, a same-user harness still shares OS-user visibility into the host filesystem, so an unreviewed prompt edit on a read-only template is not risk-free until Slice 2's `scb-sandbox` hard containment arrives (see [Future Possibilities](#future-possibilities)).
+
+### Unifying presentation and correlation, never authority
+
+Three distinct UI terms stay strictly separate throughout this RFC and Workbench:
+
+- **Unified Plan Inbox** is the underlying `PlanSource` aggregation model in Workbench that collects pending authority items across local and optional external substrates.
+- **Approvals & Plans tray** is the top-bar floating surface evolved from `DesktopTray.svelte` and `DesktopHandoffPanel.svelte` that renders Unified Plan Inbox items in three non-interleaved urgency tiers (keeping Workbench's workstream radar band `Needs attention` in `SidebarRail.svelte` / `radar.ts` dedicated to delegation threads rather than mixing consent prompts into thread lists).
+- **Automations ledger** is the run history and schedule status for approved automations, surfaced via `glade-board plan` CLI and the Board inspector in Slice 1 (with currently running automations shown in a zero-badge active strip inside the tray, matching how active browser sessions render today).
+
+Inside the **Approvals & Plans tray**, authority items organize into three explicit urgency tiers:
+
+1. **Tier 1 (`live-blocking`) — pinned at top, auto-opens tray:** Active RFC 0008 `browser-origin` sign-in handoffs (`Continue in Chrome`) and live browser permission requests where a running agent is stalled waiting on the operator right now.
+2. **Tier 2 (`pending-plan`) — calm count badge, never auto-opens:** Single-use `Proposed Plan` escalations awaiting Approve/Deny, `auth_required` reconnect prompts, `PlanTemplate` re-approvals after an edit to an already-enabled automation, local `source: 'local'` templates awaiting initial approval, and read-through external cloud plans. Quiet or scheduled future runs never appear in Tier 2.
+3. **Tier 3 (`standing-discovered`) — zero badge, collapsed footer:** Saved standing browser permissions alongside newly discovered dormant repository automations (`.glade/automations/*.toml` under *"Discovered in repos"*). Newly cloned repositories stay completely quiet until the operator opens the footer to inspect and opt in.
+
+Across all three tiers, every authority card renders using the same three visual invariants:
+
+1. **Verified Principal Header:** Visually separates broker-derived facts (automation slug, repository/project, machine, enforcement tier, exact target branch/HEAD or origin, template digest) from untrusted agent prose (rendered inside a visually fenced quote block labeled as an unverified agent note, matching `DesktopHandoffPanel.svelte`'s `req.untrustedAgentReason`).
+2. **Two-Part Seal:** Preserves RFC 0008's compact Authority-versus-Credential visual grammar: an outer **Authority ring** indicating standing, single-use, pending, or active-grant state, and an inner **Credential dot** distinguishing secret-free, local-narrowed, browser-persona, SCB-bound, or external-opaque custody.
+3. **Four-Part Plan Grammar (`Intent` / `Work` / `Access` / `Enforcement`):** Every card answers the same four human review questions in the same order: *why* the plan exists (`Intent`, fenced prose), *what exact actions or diff* it will run (`Work`, verified commands/diffstat/checkpoint), *what scopes and credentials* it touches (`Access`), and *how honestly and strongly* those bounds are enforced (`Enforcement`).
+
+Crucially, **unifying presentation never unifies authority**:
+
+> **Workbench unifies presentation and correlation; each execution substrate remains sole authority for enforcement, drift preflight, and confirmation.**
+
+Local `glade-board` automations, `Proposed Plans`, and RFC 0008 desktop grants confirm exclusively through the local supervisor's mode-`0600` `control.sock`. External cloud substrates, exemplified in Slice 1 by an optional read-only CLI adapter for a hosted Plan-based automations service (`cloud-automations-cli`), plug into Workbench through the `PlanSource` interface as read-through projections. An external card renders in Tier 2 and links out to its own authoritative confirmation surface (the provider's web dashboard or CLI), with **zero cloud token custody in Workbench** and strict archive/privacy isolation (external cards never fabricate Board `SessionRef`s in `radar.ts` and never write frames to `@vercel/board`).
+
+### Honest three-tier `Enforcement` (`host-narrowed` | `browser-origin` | `scb-sandbox`)
+
+Extending RFC 0008's honesty invariant, RFC 0011 refuses to label a same-user CLI wrapper as a hard OS sandbox. Every `PlanTemplate` and `Proposed Plan` declares one variant of a discriminated three-tier `Enforcement` union, and CLI output, Board frames, and Workbench cards render the exact tier transparently:
+
+| Tier | Slice | Mechanism | What It Genuinely Enforces | Honest Boundary |
+| --- | --- | --- | --- | --- |
+| `host-narrowed` | Slice 1 | Host-side harness execution with compiled harness-native allowlists (`claude --tools` / `--allowedTools`, `codex -a never exec --sandbox read-only\|workspace-write`, extended `glade-worker google run` settings), deterministic `pre_steps` with scrubbed ambient tokens, and optional short-lived per-schedule scoped API session tokens when available | Tool and workspace narrowing against ordinary agent mistakes, non-interactive execution (`interactiveApproval: 'deny'`), lease-fenced lifetime, budget/turn caps, and structured audit frames | Explicitly labeled **narrowed, not hard-sandboxed**: `access.network` / `allowedHosts` is declared review intent (not host-enforced L7 egress filtering except where a harness disables network for `network = "none"`), and a same-user shell-capable harness plus repo build files (`package.json`, `.npmrc`, git hooks) still run under the operator's OS account |
+| `browser-origin` | Slice 1 | Composes directly with [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)'s dedicated-profile `browser-origin` standing grants (private-pipe Chrome + CDP `Fetch` origin fence) | Origin-scoped background web observation using named browser personas without stealing focus, terminated deterministically on run exit or lease loss | Unattended runs remain non-interactive: encountering a login/Touch ID wall terminates cleanly as `auth_required` or emits a `Proposed Plan` rather than blocking on a mid-turn handoff unless triggered interactively |
+| `scb-sandbox` | Slice 2 | Hard microVM and network-edge containment backed by `vercel-labs/guest-sandbox` + **Sandbox Credential Binding (SCB v0.1)** (`@scb/core`, `vercel-labs/sandbox-credential-binding`) | `git`, `gh`, `pnpm`/`npm`, untrusted-repo `pre_steps`, and arbitrary CLI scripts run inside an isolated guest VM holding **zero raw secrets** (opaque placeholders substituted at the host egress proxy with `scb.l7_rules`, `scb.companion`, permanent `SCB-09` tombstone revocation, and secret-free `ScbProxyRequestSummary` telemetry) | Hard containment boundary against both prompt injection and arbitrary shell execution inside the guest |
+
+Modeling all three tiers explicitly lets operators adopt local automations immediately in Slice 1 on workflows that need local worktrees or authenticated browser personas, while upgrading security-sensitive or credential-bearing automations to hard `scb-sandbox` isolation in Slice 2 without changing the Plan protocol or Workbench UX.
+
+### Separating Approval from Execution, and the `Proposed Plan` execution union
+
+Clicking **Approve** on a `Proposed Plan` is never the same event as completing the underlying action. Conflating approval and execution hides dispatch errors, makes retries unsafe, and lets a stale approval execute against drifted repository state.
+
+RFC 0011 keeps them strictly distinct:
+
+1. **Approval (`glade-plan.decision@1`):** Recorded locally via `control.sock` + fsynced WAL and mirrored to the owner-only `plans/control` channel, binding `(proposalId, proposalDigest, decision, confirmationSurface, brokerNonce)`. Here **`proposalDigest`** pins the entire `GladePlanProposalV1` presented to the human (including untrusted `intent` and `execution.prompt`), while **`effectsDigest`** pins only the semantic execution payload (`work + access + enforcement + preflight + execution`). Approval records human intent; it never claims the action succeeded.
+2. **Fresh local preflight immediately before dispatch:** After local approval lands and before starting any worker or command, the supervisor runs a fresh preflight against live local and remote state: verifying target branch and `HEAD` OID (including a fresh `git ls-remote origin <branch>` check when a remote branch is configured), `workspace` / `allowed_domains` policy ceilings in `targets.toml`, `effectsDigest` integrity, and credential readiness. If `origin/main` moved or the underlying repository/template drifted while the card waited in the tray, preflight **fails closed with `effects_changed`** and records a refused `glade-plan.execution@1` rather than executing blindly against moved state.
+3. **Execution (`glade-plan.execution@1`) over a discriminated union (`delegation` | `deterministic`):**
+   - **`delegation` (Slice 1):** Dispatches a single-use, lease-fenced `glade-board` worker turn with the newly approved `Access` and `Enforcement` envelope. If approved within RFC 0009's `24h` warm worktree window, execution reuses the pinned worktree directly; if approved later (within the `7d` proposal TTL), it cold-hydrates from the portable Git checkpoint bundle.
+   - **`deterministic` (Slice 2):** Executes a declared non-LLM action step (for example, an exact `git push`, `gh pr create` / `gh pr merge`, or scoped HTTP call inside `scb-sandbox` or a verified local runner) with **zero second LLM turn**, honoring the principle that the same Plan approval and enforcement runtime works identically with or without an LLM in the loop.
+
+### Walking through `nightly-dependency-audit`
+
+To see how every piece fits together across quiet days, escalations, drift, and operational faults, trace a concrete automation: `nightly-dependency-audit` on `acme/web`, scheduled at `0 7 * * 1-5` (`America/Los_Angeles`) with `missed_window = "2h"`.
+
+```toml
+# .glade/automations/nightly-dependency-audit.toml (source = "repository")
 schema = 1
 slug = "nightly-dependency-audit"
 project = "acme/web"
 title = "Nightly dependency audit"
+coordination = "board"        # "board" (fleet singleton lock) | "local" (single-machine lockfile)
 
 [schedule]
 cron = "0 7 * * 1-5"
@@ -40,11 +165,11 @@ max_budget_usd = 1.50
 [enforcement]
 tier = "host-narrowed"        # Slice 1; upgrades cleanly to "scb-sandbox" in Slice 2
 colleague = "work-claude"
-workspace_mode = "worktree"   # retains warm RFC 0009 checkout for Proposed Plan handoff
+workspace_mode = "worktree"   # pins warm RFC 0009 checkout for 24h when emitting a Proposed Plan
 
 [access]
 workspace = "worktree-write"
-network = "read-only-egress"
+network = "read-only-egress"  # declared intent in Slice 1; proxy-enforced in Slice 2
 allowed_hosts = ["github.com", "registry.npmjs.org"]
 credentials = []
 
@@ -63,124 +188,27 @@ prompt_file = ".glade/automations/nightly-dependency-audit.md"
 can_propose_plans = true
 ```
 
-```ts
-// When the 7:00 AM run finds a critical CVE requiring a PR and remote push (beyond its
-// worktree-only, zero-credential template), it prepares the verified patch in its isolated
-// worktree, finishes cleanly (`ok`), and emits a single-use Proposed Plan into the inbox:
-//
-//   Intent:      [fenced agent prose] "Upgrade foo@2.1.4 -> 2.1.5 to remediate CVE-2026-XXXX"
-//   Work:        verified diffstat + RFC 0009 worktree checkpoint + target origin/main @ 9f4c12a
-//   Access:      contents:write, pull_requests:write on acme/web (single-use; template unchanged)
-//   Enforcement: host-narrowed (Slice 1) | scb-sandbox (Slice 2), fresh HEAD/digest preflight on approve
-//
-// Local confirmation over mode-0600 control.sock (never via glade-board mcp):
-//   $ glade-board plan approve prop-01J... --surface cli-local
-```
-
-## Motivation
-
-Developers already use coding agents to handle recurring operational and maintenance work: weekday morning briefings, scheduled dependency and lockfile audits, repository hygiene checks, or periodic billing and deployment verification. Yet running those workflows reliably across a workstation fleet today forces operators out of `glade-board` and back into brittle machine-local scripts—macOS `launchd` plists or cron entries, ad-hoc local JSON status files, PID lockfiles, and `localMac`-only UI popovers.
-
-That homegrown layer fails on four fronts at once:
-
-1. **No coherent authority boundary.** Unattended runs currently force an untenable binary. Either the script invokes a harness with blanket ambient host credentials and YOLO flags (`--dangerously-skip-permissions`, `danger-full-access`, unscoped shell tokens)—in which case editing a prompt file or pulling a repository commit silently widens what executes at 7:30 AM—or the script runs under conservative defaults and stalls invisibly mid-turn waiting for an interactive approval prompt when no human is at the keyboard.
-2. **No cross-machine visibility or overlap fencing.** A `launchd` job running on a laptop leaves no durable run ledger on the Board, cannot coordinate with a second workstation running the same schedule, and degrades into stale lockfiles or catch-up storms when a laptop wakes from sleep.
-3. **No structured path from routine observation to elevated action.** Most valuable scheduled jobs are 95% read-only observation and 5% occasional remediation. Today, there is no way for a read-only background run to prepare verified evidence (such as a tested patch in an isolated worktree) and hand a bounded, single-use escalation back to the human's main inbox without permanently widening the scheduled job's standing permissions.
-4. **Fragmented approval surfaces.** Operators increasingly juggle authority requests from multiple substrates: local `glade-board` browser grants ([RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)), local automations and delegated follow-ups, and external hosted cloud automations. Without a shared Plan presentation grammar and pluggable read-through model, every substrate invents its own disconnected modal, CLI, and security vocabulary.
-
-Meanwhile, `glade-board` has already built almost every piece of the underlying runtime needed to solve this cleanly. `packages/glade-board/src/supervisor.ts` runs a persistent login supervisor with health probing and `sweepPersistedClaims()`; `packages/glade-board/src/worker.ts` enforces fenced `HeldBoardTask` claim leases; [RFC 0004](0004-board-protocols.md) provides typed, versioned Board protocols (`defineProtocol`) with strict namespace isolation; [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) manages warm-until-settled worktrees and portable checkpoints; [RFC 0010](0010-agent-mcp-session-tools.md) hardens multi-signal delegated-worker fencing; and [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md) already ships the local-only mode-`0600` confirmation socket (`control.sock`), fsynced `DesktopAuditWal`, `checkLocalDesktopConfirmation()`, and Workbench's `DesktopHandoffPanel.svelte` with its Two-Part Seal and verified-versus-untrusted provenance separation.
-
-What is missing is the **Plan substrate** itself: a first-class separation between standing authorization (`PlanTemplate`), per-run execution (`Execution Plan`), and single-use follow-up escalations (`Proposed Plan`), paired with a supervisor-hosted scheduler and a unified Workbench inbox.
-
-### Relationship to Stage 0 idea `plan-board-delegated-approvals`
-
-This RFC builds directly on and **supersedes the Plan provenance and approval-surface portion** of [ideas/plan-board-delegated-approvals.md](ideas/plan-board-delegated-approvals.md). Where that Stage 0 sketch linked an external Plan surface to Board threads via `{ planRef, planDigest }` and inventoried per-host enforcement flags, RFC 0011 promotes the Plan itself into a typed `glade-plan.*` Board protocol with explicit `PlanTemplate` / `Execution Plan` / `Proposed Plan` lifecycles, honest three-tier enforcement, and local-only `control.sock` confirmation. The other half of that Stage 0 idea—ephemeral mid-turn `attention-request` notifications for stalled *interactive* delegated turns—remains cleanly orthogonal and can project into the exact same Unified Plan Inbox when promoted separately, while unattended automations under RFC 0011 strictly refuse mid-turn HITL pauses (`interactiveApproval: 'deny'`).
-
-## Guide-Level Explanation
-
-Four conceptual distinctions organize the architecture. Keeping them explicit avoids silent privilege creep, prevents false security claims, and allows local automations, RFC 0008 desktop grants, and external cloud automations to share one human mental model without blurring trust boundaries.
-
-### Standing `PlanTemplate`, per-run `Execution Plan`, and single-use `Proposed Plan`
-
-Inspired by [Vercel's public Plan contract](https://vercel.com/blog/how-vercel-agent-accesses-production-safely), RFC 0011 splits every automated workflow into three distinct artifacts rather than conflating a schedule, its permissions, and its outputs:
-
-1. **Automation and standing `PlanTemplate` (`kind: 'template'`).** An **Automation** is a declarative local or repository TOML file defining triggers (cron, manual, or Slice 3 Board events), deterministic `pre_steps`, and an optional agent or deterministic workload. Local TOML files plus `supervisor.ts` are the authoritative Automation engine; `@vercel/board`'s `automations/*` channels serve strictly as the cross-machine visibility mirror and singleton overlap ledger. Compiling an automation produces an immutable **`PlanTemplate`**: the standing bundle of schedule, budget caps, work, requested `Access`, `Enforcement` tier, and canonical `definitionDigest` authorizing future runs. Templates **never mutate in place** and **never execute directly**. Editing an automation file produces a new `pending` template revision rather than silently rewriting an approved one.
-2. **Per-run `Execution Plan` (`kind: 'execution'`).** Every triggered run spawns a 1:1 **`Execution Plan`** bound to one approved `PlanTemplate` digest and one overlap claim (a singleton Board lock task for multi-machine schedules, or a local lockfile for offline single-machine schedules). It records deterministic `pre_steps` outcomes, bounded agent turn results, secret-free enforcement telemetry, and run status (`running` | `ok` | `degraded` | `failed` | `auth_required` | `skipped_overlap`). Ordinary quiet runs stay in the Automations ledger and never clutter the operator's `Needs attention` inbox.
-3. **Single-use `Proposed Plan` (`kind: 'proposed'`).** Unattended runs execute strictly non-interactively (`interactiveApproval: 'deny'`). **An unattended automation must never pause mid-turn waiting for a human to click Approve.** When a run discovers useful work beyond its standing `PlanTemplate`—such as pushing a branch and opening a PR, applying an incident remediation, or writing to an external service outside baseline scope—it gathers as much evidence as it can within its standing scopes, checkpoints its worktree, finishes cleanly, and emits a single-use **`Proposed Plan`** into the unified Plan inbox. Interactive delegated turns (`origin.kind === 'agent'`) can also emit the exact same `Proposed Plan` artifact when proposing an elevated follow-up action for human review.
-
-Approving a `Proposed Plan` authorizes **at most one execution** (concurrent or repeated starts fail closed with a conflict error) and **never widens the standing `PlanTemplate`**. Tomorrow morning's scheduled run still executes with the original minimal standing scope.
-
-#### Strict `definitionDigest` pinning in v1
-
-Silent prompt, schedule, budget, or script drift is the primary supply-chain failure mode of recurring automations: if a repository commit modifies `.glade/automations/nightly-dependency-audit.toml` or its referenced prompt—changing the cron cadence to every minute, raising `max_budget_usd`, adding a `pre_steps` command, or steering the prompt to exfiltrate local files—the next scheduled tick must not execute unreviewed changes under yesterday's approval.
-
-In v1, **every `PlanTemplate` enforces strict `definitionDigest` pinning** covering the entire normalized definition: `schedule` (`cron`, `timezone`, `missed_window`), `[policy]` turn and budget caps, `pre_steps`, `access`, `enforcement`, and the exact bytes of `prompt_file` / inline `prompt`. Any edit changes `definitionDigest`, moves the template to `pending`, and pauses scheduled ticks until a human explicitly re-approves the new digest over local `control.sock`. Enabling or disabling a schedule is strictly a scheduling toggle and **never** approves a `pending` template.
-
-Local workstations intentionally keep human-only `control.sock` re-approval even for read-only templates in Slice 1: under `host-narrowed`, a same-user harness still shares OS-user visibility into the host filesystem, so an unreviewed prompt edit on a read-only template is not risk-free until Slice 2's `scb-sandbox` hard containment arrives (see [Future Possibilities](#future-possibilities)).
-
-### Unifying presentation and correlation, never authority
-
-Operators should not have to check three separate panels to see what wants their approval right now. Workbench generalizes its shipped RFC 0008 `DesktopHandoffPanel.svelte` into one **Unified Plan Inbox** where every pending authority item—a `PlanTemplate` approval, a single-use `Proposed Plan`, a live RFC 0008 `browser-origin` expand/handoff request, or an external read-through automation card—renders using the same three visual invariants:
-
-1. **Verified Principal Header:** Visually separates broker-derived facts (automation slug, repository/project, machine, enforcement tier, exact target branch/HEAD or origin, template digest) from untrusted agent prose (rendered inside a visually fenced quote block labeled as an unverified agent note, exactly as `DesktopHandoffPanel.svelte` already does for `req.untrustedAgentReason`).
-2. **Two-Part Seal:** Preserves RFC 0008's compact Authority-versus-Credential visual grammar—an outer **Authority ring** indicating standing vs. single-use vs. pending approval state, and an inner **Credential dot** distinguishing secret-free / local-only / browser-persona / SCB-bound credential custody.
-3. **Four-Part Plan Grammar (`Intent` / `Work` / `Access` / `Enforcement`):** Every card answers the same four human review questions in the same order: *why* the plan exists (`Intent`, fenced prose), *what exact actions or diff* it will run (`Work`, verified commands/diffstat/checkpoint), *what scopes and credentials* it touches (`Access`), and *how honestly and strongly* those bounds are enforced (`Enforcement`).
-
-Crucially, **unifying presentation never unifies authority**:
-
-> **Workbench unifies presentation and correlation; each execution substrate remains sole authority for enforcement, drift preflight, and confirmation.**
-
-Local `glade-board` automations, `Proposed Plans`, and RFC 0008 desktop grants confirm exclusively through the local supervisor's mode-`0600` `control.sock`. External cloud substrates—exemplified in Slice 1 by an optional read-only CLI adapter for a hosted Plan-based automations service, such as `cloud-automations-cli`—plug into Workbench through a clean TypeScript **`PlanSource`** interface as read-through projections. An external `PlanSource` card renders side-by-side in the unified inbox and links out to its own authoritative confirmation surface (for example, the provider's web dashboard or CLI), with **zero cloud token custody in Workbench** and strict archive/privacy isolation (external cards never fabricate Board `SessionRef`s in `radar.ts` and never write frames to `@vercel/board`).
-
-### Honest three-tier `Enforcement` (`host-narrowed` | `browser-origin` | `scb-sandbox`)
-
-Extending RFC 0008's honesty invariant, RFC 0011 refuses to label a same-user CLI wrapper as a hard OS sandbox. Every `PlanTemplate` and `Proposed Plan` declares one variant of a discriminated three-tier `Enforcement` union, and CLI output, Board frames, and Workbench cards render the exact tier transparently:
-
-| Tier | Slice | Mechanism | What It Genuinely Enforces | Honest Boundary |
-| --- | --- | --- | --- | --- |
-| `host-narrowed` | Slice 1 | Host-side harness execution with compiled harness-native allowlists (`claude --tools` / `--allowedTools`, `codex -a never exec --sandbox read-only\|workspace-write`, extended `glade-worker google run` settings), deterministic `pre_steps` with scrubbed ambient tokens, and optional short-lived per-schedule scoped API session tokens when available | Tool and workspace narrowing against ordinary agent mistakes, non-interactive execution (`interactiveApproval: 'deny'`), lease-fenced lifetime, budget/turn caps, and structured audit frames | Explicitly labeled **narrowed, not hard-sandboxed**: a same-user shell-capable harness and repo-controlled build files (`package.json`, `.npmrc`, git hooks) still execute under the operator's OS account |
-| `browser-origin` | Slice 1 | Composes directly with [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)'s dedicated-profile `browser-origin` standing grants (private-pipe Chrome + CDP `Fetch` origin fence) | Origin-scoped background web observation using named browser personas without stealing focus, terminated deterministically on run exit or lease loss | Unattended runs remain non-interactive: encountering a login/Touch ID wall terminates cleanly as `auth_required` or emits a `Proposed Plan` rather than blocking on a mid-turn handoff unless triggered interactively |
-| `scb-sandbox` | Slice 2 | Hard microVM and network-edge containment backed by `vercel-labs/guest-sandbox` + **Sandbox Credential Binding (SCB v0.1)** (`@scb/core`, `vercel-labs/sandbox-credential-binding`) | `git`, `gh`, `pnpm`/`npm`, untrusted-repo `pre_steps`, and arbitrary CLI scripts run inside an isolated guest VM holding **zero raw secrets**—only opaque placeholders substituted at the host egress proxy with L7 rules (`scb.l7_rules`), conditional companion headers (`scb.companion`), permanent `SCB-09` tombstone revocation, and secret-free `ScbProxyRequestSummary` telemetry | Hard containment boundary against both prompt injection and arbitrary shell execution inside the guest |
-
-Modeling all three tiers explicitly lets operators adopt local automations immediately in Slice 1 on workflows that need local worktrees or authenticated browser personas, while upgrading security-sensitive or credential-bearing automations to hard `scb-sandbox` isolation in Slice 2 without changing the Plan protocol or Workbench UX.
-
-### Separating Approval from Execution, and the `Proposed Plan` execution union
-
-Clicking **Approve** on a `Proposed Plan` is never the same event as completing the underlying action. Conflating approval and execution hides dispatch errors, makes retries unsafe, and lets a stale approval execute against drifted repository state.
-
-RFC 0011 keeps them strictly distinct:
-
-1. **Approval (`glade-plan.decision@1`):** Recorded locally via `control.sock` + fsynced WAL and mirrored to the owner-only `plans/control` channel, binding `(proposalId, proposalDigest, decision, confirmationSurface, brokerNonce)`. Here **`proposalDigest`** pins the entire `GladePlanProposalV1` presented to the human (including untrusted `intent` and `execution.prompt`), while **`effectsDigest`** pins only the semantic execution payload (`work + access + enforcement + preflight + execution`). Approval records human intent; it never claims the action succeeded.
-2. **Fresh local preflight immediately before dispatch:** After local approval lands—and before starting any worker or command—the supervisor runs a fresh preflight against live local and remote state: verifying target branch and `HEAD` OID (including a fresh `git ls-remote origin <branch>` check when a remote branch is configured), `workspace` / `allowed_domains` policy ceilings in `targets.toml`, `effectsDigest` integrity, and credential readiness. If `origin/main` moved or the underlying repository/template drifted while the card waited in the inbox, preflight **fails closed with `effects_changed`** and records a refused `glade-plan.execution@1` rather than executing blindly against moved state.
-3. **Execution (`glade-plan.execution@1`) over a discriminated union (`delegation` | `deterministic`):**
-   - **`delegation` (Slice 1):** Dispatches a single-use, lease-fenced `glade-board` worker turn with the newly approved `Access` and `Enforcement` envelope. When the preceding automation run produced a warm [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) worktree still pinned in `transfer_pending` (default `24h` TTL) or within post-consumption grace (`60m`), execution reuses it cleanly; if reaped, it cold-starts from the portable Git checkpoint.
-   - **`deterministic` (Slice 2):** Executes a declared non-LLM action step (for example, an exact `git push`, `gh pr create` / `gh pr merge`, or scoped HTTP call inside `scb-sandbox` or a verified local runner) with **zero second LLM turn**—honoring the principle that the same Plan approval and enforcement runtime works identically with or without an LLM in the loop.
-
-### Walking through `nightly-dependency-audit`
-
-To see how every piece fits together across quiet days, escalations, drift, and operational faults, trace a concrete automation—`nightly-dependency-audit` on `acme/web`, scheduled at `0 7 * * 1-5` (`America/Los_Angeles`) with `missed_window = "2h"`.
-
 ```mermaid
 sequenceDiagram
     participant S as Supervisor Scheduler (supervisor.ts)
     participant W as Worker / Pre-Steps (worktree)
     participant Board as Board (automations/* + plans/control)
-    participant UI as Unified Plan Inbox (Workbench / CLI)
+    participant UI as Approvals & Plans Tray (Workbench / CLI)
 
-    Note over S,Board: Approved PlanTemplate (worktree-write, read-only-egress, zero credentials)
+    Note over S,Board: Approved PlanTemplate (worktree-write, zero credentials)
     S->>Board: Claim singleton overlap task + glade-plan.trigger@1
     S->>W: Run deterministic pre_steps (git fetch, pnpm audit --json)
     alt No actionable CVEs (ordinary quiet weekday)
         W-->>S: exit 0 (short-circuit; zero LLM tokens spent)
         S->>Board: glade-plan.run@1 (status: "ok")
-        Note over UI: Stays quietly in Automations ledger (not Needs attention)
+        Note over UI: Stays quietly in Automations ledger (zero tray badge)
     else Critical CVE found
         S->>W: Launch bounded non-interactive turn (interactiveApproval: "deny")
         W->>W: Investigate CVE, test lockfile upgrade in RFC 0009 worktree
-        W-->>S: Candidate proposal file + worktree checkpoint
+        W-->>S: proposal-candidate.json + worktree checkpoint
         S->>S: Verify diffstat/HEAD, compute effectsDigest + proposalDigest, mint brokerNonce
         S->>Board: glade-plan.run@1 (status: "ok") + glade-plan.proposal@1 (mirror)
-        S-->>UI: Unified Inbox card (Verified Header + Two-Part Seal + 4-part Plan + fenced prompt)
+        S-->>UI: Tier 2 tray card (Verified Header + Two-Part Seal + 4-part Plan + fenced prompt)
 
         Note over UI: Human reviews at 8:15 AM and clicks Approve locally
         UI->>S: Local IPC over control.sock { proposalId, proposalDigest, brokerNonce }
@@ -199,30 +227,30 @@ sequenceDiagram
 
 #### 1. Ordinary quiet run
 
-At 7:00 AM Tuesday, `supervisor.ts`'s DST-aware cron loop fires `nightly-dependency-audit`, acquires the automation's singleton overlap claim on `automations/nightly-dependency-audit`, and runs its deterministic `pre_steps`: `git fetch origin main` followed by `pnpm audit --json` (permitted by `network = "read-only-egress"` to `github.com` and `registry.npmjs.org`, with ambient cloud/git/package tokens scrubbed from the subprocess environment). Because `pnpm audit` exits `0` and `skip_agent_if_exit_zero = true`, the supervisor skips the LLM turn entirely, records `glade-plan.step@1` and `glade-plan.run@1` (`status: 'ok'`), and releases the overlap claim. Zero tokens are spent, and the quiet success stays in the Automations ledger without touching `Needs attention`.
+At 7:00 AM Tuesday, `supervisor.ts`'s DST-aware cron loop fires `nightly-dependency-audit`, acquires the automation's singleton overlap claim on `automations/nightly-dependency-audit`, and runs its deterministic `pre_steps`: `git fetch origin main` followed by `pnpm audit --json` with ambient cloud, git, and package tokens scrubbed from the subprocess environment (under Slice 1 `host-narrowed`, `network = "read-only-egress"` and `allowed_hosts` are recorded as declared review intent and enforced at the proxy boundary in Slice 2 `scb-sandbox`). Because `pnpm audit` exits `0` and `skip_agent_if_exit_zero = true`, the supervisor skips the LLM turn entirely, disposes the temporary worktree immediately, records `glade-plan.step@1` and `glade-plan.run@1` (`status: 'ok'`), and releases the overlap claim. Zero tokens are spent, and the quiet success stays in the Automations ledger with zero tray badge noise.
 
 #### 2. Escalation via a single-use `Proposed Plan`
 
-At 7:00 AM Wednesday, `pnpm audit --json` flags a critical CVE in a transitive dependency. The standing `PlanTemplate` grants isolated local worktree edits (`workspace = "worktree-write"`) and read-only registry/fetch access (`network = "read-only-egress"`, `credentials = []`), so the bounded non-interactive agent turn investigates the advisory in an isolated [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) worktree, verifies the minimal lockfile upgrade and test suite locally, and prepares a clean patch. Pushing a branch and opening a pull request requires `contents:write` and `pull_requests:write`—authority the standing template intentionally lacks.
+At 7:00 AM Wednesday, `pnpm audit --json` flags a critical CVE in a transitive dependency. The standing `PlanTemplate` grants isolated local worktree edits (`workspace = "worktree-write"`) with zero credentials (`credentials = []`), so the bounded non-interactive agent turn investigates the advisory in an isolated [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) worktree, verifies the minimal lockfile upgrade and test suite locally, and prepares a clean patch. Pushing a branch and opening a pull request requires `contents:write` and `pull_requests:write`, authority the standing template intentionally lacks.
 
-Rather than pausing mid-turn for approval or silently failing, the run writes a structured candidate proposal file in its run directory and finishes `ok`. `supervisor.ts` independently verifies the worktree diffstat, checkpoint bundle, and `origin/main` base OID (`9f4c12a`), computes `effectsDigest` and `proposalDigest`, stores the pending proposal locally (minting `brokerNonce`), pins the warm worktree, and mirrors `glade-plan.proposal@1` to the Board. When the developer opens Workbench at 8:15 AM, a single card sits in `Needs attention` with a Verified Principal Header (`nightly-dependency-audit · acme/web · mac:dev-laptop`), Two-Part Seal, fenced agent `Intent` and `execution.prompt`, verified diffstat and base commit `9f4c12a` in `Work`, elevated `contents:write` + `pull_requests:write` in `Access`, and `host-narrowed` (Slice 1) / `scb-sandbox` (Slice 2) in `Enforcement`. Clicking **Approve** validates over local `control.sock`, runs fresh preflight, executes the single-use `Proposed Plan` once to push the branch and open the PR, and leaves `nightly-dependency-audit`'s standing `PlanTemplate` strictly scoped to local worktree preparation with zero credentials.
+Rather than pausing mid-turn for approval or silently failing, the run writes `proposal-candidate.json` in its run directory and finishes `ok`. `supervisor.ts` independently verifies the worktree diffstat, checkpoint bundle, and `origin/main` base OID (`9f4c12a`), computes `effectsDigest` and `proposalDigest`, stores the pending proposal locally (minting `brokerNonce`), pins the warm worktree for 24 hours, and mirrors `glade-plan.proposal@1` to the Board. When the developer opens Workbench at 8:15 AM, a single Tier 2 card sits in the Approvals & Plans tray with a Verified Principal Header (`nightly-dependency-audit · acme/web · mac:dev-laptop`), Two-Part Seal, fenced agent `Intent` and `execution.prompt`, verified diffstat and base commit `9f4c12a` in `Work`, elevated `contents:write` + `pull_requests:write` in `Access`, and `host-narrowed` (Slice 1) / `scb-sandbox` (Slice 2) in `Enforcement`. Clicking **Approve** validates over local `control.sock`, runs fresh preflight, executes the single-use `Proposed Plan` once to push the branch and open the PR, and leaves `nightly-dependency-audit`'s standing `PlanTemplate` strictly scoped to local worktree preparation with zero credentials.
 
 #### 3. Tricky edge cases: definition edits and `HEAD` drift
 
 Two real-world mutations test the safety boundary immediately:
 
-- **Editing the automation definition in git:** Suppose a teammate merges a PR editing `.glade/automations/nightly-dependency-audit.toml` (or its prompt file) to add a credential binding, tweak the cron schedule, raise `max_budget_usd`, or add a `pre_steps` command. On the next supervisor scan, the file's canonical `definitionDigest` no longer matches the locally approved digest: the template transitions to `pending`, future 7:00 AM ticks pause automatically, and a single re-approval card appears in Workbench showing the exact diff before any unreviewed change runs on the developer's machine.
-- **Target branch drift before approval:** Suppose `origin/main` advances from `9f4c12a` to `b81e04d` between 7:04 AM (when the `Proposed Plan` was emitted) and 8:15 AM (when the human clicks Approve). The broker records the human's decision (`glade-plan.decision@1`), runs fresh local preflight (including `git ls-remote origin main`), detects that `expectedHeadOid !== actualHeadOid`, and **fails closed** with `glade-plan.execution@1` (`status: 'refused'`, `errorCode: 'effects_changed'`) rather than pushing or rebasing blindly against moved upstream state.
+- **Editing the automation definition in git:** Suppose a teammate merges a PR editing `.glade/automations/nightly-dependency-audit.toml` or its prompt file. On the next supervisor scan, the canonical `definitionDigest` no longer matches the locally approved digest: the template transitions to `pending`, future 7:00 AM ticks pause automatically, and because this template was previously approved and enabled, a single Tier 2 re-approval card appears in the Approvals & Plans tray showing the exact diff before any unreviewed change runs.
+- **Target branch drift before approval:** Suppose `origin/main` advances from `9f4c12a` to `b81e04d` while the `Proposed Plan` waits in the tray (whether for an hour or over a weekend). The broker records the human's decision (`glade-plan.decision@1`), runs fresh local preflight (including `git ls-remote origin main`), detects that `expectedHeadOid !== actualHeadOid`, and **fails closed** with `glade-plan.execution@1` (`status: 'refused'`, `errorCode: 'effects_changed'`) rather than pushing or rebasing blindly against moved upstream state.
 
 #### 4. Operational failure modes
 
 Five mundane operational hazards are designed into the contract from day one rather than patched later:
 
-- **Expired credentials (`auth_required`):** If a Slice 1 `browser-origin` persona or Slice 2 SCB credential binding has an expired OAuth token or session, the run terminates cleanly as first-class `status: 'auth_required'` with an exact reconnect command (never disguised as a generic crash or stalled prompt) and surfaces once in `Needs attention`.
-- **Laptop sleep and dark-wake:** If the developer's laptop sleeps through 7:00 AM and wakes at 8:15 AM (within `missed_window = "2h"`), `supervisor.ts` observes macOS dark-wake / wake transitions and fires **once** with zero catch-up storm across missed days. If the laptop wakes at 10:30 AM (outside `missed_window`), the missed 7:00 AM tick is recorded as cleanly skipped.
+- **Expired credentials (`auth_required`):** If a Slice 1 `browser-origin` persona or Slice 2 SCB credential binding has an expired OAuth token or session, the run terminates cleanly as first-class `status: 'auth_required'` with an exact reconnect command (never disguised as a generic crash or stalled prompt) and collapses to a single updating Tier 2 card per `(automationSlug, authScope)`.
+- **Laptop sleep and dark-wake:** If the developer's laptop sleeps through 7:00 AM and wakes at 8:15 AM (within `missed_window = "2h"`), `supervisor.ts` observes macOS wake transitions and fires **once** with zero catch-up storm across missed days. If the laptop wakes at 10:30 AM (outside `missed_window`), the missed 7:00 AM tick is recorded as cleanly skipped.
 - **Overlap locking across manual and scheduled triggers:** If the developer clicks **Run now** while the 7:00 AM run still holds the automation's singleton overlap claim, the overlapping trigger fails closed as `skipped_overlap` rather than spawning two concurrent worktrees against the same schedule. Crash recovery via `sweepAutomationClaims()` reconciles orphaned claims cleanly on restart.
 - **Runaway background spend or tool loops:** Per-automation `max_turns`, `max_budget_usd`, machine-level `UsageGate` caps, and repeated-tool-call circuit breakers terminate runaway background runs as `degraded` or `failed` before they burn through daily token budgets overnight.
-- **Recursive automation spawning:** Automated runs cannot create, modify, enable, or approve automations, `PlanTemplates`, or `Proposed Plans`—enforced structurally via `origin.kind === 'automation'`, [RFC 0010](0010-agent-mcp-session-tools.md)'s multi-signal worker fencing, and omitting Plan approval from `glade-board mcp`.
+- **Recursive automation spawning:** Automated runs cannot create, modify, enable, or approve automations, `PlanTemplates`, or `Proposed Plans`, enforced structurally via `origin.kind === 'automation'`, [RFC 0010](0010-agent-mcp-session-tools.md)'s multi-signal worker fencing, and omitting Plan approval from `glade-board mcp`.
 
 ## Reference-Level Explanation
 
@@ -255,13 +283,13 @@ export interface AutomationCapabilities {
 
 #### Canonical digest and standing approval persistence
 
-Automation TOML files use standard `snake_case` keys (`missed_window`, `workspace_mode`, `max_budget_usd`, `pre_steps`), which the supervisor normalizes to `camelCase` protocol fields (`missedWindow`, `workspaceMode`, `maxBudgetUsd`, `preSteps`) before hashing and wire serialization.
+Automation TOML files use standard `snake_case` keys (`missed_window`, `workspace_mode`, `max_budget_usd`, `pre_steps`, `coordination`), which the supervisor normalizes to `camelCase` protocol fields (`missedWindow`, `workspaceMode`, `maxBudgetUsd`, `preSteps`, `coordination`) before hashing and wire serialization. The optional top-level `coordination` field (`'local' | 'board'`) defaults to `'local'` for `source = 'local'` automations and `'board'` for `source = 'repository'` automations (a single-machine user may set `coordination = "local"` explicitly on a repo automation to run offline via a local lockfile).
 
-The supervisor computes one canonical SHA-256 hex **`definitionDigest`** using JSON Canonicalization Scheme (JCS, `RFC 8785`) over the entire normalized automation definition: `schema`, `slug`, `project`, `schedule` (`cron`, `timezone`, `missedWindow`, trigger kind), `policy` (`interactiveApproval`, `maxTurns`, `maxBudgetUsd`, local `UsageGate` overrides), `preSteps`, `access`, `enforcement`, and the exact bytes of `prompt_file` / inline `prompt`. In v1, every `PlanTemplate` enforces strict `definitionDigest` pinning—any change to cadence, spend limits, commands, scopes, or prompt text invalidates the standing approval and moves the template to `pending`.
+The supervisor computes one canonical SHA-256 hex **`definitionDigest`** using JSON Canonicalization Scheme (JCS, `RFC 8785`) over the entire normalized automation definition: `schema`, `slug`, `project`, `coordination`, `schedule` (`cron`, `timezone`, `missedWindow`, trigger kind), `policy` (`interactiveApproval`, `maxTurns`, `maxBudgetUsd`, local `UsageGate` overrides), `preSteps`, `access`, `enforcement`, and `agent` (`canProposePlans` plus the exact bytes of `prompt_file` / inline `prompt`). Any change to those fields invalidates the standing approval and moves the template to `pending`.
 
-Standing `PlanTemplate` approvals are persisted **strictly on the local machine** using the exact trust pattern shipped in [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md) (`addDesktopStandingGrantViaWorker` invoking `glade-worker config desktop-allow --json` in `crates/glade-worker/src/config.rs`): on verified local confirmation over `control.sock`, the broker calls an atomic `glade-worker config plan-approve --json` write persisting `{ templateId, slug, source, approvedDigest, approvedAt, approvedBySurface }` in mode-`0600` **`<configDir>/plan-approvals.json`** (sibling to `targets.toml` under `~/.config/agent-delegation/` or `%APPDATA%\agent-delegation\`, keeping human-edited `targets.toml` free of churning SHA-256 digests).
+Standing `PlanTemplate` approvals and local schedule toggles are persisted **strictly on the local machine** using the exact trust pattern shipped in [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md) (`addDesktopStandingGrantViaWorker` invoking `glade-worker config desktop-allow --json` in `crates/glade-worker/src/config.rs`). On verified local confirmation over `control.sock`, the broker calls an atomic `glade-worker config plan-approve --json` write persisting `{ templateId, slug, source, enabled, approvedDigest, approvedAt, approvedBySurface, approvalSeq }` in mode-`0600` **`<configDir>/plan-approvals.json`** (sibling to `targets.toml` under `~/.config/agent-delegation/` or `%APPDATA%\agent-delegation\`). Keeping `enabled` in `plan-approvals.json` outside `definitionDigest` guarantees that pausing and resuming an already-approved automation never invalidates its digest approval and never approves a `pending` template.
 
-The Board channels `automations/registry` and `plans/control` are **strictly write-only visibility and audit mirrors**—never read as local execution authority. Only local `control.sock` confirmations and the machine-local mode-`0600` `plan-approvals.json` store authorize execution on a workstation.
+The Board channels `automations/registry` and `plans/control` are **strictly write-only visibility and audit mirrors**, never read as local execution authority. Only local `control.sock` confirmations and the machine-local mode-`0600` `plan-approvals.json` store authorize execution on a workstation.
 
 ### 2. Typed `glade-plan.*` protocol and channel isolation
 
@@ -269,36 +297,40 @@ Plan and automation wire frames live in a dedicated [RFC 0004](0004-board-protoc
 
 #### Backward compatibility with `glade@1` and `glade-desktop@1`
 
-Because `reduceProtocolThread()` (`packages/protocol/src/protocol.ts`) filters blocks strictly by `${protocol.name}.`, placing all Plan frames under `glade-plan.*@1` keeps both `glade@1` (`packages/protocol/src/collaboration.ts`) and `glade-desktop@1` (`packages/protocol/src/desktop.ts`) **100% immutable**. Older coordinators and workers ignore `glade-plan.*` frames cleanly—never emitting `unknown_frame` or marking `round.malformed = true`—and `glade.assignment@1`'s existing `origin.kind` enum (`'human' | 'agent'`) stays untouched.
+Because `reduceProtocolThread()` (`packages/protocol/src/protocol.ts`) filters blocks strictly by `${protocol.name}.`, placing all Plan frames under `glade-plan.*@1` keeps both `glade@1` (`packages/protocol/src/collaboration.ts`) and `glade-desktop@1` (`packages/protocol/src/desktop.ts`) **100% immutable**. Older coordinators and workers ignore `glade-plan.*` frames cleanly (never emitting `unknown_frame` or marking `round.malformed = true`), and `glade.assignment@1`'s existing `origin.kind` enum (`'human' | 'agent'`) stays untouched.
 
 #### Channel isolation
 
 | Channel | Visibility / Writer Authority | Purpose |
 | --- | --- | --- |
-| `automations/registry` | Owner-only (`isOwnerRecord()` + `requirePerson: true`); written by local supervisors | Write-only cross-machine visibility mirror of local/repository automation definitions, current `PlanTemplate` digests, approval status, and next scheduled tick per machine (never read as local execution authority) |
+| `automations/registry` | Owner-only (`isOwnerRecord()` + `requirePerson: true`); written by local supervisors | Write-only cross-machine visibility mirror of local/repository automation definitions, current `PlanTemplate` digests, approval/enabled status, and next scheduled tick per machine (never read as local execution authority) |
 | `automations/<slug>` | Owner + claimed automation worker profile (`board.as(profile)`) | Per-automation run ledger (`trigger`, `step`, `run`, `proposal`, `execution` frames) and singleton overlap lock task |
 | `plans/control` | Owner-only (`isOwnerRecord()` + `requirePerson: true`); single-writer local broker (mirroring `desktop/control`) | Write-only audit log for local `PlanTemplate` approvals/revocations and single-use `Proposed Plan` decisions (never read as local execution authority) |
 
 #### Frame table
 
-All seven frames carry `noSync: true` and deterministic idempotency keys:
+All seven frames carry `noSync: true` and transition-safe deterministic idempotency keys:
 
 | Schema | Channel | Posted By | `noSync` | Idempotency Key | Authoritative Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `glade-plan.template@1` | `automations/registry` | Local supervisor (owner credential) | `true` | `template:<machineId>:<slug>:<definitionDigest>` | Immutable `PlanTemplate` snapshot (`pending` \| `approved` \| `superseded` \| `revoked`), `definitionDigest`, `Access`, `Enforcement`, and `capabilities`. |
-| `glade-plan.trigger@1` | `automations/<slug>` | Local supervisor | `true` | `trigger:<slug>:<triggerKey>` | Trigger record (`cron` \| `manual` \| `board`), scheduled instant, missed-window disposition, and `origin.kind === 'automation'`. |
+| `glade-plan.template@1` | `automations/registry` | Local supervisor (owner credential) | `true` | `template:<machineId>:<slug>:<definitionDigest>:<state>:<seq>` | Immutable `PlanTemplate` state transition (`pending` \| `approved` \| `superseded` \| `revoked`), `definitionDigest`, `enabled`, schedule summary, `Access`, `Enforcement`, and `capabilities`. Monotonic `<seq>` ensures `pending -> approved -> revoked -> approved` transitions on the same digest never collide. |
+| `glade-plan.trigger@1` | `automations/<slug>` | Local supervisor | `true` | `trigger:<slug>:<triggerKey>` | Trigger record (`cron` \| `manual` \| `board`), where canonical `triggerKey` is `cron:<isoScheduledInstant>` (deduplicating wake and multi-machine ticks) or `manual:<runId>`, plus `missedWindowDisposition` and `origin.kind === 'automation'`. |
 | `glade-plan.step@1` | `automations/<slug>` | Claimed supervisor / worker | `true` | `step:<runId>:<stepId>` | Outcome of a deterministic `pre_steps` command or bounded agent turn (exit code, duration, redacted summary, artifact refs). |
-| `glade-plan.run@1` | `automations/<slug>` | Local supervisor | `true` | `run:<runId>:<phase>` | 1:1 `Execution Plan` status (`running` \| `ok` \| `degraded` \| `failed` \| `auth_required` \| `skipped_overlap`), usage totals, optional `reconnectCommand`, and secret-free SCB telemetry summary. |
-| `glade-plan.proposal@1` | `automations/<slug>` (and linked delegation thread if applicable) | Local supervisor mirror (broker-verified) | `true` | `proposal:<runId>:<proposalId>` | Single-use `Proposed Plan` mirror with 4-part grammar (`intent`, `work`, `access`, `enforcement`), `effectsDigest`, preflight expectations, and discriminated `execution` spec. |
+| `glade-plan.run@1` | `automations/<slug>` | Local supervisor | `true` | `run:<runId>:<phase>` | 1:1 `Execution Plan` lifecycle (`phase: 'started' | 'completed'`), status (`running` \| `ok` \| `degraded` \| `failed` \| `auth_required` \| `skipped_overlap`), `authScope`, `reconnectCommand`, usage totals, and secret-free SCB telemetry summary. |
+| `glade-plan.proposal@1` | `automations/<slug>` (or delegation thread only when `origin.kind === 'agent'`) | Local supervisor mirror (broker-verified) | `true` | `proposal:<runId>:<proposalId>` | Single-use `Proposed Plan` mirror with 4-part grammar (`intent`, `work`, `access`, `enforcement`), `effectsDigest`, preflight expectations, and discriminated `execution` spec. |
 | `glade-plan.decision@1` | `plans/control` | Local broker (owner credential, from verified `control.sock` IPC) | `true` | `<targetId>:decision:<brokerNonce>` | Single-use, digest-bound human decision (`approved` \| `denied` \| `revoked`) for either a `PlanTemplate` (`definitionDigest`) or a `Proposed Plan` (`proposalDigest`), recording `confirmationSurface`. |
-| `glade-plan.execution@1` | `automations/<slug>` (and sibling on delegation thread for `delegation`) | Local supervisor | `true` | `exec:<proposalId>:1` | At-most-once execution record (`dispatched` \| `succeeded` \| `failed` \| `refused`), typed `errorCode` (`effects_changed` \| `policy_denied` \| `proposal_expired` \| `already_executed`), and resulting delegation `threadId` or deterministic output refs. |
+| `glade-plan.execution@1` | `automations/<slug>` (and sibling on delegation thread for `delegation`; delegation thread only when `origin.kind === 'agent'`) | Local supervisor | `true` | `exec:<proposalId>:1:<phase>` | At-most-once execution record (`phase: 'dispatched' | 'terminal'`, keeping `:1` as the single-use attempt guard), status (`dispatched` \| `succeeded` \| `failed` \| `refused`), typed `errorCode`, and resulting delegation `threadId` or deterministic output refs. |
 
 #### Core TypeScript payload contracts
 
 ```ts
+import type { GladeCheckpointRef } from './collaboration.js'
+
 export const GLADE_PLAN_PROTOCOL_NAME = 'glade-plan' as const
 export const PLANS_CONTROL_CHANNEL = 'plans/control' as const
 export const AUTOMATIONS_REGISTRY_CHANNEL = 'automations/registry' as const
+
+export type AutomationCoordination = 'local' | 'board'
 
 export type PlanRunStatus =
   | 'running'
@@ -315,7 +347,7 @@ export type PlanEnforcementSpec =
       readonly workspaceMode: 'none' | 'required' | 'worktree'
       readonly allowedTools?: readonly string[] | undefined
       readonly codexSandbox?: 'read-only' | 'workspace-write' | undefined
-      /** Honest static notice: same-user harness narrowing, not a hard OS sandbox. */
+      /** Honest static notice: same-user harness narrowing, not a hard OS sandbox or host L7 firewall. */
       readonly narrowingNotice: string
     }
   | {
@@ -340,6 +372,7 @@ export type PlanEnforcementSpec =
 
 export interface PlanAccessSpec {
   readonly workspace: 'none' | 'read-only' | 'worktree-write' | 'repo-write'
+  /** Under Slice 1 `host-narrowed`, declared review intent (enforced at egress proxy in Slice 2 `scb-sandbox`). */
   readonly network: 'none' | 'read-only-egress' | 'scoped-egress'
   readonly allowedHosts?: readonly string[] | undefined
   readonly credentials: readonly string[]
@@ -361,11 +394,11 @@ export interface PlanPreflightExpectation {
 export type ProposedPlanExecution =
   | {
       readonly kind: 'delegation'
-      readonly colleague: string
-      readonly project: string
-      readonly workspaceMode: 'worktree' | 'required' | 'none'
+      /** Target colleague and workspaceMode are inherited from `enforcement` when `tier === 'host-narrowed'`, or declared explicitly for non-host-narrowed tiers (supervisor rejects mismatches). */
+      readonly colleague?: string | undefined
+      readonly workspaceMode?: 'worktree' | 'required' | 'none' | undefined
       readonly warmResourceId?: string | undefined
-      readonly inputCheckpointAttachmentId?: string | undefined
+      readonly inputCheckpoint?: GladeCheckpointRef | undefined
       /** Untrusted agent-authored instructions; UI MUST render visibly fenced before Approve. */
       readonly prompt: string
     }
@@ -381,19 +414,77 @@ export interface GladePlanTemplateV1 {
   readonly templateId: string
   readonly machineId: string
   readonly slug: string
+  readonly title: string
   readonly project: string
   readonly source: AutomationSource
+  readonly coordination: AutomationCoordination
+  readonly enabled: boolean
   readonly state: 'pending' | 'approved' | 'superseded' | 'revoked'
-  /** SHA-256 hex (JCS RFC 8785) covering schedule, policy caps, pre_steps, access, enforcement, and prompt bytes. */
+  readonly stateSeq: number
+  /** SHA-256 hex (JCS RFC 8785) over normalized definition (excluding local `enabled` toggle). */
   readonly definitionDigest: string
+  readonly scheduleSummary: string
+  readonly nextScheduledAt?: string | undefined
   readonly access: PlanAccessSpec
   readonly enforcement: PlanEnforcementSpec
   readonly capabilities: AutomationCapabilities
   readonly updatedAt: string
 }
 
+export interface GladePlanTriggerV1 {
+  readonly runId: string
+  readonly templateId: string
+  readonly slug: string
+  readonly machineId: string
+  readonly triggerKind: 'cron' | 'manual' | 'board'
+  readonly triggerKey: string
+  readonly scheduledAt?: string | undefined
+  readonly missedWindowDisposition?: 'on-time' | 'coalesced-wake' | 'skipped-outside-window' | undefined
+  readonly origin: { readonly kind: 'automation'; readonly surface?: 'cli-local' | 'workbench-local' | 'scheduler' | undefined }
+  readonly triggeredAt: string
+}
+
+export interface GladePlanStepV1 {
+  readonly runId: string
+  readonly stepId: string
+  readonly kind: 'pre-step' | 'agent-turn'
+  readonly exitCode?: number | undefined
+  readonly durationMs: number
+  readonly skippedAgent?: boolean | undefined
+  readonly summary: string
+  readonly artifacts?: readonly string[] | undefined
+  readonly completedAt: string
+}
+
+export interface GladePlanRunV1 {
+  readonly runId: string
+  readonly templateId: string
+  readonly definitionDigest: string
+  readonly slug: string
+  readonly machineId: string
+  readonly phase: 'started' | 'completed'
+  readonly status: PlanRunStatus
+  readonly authScope?: string | undefined
+  readonly reconnectCommand?: string | undefined
+  readonly usage?: {
+    readonly turns?: number | undefined
+    readonly costUsd?: number | undefined
+    readonly inputTokens?: number | undefined
+    readonly outputTokens?: number | undefined
+  } | undefined
+  readonly scbSummary?: {
+    readonly totalRequests: number
+    readonly matchedGrantIds: readonly string[]
+    readonly hosts: readonly string[]
+    readonly rejectedCount: number
+  } | undefined
+  readonly recordedAt: string
+}
+
 export interface GladePlanProposalV1 {
   readonly proposalId: string
+  readonly machineId: string
+  readonly project: string
   readonly origin: {
     readonly kind: 'automation' | 'agent'
     readonly automationSlug?: string | undefined
@@ -411,7 +502,7 @@ export interface GladePlanProposalV1 {
     readonly summary: string
     readonly diffstat?: string | undefined
     readonly files?: readonly string[] | undefined
-    readonly checkpointRef?: string | undefined
+    readonly checkpoint?: GladeCheckpointRef | undefined
   }
   readonly access: PlanAccessSpec
   readonly enforcement: PlanEnforcementSpec
@@ -444,6 +535,7 @@ export interface GladePlanExecutionV1 {
   readonly proposalId: string
   readonly decisionMessageId: string
   readonly effectsDigest: string
+  readonly phase: 'dispatched' | 'terminal'
   readonly status: 'dispatched' | 'succeeded' | 'failed' | 'refused'
   readonly errorCode?: PlanExecutionRefusalCode | undefined
   readonly delegationThreadId?: string | undefined
@@ -454,53 +546,81 @@ export interface GladePlanExecutionV1 {
 
 #### Agent-to-broker `Proposed Plan` submission, single-use guard, and anti-recursion
 
-1. **Broker-verified submission boundary:** A finished automation run never mints its own `Proposed Plan` directly onto the local confirmation inbox or via raw Board messages. Instead, the run writes a structured candidate file (`proposal-candidate.json`) inside its isolated run directory (`runs/<runId>/`) containing its untrusted `intent`, requested `access`, and candidate `execution` payload. At turn completion, `supervisor.ts` parses and validates that candidate against local policy ceilings, **independently computes** broker-verified `work` (`diffstat`, `files`, `checkpointRef`), `preflight` (`expectedHeadOid` from local + remote refs), `effectsDigest`, and `proposalDigest` (SHA-256 JCS of the full finalized `GladePlanProposalV1`), stores the pending proposal in local broker state (minting an in-memory `brokerNonce`), and mirrors `glade-plan.proposal@1` to Board. The local broker **never** mints a `brokerNonce` or populates the local approval inbox from raw `glade-plan.proposal@1` frames read off `@vercel/board`.
-2. **At-most-once `Proposed Plan` execution:** The local broker maintains a durable mode-`0600` execution-claim ledger keyed by `proposalId` (backed by the fixed idempotency key `exec:<proposalId>:1` on Board). A second or concurrent approval/start for the same `proposalId` fails closed with HTTP `409 proposal_already_executed` (or `409 proposal_in_flight`) and records `errorCode: 'already_executed'`, never dispatching twice.
-3. **Multi-signal anti-recursion enforcement:** Scheduled runs set `GLADE_AUTOMATION_RUN=1` in the worker environment and extend `isDelegatedWorkerEnv()` inside `detectDelegatedWorkerFence()` (`packages/glade-board/src/mcp.ts`)—which already combines three independent signals: **`env`** (`GLADE_DELEGATED_WORKER=1`, `GLADE_DESKTOP_SHIM_SOCKET`, `GLADE_DESKTOP_BROKER_SOCKET`), **`cwd`** (`worktrees/` and `runs/` paths), and **`ancestor`** (process-tree walk for `glade-worker` / `glade-board`). Combined with `origin.kind === 'automation'` on `glade-plan.*` frames and omitting Plan/Template approval from `glade-board mcp`, automated runs cannot mutate or approve automations even under harnesses that strip individual environment variables.
-4. **Human-approved `delegation` provenance:** When a human locally approves a `Proposed Plan` with `execution.kind === 'delegation'`, the supervisor dispatches a standard `glade.assignment@1` stamped with `origin: { kind: 'human', label: 'plan:<proposalId>' }` (preserving `glade.assignment@1`'s existing schema untouched) plus a sibling `glade-plan.execution@1` frame on the same thread linking back to `proposalId` and `decisionMessageId`.
+1. **Broker-verified submission boundary:** A finished automation run never mints its own `Proposed Plan` directly onto the local confirmation inbox or via raw Board messages. Instead, the run writes a structured candidate file (`proposal-candidate.json`) inside its isolated run directory (`runs/<runId>/`) containing its untrusted `intent`, requested `access`, and candidate `execution` payload. At turn completion, `supervisor.ts` parses and validates that candidate against local policy ceilings, **independently computes** broker-verified `work` (`diffstat`, `files`, `checkpoint`), `preflight` (`expectedHeadOid` from local + remote refs), `effectsDigest`, and `proposalDigest` (SHA-256 JCS of the full finalized `GladePlanProposalV1`), stores the pending proposal in local broker state (minting an in-memory `brokerNonce`), and mirrors `glade-plan.proposal@1` to Board. The local broker **never** mints a `brokerNonce` or populates the local approval inbox from raw `glade-plan.proposal@1` frames read off `@vercel/board`.
+2. **At-most-once `Proposed Plan` execution:** The local broker maintains a durable mode-`0600` execution-claim ledger keyed by `proposalId` (paired with `exec:<proposalId>:1:<phase>` on Board). A second or concurrent approval/start for the same `proposalId` fails closed with HTTP `409 proposal_already_executed` (or `409 proposal_in_flight`) and records `errorCode: 'already_executed'`, never dispatching twice.
+3. **Multi-signal anti-recursion enforcement:** Scheduled runs set `GLADE_AUTOMATION_RUN=1` in the worker environment and extend `isDelegatedWorkerEnv()` inside `detectDelegatedWorkerFence()` (`packages/glade-board/src/mcp.ts`), which already combines three independent signals: **`env`** (`GLADE_DELEGATED_WORKER=1`, `GLADE_DESKTOP_SHIM_SOCKET`, `GLADE_DESKTOP_BROKER_SOCKET`), **`cwd`** (`worktrees/` and `runs/` paths), and **`ancestor`** (process-tree walk for `glade-worker` / `glade-board`). Combined with `origin.kind === 'automation'` on `glade-plan.*` frames and omitting Plan/Template approval from `glade-board mcp`, automated runs cannot mutate or approve automations even under harnesses that strip individual environment variables.
+4. **Human-approved `delegation` provenance:** When a human locally approves a `Proposed Plan` with `execution.kind === 'delegation'`, the supervisor dispatches a standard `glade.assignment@1` stamped with `origin: { kind: 'human', label: 'plan:<proposalId>' }` (preserving `glade.assignment@1`'s existing schema untouched) plus sibling `glade-plan.execution@1` frames (`phase: 'dispatched'` and `phase: 'terminal'`) on the same thread linking back to `proposalId` and `decisionMessageId`.
 
 ### 3. Local confirmation IPC plane, routes, and WAL durability
 
 Rather than creating a second local daemon or socket, RFC 0011 extends [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)'s mode-`0600` local confirmation IPC plane (`packages/glade-board/src/desktop-ipc.ts`, `<rootDir>/desktop/control.sock` on Unix and `\\.\pipe\glade-board-desktop-<hash>` on Windows) and fsynced write-ahead audit log pattern (`packages/glade-board/src/desktop-wal.ts`):
 
-1. **Explicit `control.sock` HTTP routes:** Alongside `desktop-ipc.ts`'s existing `GET /v1/health`, `GET /v1/inbox`, `POST /v1/decisions`, and `POST /v1/grants/:id/{revoke,focus}` routes, the broker adds three Plan endpoints over the same mode-`0600` socket:
-   - `GET /v1/plans/inbox` — returns locally pending `PlanTemplate` approvals, locally verified `Proposed Plans` (with in-memory `brokerNonce`), and `auth_required` items.
+1. **Explicit `control.sock` HTTP routes:** Alongside `desktop-ipc.ts`'s existing `GET /v1/health`, `GET /v1/inbox` (extended in Slice 1 to include read-only `standingGrants` from `targets.toml` `[desktop.standing_grants]` so Tier 3 can display standing browser permissions), `POST /v1/decisions`, and `POST /v1/grants/:id/{revoke,focus}` routes, the broker adds three Plan endpoints over the same mode-`0600` socket:
+   - `GET /v1/plans/inbox` — returns locally pending `PlanTemplate` approvals (classified deterministically into Tier 2 vs. Tier 3), locally verified `Proposed Plans` (with in-memory `brokerNonce` and live `hydrationHint`), active automation runs, and deduplicated `auth_required` items.
    - `POST /v1/plans/decisions` — validates `{ targetKind, targetId, targetDigest, decision, confirmationSurface, brokerNonce }` (`definitionDigest` for templates; `proposalDigest` for proposals), fsyncs the local WAL, persists `plan-approvals.json` or runs fresh preflight + dispatch, and enqueues `glade-plan.decision@1`.
    - `POST /v1/plans/run` — triggers an explicit local manual run (`Run now`) for an already-approved automation slug (never bypassing `pending` template approval).
-2. **Shared local-only confirmation surfaces:** `workbench-local` (gated by `checkLocalDesktopConfirmation()` in Workbench's `app/src/lib/server/desktop.ts` plus strict origin enforcement in `app/src/hooks.server.ts`, described in Section 6), loopback-only `inspector-local`, and `cli-local` (`glade-board plan list | inspect | approve | deny | revoke | run`) all talk exclusively to `control.sock`.
+   - `POST /v1/plans/toggle` — pauses or resumes (`enabled: boolean`) an already-approved automation in `plan-approvals.json` without modifying `definitionDigest` or approving a `pending` template.
+2. **Shared local-only confirmation surfaces:** `workbench-local` (gated by `checkLocalDesktopConfirmation()` in Workbench's `app/src/lib/server/desktop.ts` plus strict origin enforcement in `app/src/hooks.server.ts`, described in Section 6), loopback-only `inspector-local`, and `cli-local` (`glade-board plan list | inspect | approve | deny | revoke | pause | resume | run`) all talk exclusively to `control.sock`.
 3. **Local WAL + write-ahead `plans/control` outbox:** Before persisting a template approval (`glade-worker config plan-approve`) or starting a `Proposed Plan` preflight/execution, the broker fsyncs the decision into its mode-`0600` audit WAL (`<rootDir>/plans/audit-wal.jsonl`) and writes `glade-plan.decision@1` to `plans/control` using `<targetId>:decision:<brokerNonce>`. Transient Board network blips flush reliably via the outbox without blocking local offline operation or losing audit records.
 
 ### 4. Supervisor scheduler, overlap locking, and failure-mode controls
 
-Scheduling lives inside `runSupervisedWorkers()` (`packages/glade-board/src/supervisor.ts`) rather than relying on `@vercel/board` timers or per-automation OS cron entries:
+Scheduling lives inside `runSupervisedWorkers()` (`packages/glade-board/src/supervisor.ts`) rather than relying on `@vercel/board` timers or per-automation OS cron entries.
 
-1. **DST-aware IANA cron loop and explicit offline semantics:** Each enabled, locally approved automation evaluates its 5-field cron expression against its declared IANA timezone (`Intl.DateTimeFormat` / IANA TZ rules) using monotonic plus wall-clock drift checks so spring-forward gaps never double-fire and fall-back repeated hours fire exactly once at the first occurrence. Offline execution follows the automation's topology cleanly:
-   - **`source: 'local'` single-machine automations:** Acquire an exclusive machine-local lockfile (`<rootDir>/plans/locks/<slug>.lock`) so they continue firing reliably while the laptop is offline, flushing `glade-plan.*` ledger frames once Board connectivity returns.
-   - **Multi-machine / fleet automations:** Require acquiring the singleton overlap task on `@vercel/board` and **fail closed** when Board is unreachable rather than risking two disconnected peers running the same fleet schedule simultaneously.
-2. **macOS dark-wake awareness and `missed_window`:** On macOS, the supervisor listens for system sleep/wake notifications (`IOPMrootDomain` power-state transitions) and wall-clock jumps. On wake, each automation checks its `missed_window` setting (default `"skip"`; optional duration such as `"2h"`): if one or more ticks elapsed while asleep and the most recent scheduled tick falls inside `missed_window`, the supervisor fires **at most one** coalesced run (zero catch-up storm). If outside `missed_window`, it records a clean skipped trigger without waking the harness.
-3. **Singleton overlap lock task and dedicated `sweepAutomationClaims()`:** For Board-coordinated schedules, each automation slug owns one **singleton lock task** on `automations/<slug>` claimed as a fenced `HeldBoardTask` for the duration of a run and released on exit, persisted in a dedicated automation claim store (`<rootDir>/plans/claims/`). If a scheduled or manual trigger arrives while that singleton task is already claimed (locally or on a peer machine), the supervisor records `glade-plan.run@1` (`status: 'skipped_overlap'`) immediately and does not launch a second run. On supervisor startup after a crash, a dedicated **`sweepAutomationClaims()`** reducer over `glade-plan.*@1` frames—explicitly separate from `worker.ts`'s `glade@1` `sweepPersistedClaims()`—reconciles orphaned lock claims without replaying uncertain runs (`replay: 'never'`).
-4. **Deterministic `pre_steps` with extended environment sanitization:** `pre_steps` run sequentially via `subprocess.ts` inside the materialized workspace/worktree prior to starting any model session. When `skip_agent_if_exit_zero = true` and a check exits `0`, the run completes `ok` with zero LLM invocation. Because `sanitizedEnv()` in `packages/glade-board/src/subprocess.ts` currently strips only LLM API keys (`ANTHROPIC_*`, `OPENAI_*`, `GEMINI_*`, `AGY_LLM_GATEWAY_*`, `GOOGLE_*`, `AGY_ADC_AUTH`), Slice 1 extends `pre_steps` environment sanitization to also scrub ambient cloud, git, and package-registry tokens (`GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `NPM_TOKEN`, `VERCEL_TOKEN`, etc.) unless explicitly configured by an approved credential binding. In Slice 1 `host-narrowed`, repository-controlled build files (`package.json` scripts, `.npmrc`, git hooks) still execute under the local OS user identity—another reason Slice 1 requires explicit local `control.sock` template approval—and untrusted-repo `pre_steps` move inside `scb-sandbox` microVMs in Slice 2.
-5. **Budget, turn, `UsageGate`, and loop circuit breakers:** Machine-level default `UsageGate` caps (daily/weekly spend and token ceilings per automation and globally across all unattended runs) live under `[plans]` in `targets.toml`; per-automation `[policy]` (`max_turns`, `max_budget_usd`) may only tighten—never raise—those machine defaults. A repeated-tool-call loop breaker monitors live tool events; tripping any breaker aborts the child process group cleanly (reusing [RFC 0009](0009-host-session-and-local-resource-lifecycle.md)'s process-group termination), records `degraded` or `failed`, and surfaces in `Needs attention`.
-6. **RFC 0009 warm worktree integration:** When an automation runs with `workspace_mode = "worktree"` and emits a `Proposed Plan`, the supervisor transitions its [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) `resources/` manifest entry into `transfer_pending` (`DEFAULT_TRANSFER_PENDING_TTL_MS = 24h` in `packages/glade-board/src/resources.ts`, distinct from `DEFAULT_CONSUMPTION_GRACE_MS = 60m` for already-consumed `retained` resources) while always uploading a portable Git checkpoint bundle so approvals arriving after `24h` still cold-hydrate seamlessly.
+#### DST-aware IANA cron loop and offline coordination
+
+Each enabled, locally approved automation evaluates its 5-field cron expression against its declared IANA timezone (`Intl.DateTimeFormat` / IANA TZ rules) using monotonic plus wall-clock drift checks so spring-forward gaps never double-fire and fall-back repeated hours fire exactly once at the first occurrence. Offline execution follows the automation's declared `coordination` mode (`'local'` default for `source: 'local'`, `'board'` default for `source: 'repository'` unless overridden):
+
+- **`coordination: 'local'`:** Acquires an exclusive machine-local lockfile (`<rootDir>/plans/locks/<slug>.lock`) so single-machine automations continue firing reliably offline, flushing `glade-plan.*` ledger frames once Board connectivity returns.
+- **`coordination: 'board'`:** Requires acquiring the singleton overlap task on `@vercel/board` and **fails closed** when Board is unreachable rather than risking two disconnected peers running the same fleet schedule simultaneously.
+
+#### macOS dark-wake awareness and `missed_window`
+
+On macOS, the supervisor listens for system sleep/wake notifications (`IOPMrootDomain` power-state transitions) and wall-clock jumps. On wake, each automation checks its `missed_window` setting (default `"skip"`; optional duration such as `"2h"`). If one or more ticks elapsed while asleep and the most recent scheduled tick falls inside `missed_window`, the supervisor fires **at most one** coalesced run (zero catch-up storm). If outside `missed_window`, it records a clean skipped trigger without waking the harness.
+
+#### Singleton overlap lock task and dedicated `sweepAutomationClaims()`
+
+For `coordination: 'board'` schedules, each automation slug owns one **singleton lock task** on `automations/<slug>` claimed as a fenced `HeldBoardTask` for the duration of a run and released on exit, persisted in a dedicated automation claim store (`<rootDir>/plans/claims/`). If a scheduled or manual trigger arrives while that singleton task is already claimed (locally or on a peer machine), the supervisor records `glade-plan.run@1` (`status: 'skipped_overlap'`) immediately and does not launch a second run. On supervisor startup after a crash, a dedicated **`sweepAutomationClaims()`** reducer over `glade-plan.*@1` frames (separate from `worker.ts`'s `glade@1` `sweepPersistedClaims()`) reconciles orphaned lock claims without replaying uncertain runs (`replay: 'never'`).
+
+#### Deterministic `pre_steps` with `sanitizedAutomationEnv()`
+
+`pre_steps` run sequentially via `subprocess.ts` inside the materialized workspace/worktree prior to starting any model session. When `skip_agent_if_exit_zero = true` and a check exits `0`, the run completes `ok` with zero LLM invocation.
+
+In `packages/glade-board/src/subprocess.ts`, the existing `sanitizedEnv()` helper strips LLM provider prefixes (`AGY_LLM_GATEWAY_`, `ANTHROPIC_`, `OPENAI_`, `GEMINI_`), five specific Google auth keys (`GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_GENAI_USE_VERTEXAI`), and `CLAUDE_CODE_USE_{BEDROCK,VERTEX,FOUNDRY}`, and sets `GLADE_ORIGIN_KIND = 'agent'`. Slice 1 introduces a dedicated **`sanitizedAutomationEnv()`** for `pre_steps` that inherits those strips, also scrubs ambient cloud, git, and package-registry tokens (`GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `NPM_TOKEN`, `VERCEL_TOKEN`, etc.) unless explicitly configured by an approved credential binding, and sets `GLADE_AUTOMATION_RUN = '1'` and `GLADE_ORIGIN_KIND = 'automation'` without mutating interactive delegation environments. In Slice 1 `host-narrowed`, repository-controlled build files (`package.json` scripts, `.npmrc`, git hooks) still execute under the local OS user identity; untrusted-repo `pre_steps` move inside `scb-sandbox` microVMs in Slice 2.
+
+#### Budget, turn, `UsageGate`, and loop circuit breakers
+
+Machine-level default `UsageGate` caps (daily/weekly spend and token ceilings per automation and globally across all unattended runs) live under `[plans]` in `targets.toml`; per-automation `[policy]` (`max_turns`, `max_budget_usd`) may only tighten, never raise, those machine defaults. A repeated-tool-call loop breaker monitors live tool events. Tripping any breaker aborts the child process group cleanly (reusing [RFC 0009](0009-host-session-and-local-resource-lifecycle.md)'s process-group termination), records `degraded` or `failed`, and surfaces in the tray.
+
+#### RFC 0009 warm worktree retention (`24h`) versus `Proposed Plan` expiry (`7d`)
+
+Worktree retention depends cleanly on whether the run emitted a `Proposed Plan`:
+
+- **Ordinary runs without a `Proposed Plan`:** Because `automations/<slug>` threads are not delegation threads tracked by `reapResources()`'s `listBoardThreads` sweep, the supervisor disposes temporary automation worktrees immediately on run completion rather than leaving them idle on disk for 24 hours.
+- **Runs emitting a `Proposed Plan`:** The supervisor generalizes `markResourceTransferPending()` (`packages/glade-board/src/resources.ts`, which currently requires `successorAssignmentId: string`) to accept a `pendingProposalId` owner, transitioning the worktree into `transfer_pending` (`DEFAULT_TRANSFER_PENDING_TTL_MS = 24h`) while always uploading a portable Git checkpoint bundle anchored to the verified base commit OID. The `Proposed Plan` itself defaults to a **`7d` expiry TTL** (`expiresAt`). If approved within `24h`, execution reuses the warm worktree immediately; if approved after the warm worktree has been reaped (for example, approving a Friday-night proposal on Monday morning), Workbench renders a broker-computed `hydrationHint` noting checkpoint rehydration and `supervisor.ts` cold-hydrates the bundle into a fresh worktree—still gated by fresh local and remote preflight (`effects_changed` fail-closed on drift).
+
+#### `auth_required` deduplication and backoff
+
+Repeated `auth_required` failures for the same `(automationSlug, authScope)` collapse into a single updating Tier 2 tray item (carrying `authScope`, `failureCount`, and `lastSeenAt`) rather than spawning duplicate cards on consecutive ticks. While an `auth_required` condition remains unresolved, scheduled re-notifications apply bounded backoff (suppressing repeated attention pings while keeping the single reconnect prompt visible) until the operator either re-authenticates and runs manually or dismisses/pauses the automation.
 
 ### 5. Three-tier `Enforcement` lowering and SCB v0.1 integration
 
 #### Slice 1: `host-narrowed` per-harness lowering
 
-`host-narrowed` compiles the `PlanTemplate`'s `Access` and `Enforcement` fields onto grounded flags in `crates/glade-worker/src/` and fails closed if a target harness cannot enforce a requested restriction:
+`host-narrowed` compiles the `PlanTemplate`'s `Access` and `Enforcement` fields onto grounded flags in `crates/glade-worker/src/`. Under Slice 1 `host-narrowed`, `access.network` and `allowedHosts` are **declared review intent for human transparency and Slice 2 portability, not host-enforced L7 egress filtering** (except where a harness such as `codex --sandbox` disables network access outright for `network = "none"`), stated plainly in `narrowingNotice`. Slice 1 fails closed whenever a harness cannot honor the restrictions it *does* claim to enforce: `workspace = "read-only"` on VS Code AHP `autoApprove`, missing non-interactive approval suppression (`interactiveApproval: 'deny'`), an unsupported `google.rs` tool-envelope setting, or missing `sanitizedAutomationEnv()` token scrubbing on `pre_steps`.
 
 | Harness (`glade-worker`) | Grounded Flags Compiled for `host-narrowed` | Non-Interactive Enforcement & Caveats |
 | --- | --- | --- |
 | Claude Code (`claude.rs`, `desktop_mcp.rs`) | `glade-worker claude run` wrapper flag `--background-tasks disabled` (exports `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`), forwarding underlying `claude` CLI flags `--tools`, `--allowedTools`, `--max-turns`, and `--max-budget-usd` | Tool-level allowlist; no OS mount sandbox by itself (labeled honestly as narrowed) |
 | Codex (`codex.rs`) | Top-level `-a never` (`--ask-for-approval never`) + `exec --sandbox read-only \| workspace-write` | Never passes `danger-full-access` for read-only or narrowed templates; fails closed on tool rejection |
-| Antigravity (`google.rs`, `desktop_mcp.rs`) | `agy --sandbox --settings <mode-0600-file>` | Today `crates/glade-worker/src/google.rs` writes only `toolPermission: "request-review"` into `--settings`; Slice 1 extends `glade-worker google run` to compile non-interactive tool-envelope settings (and fails closed whenever an unsupported envelope is requested) |
+| Antigravity (`google.rs`, `desktop_mcp.rs`) | `agy --sandbox --settings <mode-0600-file>` | Today `crates/glade-worker/src/google.rs` writes `toolPermission: "request-review"` into `--settings` and asserts `perm != Some("request-review")` in `read_turn()`; Slice 1 updates both settings generation and `read_turn()`'s `init`-event assertion to compile non-interactive tool envelopes and fail closed on unsupported envelopes |
 | VS Code AHP (`copilotcli`) | `autoApprove` (`default` \| `assisted` \| `autoApprove`) | Because AHP lacks per-path read-only ACLs inside `autoApprove`, strictly read-only `host-narrowed` templates refuse `autoApprove` on AHP and require `claude`, `codex`, `agy`, or Slice 2 `scb-sandbox` |
 
-Where a target supports short-lived per-schedule scoped API session tokens (once upstream APIs stabilize in Slice 3), `host-narrowed` injects the schedule-scoped token rather than an ambient personal key—still retaining the honest `host-narrowed` tier label whenever the harness runs directly on the host OS.
+Where a target supports short-lived per-schedule scoped API session tokens (once upstream APIs stabilize in Slice 3), `host-narrowed` injects the schedule-scoped token rather than an ambient personal key while retaining the honest `host-narrowed` tier label whenever the harness runs directly on the host OS.
 
 #### Slice 1: `browser-origin` composition with RFC 0008
 
-Automations declaring `tier: 'browser-origin'` bind to an explicit standing grant and named browser persona in `targets.toml` under [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)'s private-pipe Chrome + CDP `Fetch` origin fence. Unlike interactive delegations, unattended scheduled runs set `interactiveHandoff: 'deny'`: if the site redirects to an expired SSO login or passkey wall, the broker immediately terminates the run as `status: 'auth_required'` (recording the exact persona and reconnect CLI command) or emits a `Proposed Plan` rather than hanging for 5 minutes waiting on a Touch ID handoff while nobody is at the keyboard. Manually triggered runs (`glade-board plan run <slug> --interactive`) may opt into `interactiveHandoff: 'allow-interactive-only'` to reuse RFC 0008's live handoff flow when the operator is present.
+Automations declaring `tier: 'browser-origin'` bind to an explicit standing grant and named browser persona in `targets.toml` under [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md)'s private-pipe Chrome + CDP `Fetch` origin fence. Unlike interactive delegations, unattended scheduled runs set `interactiveHandoff: 'deny'`: if the site redirects to an expired SSO login or passkey wall, the broker immediately terminates the run as `status: 'auth_required'` (recording the exact persona, `authScope`, and reconnect CLI command) or emits a `Proposed Plan` rather than hanging for 5 minutes waiting on a Touch ID handoff while nobody is at the keyboard. Manually triggered runs (`glade-board plan run <slug> --interactive`) may opt into `interactiveHandoff: 'allow-interactive-only'` to reuse RFC 0008's live handoff flow when the operator is present.
 
 #### Slice 2: `scb-sandbox` (`guest-sandbox` + SCB v0.1)
 
@@ -509,26 +629,58 @@ In Slice 2, `tier: 'scb-sandbox'` upgrades enforcement from labeled host narrowi
 1. **Zero raw secrets in the guest:** The supervisor's `ScbSessionBinder` (`@scb/core`) calls `prepare(grants)` to validate required capabilities (`scb.core`, `scb.l7_rules`, `scb.companion`, `scb.query`, `scb.basic_username`) and renders strictly secret-free guest environment variables and credential files (`guestEnv`, `guestFiles`) containing opaque placeholders. Tools such as `git`, `gh`, `pnpm`/`npm`, untrusted-repo `pre_steps`, and custom CLI scripts run unmodified inside the microVM without ever seeing real bearer tokens or API keys.
 2. **Conditional companion headers (`scb.companion`):** Multi-header APIs (such as `x-vercel-ai-gateway-team`, `OpenAI-Organization`, or `Stripe-Account`) bind via `ScbCredentialDeclaration.companion: true` so the host egress proxy attaches companion headers strictly on requests where a matching placeholder credential in the same grant authenticated.
 3. **Permanent revocation via `SCB-09` tombstones:** On turn completion, lease loss, task cancellation, or human revocation, the binder revokes the active grant set and retains permanent `ScbSessionTombstone` entries so any replayed or lingering placeholder returns `scb_grant_revoked` (`403`) rather than silently falling through.
-4. **Secret-free telemetry in the Plan ledger:** The host proxy emits `ScbProxyRequestSummary` records (`{ action, stage, status, method, host, port, matchedGrantIds, errorCode, durationMs }`—never raw credentials, substituted headers, paths, or query values; currently defined in `@scb/vercel-sandbox-adapter` at `packages/vercel-sandbox-adapter/src/proxy/types.ts` and promoted into `@scb/core` in Slice 2 for native `guest-sandbox` reuse), which the supervisor aggregates into `glade-plan.run@1` and `glade-plan.execution@1` so Workbench can show exactly which hosts and grants an automation touched.
+4. **Secret-free telemetry in the Plan ledger:** The host proxy emits `ScbProxyRequestSummary` records (`{ action, stage, status, method, host, port, matchedGrantIds, errorCode, durationMs }`, never raw credentials, substituted headers, paths, or query values; promoted into `@scb/core` in Slice 2 for native `guest-sandbox` reuse), which the supervisor aggregates into `glade-plan.run@1` and `glade-plan.execution@1` so Workbench can show exactly which hosts and grants an automation touched.
 
-### 6. Pluggable `PlanSource` interface, Workbench security boundary, and Unified Plan Inbox
+### 6. Pluggable `PlanSource` interface, Workbench security boundary, and tiered tray
 
-Workbench generalizes `DesktopHandoffPanel.svelte` and `app/src/lib/server/desktop.ts` behind a pluggable **`PlanSource`** interface so local `glade-board` Plans, shipped RFC 0008 desktop grants, and optional read-only external adapters project into one Unified Plan Inbox:
+Workbench generalizes `DesktopTray.svelte`, `DesktopHandoffPanel.svelte`, and `app/src/lib/server/desktop.ts` behind a pluggable **`PlanSource`** interface so local `glade-board` Plans, shipped RFC 0008 desktop grants, and optional read-only external adapters project into one **Unified Plan Inbox** rendered by the top-bar **Approvals & Plans tray**:
 
 ```ts
 export type PlanAuthorityKind = 'local-control-sock' | 'external-link-out'
+export type PlanAttentionTier = 'live-blocking' | 'pending-plan' | 'standing-discovered'
 
 export interface PlanSealState {
   readonly authority: 'standing' | 'single-use' | 'pending' | 'active-grant'
   readonly credential: 'none' | 'local-narrowed' | 'browser-persona' | 'scb-bound' | 'external-opaque'
 }
 
+export interface PlanLocalDecisionBinding {
+  readonly targetKind: 'template' | 'proposal' | 'desktop-request'
+  readonly targetId: string
+  /** Full canonical digest rendered to the operator (echoed back on decide() to prevent TOCTOU drift). */
+  readonly targetDigest: string
+  readonly brokerNonce: string
+}
+
 export interface PlanInboxItem {
   readonly id: string
   readonly sourceId: string
-  readonly kind: 'template-approval' | 'proposed-plan' | 'desktop-request' | 'auth-required' | 'external-plan'
+  readonly tier: PlanAttentionTier
+  readonly kind:
+    | 'template-approval'
+    | 'proposed-plan'
+    | 'desktop-request'
+    | 'standing-grant'
+    | 'auth-required'
+    | 'external-plan'
   readonly authorityKind: PlanAuthorityKind
   readonly seal: PlanSealState
+  /** Present only for `authorityKind === 'local-control-sock'` actionable items. */
+  readonly localBinding?: PlanLocalDecisionBinding | undefined
+  /** Distinguishes initial repo discovery (Tier 3) from digest drift on an enabled template (Tier 2). */
+  readonly approvalReason?: 'initial-discovery' | 'local-initial' | 'digest-changed' | undefined
+  readonly previousApprovedDigest?: string | undefined
+  /** Broker-computed live worktree vs. checkpoint hydration state (excluded from proposalDigest). */
+  readonly hydrationHint?: {
+    readonly mode: 'warm-worktree' | 'cold-checkpoint' | 'fresh'
+    readonly warmExpiresAt?: string | undefined
+  } | undefined
+  /** Broker-computed deduplication state for `kind === 'auth-required'`. */
+  readonly authStatus?: {
+    readonly authScope: string
+    readonly failureCount: number
+    readonly lastSeenAt: string
+  } | undefined
   /** Broker/source-verified facts (never model-authored). */
   readonly principal: {
     readonly title: string
@@ -562,42 +714,60 @@ export interface PlanSource {
   readonly authorityKind: PlanAuthorityKind
   /** Fetches current inbox items; read-only sources never mutate Board or hold cloud tokens. */
   listPending(signal?: AbortSignal): Promise<readonly PlanInboxItem[]>
-  /** Present only for authoritative local sources (`control.sock`); omitted on read-only external adapters. */
+  /** Present only for authoritative local sources (`control.sock`); echoes rendered digest + brokerNonce. */
   decide?(input: {
     readonly itemId: string
-    readonly decision: 'approved' | 'denied' | 'resumed'
+    readonly binding: PlanLocalDecisionBinding
+    readonly decision: 'approved' | 'denied' | 'revoked' | 'resumed'
+    readonly remember?: { readonly scope: 'origin'; readonly profile: string } | undefined
     readonly notes?: string | undefined
   }): Promise<{ readonly ok: boolean; readonly error?: string | undefined }>
+  /** Optional local manual trigger (`POST /v1/plans/run`) for approved automations. */
+  runNow?(slug: string): Promise<{ readonly ok: boolean; readonly error?: string | undefined }>
 }
 ```
 
-#### Workbench HTTP and rendering invariants
+#### Deterministic Tier 2 vs. Tier 3 classification for `template-approval`
 
-1. **Strict `/api/plans/*` hook boundary (`app/src/hooks.server.ts`):** All mutating Plan routes (`/api/plans/*`) MUST be added directly alongside `/api/desktop/*` and `/api/open/*` in Workbench's single write security hook (`app/src/hooks.server.ts`), enforcing `isReadOnly()` (`403`), `isTrustedLocalOpenOrigin()` (requiring a present, non-null allowlisted `Origin` header—never `Sec-Fetch-Site` alone), `application/json` content-type validation (`415`), and `checkLocalDesktopConfirmation()` loopback checks on the route handlers.
-2. **Visible fenced `execution.prompt` for `delegation` proposals:** For any `Proposed Plan` with `execution.kind === 'delegation'`, Workbench MUST surface `grammar.work.untrustedExecutionPrompt` inside a visibly fenced untrusted-agent block prior to approval so a compromised automation run can never hide malicious instructions behind a benign `intent.summary`.
-3. **Fail-closed `externalConfirmUrl` validation:** Before rendering any external confirmation link, Workbench validates that `externalConfirmUrl` uses the `https:` scheme and matches an explicit, adapter-owned host allowlist (rejecting `javascript:`, `data:`, `http:`, or arbitrary untrusted hosts).
+When `supervisor.ts` builds `/v1/plans/inbox`, every `pending` `PlanTemplate` is assigned its tier deterministically so newly cloned repositories never create inbox spam while edits to active automations always alert the operator:
+
+- **Tier 3 (`standing-discovered`, zero badge):** `source === 'repository'` with **no prior approval record** in `plan-approvals.json` (`approvalReason: 'initial-discovery'`), plus any template explicitly disabled (`enabled: false`) or `revoked` prior to editing.
+- **Tier 2 (`pending-plan`, calm count badge):** Previously approved, currently enabled templates whose `definitionDigest` changed (`approvalReason: 'digest-changed'`, carrying `previousApprovedDigest` for diff inspection), plus `source === 'local'` templates awaiting initial local approval (`approvalReason: 'local-initial'`).
+
+#### Workbench HTTP, tiered-tray, and `FleetBar` invariants
+
+1. **Strict `/api/plans/*` hook boundary (`app/src/hooks.server.ts`):** All mutating Plan routes (`/api/plans/*`) MUST be added directly alongside `/api/desktop/*` and `/api/open/*` in Workbench's single write security hook (`app/src/hooks.server.ts`), enforcing `isReadOnly()` (`403`), `isTrustedLocalOpenOrigin()` (requiring a present, non-null allowlisted `Origin` header, never `Sec-Fetch-Site` alone), `application/json` content-type validation (`415`), and `checkLocalDesktopConfirmation()` loopback checks on the route handlers.
+2. **Tiered tray ordering without interleaving (`DesktopTray.svelte`):** The top-bar tray groups items strictly by `tier` (`live-blocking` → `pending-plan` → `standing-discovered`). Only `live-blocking` items (active RFC 0008 browser handoffs and permission requests) may auto-open the floating tray; `pending-plan` items update a calm numeric badge without stealing focus; active browser sessions and active automation runs appear in a zero-badge status strip; and `standing-discovered` items (saved standing browser permissions from extended `GET /v1/inbox` and dormant `.glade/automations/*.toml` templates under *"Discovered in repos"*) never increment the top-bar badge and stay collapsed until opened. Inline `DesktopHandoffPanel` rendering on `/` remains optional/deferred for Slice 1 so Workbench's thread radar (`Needs attention` in `SidebarRail.svelte` / `radar.ts`) stays focused on delegations.
+3. **`FleetBar.svelte` warning-badge hygiene:** To prevent top-bar alert fatigue next to the new Tier 2 Plans count badge, Slice 1 aligns `OpenProbeDiagnostic` with `SessionProviderDiagnostic` by adding `badgeCounted: boolean` (`config_invalid`, `storage_unreadable`, `storage_malformed`, `sqlite_error`, and `schema_drift` counted; `executable_missing`, `state_missing`, and `legacy_unprobed_fallback` informational), removes `highUsageTargets` (`>= 80%` quota) from the header's `{issueCount} warnings` count while keeping quota bars visible inside the expanded popover, and adds an optional per-target/diagnostic mute stored in browser `localStorage` keyed by `(key, reason)` so a new failure reason automatically unmutes.
+4. **Visible fenced `execution.prompt` for `delegation` proposals:** For any `Proposed Plan` with `execution.kind === 'delegation'`, Workbench MUST surface `grammar.work.untrustedExecutionPrompt` inside a visibly fenced untrusted-agent block prior to approval so a compromised automation run can never hide malicious instructions behind a benign `intent.summary`.
+5. **Fail-closed `externalConfirmUrl` validation:** Before rendering any external confirmation link, Workbench validates that `externalConfirmUrl` uses the `https:` scheme and matches an explicit, adapter-owned host allowlist (rejecting `javascript:`, `data:`, `http:`, or arbitrary untrusted hosts).
 
 #### Slice 1 `PlanSource` adapters
 
 1. **`glade-plan-local` (`authorityKind: 'local-control-sock'`):** Combines `control.sock` (`/v1/plans/inbox`, `/v1/plans/decisions`, `/v1/plans/run`) with Board SSE updates from `automations/*` and `plans/control` for run-ledger visibility.
-2. **`glade-desktop-local` (`authorityKind: 'local-control-sock'`):** Wraps the existing RFC 0008 `DesktopHandoffPanel` inbox (`getDesktopIpcClient()`) verbatim under the unified `PlanInboxItem` shape so existing `browser-origin` handoffs and origin expansions stay seamless.
-3. **`cloud-automations-cli` (optional, opt-in, `authorityKind: 'external-link-out'`):** Exemplifies an optional read-only CLI adapter for a hosted Plan-based automations service, invoking the provider's CLI in read-only JSON mode using the developer's existing CLI session on disk—holding **zero cloud tokens inside Workbench**—and projecting pending remote Plans into the unified inbox with an allowlist-verified **"Review & approve externally ↗"** link out to the provider's own authoritative confirmation surface. Strict isolation rules apply: external `PlanSource` rows **never** construct Board `SessionRef`s in `radar.ts`, **never** write frames to `@vercel/board`, and keep local archive/dismissal state isolated from Board threads.
+2. **`glade-desktop-local` (`authorityKind: 'local-control-sock'`):** Wraps the existing RFC 0008 `DesktopHandoffPanel` inbox (`getDesktopIpcClient()`, extended with read-only `standingGrants`) under the unified `PlanInboxItem` shape so existing `browser-origin` handoffs, origin expansions, and standing permissions stay seamless.
+3. **`cloud-automations-cli` (optional, opt-in, `authorityKind: 'external-link-out'`):** Exemplifies an optional read-only CLI adapter for a hosted Plan-based automations service, invoking the provider's CLI in read-only JSON mode using the developer's existing CLI session on disk (holding **zero cloud tokens inside Workbench**) and projecting pending remote Plans into Tier 2 with an allowlist-verified **"Review & approve externally ↗"** link out to the provider's own authoritative confirmation surface. Strict isolation rules apply: external `PlanSource` rows **never** construct Board `SessionRef`s in `radar.ts`, **never** write frames to `@vercel/board`, and keep local archive/dismissal state isolated from Board threads.
 
 ### 7. Phased Slice Roadmap
 
 | Slice | Scope & Deliverables |
 | --- | --- |
-| **Slice 1** | `@gladeai/glade-board-protocol/plan` (`glade-plan.*@1` frames + pure reducers); declarative `~/.config/agent-delegation/automations/*.toml` and `.glade/automations/*.toml` loader + atomic `glade-worker config plan-approve` (`<configDir>/plan-approvals.json`); `supervisor.ts` DST-aware IANA cron + macOS wake/`missed_window` + sanitized `pre_steps` + singleton overlap lock task & `sweepAutomationClaims()` + machine-level `[plans]` `UsageGate`; `host-narrowed` (including extended `glade-worker google run` narrowing) and `browser-origin` enforcement; broker-verified `Proposed Plan` submission + `delegation` execution with fresh local/remote preflight (`effects_changed`); extended `control.sock` (`/v1/plans/*`) + `glade-board plan` CLI; Workbench Unified Plan Inbox (`/api/plans/*` in `hooks.server.ts`, `PlanSource` + RFC 0008 integration + optional read-only `cloud-automations-cli` adapter). |
+| **Slice 1a: Protocol & Config** | `@gladeai/glade-board-protocol/plan` (`glade-plan.*@1` frames with transition-safe idempotency keys + pure reducers); declarative `~/.config/agent-delegation/automations/*.toml` and `.glade/automations/*.toml` loader (`coordination = "local" \| "board"`); atomic `glade-worker config plan-approve` (`<configDir>/plan-approvals.json`, storing `enabled` outside `definitionDigest`). |
+| **Slice 1b: Supervisor & Worker** | `supervisor.ts` DST-aware IANA cron + macOS wake/`missed_window` + `sanitizedAutomationEnv()` `pre_steps` + singleton overlap lock task & `sweepAutomationClaims()` + machine-level `[plans]` `UsageGate` + `(automationSlug, authScope)` `auth_required` collapse/backoff; `host-narrowed` (including updated `google.rs` `--settings` & `read_turn()`) and `browser-origin` enforcement; broker-verified `proposal-candidate.json` submission (`markResourceTransferPending()` with `pendingProposalId`, immediate cleanup for non-proposal worktrees, `24h` warm / `7d` proposal TTL with cold checkpoint hydration) + `delegation` execution with fresh local/remote preflight (`effects_changed`). |
+| **Slice 1c: Local IPC & CLI** | Extended `control.sock` (`/v1/plans/inbox`, `/v1/plans/decisions`, `/v1/plans/run`, plus `standingGrants` on `/v1/inbox`) with mode-`0600` WAL + `plans/control` outbox; `glade-board plan` CLI (`list`, `inspect`, `approve`, `deny`, `revoke`, `run`). |
+| **Slice 1d: Workbench** | Unified `PlanSource` model with TOCTOU `localBinding`, tiered Approvals & Plans tray (`DesktopTray.svelte` / `DesktopHandoffPanel.svelte`), `/api/plans/*` in `hooks.server.ts`, `FleetBar.svelte` warning-badge hygiene (`OpenProbeDiagnostic.badgeCounted`, quota exclusion, `(key, reason)` mute), and optional read-only `cloud-automations-cli` adapter. |
 | **Slice 2** | `scb-sandbox` enforcement backed by `vercel-labs/guest-sandbox` + `@scb/core` (`ScbSessionBinder`, `scb.l7_rules`, `scb.companion`, `SCB-09` tombstones, untrusted-repo `pre_steps` isolation, and promoted secret-free `ScbProxyRequestSummary` telemetry in `@scb/core`); `Proposed Plan` `deterministic` non-LLM execution steps (zero second LLM turn). |
 | **Slice 3** | Event and Board-watcher triggers (`type: 'board'` triggers); cross-machine fleet automation routing composing with [ideas/capability-targeting-and-top-level-sessions.md](ideas/capability-targeting-and-top-level-sessions.md); optional short-lived per-schedule scoped API session tokens once upstream stabilizes. |
 
 ## Drawbacks
 
-- **Local-only confirmation friction away from the workstation:** Requiring local confirmation over `control.sock` means a developer cannot approve a `Proposed Plan` or a newly edited `PlanTemplate` from a phone while away from their machine. Pending items wait safely in the inbox until the operator returns (or expire cleanly) rather than weakening the human-presence boundary established in [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md).
-- **Strict digest invalidation churn on shared repositories:** Because v1 pins the entire `definitionDigest` (including `schedule`, `[policy]` caps, `pre_steps`, and prompt bytes) on every template, any git commit editing a repository automation pauses scheduled runs until the local operator re-approves the new digest over `control.sock`. Teams iterating rapidly on repository automations will see explicit re-approval prompts after pulls until Slice 2's hard `scb-sandbox` containment makes relaxing prompt-only edits on strictly read-only templates safe to consider.
-- **Honest Slice 1 host-narrowing limitation:** Until Slice 2's `scb-sandbox` lands, `host-narrowed` automations running shell-capable harnesses and repo-controlled build scripts under the operator's OS account remain labeled narrowing rather than hard OS containment—protecting against accidental scope drift, prompt-drift execution, ambient token leaks, and mid-turn stalls, but not against a deliberately malicious local shell process escaping harness tool flags.
-- **Additional stateful responsibilities in `supervisor.ts`:** Hosting cron evaluation, wake-window coalescing, `pre_steps` execution, approval-digest tracking, `sweepAutomationClaims()`, and `Proposed Plan` preflight adds a non-trivial scheduling subsystem to `supervisor.ts` that must remain crash-safe alongside worker claiming and [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) resource reaping.
-- **Read-only external `PlanSource` asymmetry:** Linking out to an external confirmation surface adds one extra click compared to an inline Approve button. We accept that click deliberately so Workbench never takes custody of third-party cloud tokens or pretends to be the authoritative policy engine for an external substrate.
+Requiring local confirmation over `control.sock` means a developer cannot approve a `Proposed Plan` or an edited `PlanTemplate` from a phone while away from their workstation. Pending items wait safely in the tray until the operator returns (or expire cleanly at `7d`) rather than weakening the human-presence boundary established in [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md).
+
+Strict `definitionDigest` pinning in v1 introduces re-approval churn on rapidly changing shared repositories: any git commit editing a repository automation pauses scheduled ticks until the local operator re-approves the new digest over `control.sock`. Teams iterating frequently on repository automations will see explicit Tier 2 re-approval cards after pulls until Slice 2's hard `scb-sandbox` containment makes relaxing prompt-only edits on strictly read-only templates safe to consider.
+
+Until Slice 2's `scb-sandbox` lands, `host-narrowed` automations running shell-capable harnesses and repo-controlled build scripts under the operator's OS account remain labeled narrowing rather than hard OS containment. They protect against accidental scope drift, prompt-drift execution, ambient token leaks, and mid-turn stalls, but cannot contain a deliberately malicious local shell process escaping harness tool flags or enforce host-level L7 egress allowlists.
+
+Hosting cron evaluation, wake-window coalescing, `pre_steps` execution, approval-digest tracking, `sweepAutomationClaims()`, and `Proposed Plan` preflight adds a non-trivial scheduling subsystem to `supervisor.ts` that must remain crash-safe alongside worker claiming and [RFC 0009](0009-host-session-and-local-resource-lifecycle.md) resource reaping. Finally, linking out to an external confirmation surface for read-only `PlanSource` adapters adds one extra click compared to an inline Approve button—a deliberate trade-off so Workbench never takes custody of third-party cloud tokens or pretends to be the authoritative policy engine for an external substrate.
 
 ## Rationale and Alternatives
 
@@ -631,14 +801,19 @@ While `scb-sandbox` is unequivocally the stronger containment boundary—and the
 
 ## Unresolved Questions
 
-Six concrete questions remain intentionally open for Stage 1→2 design steering before moving to `accepted`:
+Slice 1 design decisions are settled for implementation (`stage: accepted`). Three bounded questions remain open for Slice 2, Slice 3, and post-Slice-1 dogfooding:
 
-1. **Untrusted repository automation onboarding UX:** Newly discovered `.glade/automations/*.toml` files stay dormant (`pending`) by default. Should Workbench surface every newly discovered repo automation automatically in a low-noise *"Discovered in repos"* footer (keeping `Needs attention` clean until the user opts in), or require an explicit CLI/UI enrollment step (`glade-board plan enable <slug>`) before any card appears?
-2. **`Proposed Plan` expiry TTL versus RFC 0009 `transfer_pending` retention:** In `packages/glade-board/src/resources.ts`, `DEFAULT_TRANSFER_PENDING_TTL_MS` is `24h` (whereas `DEFAULT_CONSUMPTION_GRACE_MS` is `60m` for already-consumed `retained` resources). Pinning an open proposal's worktree in `transfer_pending` therefore aligns cleanly with a `24h` default `Proposed Plan` expiry TTL; Stage 2 should confirm whether `24h` is the right default and whether long-lived proposals (for example, over a weekend) should reap the warm worktree at `24h` while keeping the `Proposed Plan` actionable via cold checkpoint hydration.
-3. **Agent→broker proposal submission ergonomics:** Slice 1 defaults to a run-directory `proposal-candidate.json` file parsed by `supervisor.ts` at turn exit (zero extra IPC surface during the run). Stage 2 should evaluate whether a narrow, attempt-scoped broker-local MCP tool (`plan_propose`) offers better schema validation feedback to the model while preserving the exact same supervisor-side verification of `work`, `preflight`, `effectsDigest`, and `proposalDigest`.
-4. **Slice 2 `deterministic` action grammar:** Should `ProposedPlanExecution` (`kind: 'deterministic'`) in Slice 2 restrict actions to a typed, vetted action catalog (such as `git.push`, `github.create_pr`, `http.request`) with structured diff rendering, or also permit audited explicit argv commands when running inside `scb-sandbox`?
-5. **`auth_required` deduplication and backoff across consecutive ticks:** When an OAuth token or browser persona session expires on Monday morning and stays expired on Tuesday, the supervisor should avoid spamming duplicate `Needs attention` cards while still keeping the single actionable reconnect prompt visible until resolved. Stage 2 needs to specify the exact collapse/backoff rule per `(automationSlug, authScope)`.
-6. **Slice 3 event-trigger (`type: 'board'`) rate-limiting and cycle prevention:** Before enabling Board-event triggers in Slice 3, we need explicit fan-out caps and causal-chain cycle guards (`causalDepth` / trigger allowlists) so two peer machines watching overlapping channels can never trigger an infinite automation ping-pong loop.
+### Slice 2 `deterministic` action grammar
+
+When Slice 2 introduces non-LLM `ProposedPlanExecution` (`kind: 'deterministic'`), should actions be restricted strictly to a typed, vetted action catalog (such as `git.push`, `github.create_pr`, `http.request`) with structured diff rendering, or also permit audited explicit argv commands when running inside hard `scb-sandbox` containment?
+
+### Post-Slice-1 agent-to-broker proposal submission ergonomics
+
+Slice 1 uses a run-directory `proposal-candidate.json` file parsed and independently verified by `supervisor.ts` at turn exit, which works uniformly across Claude Code, Codex, Antigravity, and Copilot with zero extra MCP wiring. Real Slice 1 dogfooding should test whether a narrow, attempt-scoped broker-local MCP tool (`plan_propose`) meaningfully improves schema validation feedback for models while preserving the exact same supervisor-side verification of `work`, `preflight`, `effectsDigest`, and `proposalDigest`.
+
+### Slice 3 event-trigger (`type: 'board'`) rate-limiting and cycle prevention
+
+Before enabling Board-event triggers in Slice 3, we need explicit fan-out caps and causal-chain cycle guards (`causalDepth` and trigger allowlists) so two peer machines watching overlapping channels can never trigger an infinite automation ping-pong loop.
 
 ## Future Possibilities
 
