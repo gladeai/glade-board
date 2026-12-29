@@ -9,7 +9,6 @@ export {
   publishMachineSessionPresence,
   publishSessionPresenceTombstone,
   scrubInspectTurn,
-  scrubSecretsFromText,
   scrubSessionInspectPayload,
   scrubTranscriptPage,
   scrubWireSessionSummary,

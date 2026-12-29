@@ -621,7 +621,8 @@ model = "claude-test"
     })
 
     // Interactive lead sees session_list & session_read
-    const interactiveToolNames = listBoardMcpTools({ env: {} }).map(
+    const interactive = { env: {}, cwd: '/tmp/interactive-project' }
+    const interactiveToolNames = listBoardMcpTools(interactive).map(
       (t) => t.name,
     )
     assert.ok(interactiveToolNames.includes('session_list'))
@@ -655,7 +656,7 @@ model = "claude-test"
     const listed = (await handleBoardMcpToolCall(
       'session_list',
       { host: 'vscode-copilot', project: 'glade-board', status: 'running' },
-      { sessionRegistry: registry, machineId: 'mac:Local', env: {} },
+      { sessionRegistry: registry, machineId: 'mac:Local', ...interactive },
     )) as {
       localMachineId: string
       count: number
@@ -669,7 +670,7 @@ model = "claude-test"
     const page = (await handleBoardMcpToolCall(
       'session_read',
       { host: 'vscode-copilot', nativeId: 'vsc-1', limit: 10 },
-      { sessionRegistry: registry, machineId: 'mac:Local', env: {} },
+      { sessionRegistry: registry, machineId: 'mac:Local', ...interactive },
     )) as {
       status: string
       mode?: string

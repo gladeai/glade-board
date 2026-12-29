@@ -17,6 +17,7 @@ import {
 } from '@gladeai/glade-board-protocol/collaboration'
 import {
   SESSION_READER_PROFILE,
+  type SessionEndingProjection,
   type SessionRegistry,
 } from '@gladeai/glade-board-protocol/sessions'
 import { ensureCollaborationSchemas } from '../src/index.ts'
@@ -429,6 +430,20 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
               title: 'Secret key AKIAIOSFODNN7EXAMPLE in title',
               project: 'example/app',
               status: 'idle',
+              ending: {
+                activity: 'ended',
+                lastTurnOutcome: 'failed',
+                evidence: {
+                  source: 'claude_jsonl',
+                  recordedAt: nowIso,
+                  supersedesPriorTurns: true,
+                },
+                blocker: {
+                  kind: 'retry_loop',
+                  summary: 'AKIAIOSFODNN7EXAMPLE at /srv/private/repo',
+                  retryCount: 3,
+                },
+              },
               updatedAt: nowIso,
               capabilities: {
                 transcript: true,
@@ -467,7 +482,7 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
     // 1. session_list matches internal local.cwd on project filter, then strips local & scrubs title
     const listed = (await handleBoardMcpToolCall(
       'session_list',
-      { project: 'secret-checkout' },
+      { project: 'secret-checkout', status: 'failed' },
       {
         allowSessionTools: true,
         machineId: 'mac:Local',
@@ -475,11 +490,17 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
       },
     )) as {
       count: number
-      sessions: { title: string; local?: unknown }[]
+      sessions: {
+        title: string
+        local?: unknown
+        ending?: SessionEndingProjection
+      }[]
     }
     assert.equal(listed.count, 1)
     assert.equal(listed.sessions[0]!.local, undefined)
-    assert.doesNotMatch(listed.sessions[0]!.title, /AKIAIOSFODNN7EXAMPLE/)
+    assert.equal(listed.sessions[0]!.ending?.lastTurnOutcome, 'failed')
+    assert.equal(listed.sessions[0]!.ending?.blocker?.retryCount, 3)
+    assert.doesNotMatch(JSON.stringify(listed), /AKIAIOSFODNN7EXAMPLE|private/)
 
     // 2. session_read rejects deprecated "after" cursor
     const badAfter = (await handleBoardMcpToolCall(

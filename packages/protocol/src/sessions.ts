@@ -3,6 +3,9 @@ import {
   protocolBoardSchemas,
   type ProtocolSchema,
 } from './protocol.ts'
+import { scrubSecretsFromText } from './session-secrets.ts'
+
+export { scrubSecretsFromText }
 
 // ---------------------------------------------------------------------------
 // Core portable SessionProvider contracts (RFC 0006, browser-safe)
@@ -15,6 +18,56 @@ export interface SessionRef {
 }
 
 export type SessionStatus = 'running' | 'awaiting_input' | 'failed' | 'idle'
+
+export type SessionActivity = 'running' | 'idle' | 'ended'
+
+export type TurnOutcome =
+  | 'completed'
+  | 'failed'
+  | 'aborted'
+  | 'timed_out'
+  | 'truncated'
+  | 'unknown'
+
+export interface PendingPromptProjection {
+  readonly kind: 'ask_user' | 'permission' | 'desktop_handoff'
+  readonly toolCallId?: string
+  readonly title: string
+  readonly options?: readonly string[]
+  readonly multiSelect?: boolean
+  readonly raisedAt: string
+}
+
+export interface SessionBlocker {
+  readonly kind:
+    | 'prompt'
+    | 'error'
+    | 'retry_loop'
+    | 'delivery_wedged'
+    | 'delegate_waiting'
+  readonly summary: string
+  readonly retryCount?: number
+}
+
+export interface EndingEvidence {
+  readonly source:
+    | 'ahp_local_turns'
+    | 'copilot_sdk_jsonl'
+    | 'codex_rollout'
+    | 'claude_jsonl'
+    | 'antigravity_db'
+  readonly turnId?: string
+  readonly recordedAt: string
+  readonly supersedesPriorTurns: true
+}
+
+export interface SessionEndingProjection {
+  readonly activity: SessionActivity
+  readonly lastTurnOutcome: TurnOutcome
+  readonly pendingPrompt?: PendingPromptProjection
+  readonly blocker?: SessionBlocker
+  readonly evidence: EndingEvidence
+}
 
 export type SessionOriginKind =
   | 'interactive'
@@ -68,6 +121,7 @@ export interface LocalSessionSummary {
   readonly title: string
   readonly project?: string | undefined
   readonly status: SessionStatus
+  readonly ending?: SessionEndingProjection | undefined
   readonly statusDetail?: string | undefined
   readonly updatedAt: string
   readonly createdAt?: string | undefined
@@ -257,14 +311,26 @@ export function isCanonicalRepoSlug(
 
 /**
  * Strip machine-local paths/URIs before publishing a SessionSummary onto a shared Board channel.
- * When `tier === 'summaries'`, also withholds free-text `summary` and `statusDetail` and
- * replaces non-`org/repo` directory basenames with the fixed `hostLabel`.
+ * The summaries tier withholds free-text summary, status, prompt and blocker details,
+ * and replaces non-`org/repo` directory basenames with the fixed `hostLabel`.
  */
 export function redactSessionSummaryForWire(
   summary: SessionSummary,
   options?: { readonly tier?: 'summaries' | 'transcripts' | undefined },
 ): WireSessionSummary {
-  const { local: _local, ...wire } = summary
+  const { local: _local, ending, ...rest } = summary
+  const wire = {
+    ...rest,
+    ...(rest.statusDetail !== undefined
+      ? { statusDetail: cleanEndingText(rest.statusDetail, 512) }
+      : {}),
+    ...(isValidSessionEnding(ending)
+      ? {
+          status: statusForEnding(ending),
+          ending: cleanSessionEnding(ending, options?.tier === 'summaries'),
+        }
+      : {}),
+  }
   if (options?.tier === 'summaries') {
     const {
       summary: _freeSummary,
@@ -950,6 +1016,197 @@ function isValidCapabilities(v: unknown): v is SessionCapabilities {
   )
 }
 
+const SESSION_ACTIVITIES = new Set<SessionActivity>([
+  'running',
+  'idle',
+  'ended',
+])
+const TURN_OUTCOMES = new Set<TurnOutcome>([
+  'completed',
+  'failed',
+  'aborted',
+  'timed_out',
+  'truncated',
+  'unknown',
+])
+const PROMPT_KINDS = new Set<PendingPromptProjection['kind']>([
+  'ask_user',
+  'permission',
+  'desktop_handoff',
+])
+const BLOCKER_KINDS = new Set<SessionBlocker['kind']>([
+  'prompt',
+  'error',
+  'retry_loop',
+  'delivery_wedged',
+  'delegate_waiting',
+])
+const EVIDENCE_SOURCES = new Set<EndingEvidence['source']>([
+  'ahp_local_turns',
+  'copilot_sdk_jsonl',
+  'codex_rollout',
+  'claude_jsonl',
+  'antigravity_db',
+])
+
+function isEndingTimestamp(v: unknown): boolean {
+  if (
+    typeof v !== 'string' ||
+    v.length > 64 ||
+    !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.test(
+      v,
+    )
+  )
+    return false
+  // Date.parse normalizes February 30 and other impossible calendar dates.
+  const date = v.slice(0, 10)
+  return (
+    Number.isFinite(Date.parse(date)) &&
+    new Date(date).toISOString().startsWith(date)
+  )
+}
+
+function isOptionalEndingId(v: unknown): boolean {
+  return (
+    v === undefined ||
+    (typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(v))
+  )
+}
+
+function isValidSessionEnding(v: unknown): v is SessionEndingProjection {
+  const ending = asObj(v)
+  if (
+    !ending ||
+    !SESSION_ACTIVITIES.has(ending.activity as SessionActivity) ||
+    !TURN_OUTCOMES.has(ending.lastTurnOutcome as TurnOutcome)
+  )
+    return false
+  const evidence = asObj(ending.evidence)
+  if (
+    !evidence ||
+    !EVIDENCE_SOURCES.has(evidence.source as EndingEvidence['source']) ||
+    !isOptionalEndingId(evidence.turnId) ||
+    !isEndingTimestamp(evidence.recordedAt) ||
+    evidence.supersedesPriorTurns !== true
+  )
+    return false
+  if (ending.pendingPrompt !== undefined) {
+    const prompt = asObj(ending.pendingPrompt)
+    if (
+      !prompt ||
+      !PROMPT_KINDS.has(prompt.kind as PendingPromptProjection['kind']) ||
+      !isOptionalEndingId(prompt.toolCallId) ||
+      !reqBoundedStr(prompt, 'title', 1, 512) ||
+      !isEndingTimestamp(prompt.raisedAt) ||
+      (prompt.multiSelect !== undefined &&
+        typeof prompt.multiSelect !== 'boolean')
+    )
+      return false
+    if (prompt.options !== undefined) {
+      if (!Array.isArray(prompt.options) || prompt.options.length > 32)
+        return false
+      for (const option of prompt.options) {
+        if (typeof option !== 'string' || option.length > 160 || !option.trim())
+          return false
+      }
+    }
+  }
+  if (ending.blocker !== undefined) {
+    const blocker = asObj(ending.blocker)
+    if (
+      !blocker ||
+      !BLOCKER_KINDS.has(blocker.kind as SessionBlocker['kind']) ||
+      !reqBoundedStr(blocker, 'summary', 1, 512) ||
+      (blocker.retryCount !== undefined &&
+        (typeof blocker.retryCount !== 'number' ||
+          !Number.isSafeInteger(blocker.retryCount) ||
+          blocker.retryCount < 0))
+    )
+      return false
+  }
+  return true
+}
+
+// Keep legacy readers in sync with the worker's SessionEndingProjection::status.
+function statusForEnding(ending: SessionEndingProjection): SessionStatus {
+  if (ending.pendingPrompt) return 'awaiting_input'
+  if (
+    ending.lastTurnOutcome === 'failed' ||
+    ending.lastTurnOutcome === 'timed_out'
+  )
+    return 'failed'
+  return ending.activity === 'running' ? 'running' : 'idle'
+}
+
+function cleanEndingText(text: string, limit: number): string {
+  // Mask local paths (including quoted names with spaces) before limiting expanded replacements.
+  return scrubSecretsFromText(text)
+    .replace(
+      /(?:\bfile:\/+|\b[A-Z]:[\\/]|\\\\|(?<![\w/])(?:~|\.\.?)?\/(?![/\s]))[^\r\n"'`<>]+/gi,
+      '[REDACTED_PATH]',
+    )
+    .slice(0, limit)
+    .replace(/[\uD800-\uDBFF]$/, '')
+}
+
+function cleanSessionEnding(
+  ending: SessionEndingProjection,
+  summariesOnly = false,
+): SessionEndingProjection {
+  const { pendingPrompt: prompt, blocker, evidence } = ending
+  return {
+    activity: ending.activity,
+    lastTurnOutcome: ending.lastTurnOutcome,
+    evidence: {
+      source: evidence.source,
+      ...(evidence.turnId !== undefined &&
+      scrubSecretsFromText(evidence.turnId) === evidence.turnId
+        ? { turnId: evidence.turnId }
+        : {}),
+      recordedAt: evidence.recordedAt,
+      supersedesPriorTurns: true,
+    },
+    ...(prompt
+      ? {
+          pendingPrompt: {
+            kind: prompt.kind,
+            ...(prompt.toolCallId !== undefined &&
+            scrubSecretsFromText(prompt.toolCallId) === prompt.toolCallId
+              ? { toolCallId: prompt.toolCallId }
+              : {}),
+            title: summariesOnly
+              ? prompt.kind
+              : cleanEndingText(prompt.title, 512),
+            ...(!summariesOnly && prompt.options !== undefined
+              ? {
+                  options: prompt.options.map((option) =>
+                    cleanEndingText(option, 160),
+                  ),
+                }
+              : {}),
+            ...(prompt.multiSelect !== undefined
+              ? { multiSelect: prompt.multiSelect }
+              : {}),
+            raisedAt: prompt.raisedAt,
+          },
+        }
+      : {}),
+    ...(blocker
+      ? {
+          blocker: {
+            kind: blocker.kind,
+            summary: summariesOnly
+              ? blocker.kind
+              : cleanEndingText(blocker.summary, 512),
+            ...(blocker.retryCount !== undefined
+              ? { retryCount: blocker.retryCount }
+              : {}),
+          },
+        }
+      : {}),
+  }
+}
+
 function isValidWireSessionSummary(
   v: unknown,
   expectedMachineId: string,
@@ -967,6 +1224,7 @@ function isValidWireSessionSummary(
   ) {
     return false
   }
+  if (so.ending !== undefined && !isValidSessionEnding(so.ending)) return false
   if (!reqBoundedStr(so, 'updatedAt', 10, 64)) return false
   if (!isValidCapabilities(so.capabilities)) return false
   if (
@@ -1327,9 +1585,12 @@ function makeSessionsFrameSchema(version: 1 | 2) {
         hostLabel: s.hostLabel,
         title: s.title,
         ...(s.project !== undefined ? { project: s.project } : {}),
-        status: s.status,
+        status: s.ending ? statusForEnding(s.ending) : s.status,
+        ...(s.ending !== undefined
+          ? { ending: cleanSessionEnding(s.ending) }
+          : {}),
         ...(s.statusDetail !== undefined
-          ? { statusDetail: s.statusDetail }
+          ? { statusDetail: cleanEndingText(s.statusDetail, 512) }
           : {}),
         updatedAt: s.updatedAt,
         ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),

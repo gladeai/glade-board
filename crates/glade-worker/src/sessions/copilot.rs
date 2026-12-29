@@ -1,3 +1,5 @@
+mod ending;
+
 use super::{
     jsonl::{
         IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta,
@@ -10,8 +12,8 @@ use super::{
     },
     scrub::{scrub_and_truncate_with_ellipsis, scrub_text},
     sqlite_watermark::{
-        SqliteScanDelta, SqliteWatermark, is_sqlite_locked_error, open_readonly, probe_db_files,
-        query_data_version,
+        DbFileProbe, SqliteScanDelta, SqliteWatermark, is_sqlite_locked_error, open_readonly,
+        probe_db_files, query_data_version,
     },
     types::{
         DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, DiagnosticCode, ListSessionsOptions,
@@ -24,7 +26,7 @@ use super::{
     },
 };
 use crate::service::user_home_dir;
-use chrono::DateTime;
+use ending::inspect_copilot_tail;
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
@@ -42,6 +44,7 @@ const TAIL_SCAN_MAX_BYTES: u64 = 262_144;
 
 #[derive(Debug, Clone)]
 struct AgentHostChatMeta {
+    chat_uri: String,
     title: Option<String>,
     origin_kind: Option<String>,
     archived: bool,
@@ -563,243 +566,6 @@ impl IncrementalParser for CopilotParser {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CopilotTailInspection {
-    pub status: SessionStatus,
-    pub status_detail: Option<String>,
-    pub last_turn_duration_ms: Option<u64>,
-    pub error_retry_count: Option<u32>,
-}
-
-fn parse_event_timestamp_ms(ev: &Value) -> Option<i64> {
-    let raw = ev.get("timestamp").and_then(Value::as_str)?;
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.timestamp_millis())
-}
-
-pub fn inspect_copilot_tail(events_path: &Path, now: i64) -> CopilotTailInspection {
-    let idle = CopilotTailInspection {
-        status: SessionStatus::Idle,
-        status_detail: None,
-        last_turn_duration_ms: None,
-        error_retry_count: None,
-    };
-    let Ok(meta) = fs::metadata(events_path) else {
-        return idle;
-    };
-    if !meta.is_file() || meta.len() == 0 {
-        return idle;
-    }
-    let size = meta.len();
-    let mtime_ms = meta.modified().map(system_time_to_ms).unwrap_or(0);
-    let chunk_len = size.min(TAIL_SCAN_MAX_BYTES);
-    let Ok(buf) = read_byte_range(events_path, size - chunk_len, chunk_len) else {
-        return idle;
-    };
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.split('\n');
-    if size > chunk_len {
-        let _ = lines.next();
-    }
-
-    let mut pending_permissions: Vec<(String, String)> = Vec::new();
-    let mut pending_questions: Vec<(String, String)> = Vec::new();
-    let mut open_tools: HashSet<String> = HashSet::new();
-    let mut in_turn = false;
-    let mut shut_down = false;
-    let mut last_error = false;
-    let mut turn_start_ms: Option<i64> = None;
-    let mut last_turn_duration_ms: Option<u64> = None;
-    let mut error_retry_count: u32 = 0;
-
-    for raw in lines {
-        let line = raw.trim();
-        if !line.starts_with('{') {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
-        let data = ev.get("data").and_then(Value::as_object);
-        let ts_ms = parse_event_timestamp_ms(&ev);
-        match ty {
-            "user.message" => {
-                pending_questions.clear();
-                in_turn = true;
-                shut_down = false;
-                last_error = false;
-                error_retry_count = 0;
-                turn_start_ms = ts_ms;
-            }
-            "permission.requested" => {
-                let req_id = data
-                    .and_then(|d| d.get("requestId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let tool_name = data
-                    .and_then(|d| d.get("permissionRequest"))
-                    .and_then(Value::as_object)
-                    .and_then(|r| r.get("toolName"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool approval");
-                if !req_id.is_empty() {
-                    pending_permissions.retain(|(id, _)| id != req_id);
-                    pending_permissions.push((req_id.to_string(), tool_name.to_string()));
-                }
-            }
-            "permission.completed" => {
-                if let Some(req_id) = data
-                    .and_then(|d| d.get("requestId"))
-                    .and_then(Value::as_str)
-                {
-                    pending_permissions.retain(|(id, _)| id != req_id);
-                }
-            }
-            "tool.execution_start" => {
-                let call_id = data
-                    .and_then(|d| d.get("toolCallId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let tool_name = data
-                    .and_then(|d| d.get("toolName"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                in_turn = true;
-                shut_down = false;
-                last_error = false;
-                if tool_name == "ask_user" {
-                    let msg = data
-                        .and_then(|d| d.get("arguments"))
-                        .and_then(Value::as_object)
-                        .and_then(|a| a.get("message"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| scrub_and_truncate_with_ellipsis(&normalize_whitespace(s), 80))
-                        .unwrap_or_else(|| "Waiting for your answer".to_string());
-                    let key = if call_id.is_empty() {
-                        "ask_user".to_string()
-                    } else {
-                        call_id.to_string()
-                    };
-                    pending_questions.retain(|(id, _)| id != &key);
-                    pending_questions.push((key, msg));
-                } else if !call_id.is_empty() {
-                    open_tools.insert(call_id.to_string());
-                }
-            }
-            "tool.execution_complete" => {
-                if let Some(call_id) = data
-                    .and_then(|d| d.get("toolCallId"))
-                    .and_then(Value::as_str)
-                {
-                    open_tools.remove(call_id);
-                    pending_questions.retain(|(id, _)| id != call_id);
-                }
-                in_turn = true;
-                shut_down = false;
-            }
-            "human_response.recorded" => {
-                if let Some(call_id) = data
-                    .and_then(|d| d.get("toolCallId"))
-                    .and_then(Value::as_str)
-                {
-                    pending_questions.retain(|(id, _)| id != call_id);
-                } else {
-                    pending_questions.clear();
-                }
-            }
-            "assistant.turn_start" => {
-                in_turn = true;
-                shut_down = false;
-                last_error = false;
-                if turn_start_ms.is_none() {
-                    turn_start_ms = ts_ms;
-                }
-            }
-            "assistant.turn_end" => {
-                in_turn = false;
-                open_tools.clear();
-                // An orphaned ask_user cannot remain pending once the turn ended.
-                pending_questions.clear();
-                if let (Some(start), Some(end)) = (turn_start_ms.take(), ts_ms)
-                    && end >= start
-                {
-                    last_turn_duration_ms = Some((end - start) as u64);
-                }
-            }
-            "abort" => {
-                in_turn = false;
-                open_tools.clear();
-                pending_permissions.clear();
-                pending_questions.clear();
-                turn_start_ms = None;
-            }
-            "session.shutdown" => {
-                shut_down = true;
-                in_turn = false;
-                open_tools.clear();
-                pending_permissions.clear();
-                pending_questions.clear();
-                turn_start_ms = None;
-            }
-            "session.error" => {
-                last_error = true;
-                error_retry_count = error_retry_count.saturating_add(1);
-            }
-            _ => {}
-        }
-    }
-
-    let retry_opt = (error_retry_count > 0).then_some(error_retry_count);
-
-    if let Some((_, first_q)) = pending_questions.first() {
-        return CopilotTailInspection {
-            status: SessionStatus::AwaitingInput,
-            status_detail: Some(first_q.clone()),
-            last_turn_duration_ms,
-            error_retry_count: retry_opt,
-        };
-    }
-    if let Some((_, first_tool)) = pending_permissions.first() {
-        let detail = if first_tool.is_empty() {
-            "Waiting for approval".to_string()
-        } else {
-            format!("Waiting to approve {first_tool}")
-        };
-        return CopilotTailInspection {
-            status: SessionStatus::AwaitingInput,
-            status_detail: Some(detail),
-            last_turn_duration_ms,
-            error_retry_count: retry_opt,
-        };
-    }
-    if last_error && !in_turn {
-        return CopilotTailInspection {
-            status: SessionStatus::Failed,
-            status_detail: None,
-            last_turn_duration_ms,
-            error_retry_count: retry_opt,
-        };
-    }
-    if (in_turn || !open_tools.is_empty()) && !shut_down && now - mtime_ms < RUNNING_FRESHNESS_MS {
-        return CopilotTailInspection {
-            status: SessionStatus::Running,
-            status_detail: None,
-            last_turn_duration_ms,
-            error_retry_count: retry_opt,
-        };
-    }
-    CopilotTailInspection {
-        status: SessionStatus::Idle,
-        status_detail: None,
-        last_turn_duration_ms,
-        error_retry_count: retry_opt,
-    }
-}
-
 pub fn inspect_copilot_tail_status(events_path: &Path, now: i64) -> (SessionStatus, Option<String>) {
     let inspected = inspect_copilot_tail(events_path, now);
     (inspected.status, inspected.status_detail)
@@ -1023,6 +789,8 @@ pub struct CopilotProvider {
     ahp_prefixes: HashSet<String>,
     delegated_session_ids: HashSet<String>,
     agent_host_scan_at: Option<i64>,
+    host_has_local_turns: bool,
+    overlay_probes: HashMap<String, DbFileProbe>,
     agent_host_meta: HashMap<String, AgentHostChatMeta>,
 }
 
@@ -1062,6 +830,8 @@ impl CopilotProvider {
             ahp_prefixes: HashSet::new(),
             delegated_session_ids: HashSet::new(),
             agent_host_scan_at: None,
+            host_has_local_turns: false,
+            overlay_probes: HashMap::new(),
             agent_host_meta: HashMap::new(),
         }
     }
@@ -1086,8 +856,9 @@ impl CopilotProvider {
         let Ok(conn) = open_readonly(&self.agent_host_db_path) else {
             return;
         };
+        self.host_has_local_turns = conn.table_exists(None, "local_turns").unwrap_or(false);
         let Ok(mut stmt) = conn.prepare(
-            "SELECT owner_session_uri, origin, archived, provider_data, metadata
+            "SELECT owner_session_uri, origin, archived, provider_data, metadata, chat_uri
              FROM chats_v2
              WHERE tombstoned = 0",
         ) else {
@@ -1100,12 +871,14 @@ impl CopilotProvider {
                 row.get::<_, Option<i64>>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
             ))
         }) else {
             return;
         };
 
         struct ParsedAgentHostRow {
+            chat_uri: String,
             sdk_id: String,
             owner_uri: Option<String>,
             origin_kind: Option<String>,
@@ -1117,7 +890,8 @@ impl CopilotProvider {
         let mut owner_uri_to_primary_sdk: HashMap<String, String> = HashMap::new();
 
         for item in rows.flatten() {
-            let (owner_uri, origin_json, archived_int, provider_data_json, metadata_json) = item;
+            let (owner_uri, origin_json, archived_int, provider_data_json, metadata_json, chat_uri) =
+                item;
             let Some(pd_str) = provider_data_json else {
                 continue;
             };
@@ -1161,6 +935,7 @@ impl CopilotProvider {
                     .or_insert_with(|| sdk_id.to_string());
             }
             parsed_rows.push(ParsedAgentHostRow {
+                chat_uri,
                 sdk_id: sdk_id.to_string(),
                 owner_uri,
                 origin_kind,
@@ -1191,6 +966,7 @@ impl CopilotProvider {
             map.insert(
                 row.sdk_id,
                 AgentHostChatMeta {
+                    chat_uri: row.chat_uri,
                     title: row.title,
                     origin_kind: row.origin_kind,
                     archived: row.archived,
@@ -1214,6 +990,9 @@ impl CopilotProvider {
         let mut paths = Vec::new();
         if self.copilot_dir.exists() {
             paths.push(self.copilot_dir.clone());
+        }
+        if let Some(dir) = self.agent_data_dir().filter(|dir| dir.is_dir()) {
+            paths.push(dir);
         }
         paths
     }
@@ -1553,8 +1332,9 @@ impl CopilotProvider {
             });
         let title = scrub_and_truncate_with_ellipsis(&cleaned_title, 82);
 
-        let events_path = self.state_dir.join(native_id).join("events.jsonl");
-        let tail = inspect_copilot_tail(&events_path, now);
+        let events_path = self.transcript_path(native_id).unwrap_or_default();
+        let overlay = ah_meta.and_then(|meta| self.read_local_turn(meta));
+        let tail = ending::inspect_tail(&events_path, now, &row.updated_at, overlay);
         let native_href = ah_meta.and_then(|m| m.native_href.clone());
 
         let local = if row.cwd.is_some() || native_href.is_some() {
@@ -1574,6 +1354,7 @@ impl CopilotProvider {
             title,
             project: Some(project),
             status: tail.status,
+            ending: Some(tail.ending),
             status_detail: tail.status_detail,
             updated_at: row.updated_at.clone(),
             created_at: row.created_at.clone(),
@@ -1696,6 +1477,36 @@ impl CopilotProvider {
         })
     }
 
+    pub(super) fn overlay_changed(&mut self, id: &str) -> bool {
+        let probe = self
+            .agent_host_meta
+            .get(id)
+            .and_then(|meta| self.local_turn_db(meta))
+            .and_then(|db| probe_db_files(&db));
+        if let Some(probe) = probe {
+            if self.overlay_probes.get(id) == Some(&probe) {
+                return false;
+            }
+            self.overlay_probes.insert(id.to_string(), probe);
+            return true;
+        }
+        self.overlay_probes.remove(id).is_some()
+    }
+
+    pub(super) fn refresh_summary(&self, id: &str, now: i64) -> Option<LocalSessionSummary> {
+        if let Some(row) = self.row_cache.get(id) {
+            return self.build_summary(row, now);
+        }
+        self.build_summary(&self.read_session_row(id)?, now)
+    }
+
+    fn read_session_row(&self, id: &str) -> Option<CachedCopilotRow> {
+        open_readonly(&self.db_path).ok()?.query_row(
+            "SELECT id, cwd, repository, summary, created_at, updated_at FROM sessions WHERE id = ?1",
+            [id], map_copilot_row,
+        ).ok()
+    }
+
     fn is_readable(&mut self, native_id: &str, now: i64) -> bool {
         if !is_safe_id(native_id, false) {
             return false;
@@ -1729,20 +1540,7 @@ impl CopilotProvider {
         if !self.db_path.is_file() {
             return true;
         }
-        let Ok(conn) = open_readonly(&self.db_path) else {
-            return false;
-        };
-        let row = conn
-            .query_row(
-                "SELECT id, cwd, repository, summary, created_at, updated_at
-                 FROM sessions
-                 WHERE id = ?1
-                 LIMIT 1",
-                params![native_id],
-                map_copilot_row,
-            )
-            .ok();
-        let Some(row) = row else {
+        let Some(row) = self.read_session_row(native_id) else {
             return false;
         };
         if self.is_noise_row(&row) {
@@ -1832,9 +1630,17 @@ impl CopilotProvider {
             return None;
         }
         let authorized = self.transcript_path(native_id)?;
-        let (status, _) = inspect_copilot_tail_status(&authorized, now);
+        // The unchanged fast path emits no turns; avoid parsing the SDK tail on every poll.
+        let unchanged = prev_cursor.is_some_and(|cursor| {
+            fs::metadata(&authorized).is_ok_and(|meta| {
+                meta.len() == cursor.byte_offset
+                    && super::jsonl::file_identity(&authorized, &meta) == cursor.file_identity
+            })
+        });
+        let running =
+            !unchanged && inspect_copilot_tail_status(&authorized, now).0 == SessionStatus::Running;
         self.store
-            .read_delta(&authorized, prev_cursor, status == SessionStatus::Running)
+            .read_delta(&authorized, prev_cursor, running)
             .ok()
     }
 }
