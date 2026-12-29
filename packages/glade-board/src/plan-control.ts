@@ -37,6 +37,7 @@ import {
   type DiscoveredAutomation,
 } from './plan-config.ts'
 import { computeNextCronTickMs } from './plan-cron.ts'
+import { createAutomationWorktreePreparer } from './plan-executor.ts'
 import {
   claimProposalExecutionOnce,
   computeProposalHydrationHint,
@@ -45,15 +46,18 @@ import {
   finalizeProposalExecutionClaim,
   listStoredLocalProposals,
   loadAuthRequiredRecords,
+  loadPlanLastRuns,
   loadProposalExecutionClaim,
   loadStoredLocalProposal,
   LocalProposalNonceStore,
+  resolveAutomationRepoDir,
   verifyProposalPreflight,
   type AuthRequiredStateRecord,
   type AutomationAgentTurnInput,
   type AutomationAgentTurnOutput,
   type ExecuteAutomationRunResult,
   type GitCommandRunner,
+  type PlanRecentRunRecord,
   type ProposalHydrationHint,
 } from './plan-runner.ts'
 import {
@@ -63,11 +67,7 @@ import {
   type PlanWalFlushResult,
 } from './plan-wal.ts'
 import { projectChannelName } from './threads.ts'
-import {
-  loadTargetsConfig,
-  matchesProjectPattern,
-  type TargetsConfig,
-} from './targets.ts'
+import { loadTargetsConfig, type TargetsConfig } from './targets.ts'
 import type { ResolveGladeWorkerBinaryOptions } from './worker-bin.ts'
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
@@ -147,6 +147,7 @@ export interface PlanControlInboxSnapshot {
   readonly automations: readonly PlanAutomationInboxEntry[]
   readonly proposals: readonly PlanProposalInboxEntry[]
   readonly activeRuns: readonly PlanActiveRunSnapshot[]
+  readonly lastRuns?: readonly PlanRecentRunRecord[] | undefined
   readonly authRequired: readonly AuthRequiredStateRecord[]
   readonly diagnostics: readonly AutomationDiscoveryDiagnostic[]
 }
@@ -374,17 +375,7 @@ function defaultResolveRepoDir(
   project: string,
   config?: TargetsConfig,
 ): string | undefined {
-  if (!config) return undefined
-  const matched = config.projects
-    .filter(
-      (p) =>
-        Boolean(p.workspace) &&
-        (p.pattern === project ||
-          p.repo === project ||
-          matchesProjectPattern(p.pattern, project)),
-    )
-    .sort((a, b) => b.pattern.length - a.pattern.length)[0]
-  return matched?.workspace
+  return resolveAutomationRepoDir(project, config)
 }
 
 /**
@@ -751,6 +742,7 @@ export class PlanControlHub {
     }
 
     const authRequired = await loadAuthRequiredRecords(this.rootDir)
+    const lastRuns = await loadPlanLastRuns(this.rootDir).catch(() => [])
     const activeRuns = [...this.activeRuns.values()]
 
     return {
@@ -758,6 +750,7 @@ export class PlanControlHub {
       automations,
       proposals,
       activeRuns,
+      lastRuns,
       authRequired,
       diagnostics,
     }
@@ -1583,6 +1576,20 @@ export class PlanControlHub {
       matched.definition.project,
       targetsConfig,
     )
+    const workspaceMode =
+      matched.definition.enforcement.tier === 'host-narrowed'
+        ? matched.definition.enforcement.workspaceMode
+        : undefined
+    if (
+      (workspaceMode === 'required' || workspaceMode === 'worktree') &&
+      !repoDir
+    ) {
+      throw new PlanControlIpcError(
+        409,
+        'workspace_not_configured',
+        `Automation "${slug}" requires workspaceMode="${workspaceMode}" for project "${matched.definition.project}", but no local workspace path is configured in targets.toml.`,
+      )
+    }
 
     const releaseActive = this.registerActiveRun({
       runId,
@@ -1615,6 +1622,22 @@ export class PlanControlHub {
         board: this.board,
         nonceStore: this.nonceStore,
         repoDir,
+        ...(workspaceMode === 'required' && repoDir
+          ? { workspaceDir: repoDir }
+          : {}),
+        ...(workspaceMode === 'worktree' && repoDir
+          ? {
+              prepareWorktree: createAutomationWorktreePreparer({
+                gladeRootDir: this.rootDir,
+                projectName: matched.definition.project,
+                sourceRepoPath: repoDir,
+                slug,
+                runId,
+                binaryPath: this.binaryPath,
+                signal: this.shutdownCtrl.signal,
+              }),
+            }
+          : {}),
         agentExecutor: executor,
         gitRunner: this.gitRunner,
         signal: this.shutdownCtrl.signal,
