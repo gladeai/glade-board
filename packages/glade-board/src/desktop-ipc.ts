@@ -39,6 +39,7 @@ import {
   type DesktopPendingRequestSnapshot,
   type DesktopRememberedStandingGrantSummary,
   type DesktopSessionKind,
+  type DesktopStandingGrantSnapshot,
   type DesktopWaitStatus,
   type GladeDesktopDecisionV1,
   type GladeDesktopGrantEndV1,
@@ -51,6 +52,17 @@ import {
   type DesktopWalBoardPoster,
 } from './desktop-wal.ts'
 import { resolveLocalBoardPaths } from './local.ts'
+import {
+  PlanControlHub,
+  PlanControlIpcError,
+  type PlanControlInboxSnapshot,
+  type PlanLocalDecisionInput,
+  type PlanLocalDecisionResult,
+  type PlanManualRunInput,
+  type PlanManualRunResult,
+  type PlanToggleInput,
+  type PlanToggleResult,
+} from './plan-control.ts'
 
 const MAX_IPC_BODY_BYTES = 256 * 1024
 const MAX_RECENT_RECEIPTS = 12
@@ -288,6 +300,14 @@ export interface DesktopHandoffControlHubOptions {
   readonly onPendingRequestCreated?:
     | ((snapshot: DesktopPendingRequestSnapshot) => void)
     | undefined
+  /**
+   * Optional read-only provider for standing browser grants from `targets.toml`
+   * `[desktop.standing_grants]` so `GET /v1/inbox` surfaces Tier 3 standing
+   * permissions without exposing write authority.
+   */
+  readonly getStandingGrants?:
+    | (() => readonly DesktopStandingGrantSnapshot[])
+    | undefined
 }
 
 /**
@@ -313,6 +333,9 @@ export class DesktopHandoffControlHub {
     | undefined
   private readonly onPendingRequestCreated:
     | ((snapshot: DesktopPendingRequestSnapshot) => void)
+    | undefined
+  private readonly getStandingGrants:
+    | (() => readonly DesktopStandingGrantSnapshot[])
     | undefined
   private readonly attempts = new Map<string, InternalAttemptRecord>()
   private readonly grantsById = new Map<string, InternalGrantRecord>()
@@ -348,6 +371,7 @@ export class DesktopHandoffControlHub {
     )
     this.onRememberStandingGrant = options.onRememberStandingGrant
     this.onPendingRequestCreated = options.onPendingRequestCreated
+    this.getStandingGrants = options.getStandingGrants
 
     const sweepIntervalMs = options.sweepIntervalMs ?? 15_000
     if (sweepIntervalMs > 0) {
@@ -1052,12 +1076,14 @@ export class DesktopHandoffControlHub {
     }
 
     const recentlyEnded = this.getRecentReceipts(nowMono)
+    const standingGrants = this.getStandingGrants?.() ?? []
 
     return {
       narrowingNotice: DESKTOP_SAME_USER_NARROWING_NOTICE,
       grants,
       requests,
       ...(recentlyEnded.length > 0 ? { recentlyEnded } : {}),
+      ...(standingGrants.length > 0 ? { standingGrants } : {}),
     }
   }
 
@@ -2020,6 +2046,7 @@ export interface RunningDesktopControlIpcServer {
 
 export async function startDesktopControlIpcServer(options: {
   readonly hub: DesktopHandoffControlHub
+  readonly planHub?: PlanControlHub | undefined
   readonly rootDir?: string | undefined
   readonly socketPath?: string | undefined
   readonly onRegisterLeadSession?:
@@ -2071,12 +2098,119 @@ export async function startDesktopControlIpcServer(options: {
           pid: process.pid,
           activeGrants: inbox.grants.length,
           pendingRequests: inbox.requests.length,
+          plansEnabled: Boolean(options.planHub),
         })
         return
       }
 
       if (req.method === 'GET' && url.pathname === '/v1/inbox') {
         sendJson(res, 200, options.hub.getInboxSnapshot())
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/v1/plans/inbox') {
+        if (!options.planHub) {
+          sendJson(res, 501, {
+            error: {
+              code: 'plans_unavailable',
+              message:
+                'Local Plan confirmation routes are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const planInbox = await options.planHub.getInbox()
+        sendJson(res, 200, planInbox)
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/plans/decisions') {
+        if (!options.planHub) {
+          sendJson(res, 501, {
+            error: {
+              code: 'plans_unavailable',
+              message:
+                'Local Plan confirmation routes are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const rawBody = await readJsonBody(req)
+        if (
+          typeof rawBody !== 'object' ||
+          rawBody === null ||
+          Array.isArray(rawBody)
+        ) {
+          throw new DesktopControlIpcError(
+            400,
+            'invalid_body',
+            'Request body must be a JSON object.',
+          )
+        }
+        const result = await options.planHub.submitDecision(
+          rawBody as PlanLocalDecisionInput,
+        )
+        sendJson(res, 200, result)
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/plans/toggle') {
+        if (!options.planHub) {
+          sendJson(res, 501, {
+            error: {
+              code: 'plans_unavailable',
+              message:
+                'Local Plan confirmation routes are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const rawBody = await readJsonBody(req)
+        if (
+          typeof rawBody !== 'object' ||
+          rawBody === null ||
+          Array.isArray(rawBody)
+        ) {
+          throw new DesktopControlIpcError(
+            400,
+            'invalid_body',
+            'Request body must be a JSON object.',
+          )
+        }
+        const result = await options.planHub.toggleAutomation(
+          rawBody as PlanToggleInput,
+        )
+        sendJson(res, 200, result)
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/plans/run') {
+        if (!options.planHub) {
+          sendJson(res, 501, {
+            error: {
+              code: 'plans_unavailable',
+              message:
+                'Local Plan confirmation routes are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const rawBody = await readJsonBody(req)
+        if (
+          typeof rawBody !== 'object' ||
+          rawBody === null ||
+          Array.isArray(rawBody)
+        ) {
+          throw new DesktopControlIpcError(
+            400,
+            'invalid_body',
+            'Request body must be a JSON object.',
+          )
+        }
+        const result = await options.planHub.runManual(
+          rawBody as PlanManualRunInput,
+        )
+        sendJson(res, 200, result)
         return
       }
 
@@ -2196,7 +2330,10 @@ export async function startDesktopControlIpcServer(options: {
         res.end()
         return
       }
-      if (err instanceof DesktopControlIpcError) {
+      if (
+        err instanceof DesktopControlIpcError ||
+        err instanceof PlanControlIpcError
+      ) {
         sendJson(res, err.statusCode, {
           error: { code: err.code, message: err.message },
         })
@@ -2250,6 +2387,7 @@ export interface DesktopControlIpcClient {
     readonly pid: number
     readonly activeGrants: number
     readonly pendingRequests: number
+    readonly plansEnabled?: boolean | undefined
   }>
   getInbox(): Promise<DesktopHandoffInboxSnapshot>
   submitDecision(
@@ -2269,6 +2407,15 @@ export interface DesktopControlIpcClient {
     leadSessionId: string,
     reason?: DesktopGrantEndReason | undefined,
   ): Promise<DesktopLeadSessionCloseResult>
+  getPlansInbox(): Promise<PlanControlInboxSnapshot>
+  submitPlanDecision(
+    input: PlanLocalDecisionInput,
+  ): Promise<PlanLocalDecisionResult>
+  togglePlanAutomation(input: PlanToggleInput): Promise<PlanToggleResult>
+  runPlanAutomation(
+    input: PlanManualRunInput,
+    options?: { readonly timeoutMs?: number | undefined },
+  ): Promise<PlanManualRunResult>
 }
 
 function sendIpcJsonRequest<T>(
@@ -2443,6 +2590,42 @@ export function createDesktopControlIpcClient(options?: {
         `/v1/lead-sessions/${encodeURIComponent(leadSessionId)}/close`,
         reason ? { reason } : {},
         timeoutMs,
+      )
+    },
+    getPlansInbox() {
+      return sendIpcJsonRequest(
+        socketPath,
+        'GET',
+        '/v1/plans/inbox',
+        undefined,
+        timeoutMs,
+      )
+    },
+    submitPlanDecision(input) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        '/v1/plans/decisions',
+        input,
+        timeoutMs,
+      )
+    },
+    togglePlanAutomation(input) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        '/v1/plans/toggle',
+        input,
+        timeoutMs,
+      )
+    },
+    runPlanAutomation(input, runOpts) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        '/v1/plans/run',
+        input,
+        runOpts?.timeoutMs ?? (input.wait ? 300_000 : timeoutMs),
       )
     },
   }

@@ -34,6 +34,7 @@ import {
 } from './desktop-wal.ts'
 import type { DoctorDesktopHealth } from './executor.ts'
 import { resolveLocalBoardPaths } from './local.ts'
+import type { PlanControlHub } from './plan-control.ts'
 import {
   addDesktopStandingGrantViaWorker,
   loadTargetsConfig,
@@ -266,6 +267,8 @@ export interface DesktopRuntimeHostOptions {
     | boolean
     | ((snapshot: DesktopPendingRequestSnapshot) => void)
     | undefined
+  /** Optional RFC 0011 Plan confirmation hub served on the same `control.sock`. */
+  readonly planHub?: PlanControlHub | undefined
 }
 
 /**
@@ -304,6 +307,7 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
   private readonly pendingRequestNotifier:
     | ((snapshot: DesktopPendingRequestSnapshot) => void)
     | undefined
+  private readonly planHub: PlanControlHub | undefined
 
   private desktopConfig: DesktopConfig | undefined
   private doctorHealth: DoctorDesktopHealth | undefined
@@ -350,10 +354,15 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
     } else {
       this.pendingRequestNotifier = undefined
     }
+    this.planHub = options.planHub
   }
 
   get controlHub(): DesktopHandoffControlHub | null {
     return this.hub
+  }
+
+  get planControlHub(): PlanControlHub | null {
+    return this.planHub ?? null
   }
 
   get controlSocket(): string | null {
@@ -376,18 +385,21 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
     this.desktopConfig = input.config
     this.doctorHealth = input.doctor
 
-    const enabled =
+    const desktopEnabled =
       input.config !== undefined &&
       input.config.mode !== 'off' &&
       (input.doctor === undefined || input.doctor.ready)
 
-    if (!enabled) {
+    if (!desktopEnabled && !this.planHub) {
       return
     }
 
     await this.ensureStarted()
     if (this.hub && this.boardPoster) {
       void this.hub.flushOutbox().catch(() => undefined)
+    }
+    if (this.planHub) {
+      void this.planHub.flushOutbox().catch(() => undefined)
     }
   }
 
@@ -439,9 +451,28 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
         ...(this.pendingRequestNotifier
           ? { onPendingRequestCreated: this.pendingRequestNotifier }
           : {}),
+        getStandingGrants: () =>
+          (this.desktopConfig?.standingGrants ?? []).map((grant) => ({
+            id: grant.id,
+            project: grant.project,
+            ...(grant.profile !== undefined ? { profile: grant.profile } : {}),
+            surface: grant.surface,
+            profileTier: grant.profileTier,
+            allowedOrigins: [...grant.allowedOrigins],
+            ...(grant.handoffOrigins !== undefined
+              ? { handoffOrigins: [...grant.handoffOrigins] }
+              : {}),
+            ...(grant.downloadPolicy !== undefined
+              ? { downloadPolicy: grant.downloadPolicy }
+              : {}),
+            ...(grant.ttlSeconds !== undefined
+              ? { ttlSeconds: grant.ttlSeconds }
+              : {}),
+          })),
       })
       const controlServer = await startDesktopControlIpcServer({
         hub,
+        planHub: this.planHub,
         rootDir: this.rootDir,
         socketPath: this.controlSocketPath,
         onRegisterLeadSession: (input) => this.registerLeadSession(input),

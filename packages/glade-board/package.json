@@ -151,6 +151,18 @@
     "./plan-runner": {
       "types": "./dist/plan-runner.d.ts",
       "default": "./dist/plan-runner.js"
+    },
+    "./plan-wal": {
+      "types": "./dist/plan-wal.d.ts",
+      "default": "./dist/plan-wal.js"
+    },
+    "./plan-control": {
+      "types": "./dist/plan-control.d.ts",
+      "default": "./dist/plan-control.js"
+    },
+    "./plan-cli": {
+      "types": "./dist/plan-cli.d.ts",
+      "default": "./dist/plan-cli.js"
     }
   },
   "files": [

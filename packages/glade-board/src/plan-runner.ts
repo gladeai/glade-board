@@ -1883,6 +1883,39 @@ export async function loadStoredLocalProposal(
   }
 }
 
+export async function listStoredLocalProposals(
+  rootDir: string,
+): Promise<readonly StoredLocalProposal[]> {
+  let entries: string[]
+  try {
+    entries = await readdir(planProposalsDir(rootDir))
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw err
+  }
+  const out: StoredLocalProposal[] = []
+  for (const name of entries.sort()) {
+    if (!name.endsWith('.json')) continue
+    const proposalId = name.slice(0, -'.json'.length)
+    if (!/^[a-zA-Z0-9_-]+$/.test(proposalId)) continue
+    try {
+      const stored = await loadStoredLocalProposal(rootDir, proposalId)
+      if (
+        stored &&
+        stored.proposal &&
+        typeof stored.proposal.proposalId === 'string' &&
+        stored.proposal.proposalId === proposalId &&
+        typeof stored.proposalDigest === 'string'
+      ) {
+        out.push(stored)
+      }
+    } catch {
+      // Skip malformed local proposal file rather than breaking inbox projection.
+    }
+  }
+  return out
+}
+
 /**
  * Compute live warm-worktree vs. cold-checkpoint hydration state for a stored
  * `Proposed Plan` (excluded from `proposalDigest` per RFC 0011 §6).
@@ -2102,7 +2135,7 @@ export async function verifyProposalPreflight(options: {
 
 export interface ExecutionClaimRecord {
   readonly proposalId: string
-  readonly status: 'in_flight' | 'executed'
+  readonly status: 'in_flight' | 'executed' | 'denied'
   readonly claimedAt: string
   readonly completedAt?: string | undefined
   readonly decisionMessageId?: string | undefined
@@ -2113,7 +2146,10 @@ export type ClaimProposalExecutionResult =
   | {
       readonly ok: false
       readonly httpStatus: 409
-      readonly code: 'proposal_already_executed' | 'proposal_in_flight'
+      readonly code:
+        | 'proposal_already_executed'
+        | 'proposal_in_flight'
+        | 'proposal_already_denied'
       readonly errorCode: 'already_executed'
     }
 
@@ -2122,6 +2158,72 @@ function executionClaimFilePath(rootDir: string, proposalId: string): string {
     throw new Error(`Invalid proposalId "${proposalId}".`)
   }
   return join(planExecutionClaimsDir(rootDir), `${proposalId}.json`)
+}
+
+export async function loadProposalExecutionClaim(
+  rootDir: string,
+  proposalId: string,
+): Promise<ExecutionClaimRecord | null> {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(proposalId)) return null
+  try {
+    const raw = await readFile(
+      executionClaimFilePath(rootDir, proposalId),
+      'utf8',
+    )
+    return JSON.parse(raw) as ExecutionClaimRecord
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw err
+  }
+}
+
+async function claimProposalFileAtomic(
+  rootDir: string,
+  proposalId: string,
+  initialRecord: ExecutionClaimRecord,
+): Promise<ClaimProposalExecutionResult> {
+  const filePath = executionClaimFilePath(rootDir, proposalId)
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
+  try {
+    const fh = await open(filePath, 'wx', 0o600)
+    try {
+      await fh.writeFile(`${JSON.stringify(initialRecord, null, 2)}\n`, 'utf8')
+      await fh.sync()
+    } finally {
+      await fh.close()
+    }
+    if (process.platform !== 'win32') {
+      await chmod(filePath, 0o600).catch(() => undefined)
+    }
+    return { ok: true }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+      throw err
+    }
+    let existingStatus: 'in_flight' | 'executed' | 'denied' = 'executed'
+    try {
+      const raw = await readFile(filePath, 'utf8')
+      const parsed = JSON.parse(raw) as Partial<ExecutionClaimRecord>
+      if (parsed.status === 'in_flight') {
+        existingStatus = 'in_flight'
+      } else if (parsed.status === 'denied') {
+        existingStatus = 'denied'
+      }
+    } catch {
+      // Fail closed as already executed if file cannot be read mid-transition.
+    }
+    return {
+      ok: false,
+      httpStatus: 409,
+      code:
+        existingStatus === 'in_flight'
+          ? 'proposal_in_flight'
+          : existingStatus === 'denied'
+            ? 'proposal_already_denied'
+            : 'proposal_already_executed',
+      errorCode: 'already_executed',
+    }
+  }
 }
 
 /**
@@ -2135,49 +2237,29 @@ export async function claimProposalExecutionOnce(
   proposalId: string,
   nowIso: string,
 ): Promise<ClaimProposalExecutionResult> {
-  const filePath = executionClaimFilePath(rootDir, proposalId)
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-  const record: ExecutionClaimRecord = {
+  return claimProposalFileAtomic(rootDir, proposalId, {
     proposalId,
     status: 'in_flight',
     claimedAt: nowIso,
-  }
-  try {
-    const fh = await open(filePath, 'wx', 0o600)
-    try {
-      await fh.writeFile(`${JSON.stringify(record, null, 2)}\n`, 'utf8')
-      await fh.sync()
-    } finally {
-      await fh.close()
-    }
-    if (process.platform !== 'win32') {
-      await chmod(filePath, 0o600).catch(() => undefined)
-    }
-    return { ok: true }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-      throw err
-    }
-    let existingStatus: 'in_flight' | 'executed' = 'executed'
-    try {
-      const raw = await readFile(filePath, 'utf8')
-      const parsed = JSON.parse(raw) as Partial<ExecutionClaimRecord>
-      if (parsed.status === 'in_flight') {
-        existingStatus = 'in_flight'
-      }
-    } catch {
-      // Fail closed as already executed if file cannot be read mid-transition.
-    }
-    return {
-      ok: false,
-      httpStatus: 409,
-      code:
-        existingStatus === 'in_flight'
-          ? 'proposal_in_flight'
-          : 'proposal_already_executed',
-      errorCode: 'already_executed',
-    }
-  }
+  })
+}
+
+/**
+ * Atomically mark a proposal as locally denied using the exact same
+ * `O_CREAT | O_EXCL` per-proposal claim file so concurrent `approve` and
+ * `deny` requests can never both succeed.
+ */
+export async function denyProposalExecutionOnce(
+  rootDir: string,
+  proposalId: string,
+  nowIso: string,
+): Promise<ClaimProposalExecutionResult> {
+  return claimProposalFileAtomic(rootDir, proposalId, {
+    proposalId,
+    status: 'denied',
+    claimedAt: nowIso,
+    completedAt: nowIso,
+  })
 }
 
 export async function finalizeProposalExecutionClaim(
@@ -2290,6 +2372,7 @@ export interface AutomationAgentTurnOutput {
 }
 
 export interface ExecuteAutomationRunOptions {
+  readonly runId?: string | undefined
   readonly automation: DiscoveredAutomation
   readonly targetsConfig: TargetsConfig
   readonly rootDir: string
@@ -2348,7 +2431,8 @@ export async function executeAutomationRun(
 ): Promise<ExecuteAutomationRunResult> {
   const now = options.now ?? (() => Date.now())
   const def = options.automation.definition
-  const runId = `run_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+  const runId =
+    options.runId ?? `run_${randomUUID().replace(/-/g, '').slice(0, 16)}`
   const startedMs = now()
   const startedIso = new Date(startedMs).toISOString()
   const channel = automationChannel(def.slug)

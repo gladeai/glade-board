@@ -2217,11 +2217,24 @@ export interface DesktopEndedGrantReceipt {
   readonly rememberedProject?: string | undefined
 }
 
+export interface DesktopStandingGrantSnapshot {
+  readonly id: string
+  readonly project: string
+  readonly profile?: string | undefined
+  readonly surface: DesktopSurface
+  readonly profileTier: BrowserProfileTier
+  readonly allowedOrigins: readonly string[]
+  readonly handoffOrigins?: readonly string[] | undefined
+  readonly downloadPolicy?: BrowserDownloadPolicy | undefined
+  readonly ttlSeconds?: number | undefined
+}
+
 export interface DesktopHandoffInboxSnapshot {
   readonly narrowingNotice: string
   readonly grants: readonly DesktopActiveGrantSnapshot[]
   readonly requests: readonly DesktopPendingRequestSnapshot[]
   readonly recentlyEnded?: readonly DesktopEndedGrantReceipt[] | undefined
+  readonly standingGrants?: readonly DesktopStandingGrantSnapshot[] | undefined
 }
 
 /**

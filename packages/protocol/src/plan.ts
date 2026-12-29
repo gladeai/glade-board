@@ -2548,12 +2548,17 @@ export const gladePlanProtocol = defineProtocol({
           data: frame.data,
         }
         const key = planTemplateKey(frame.data.machineId, frame.data.slug)
+        const existing = state.latestTemplateByKey[key]
+        const nextLatest =
+          !existing || frame.data.stateSeq >= existing.data.stateSeq
+            ? rec
+            : existing
         return {
           ...state,
           templates: [...state.templates, rec],
           latestTemplateByKey: {
             ...state.latestTemplateByKey,
-            [key]: rec,
+            [key]: nextLatest,
           },
         }
       }

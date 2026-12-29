@@ -23,6 +23,7 @@ export type CliHelpTopic =
   | 'fetch'
   | 'publish'
   | 'handoff'
+  | 'plan'
   | 'gc'
   | 'desktop-shim'
   | 'desktop-mcp'
@@ -291,6 +292,24 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
     ]),
     showInGlobalHelp: true,
   },
+  plan: {
+    usage: 'plan list|inspect|approve|deny|revoke|pause|resume|run [...]',
+    summary:
+      'Inspect local automations and Proposed Plans, confirm or revoke templates/proposals, toggle schedules, or trigger manual runs over the mode-0600 broker socket',
+    options: [
+      'Subcommands:',
+      '  list [--json]                                  List automations, pending Proposed Plans, active runs, and auth_required items',
+      '  inspect <slug-or-proposalId> [--json]          Inspect full digest, Work/Access/Enforcement, and fenced prompt',
+      '  approve <slug-or-proposalId> [--notes <text>]  Locally approve a PlanTemplate digest or single-use Proposed Plan',
+      '  deny <slug-or-proposalId> [--notes <text>]     Locally deny a PlanTemplate or single-use Proposed Plan',
+      '  revoke <slug> [--notes <text>]                 Revoke standing local approval for an automation',
+      '  pause <slug>                                   Pause an already-approved automation without changing its digest',
+      '  resume <slug>                                  Resume a paused approved automation',
+      '  run <slug> [--interactive] [--wait]            Trigger an explicit local manual run for an approved automation',
+    ],
+    valueFlags: new Set([...COMMON_CONTEXT_VALUE_FLAGS, '--socket', '--notes']),
+    showInGlobalHelp: true,
+  },
   gc: {
     usage:
       'gc [--apply] [--dead-cwd-only] [--older-than <dur>] [--allow-restarted-profile] [--limit <n>] [--json]',
@@ -375,6 +394,7 @@ const GLOBAL_HELP_TOPICS: readonly CliHelpTopic[] = [
   'fetch',
   'publish',
   'handoff',
+  'plan',
   'gc',
   'desktop-mcp',
   'mcp',
