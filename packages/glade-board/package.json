@@ -143,6 +143,14 @@
     "./plan-config": {
       "types": "./dist/plan-config.d.ts",
       "default": "./dist/plan-config.js"
+    },
+    "./plan-cron": {
+      "types": "./dist/plan-cron.d.ts",
+      "default": "./dist/plan-cron.js"
+    },
+    "./plan-runner": {
+      "types": "./dist/plan-runner.d.ts",
+      "default": "./dist/plan-runner.js"
     }
   },
   "files": [

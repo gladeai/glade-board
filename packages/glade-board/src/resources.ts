@@ -87,6 +87,7 @@ export interface LocalResourceManifest {
     readonly retainedAt?: string | undefined
     readonly consumedAt?: string | undefined
     readonly pendingSuccessorAssignmentId?: string | undefined
+    readonly pendingProposalId?: string | undefined
     readonly transferPendingSince?: string | undefined
   }
   readonly reapRetry?:
@@ -466,13 +467,33 @@ export async function discardProvisionalResource(
   return true
 }
 
+export type ResourceTransferPendingOwner =
+  | string
+  | { readonly successorAssignmentId: string }
+  | { readonly pendingProposalId: string }
+
 export async function markResourceTransferPending(
   rootDir: string,
   resourceId: string,
   expectedGeneration: number,
-  successorAssignmentId: string,
+  target: ResourceTransferPendingOwner,
   nowIso: string,
 ): Promise<LocalResourceManifest | null> {
+  const ownerPatch =
+    typeof target === 'string'
+      ? {
+          pendingSuccessorAssignmentId: target,
+          pendingProposalId: undefined,
+        }
+      : 'successorAssignmentId' in target
+        ? {
+            pendingSuccessorAssignmentId: target.successorAssignmentId,
+            pendingProposalId: undefined,
+          }
+        : {
+            pendingSuccessorAssignmentId: undefined,
+            pendingProposalId: target.pendingProposalId,
+          }
   return updateResourceManifest(
     rootDir,
     resourceId,
@@ -483,7 +504,7 @@ export async function markResourceTransferPending(
         ...m.owner,
         generation: m.owner.generation + 1,
         leaseState: 'transfer_pending',
-        pendingSuccessorAssignmentId: successorAssignmentId,
+        ...ownerPatch,
         transferPendingSince: nowIso,
       },
     }),
@@ -736,6 +757,10 @@ export async function reapResources(
         binaryPath: opts.binaryPath,
       })
 
+      const restoreLeaseState =
+        manifest.owner.leaseState === 'transfer_pending'
+          ? 'transfer_pending'
+          : 'retained'
       if (disposed.outcome === 'partial_failure') {
         const attempts = (manifest.reapRetry?.attempts ?? 0) + 1
         const backoffMs = Math.min(
@@ -750,7 +775,10 @@ export async function reapResources(
             ...m,
             owner: {
               ...m.owner,
-              leaseState: 'retained',
+              leaseState: restoreLeaseState,
+              ...(restoreLeaseState === 'retained' && !m.owner.retainedAt
+                ? { retainedAt: nowIso }
+                : {}),
             },
             reapRetry: {
               attempts,
@@ -776,7 +804,10 @@ export async function reapResources(
             ...m,
             owner: {
               ...m.owner,
-              leaseState: 'retained',
+              leaseState: restoreLeaseState,
+              ...(restoreLeaseState === 'retained' && !m.owner.retainedAt
+                ? { retainedAt: nowIso }
+                : {}),
             },
           }),
         )

@@ -43,6 +43,65 @@ const INTERNAL_LAUNCHER_ENV_SET = new Set<string>([
   'GLADE_BOARD_DISPATCHED',
 ])
 
+const AUTOMATION_SCRUBBED_ENV_KEYS = new Set<string>([
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+  'GIT_ASKPASS',
+  'SSH_AUTH_SOCK',
+  'NPM_TOKEN',
+  'NODE_AUTH_TOKEN',
+  'PNPM_AUTH_TOKEN',
+  'YARN_NPM_AUTH_TOKEN',
+  'CARGO_REGISTRY_TOKEN',
+  'PYPI_API_TOKEN',
+  'TWINE_PASSWORD',
+  'DOCKER_PASSWORD',
+  'VERCEL_TOKEN',
+  'VERCEL_OIDC_TOKEN',
+  'TURBO_TOKEN',
+  'NETLIFY_AUTH_TOKEN',
+  'CLOUDFLARE_API_TOKEN',
+  'BOARD_TOKEN',
+  'GLADE_BOARD_TOKEN',
+  'DATABASE_URL',
+  'POSTGRES_URL',
+  'NEON_API_KEY',
+  'SLACK_TOKEN',
+  'SLACK_BOT_TOKEN',
+  'NOTION_TOKEN',
+  'NOTION_API_KEY',
+  'LINEAR_API_KEY',
+  'STRIPE_API_KEY',
+  'STRIPE_SECRET_KEY',
+])
+
+const AUTOMATION_SCRUBBED_ENV_PREFIXES = [
+  'AWS_',
+  'AZURE_',
+  'GCP_',
+  'GH_',
+  'GITHUB_',
+  'NPM_',
+  'VERCEL_',
+  'TURBO_',
+  'STRIPE_',
+  'SLACK_',
+  'NOTION_',
+  'LINEAR_',
+  'NETLIFY_',
+  'CLOUDFLARE_',
+] as const
+
+export function isScrubbedAutomationEnvKey(key: string): boolean {
+  if (isScrubbedEnvKey(key)) return true
+  const upper = key.toUpperCase()
+  if (AUTOMATION_SCRUBBED_ENV_KEYS.has(upper)) return true
+  return AUTOMATION_SCRUBBED_ENV_PREFIXES.some((prefix) =>
+    upper.startsWith(prefix),
+  )
+}
+
 export function sanitizedEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(process.env)) {
@@ -54,6 +113,34 @@ export function sanitizedEnv(): NodeJS.ProcessEnv {
     }
   }
   env.GLADE_ORIGIN_KIND = 'agent'
+  return env
+}
+
+/**
+ * Environment sanitizer for unattended automation `pre_steps` (RFC 0011 §4).
+ * Inherits all `sanitizedEnv()` strips and additionally scrubs ambient cloud,
+ * git, package-registry, database, and Board tokens unless explicitly listed
+ * in `preserveKeys` by an approved credential binding.
+ */
+export function sanitizedAutomationEnv(
+  options: {
+    readonly baseEnv?: NodeJS.ProcessEnv | undefined
+    readonly preserveKeys?: readonly string[] | undefined
+  } = {},
+): NodeJS.ProcessEnv {
+  const source = options.baseEnv ?? process.env
+  const preserve = new Set(
+    (options.preserveKeys ?? []).map((k) => k.toUpperCase()),
+  )
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(source)) {
+    const upper = key.toUpperCase()
+    if (INTERNAL_LAUNCHER_ENV_SET.has(upper)) continue
+    if (!preserve.has(upper) && isScrubbedAutomationEnvKey(key)) continue
+    env[key] = value
+  }
+  env.GLADE_AUTOMATION_RUN = '1'
+  env.GLADE_ORIGIN_KIND = 'automation'
   return env
 }
 

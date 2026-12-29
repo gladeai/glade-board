@@ -462,7 +462,26 @@ pub struct DesktopConfig {
     pub standing_grants: Vec<DesktopStandingGrant>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlansUsageGateConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turns_per_run: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd_per_run: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_budget_usd_per_automation: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_budget_usd_global: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_budget_usd_global: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens_daily_global: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_repeated_tool_calls: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetsConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -471,6 +490,8 @@ pub struct TargetsConfig {
     pub sessions: Option<SessionSharingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop: Option<DesktopConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plans: Option<PlansUsageGateConfig>,
     pub targets: Vec<DelegationTarget>,
     pub aliases: Vec<AliasMapping>,
     pub projects: Vec<ProjectPolicy>,
@@ -791,13 +812,91 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
         None => None,
     };
 
+    let plans = match doc.get("plans") {
+        Some(raw_plans) => {
+            let Some(plans_table) = raw_plans.as_table() else {
+                return Err("Invalid [plans]: expected a TOML table.".into());
+            };
+            Some(parse_plans_config_from_table(plans_table)?)
+        }
+        None => None,
+    };
+
     Ok(TargetsConfig {
         board,
         sessions,
         desktop,
+        plans,
         targets,
         aliases,
         projects,
+    })
+}
+
+fn parse_positive_u64_field(
+    table: &toml::map::Map<String, toml::Value>,
+    key: &str,
+) -> Result<Option<u64>, String> {
+    let Some(val) = table.get(key) else {
+        return Ok(None);
+    };
+    let Some(n) = val.as_integer() else {
+        return Err(format!("Invalid [plans].{key}: expected a positive integer."));
+    };
+    if n <= 0 {
+        return Err(format!("Invalid [plans].{key}: must be greater than 0."));
+    }
+    Ok(Some(n as u64))
+}
+
+fn parse_positive_f64_field(
+    table: &toml::map::Map<String, toml::Value>,
+    key: &str,
+) -> Result<Option<f64>, String> {
+    let Some(val) = table.get(key) else {
+        return Ok(None);
+    };
+    let num = match val {
+        toml::Value::Float(f) => *f,
+        toml::Value::Integer(n) => *n as f64,
+        _ => return Err(format!("Invalid [plans].{key}: expected a positive number.")),
+    };
+    if !num.is_finite() || num <= 0.0 {
+        return Err(format!(
+            "Invalid [plans].{key}: must be a positive finite number."
+        ));
+    }
+    Ok(Some(num))
+}
+
+pub fn parse_plans_config_from_table(
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<PlansUsageGateConfig, String> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "max_turns_per_run",
+        "max_budget_usd_per_run",
+        "daily_budget_usd_per_automation",
+        "daily_budget_usd_global",
+        "weekly_budget_usd_global",
+        "max_tokens_daily_global",
+        "max_repeated_tool_calls",
+    ];
+    for key in table.keys() {
+        if !ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(format!("Unknown [plans] key \"{key}\"."));
+        }
+    }
+    Ok(PlansUsageGateConfig {
+        max_turns_per_run: parse_positive_u64_field(table, "max_turns_per_run")?,
+        max_budget_usd_per_run: parse_positive_f64_field(table, "max_budget_usd_per_run")?,
+        daily_budget_usd_per_automation: parse_positive_f64_field(
+            table,
+            "daily_budget_usd_per_automation",
+        )?,
+        daily_budget_usd_global: parse_positive_f64_field(table, "daily_budget_usd_global")?,
+        weekly_budget_usd_global: parse_positive_f64_field(table, "weekly_budget_usd_global")?,
+        max_tokens_daily_global: parse_positive_u64_field(table, "max_tokens_daily_global")?,
+        max_repeated_tool_calls: parse_positive_u64_field(table, "max_repeated_tool_calls")?,
     })
 }
 
@@ -4084,5 +4183,34 @@ extra_denied_origins = ["https://vault.internal"]
         assert!(reapproved.record.enabled);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plans_config_parses_usage_gate_and_fails_closed() {
+        let cfg = parse_targets_config(
+            r#"
+[plans]
+max_turns_per_run = 16
+max_budget_usd_per_run = 2.5
+daily_budget_usd_per_automation = 5.0
+daily_budget_usd_global = 15.0
+weekly_budget_usd_global = 50
+max_tokens_daily_global = 500000
+max_repeated_tool_calls = 4
+"#,
+        )
+        .unwrap();
+        let plans = cfg.plans.expect("expected [plans] config");
+        assert_eq!(plans.max_turns_per_run, Some(16));
+        assert_eq!(plans.max_budget_usd_per_run, Some(2.5));
+        assert_eq!(plans.daily_budget_usd_per_automation, Some(5.0));
+        assert_eq!(plans.daily_budget_usd_global, Some(15.0));
+        assert_eq!(plans.weekly_budget_usd_global, Some(50.0));
+        assert_eq!(plans.max_tokens_daily_global, Some(500_000));
+        assert_eq!(plans.max_repeated_tool_calls, Some(4));
+
+        assert!(parse_targets_config("[plans]\nunknown_key = 1\n").is_err());
+        assert!(parse_targets_config("[plans]\nmax_turns_per_run = 0\n").is_err());
+        assert!(parse_targets_config("[plans]\nmax_budget_usd_per_run = -1.0\n").is_err());
     }
 }

@@ -126,10 +126,21 @@ export interface DesktopConfig {
   readonly standingGrants: readonly DesktopStandingGrant[]
 }
 
+export interface PlansUsageGateConfig {
+  readonly maxTurnsPerRun?: number | undefined
+  readonly maxBudgetUsdPerRun?: number | undefined
+  readonly dailyBudgetUsdPerAutomation?: number | undefined
+  readonly dailyBudgetUsdGlobal?: number | undefined
+  readonly weeklyBudgetUsdGlobal?: number | undefined
+  readonly maxTokensDailyGlobal?: number | undefined
+  readonly maxRepeatedToolCalls?: number | undefined
+}
+
 export interface TargetsConfig {
   readonly board?: BoardConnectionConfig | undefined
   readonly sessions?: SessionSharingConfig | undefined
   readonly desktop?: DesktopConfig | undefined
+  readonly plans?: PlansUsageGateConfig | undefined
   readonly targets: readonly DelegationTarget[]
   readonly aliases: readonly AliasMapping[]
   readonly projects: readonly ProjectPolicy[]

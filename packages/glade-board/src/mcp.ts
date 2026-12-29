@@ -113,6 +113,7 @@ export function isDelegatedWorkerEnv(
 ): boolean {
   return (
     env.GLADE_DELEGATED_WORKER === '1' ||
+    env.GLADE_AUTOMATION_RUN === '1' ||
     Boolean(env.GLADE_DESKTOP_SHIM_SOCKET?.trim()) ||
     Boolean(env.GLADE_DESKTOP_BROKER_SOCKET?.trim())
   )
