@@ -179,11 +179,9 @@ export function toBoardClaim(claimed: ClaimedTask): BoardClaim {
 }
 
 /**
- * Register all seven `glade.*@1` collaboration schemas on a `@vercel/board`
- * instance. Idempotent: schemas already registered under the same
- * `name@version` are left untouched (since `@vercel/board` schema versions are
- * immutable and additive optional fields are accepted by open-object `@1`
- * schemas).
+ * Register collaboration, session and desktop schemas idempotently. Board
+ * registrations are immutable: keep existing versions (including strict
+ * `glade.sessions@1` registrations) and add newer versions alongside them.
  */
 export async function ensureCollaborationSchemas(
   board: VercelBoard,

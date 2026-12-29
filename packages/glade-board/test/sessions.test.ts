@@ -17,6 +17,7 @@ import {
   type Board as VercelBoard,
 } from '@vercel/board'
 import { local as localBoardBackend } from '@vercel/board/backend-local'
+import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
 import { ensureCollaborationSchemas } from '../src/index.ts'
 import {
   createBoardSessionBridge,
@@ -28,6 +29,7 @@ import {
   redactSessionSummaryForWire,
   scrubSecretsFromText,
   scrubTranscriptPage,
+  SESSION_READER_PROFILE,
   SESSIONS_PRESENCE_CHANNEL,
   SESSIONS_RPC_CHANNEL,
   SESSIONS_TRIAGE_CHANNEL,
@@ -1087,6 +1089,126 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
     assert.equal(bad.status, 'error')
   })
 
+  it('publishes @2 alongside a strict v0.7.0 registration and reads mixed-version presence', async () => {
+    const board = createVercelBoard({
+      backend: localBoardBackend({ memory: true }),
+    })
+    const legacySchema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['machineId', 'publishedAt', 'ttlMs', 'sessions'],
+      properties: {
+        machineId: { type: 'string', minLength: 1, maxLength: 128 },
+        publishedAt: { type: 'string', minLength: 10, maxLength: 64 },
+        ttlMs: { type: 'integer', minimum: 1000, maximum: 86_400_000 },
+        sessions: { type: 'array', maxItems: 60, items: { type: 'object' } },
+      },
+    }
+    await board.createSchema({
+      name: 'glade.sessions',
+      version: 1,
+      schema: legacySchema,
+    })
+    await ensureCollaborationSchemas(board)
+    const schemas = await board.schemas()
+    assert.deepEqual(
+      schemas.find((s) => s.id === 'glade.sessions@1')?.schema,
+      legacySchema,
+    )
+    assert.ok(schemas.some((s) => s.id === 'glade.sessions@2'))
+
+    const now = new Date().toISOString()
+    const summary = (machineId: string): SessionSummary => ({
+      ref: { machineId, host: 'codex', nativeId: 'session' },
+      hostLabel: 'Codex',
+      title: 'Check build',
+      status: 'idle',
+      updatedAt: now,
+      capabilities: {
+        transcript: true,
+        stream: false,
+        reply: false,
+        approvals: false,
+      },
+    })
+    const legacy = {
+      machineId: 'legacy',
+      publishedAt: now,
+      ttlMs: 60_000,
+      sessions: [summary('legacy')],
+    }
+    await assert.rejects(
+      board.post(SESSIONS_PRESENCE_CHANNEL, {
+        text: formatBoardBlock('glade.sessions@1', {
+          ...legacy,
+          agentReads: 'off',
+        }),
+        noSync: true,
+      }),
+      { code: 'invalid_block' },
+    )
+    await board.post(SESSIONS_PRESENCE_CHANNEL, {
+      text: formatBoardBlock('glade.sessions@1', legacy),
+      noSync: true,
+    })
+    await publishMachineSessionPresence(board, {
+      machineId: 'upgraded',
+      sessions: [summary('upgraded')],
+      agentReads: 'transcripts',
+    })
+    // Both the snapshot and its individual summaries can grow on an existing Board.
+    await board.post(SESSIONS_PRESENCE_CHANNEL, {
+      text: formatBoardBlock('glade.sessions@2', {
+        machineId: 'future',
+        publishedAt: now,
+        ttlMs: 60_000,
+        futureTag: true,
+        sessions: [{ ...summary('future'), futureMetric: 3 }],
+      }),
+      noSync: true,
+    })
+    const owner = createBoardSessionBridge(board)
+    const agent = createBoardSessionBridge(board, {
+      requestProfile: SESSION_READER_PROFILE,
+    })
+    const remote = await owner.listRemoteSessions()
+    assert.deepEqual(remote.sessions.map((s) => s.ref.machineId).sort(), [
+      'future',
+      'legacy',
+      'upgraded',
+    ])
+    const visible = await agent.listRemoteSessions()
+    assert.deepEqual(
+      visible.sessions.map((s) => s.ref.machineId),
+      ['upgraded'],
+    )
+  })
+
+  it('self-registers only presence @2 for a missing snapshot or tombstone schema', async () => {
+    for (const tombstone of [false, true]) {
+      const board = createVercelBoard({
+        backend: localBoardBackend({ memory: true }),
+      })
+      const machineId = 'mac:Local'
+      if (tombstone) {
+        await publishSessionPresenceTombstone(board, { machineId })
+      } else {
+        await publishMachineSessionPresence(board, { machineId, sessions: [] })
+      }
+      const schemas = await board.schemas()
+      assert.deepEqual(
+        schemas.filter((s) => s.name.startsWith('glade.')).map((s) => s.id),
+        ['glade.sessions@2'],
+      )
+      const { messages } = await board
+        .channel(SESSIONS_PRESENCE_CHANNEL)
+        .messages()
+      assert.equal(messages.length, 1)
+      assert.equal(messages[0]?.noSync, true)
+      assert.equal(messages[0]?.blocks[0]?.version, 2)
+    }
+  })
+
   it('throttles bursty presence publishes and preserves remote peers beyond 50 local frames', async () => {
     const posted: { channel: string; text: string }[] = []
     const nowMs = Date.parse('2026-12-23T21:00:00.000Z')
@@ -1537,7 +1659,7 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
     assert.match(posted[1]!.text, /"ttlMs":\s*1000/)
     assert.match(posted[1]!.text, /"sessions":\s*\[\]/)
 
-    // 3. Remote presence validation: rejects future-dated pinning, version !== 1, and ref.machineId mismatch (A5, C3)
+    // 3. Remote presence validation: rejects future-dated pinning, unknown versions, and ref.machineId mismatch (A5, C3)
     const evilBoard = {
       async me() {
         return {
@@ -1577,9 +1699,9 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
                       },
                     ],
                   },
-                  // Wrong schema version (v2) -> rejected
+                  // Wrong schema version (v3) -> rejected
                   {
-                    id: 'm_v2',
+                    id: 'm_v3',
                     createdAt: nowIso,
                     editedAt: null,
                     from: null,
@@ -1591,7 +1713,7 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
                     blocks: [
                       {
                         schema: 'glade.sessions',
-                        version: 2,
+                        version: 3,
                         data: {
                           machineId: 'win:Peer',
                           publishedAt: nowIso,

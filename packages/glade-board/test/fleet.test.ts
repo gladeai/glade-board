@@ -3,12 +3,17 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readlink, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, it } from 'node:test'
+import { describe, it, type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { board as createBoard } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { formatBoardBlock } from '@gladeai/glade-board-protocol/board'
+import {
+  createAssignment,
+  readCollaborationThread,
+} from '@gladeai/glade-board-protocol/collaboration'
+import { createBoardCoordinator } from '../src/coordinator.ts'
 import {
   authorizeFleetUpdate,
   ensureFleetSchemas,
@@ -29,9 +34,19 @@ import {
   readManagedInstallState,
   resolveManagedInstallPaths,
 } from '../src/install.ts'
-import { publishWorkerPresence } from '../src/presence.ts'
-import { runSupervisedWorkers } from '../src/supervisor.ts'
+import {
+  DEFAULT_PRESENCE_TTL_MS,
+  defaultMachineId,
+  isWorkerPresenceFresh,
+  publishWorkerPresence,
+  readWorkerPresence,
+} from '../src/presence.ts'
+import {
+  runSupervisedWorkers,
+  type RunSupervisedWorkersOptions,
+} from '../src/supervisor.ts'
 import { releasePlatformKey } from '../src/worker-bin.ts'
+import { httpBoard } from './http-board.ts'
 
 function buildTarGz(
   entries: ReadonlyArray<{
@@ -361,6 +376,233 @@ describe('authorizeFleetUpdate security invariants', () => {
       nowMs: baseNow,
     })
     assert.deepEqual(postInstallNewer, { allow: true })
+  })
+})
+
+async function fleetWorker(t: TestContext) {
+  const srv = await httpBoard(t)
+  await ensureFleetSchemas(srv.client)
+  const rootDir = await mkdtemp(join(tmpdir(), 'glade-fleet-worker-'))
+  t.after(() => rm(rootDir, { recursive: true, force: true }))
+  const machine = defaultMachineId()
+  const controller = new AbortController()
+  const state = { model: 'first', probes: 0, loops: 0, turns: 0 }
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const options: RunSupervisedWorkersOptions = {
+    boardUrl: process.env.BOARD_URL!,
+    rootDir,
+    configPath: join(rootDir, 'targets.toml'),
+    binaryPath: '/unused',
+    channel: 'delegation/',
+    boardVersion: '0.9.0',
+    reprobeIntervalMs: 50,
+    signal: controller.signal,
+    loadConfig: async () => ({
+      targets: [
+        {
+          kind: 'colleague',
+          name: 'worker',
+          backend: 'ahp',
+          model: state.model,
+        },
+      ],
+      aliases: [],
+      projects: [],
+    }),
+    runDoctor: async () => {
+      state.probes++
+      return {
+        version: '0.9.0',
+        configExists: true,
+        targets: [
+          { name: 'worker', backend: 'ahp', ready: true, status: 'ready' },
+        ],
+      }
+    },
+    createExecutor: ({ target }) => {
+      state.loops++
+      return {
+        profile: target.name,
+        attested: {
+          machine,
+          host: 'ahp',
+          accountPrincipal: 'owner',
+          model: state.model,
+          modelAttestation: 'catalog',
+          capabilities: {
+            streaming: true,
+            steering: false,
+            liveSkillServing: false,
+          },
+        },
+        async executeTurn() {
+          state.turns++
+          await gate
+          return {
+            kind: 'terminal',
+            outcome: 'completed_turn',
+            hasWrittenReply: true,
+            summary: 'done',
+          }
+        },
+      }
+    },
+  }
+  const pin = (id: string) =>
+    createAssignment(srv.handle, 'delegation/sample', {
+      assignmentId: id,
+      project: { name: 'sample', workspaceMode: 'none' },
+      target: { profile: 'worker', constraints: { machine } },
+      guidance: { artifactDigest: 'local', revision: 'v1' },
+      brief: { promptHash: 'sha256:brief', summary: id },
+      reviewPolicy: 'independent_review',
+    })
+  return { ...srv, machine, controller, options, state, release, pin }
+}
+
+describe('fleet drain presence', () => {
+  it('keeps a replaced loop visible past TTL and queues pinned work until restart', async (t) => {
+    const {
+      client,
+      handle,
+      machine,
+      controller,
+      options,
+      state,
+      release,
+      pin,
+    } = await fleetWorker(t)
+    const busy = await pin('busy')
+    let verdictsAtInstall: number | undefined
+    const supervisor = runSupervisedWorkers({
+      ...options,
+      applyFleetUpdate: async () => {
+        verdictsAtInstall = readCollaborationThread(
+          await handle.readThread(busy.id),
+        ).verdicts.length
+        return { ok: true }
+      },
+    })
+    try {
+      await t.waitFor(() => assert.equal(state.turns, 1))
+      state.model = 'replacement'
+      await t.waitFor(() => assert.equal(state.loops, 2))
+      const update = await postFleetUpdate(client, {
+        requestedVersion: '0.9.1',
+      })
+      const first = await t.waitFor(async () => {
+        const [record] = await readWorkerPresence(client)
+        assert.ok(record?.status === 'draining')
+        return record
+      })
+      const probes = state.probes
+      const queued = await pin('queued')
+      const nowMs = Date.parse(first.updatedAt) + DEFAULT_PRESENCE_TTL_MS + 1
+      assert.equal(isWorkerPresenceFresh(first, { nowMs }), false)
+      const refreshed = await t.waitFor(async () => {
+        const [record] = await readWorkerPresence(client, { nowMs })
+        assert.ok(record)
+        return record
+      })
+      assert.equal(refreshed.status, 'draining')
+      assert.equal(refreshed.drainReason, 'fleet_update')
+      assert.equal(refreshed.updateId, update.updateId)
+      assert.deepEqual(refreshed.activeTasks, [
+        { threadId: busy.id, target: 'worker' },
+      ])
+      assert.equal(refreshed.targets[0]?.ready, false)
+      const coordinator = createBoardCoordinator({ rootDir: options.rootDir })
+      const view = await coordinator.inspect(queued.id)
+      assert.equal(view.taskState?.state, 'ready')
+      assert.equal(
+        view.diagnostics.find((d) => d.code === 'machine_draining')?.detail,
+        `${machine} is draining for 0.9.0 -> 0.9.1, waiting on 1 active task. This delegation is queued.`,
+      )
+      assert.equal(state.probes, probes)
+      assert.equal(state.turns, 1)
+      assert.equal(verdictsAtInstall, undefined)
+      release()
+      assert.equal((await supervisor).restartRequested, true)
+      assert.equal(verdictsAtInstall, 1)
+      await runSupervisedWorkers({
+        ...options,
+        once: true,
+        boardVersion: '0.9.1',
+      })
+      const [restarted] = await readWorkerPresence(client)
+      assert.equal(restarted?.boardVersion, '0.9.1')
+      assert.equal(restarted.status, undefined)
+      assert.equal(restarted.targets[0]?.ready, true)
+      assert.equal(state.turns, 2)
+    } finally {
+      release()
+      controller.abort()
+      await supervisor
+    }
+  })
+
+  it('does not report stale drains or drains on an unpinned delegation', async (t) => {
+    const { client, machine, pin, assign } = await fleetWorker(t)
+    const coordinator = createBoardCoordinator()
+    const pinned = await pin('pinned')
+    const unpinned = await assign('unpinned')
+    const publish = (age: number) =>
+      publishWorkerPresence(client, {
+        schemaVersion: 1,
+        machineId: machine,
+        platform: process.platform,
+        updatedAt: new Date(Date.now() - age).toISOString(),
+        status: 'draining',
+        boardVersion: '0.9.0',
+        targetVersion: '0.9.1',
+        targets: [],
+      })
+    await publish(DEFAULT_PRESENCE_TTL_MS + 1)
+    assert.deepEqual((await coordinator.inspect(pinned.id)).diagnostics, [])
+    await publish(0)
+    assert.deepEqual((await coordinator.inspect(unpinned.id)).diagnostics, [])
+  })
+
+  it('clears drain metadata and resumes claiming on the original version after failure', async (t) => {
+    const { client, handle, controller, options, state, release, pin } =
+      await fleetWorker(t)
+    const update = await postFleetUpdate(client, { requestedVersion: '0.9.1' })
+    const supervisor = runSupervisedWorkers({
+      ...options,
+      applyFleetUpdate: async (directive) => {
+        await recordAppliedFleetUpdate(directive.data.updateId, options.rootDir)
+        return { ok: false, error: 'offline' }
+      },
+    })
+    try {
+      const worker = await t.waitFor(async () => {
+        assert.equal(state.loops, 2)
+        const [record] = await readWorkerPresence(client)
+        assert.equal(record?.targets[0]?.ready, true)
+        return record
+      })
+      assert.equal(worker?.boardVersion, '0.9.0')
+      assert.equal(worker.status, undefined)
+      assert.equal(worker.updateId, undefined)
+      assert.equal(worker.activeTasks, undefined)
+      assert.equal(
+        (await readFleetUpdateStatuses(client, update.threadId))[0]?.phase,
+        'seen',
+      )
+      release()
+      const task = await pin('after-failure')
+      await t.waitFor(async () => {
+        const thread = readCollaborationThread(await handle.readThread(task.id))
+        assert.equal(thread.verdicts.length, 1)
+      })
+    } finally {
+      release()
+      controller.abort()
+      await supervisor
+    }
   })
 })
 

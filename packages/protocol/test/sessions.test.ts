@@ -5,6 +5,7 @@ import {
   gladeSessionInspectRequestSchema,
   gladeSessionInspectResponseSchema,
   gladeSessionsFrameSchema,
+  gladeSessionsV2FrameSchema,
   gladeSessionTranscriptPageSchema,
   gladeSessionTranscriptRequestSchema,
   gladeSessionTriageSchema,
@@ -101,7 +102,7 @@ describe('protocol/sessions', () => {
     assert.equal(bad.status, 'error')
   })
 
-  it('exports all seven session schemas and rejects local metadata on wire frames', () => {
+  it('exports both presence versions without versioning the other session frames', () => {
     assert.deepEqual(SESSION_BOARD_SCHEMAS.map((s) => s.schema).sort(), [
       'glade.focus-deck@1',
       'glade.session-inspect-request@1',
@@ -110,6 +111,7 @@ describe('protocol/sessions', () => {
       'glade.session-transcript-request@1',
       'glade.session-triage@1',
       'glade.sessions@1',
+      'glade.sessions@2',
     ])
 
     const badWire = gladeSessionsFrameSchema['~standard'].validate({
@@ -220,6 +222,46 @@ describe('protocol/sessions', () => {
       'issues' in badDeckWithLocalPath &&
         badDeckWithLocalPath.issues &&
         badDeckWithLocalPath.issues.length > 0,
+    )
+  })
+
+  it('ignores unknown @2 fields while rejecting local metadata and invalid policy', () => {
+    const summary = {
+      ref: { machineId: 'mac:Studio', host: 'codex', nativeId: 'c1' },
+      hostLabel: 'Codex',
+      title: 'Check build',
+      status: 'idle',
+      updatedAt: '2026-12-27T00:00:00.000Z',
+      capabilities: {
+        transcript: true,
+        stream: false,
+        reply: false,
+        approvals: false,
+      },
+    }
+    const frame = {
+      machineId: summary.ref.machineId,
+      publishedAt: summary.updatedAt,
+      ttlMs: 60_000,
+      agentReads: 'summaries',
+      sessions: [summary],
+    }
+    const { validate } = gladeSessionsV2FrameSchema['~standard']
+    assert.deepEqual(
+      validate({
+        ...frame,
+        futureTag: true,
+        sessions: [{ ...summary, futureMetric: 3 }],
+      }),
+      { value: frame },
+    )
+    assert.ok('issues' in validate({ ...frame, agentReads: 'everything' }))
+    assert.ok(
+      'issues' in
+        validate({
+          ...frame,
+          sessions: [{ ...summary, local: { cwd: '/private' } }],
+        }),
     )
   })
 

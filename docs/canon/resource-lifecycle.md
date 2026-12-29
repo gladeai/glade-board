@@ -30,7 +30,7 @@ Because Round N+1 may export a thin incremental bundle whose base commit is Roun
 
 - `resolveCheckpointChain()` (`packages/glade-board/src/checkpoint-chain.ts`) walks `project.inputCheckpoint` and predecessor `verdict.checkpoint` hops across both in-thread rounds and linked `predecessor.threadId` tasks in oldest-to-newest order, shared by `glade-board checkpoint fetch` and `executor.ts`.
 - `glade-worker worktree materialize` accepts repeated `--bundle-chain <path>` flags to unbundle and apply ancestor commits in order before checking out the target tree, and `--pin-ref <refs/glade/checkpoints/<id>>` to protect synthetic checkpoint commits in `git-cache/<slug>.git` from `git gc`.
-- `glade-worker worktree unpin` deletes the pinned ref during resource teardown, and `glade-worker worktree verify-tree` validates `lastBaseOid` and `lastTreeOid` drift before warm reuse.
+- `glade-worker worktree unpin` deletes the pinned ref during resource teardown. After a refused export, `lastBaseOid` and `lastTreeOid` still describe that pinned base; `failedExportTreeOid` separately identifies the local, unexported snapshot, if available.
 
 ---
 
@@ -48,7 +48,7 @@ Because Round N+1 may export a thin incremental bundle whose base commit is Roun
 
 ### Four-Backend Fail-Closed Predecessor Parity (`predecessor.ts`, `coordinator.ts`)
 
-- **Warm continuation (`mode: 'warm_resume'`):** `executor.ts` checks `worktree-state.json` / manifest ownership, verifies that the retained checkout still exists and matches `verifyWorktreeTree` (`lastBaseOid` / `lastTreeOid`), and validates native predecessor presence across all four backends (`ahp`, `codex`, `claude`, `google`). Missing or reaped warm sessions or worktrees fail closed with `error: 'predecessor_resource_reaped'` (`kind: 'not_sent'`, terminal `failed` verdict) rather than silently falling back to an unacknowledged cold prompt.
+- **Warm continuation (`mode: 'warm_resume'`):** `executor.ts` checks `worktree-state.json` / manifest ownership, verifies that the retained checkout still exists, and validates native predecessor presence across all four backends (`ahp`, `codex`, `claude`, `google`). `verifyWorktreeTree` checks against the checkpoint tree, or the local `failedExportTreeOid` after an export refusal on the same base. A changed base or subsequent edits to that snapshot fail closed with `worktree_drift_detected`. Missing or reaped warm sessions or worktrees fail closed with `error: 'predecessor_resource_reaped'` (`kind: 'not_sent'`, terminal `failed` verdict) rather than silently falling back to an unacknowledged cold prompt.
 - **Explicit cold continuation (`mode: 'cold_start'`):** Requested via `glade-board review --cold` / `--machine <id>` or MCP `board_review({ cold: true, machine })`, or selected automatically when continuing after a warm resource has been reaped or across machines. `verifyColdStartPredecessor()` verifies provenance without requiring a live native session handle, hydrates the full multi-hop `inputCheckpoint` chain into a fresh worktree, and injects `coldContextDigest` into the turn brief.
 
 ---

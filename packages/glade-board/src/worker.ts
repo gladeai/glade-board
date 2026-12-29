@@ -293,6 +293,7 @@ export interface WorktreeRetentionHandle {
   readonly worktreeDir: string
   readonly baseOid: string
   readonly treeOid: string
+  readonly failedExportTreeOid?: string | undefined
   readonly pinnedRef?: string | undefined
   /**
    * When true, keep `worktreeDir` and `pinnedRef` intact after verdict/hold

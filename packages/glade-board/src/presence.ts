@@ -43,7 +43,14 @@ export interface WorkerPresenceRecord {
   readonly platform: string
   readonly updatedAt: string
   readonly ttlMs?: number | undefined
+  readonly status?: 'draining' | undefined
+  readonly drainReason?: 'fleet_update' | undefined
+  readonly updateId?: string | undefined
   readonly boardVersion?: string | undefined
+  readonly targetVersion?: string | undefined
+  readonly activeTasks?:
+    | readonly { readonly threadId: string; readonly target: string }[]
+    | undefined
   readonly delegationVersion?: string | undefined
   readonly projects?: readonly string[] | undefined
   readonly targets: readonly DoctorTargetHealth[]

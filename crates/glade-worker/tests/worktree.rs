@@ -501,7 +501,8 @@ fn export_blocks_secret_files_and_oversized_bundles() {
     // Oversized bundle guard (use --max-bytes to verify exact boundary cleanly, plus >4 MiB incompressible check).
     let attempt_big = dir.path().join("attempt-big");
     let bundle_big = dir.path().join("big.bundle");
-    run_json(&[
+    let pin = "refs/glade/checkpoints/oversize";
+    let materialized = run_json(&[
         "worktree",
         "materialize",
         "--project",
@@ -514,6 +515,8 @@ fn export_blocks_secret_files_and_oversized_bundles() {
         attempt_big.to_str().unwrap(),
         "--cache-dir",
         cache.to_str().unwrap(),
+        "--pin-ref",
+        pin,
         "--json",
     ]);
     // Write pseudo-random incompressible bytes (~4.2 MiB) so compressed bundle exceeds default 4 MiB limit.
@@ -528,6 +531,7 @@ fn export_blocks_secret_files_and_oversized_bundles() {
         chunk.copy_from_slice(&bytes[..n]);
     }
     fs::write(attempt_big.join("blob.bin"), &big_buf).unwrap();
+    fs::write(attempt_big.join(".gitignore"), "hello.txt\n").unwrap();
 
     let big_out = cli()
         .args([
@@ -545,6 +549,8 @@ fn export_blocks_secret_files_and_oversized_bundles() {
             cache.to_str().unwrap(),
             "--bundle-out",
             bundle_big.to_str().unwrap(),
+            "--pin-ref",
+            pin,
             "--json",
         ])
         .output()
@@ -556,6 +562,31 @@ fn export_blocks_secret_files_and_oversized_bundles() {
         "unexpected stderr: {big_stderr}"
     );
     assert!(!bundle_big.exists());
+    let failure: Value = serde_json::from_slice(&big_out.stderr).unwrap();
+    let error = failure["error"].as_str().unwrap();
+    assert!(error.contains("blob.bin\" (4400000 bytes)"), "{error}");
+    let observed = failure["failedExportTreeOid"].as_str().unwrap();
+    assert_ne!(observed, materialized["treeOid"]);
+    let bare = materialized["bareDir"].as_str().unwrap();
+    assert_eq!(git(&repo, &["--git-dir", bare, "rev-parse", pin]), base_oid);
+    let verify = || {
+        run_json(&[
+            "worktree",
+            "verify-tree",
+            "--bare-dir",
+            bare,
+            "--attempt-dir",
+            attempt_big.to_str().unwrap(),
+            "--base-commit",
+            &base_oid,
+            "--expected-tree",
+            observed,
+            "--json",
+        ])
+    };
+    assert_eq!(verify()["matches"], true);
+    fs::write(attempt_big.join("hello.txt"), "external mutation").unwrap();
+    assert_eq!(verify()["matches"], false);
 }
 
 #[test]

@@ -69,6 +69,43 @@ async function makeUserHttpBoard() {
   }
 }
 
+test('assignment headlines stay short while the Board receives the complete brief', async (t) => {
+  const srv = await makeUserHttpBoard()
+  t.after(() => srv.close())
+  const longLine = 'x'.repeat(5_500)
+  for (const [id, summary, headline, expected] of [
+    [
+      'multiline',
+      ` \r\n  Review the change  \r\n${longLine}`,
+      undefined,
+      'Review the change',
+    ],
+    ['single', longLine, undefined, longLine.slice(0, 240)],
+    ['fenced', '```ts\nconst x = 1\n```', undefined, '\\```ts'],
+    ['override', longLine, 'Custom heading', 'Custom heading'],
+  ] as const) {
+    const msg = await createAssignment(
+      srv.handle,
+      'delegation/sample',
+      {
+        assignmentId: `assign-${id}`,
+        project: { name: 'sample' },
+        target: { profile: 'worker-a', constraints: {} },
+        guidance: { artifactDigest: 'local', revision: 'v1' },
+        brief: { promptHash: 'sha256:brief', summary },
+        reviewPolicy: 'independent_review',
+      },
+      { headline },
+    )
+    const thread = await srv.handle.readThread(msg.id)
+    assert.equal(stripProtocolBlocks(thread.root.text), expected)
+    assert.equal(
+      readCollaborationThread(thread).assignments[0]?.data.brief.summary,
+      summary,
+    )
+  }
+})
+
 test('readCollaborationThread preserves full verdict prose body beyond the 400-char block summary', async () => {
   const srv = await makeUserHttpBoard()
   try {

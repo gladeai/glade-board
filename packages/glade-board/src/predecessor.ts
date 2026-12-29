@@ -409,6 +409,8 @@ export interface PersistedWorktreeState {
   readonly worktreeDir: string
   readonly baseOid: string
   readonly treeOid: string
+  /** Local-only snapshot from a refused export, never a portable checkpoint. */
+  readonly failedExportTreeOid?: string | undefined
   readonly pinnedRef?: string | undefined
 }
 
@@ -483,6 +485,9 @@ export async function loadWarmWorktreeState(
           worktreeDir: parsed.worktreeDir,
           baseOid: parsed.baseOid,
           treeOid: parsed.treeOid,
+          ...(typeof parsed.failedExportTreeOid === 'string'
+            ? { failedExportTreeOid: parsed.failedExportTreeOid }
+            : {}),
           ...(typeof parsed.pinnedRef === 'string'
             ? { pinnedRef: parsed.pinnedRef }
             : {}),
