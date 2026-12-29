@@ -1965,6 +1965,266 @@ pub fn desktop_allow_origins(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Local mode-0600 PlanTemplate approvals store (`plan-approvals.json`, RFC 0011)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanApprovalRecord {
+    pub template_id: String,
+    pub slug: String,
+    pub source: String,
+    pub enabled: bool,
+    pub state: String,
+    pub approved_digest: String,
+    pub approved_at: String,
+    pub approved_by_surface: String,
+    pub state_seq: u64,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_by_surface: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanApprovalsStore {
+    pub schema: u32,
+    pub approvals: std::collections::BTreeMap<String, PlanApprovalRecord>,
+}
+
+impl Default for PlanApprovalsStore {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            approvals: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlanApproveInput {
+    pub template_id: String,
+    pub slug: String,
+    pub source: String,
+    pub digest: String,
+    pub surface: String,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlanToggleInput {
+    pub slug: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlanRevokeInput {
+    pub slug: String,
+    pub surface: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanApprovalMutationResult {
+    pub path: String,
+    pub record: PlanApprovalRecord,
+}
+
+pub fn plan_approvals_path(targets_config_path: &Path) -> PathBuf {
+    match targets_config_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("plan-approvals.json"),
+        _ => PathBuf::from("plan-approvals.json"),
+    }
+}
+
+fn is_valid_automation_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    bytes.iter().all(|&b| is_alnum(b) || b == b'-')
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_plan_source(source: &str) -> Result<(), String> {
+    match source {
+        "local" | "repository" => Ok(()),
+        other => Err(format!(
+            "Invalid --source \"{other}\": must be \"local\" or \"repository\"."
+        )),
+    }
+}
+
+fn validate_plan_surface(surface: &str) -> Result<(), String> {
+    match surface {
+        "workbench-local" | "inspector-local" | "cli-local" => Ok(()),
+        other => Err(format!(
+            "Invalid --surface \"{other}\": must be \"workbench-local\", \"inspector-local\", or \"cli-local\"."
+        )),
+    }
+}
+
+pub fn load_plan_approvals(approvals_path: &Path) -> Result<PlanApprovalsStore, String> {
+    if !approvals_path.exists() {
+        return Ok(PlanApprovalsStore::default());
+    }
+    let raw = fs::read_to_string(approvals_path)
+        .map_err(|e| format!("Failed to read {}: {e}", approvals_path.display()))?;
+    let store: PlanApprovalsStore = serde_json::from_str(&raw)
+        .map_err(|e| format!("Malformed {}: {e}", approvals_path.display()))?;
+    if store.schema != 1 {
+        return Err(format!(
+            "Unsupported {} schema version {} (expected 1).",
+            approvals_path.display(),
+            store.schema
+        ));
+    }
+    Ok(store)
+}
+
+fn save_plan_approvals(approvals_path: &Path, store: &PlanApprovalsStore) -> Result<(), String> {
+    ensure_parent_dir(approvals_path)?;
+    let text = serde_json::to_string_pretty(store)
+        .map_err(|e| format!("Failed to serialize plan-approvals.json: {e}"))?;
+    write_atomic(approvals_path, format!("{text}\n").as_bytes())
+}
+
+pub fn plan_approve(
+    targets_config_path: &Path,
+    input: PlanApproveInput,
+) -> Result<PlanApprovalMutationResult, String> {
+    if !is_valid_automation_slug(&input.slug) {
+        return Err(format!(
+            "Invalid --slug \"{}\": must be lowercase ASCII kebab-case (1..64 chars).",
+            input.slug
+        ));
+    }
+    if input.template_id.trim().is_empty()
+        || input.template_id.len() > 256
+        || has_ascii_control(&input.template_id)
+    {
+        return Err("Invalid --template-id: non-empty string (max 256 chars) required.".into());
+    }
+    validate_plan_source(&input.source)?;
+    if !is_valid_sha256_hex(&input.digest) {
+        return Err(
+            "Invalid --digest: must be a 64-character lowercase SHA-256 hex string.".into(),
+        );
+    }
+    validate_plan_surface(&input.surface)?;
+
+    let path = plan_approvals_path(targets_config_path);
+    let mut store = load_plan_approvals(&path)?;
+    let now = crate::provider_io::now_iso();
+    let prev = store.approvals.get(&input.slug);
+    let next_seq = prev.map(|r| r.state_seq.saturating_add(1)).unwrap_or(1);
+    let enabled = input.enabled.unwrap_or_else(|| {
+        prev.filter(|r| r.state == "approved")
+            .map(|r| r.enabled)
+            .unwrap_or(true)
+    });
+
+    let record = PlanApprovalRecord {
+        template_id: input.template_id,
+        slug: input.slug.clone(),
+        source: input.source,
+        enabled,
+        state: "approved".into(),
+        approved_digest: input.digest,
+        approved_at: now.clone(),
+        approved_by_surface: input.surface,
+        state_seq: next_seq,
+        updated_at: now,
+        revoked_by_surface: None,
+    };
+    store.approvals.insert(input.slug, record.clone());
+    save_plan_approvals(&path, &store)?;
+    Ok(PlanApprovalMutationResult {
+        path: path.display().to_string(),
+        record,
+    })
+}
+
+pub fn plan_toggle(
+    targets_config_path: &Path,
+    input: PlanToggleInput,
+) -> Result<PlanApprovalMutationResult, String> {
+    if !is_valid_automation_slug(&input.slug) {
+        return Err(format!(
+            "Invalid --slug \"{}\": must be lowercase ASCII kebab-case (1..64 chars).",
+            input.slug
+        ));
+    }
+    let path = plan_approvals_path(targets_config_path);
+    let mut store = load_plan_approvals(&path)?;
+    let Some(existing) = store.approvals.get_mut(&input.slug) else {
+        return Err(format!(
+            "Cannot toggle \"{}\": no approved PlanTemplate record exists (approve first).",
+            input.slug
+        ));
+    };
+    if existing.state != "approved" {
+        return Err(format!(
+            "Cannot toggle \"{}\": template state is \"{}\" (must be \"approved\").",
+            input.slug, existing.state
+        ));
+    }
+    if existing.enabled != input.enabled {
+        existing.state_seq = existing.state_seq.saturating_add(1);
+    }
+    existing.enabled = input.enabled;
+    existing.updated_at = crate::provider_io::now_iso();
+    let record = existing.clone();
+    save_plan_approvals(&path, &store)?;
+    Ok(PlanApprovalMutationResult {
+        path: path.display().to_string(),
+        record,
+    })
+}
+
+pub fn plan_revoke(
+    targets_config_path: &Path,
+    input: PlanRevokeInput,
+) -> Result<PlanApprovalMutationResult, String> {
+    if !is_valid_automation_slug(&input.slug) {
+        return Err(format!(
+            "Invalid --slug \"{}\": must be lowercase ASCII kebab-case (1..64 chars).",
+            input.slug
+        ));
+    }
+    validate_plan_surface(&input.surface)?;
+    let path = plan_approvals_path(targets_config_path);
+    let mut store = load_plan_approvals(&path)?;
+    let Some(existing) = store.approvals.get_mut(&input.slug) else {
+        return Err(format!(
+            "Cannot revoke \"{}\": no PlanTemplate approval record exists.",
+            input.slug
+        ));
+    };
+    existing.state = "revoked".into();
+    existing.enabled = false;
+    existing.state_seq = existing.state_seq.saturating_add(1);
+    existing.updated_at = crate::provider_io::now_iso();
+    existing.revoked_by_surface = Some(input.surface);
+    let record = existing.clone();
+    save_plan_approvals(&path, &store)?;
+    Ok(PlanApprovalMutationResult {
+        path: path.display().to_string(),
+        record,
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct ProjectAddInput {
     pub name: Option<String>,
@@ -2203,7 +2463,7 @@ fn parse_allowed_domains_csv(raw: &str) -> Result<Vec<BillingDomain>, String> {
 pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "Usage: glade-worker config <load|resolve|resolve-desktop|desktop-allow|project-add|init|set-board|align> [options]"
+            "Usage: glade-worker config <load|resolve|resolve-desktop|desktop-allow|plan-approve|plan-toggle|plan-revoke|project-add|init|set-board|align> [options]"
                 .into(),
         );
     };
@@ -2213,6 +2473,9 @@ pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, Str
         "resolve" => cmd_resolve(initial_config, rest),
         "resolve-desktop" => cmd_resolve_desktop(initial_config, rest),
         "desktop-allow" => cmd_desktop_allow(initial_config, rest),
+        "plan-approve" => cmd_plan_approve(initial_config, rest),
+        "plan-toggle" => cmd_plan_toggle(initial_config, rest),
+        "plan-revoke" => cmd_plan_revoke(initial_config, rest),
         "project-add" => cmd_project_add(initial_config, rest),
         "init" => cmd_init(initial_config, rest),
         "set-board" => cmd_set_board(initial_config, rest),
@@ -2223,6 +2486,9 @@ pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, Str
              glade-worker config resolve [--config PATH] --project <p> --colleague <c> [--board-policies-json <json>] --json\n\
              glade-worker config resolve-desktop [--config PATH] --project <p> --json\n\
              glade-worker config desktop-allow [--config PATH] --project <p> --origin <origin> [--origin <origin>...] [--profile <persona>] [--id <id>] [--json]\n\
+             glade-worker config plan-approve [--config PATH] --slug <slug> --template-id <id> --source <local|repository> --digest <sha256> --surface <surface> [--enabled <true|false>] [--json]\n\
+             glade-worker config plan-toggle [--config PATH] --slug <slug> --enabled <true|false> [--json]\n\
+             glade-worker config plan-revoke [--config PATH] --slug <slug> --surface <surface> [--json]\n\
              glade-worker config project-add [--config PATH] [--name <pattern>] [--cwd <path>] [--repo <owner/repo>] [--workspace <path>] [--publish <never|on-request>] [--allowed <work,personal>] [--prefer <work|personal>] [--personal|--work|--both] [--default-colleague <c>] [--allowed-colleague <c>...] [--json]\n\
              glade-worker config init [--config PATH] [--force] [--json]\n\
              glade-worker config set-board [--config PATH] [--name <label>] [--team <slug>] [--url <url>] [--json]\n\
@@ -2230,6 +2496,161 @@ pub fn run(initial_config: Option<&Path>, args: &[String]) -> Result<String, Str
                 .into(),
         ),
         other => Err(format!("unknown config subcommand: {other}")),
+    }
+}
+
+fn cmd_plan_approve(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
+    let mut config_override = initial_config.map(Path::to_path_buf);
+    let mut input = PlanApproveInput::default();
+    let mut json_output = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--config" => {
+                let val = args.get(i + 1).ok_or("--config requires a value")?;
+                config_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--slug" => {
+                let val = args.get(i + 1).ok_or("--slug requires a value")?;
+                input.slug = val.clone();
+                i += 2;
+            }
+            "--template-id" => {
+                let val = args.get(i + 1).ok_or("--template-id requires a value")?;
+                input.template_id = val.clone();
+                i += 2;
+            }
+            "--source" => {
+                let val = args.get(i + 1).ok_or("--source requires a value")?;
+                input.source = val.clone();
+                i += 2;
+            }
+            "--digest" => {
+                let val = args.get(i + 1).ok_or("--digest requires a value")?;
+                input.digest = val.clone();
+                i += 2;
+            }
+            "--surface" => {
+                let val = args.get(i + 1).ok_or("--surface requires a value")?;
+                input.surface = val.clone();
+                i += 2;
+            }
+            "--enabled" => {
+                let val = args.get(i + 1).ok_or("--enabled requires a value")?;
+                input.enabled = Some(match val.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid --enabled value \"{other}\" (expected true|false)"
+                        ));
+                    }
+                });
+                i += 2;
+            }
+            other => return Err(format!("unknown config plan-approve argument: {other}")),
+        }
+    }
+    let path = resolve_config_path(config_override.as_deref())?;
+    let res = plan_approve(&path, input)?;
+    if json_output {
+        serde_json::to_string_pretty(&res)
+            .map_err(|e| format!("failed to serialize plan-approve result: {e}"))
+    } else {
+        Ok(res.path)
+    }
+}
+
+fn cmd_plan_toggle(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
+    let mut config_override = initial_config.map(Path::to_path_buf);
+    let mut slug = String::new();
+    let mut enabled: Option<bool> = None;
+    let mut json_output = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--config" => {
+                let val = args.get(i + 1).ok_or("--config requires a value")?;
+                config_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--slug" => {
+                let val = args.get(i + 1).ok_or("--slug requires a value")?;
+                slug = val.clone();
+                i += 2;
+            }
+            "--enabled" => {
+                let val = args.get(i + 1).ok_or("--enabled requires a value")?;
+                enabled = Some(match val.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid --enabled value \"{other}\" (expected true|false)"
+                        ));
+                    }
+                });
+                i += 2;
+            }
+            other => return Err(format!("unknown config plan-toggle argument: {other}")),
+        }
+    }
+    let enabled = enabled.ok_or("--enabled <true|false> is required")?;
+    let path = resolve_config_path(config_override.as_deref())?;
+    let res = plan_toggle(&path, PlanToggleInput { slug, enabled })?;
+    if json_output {
+        serde_json::to_string_pretty(&res)
+            .map_err(|e| format!("failed to serialize plan-toggle result: {e}"))
+    } else {
+        Ok(res.path)
+    }
+}
+
+fn cmd_plan_revoke(initial_config: Option<&Path>, args: &[String]) -> Result<String, String> {
+    let mut config_override = initial_config.map(Path::to_path_buf);
+    let mut input = PlanRevokeInput::default();
+    let mut json_output = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--config" => {
+                let val = args.get(i + 1).ok_or("--config requires a value")?;
+                config_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--slug" => {
+                let val = args.get(i + 1).ok_or("--slug requires a value")?;
+                input.slug = val.clone();
+                i += 2;
+            }
+            "--surface" => {
+                let val = args.get(i + 1).ok_or("--surface requires a value")?;
+                input.surface = val.clone();
+                i += 2;
+            }
+            other => return Err(format!("unknown config plan-revoke argument: {other}")),
+        }
+    }
+    let path = resolve_config_path(config_override.as_deref())?;
+    let res = plan_revoke(&path, input)?;
+    if json_output {
+        serde_json::to_string_pretty(&res)
+            .map_err(|e| format!("failed to serialize plan-revoke result: {e}"))
+    } else {
+        Ok(res.path)
     }
 }
 
@@ -3338,6 +3759,140 @@ extra_denied_origins = ["https://vault.internal"]
             desktop.standing_grants[0].allowed_origins,
             vec!["https://github.com", "https://glade-board.vercel.app"]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_approve_toggle_revoke_enforces_invariants_and_mode_0600() {
+        let dir = std::env::temp_dir().join(format!(
+            "glade-plan-approvals-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let targets_path = dir.join("targets.toml");
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+
+        // Toggle before approval fails closed.
+        assert!(
+            plan_toggle(
+                &targets_path,
+                PlanToggleInput {
+                    slug: "nightly-audit".into(),
+                    enabled: true,
+                }
+            )
+            .is_err()
+        );
+
+        // Invalid slug / digest / surface fail closed.
+        assert!(
+            plan_approve(
+                &targets_path,
+                PlanApproveInput {
+                    template_id: "tpl_1".into(),
+                    slug: "../escape".into(),
+                    source: "repository".into(),
+                    digest: digest_a.clone(),
+                    surface: "cli-local".into(),
+                    enabled: None,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            plan_approve(
+                &targets_path,
+                PlanApproveInput {
+                    template_id: "tpl_1".into(),
+                    slug: "nightly-audit".into(),
+                    source: "repository".into(),
+                    digest: "not-sha256".into(),
+                    surface: "cli-local".into(),
+                    enabled: None,
+                }
+            )
+            .is_err()
+        );
+
+        // Initial approval persists atomically with mode 0600 and state_seq=1.
+        let approved = plan_approve(
+            &targets_path,
+            PlanApproveInput {
+                template_id: "tpl_1".into(),
+                slug: "nightly-audit".into(),
+                source: "repository".into(),
+                digest: digest_a.clone(),
+                surface: "workbench-local".into(),
+                enabled: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(approved.record.state, "approved");
+        assert!(approved.record.enabled);
+        assert_eq!(approved.record.state_seq, 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&approved.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Toggle pauses without changing approved_digest, incrementing state_seq for idempotency.
+        let paused = plan_toggle(
+            &targets_path,
+            PlanToggleInput {
+                slug: "nightly-audit".into(),
+                enabled: false,
+            },
+        )
+        .unwrap();
+        assert!(!paused.record.enabled);
+        assert_eq!(paused.record.approved_digest, digest_a);
+        assert_eq!(paused.record.state_seq, 2);
+
+        // Revoke disables and increments state_seq; toggle fails closed while revoked.
+        let revoked = plan_revoke(
+            &targets_path,
+            PlanRevokeInput {
+                slug: "nightly-audit".into(),
+                surface: "cli-local".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(revoked.record.state, "revoked");
+        assert!(!revoked.record.enabled);
+        assert_eq!(revoked.record.state_seq, 3);
+        assert!(
+            plan_toggle(
+                &targets_path,
+                PlanToggleInput {
+                    slug: "nightly-audit".into(),
+                    enabled: true,
+                }
+            )
+            .is_err()
+        );
+
+        // Re-approving after revoke without explicit --enabled defaults enabled=true and increments state_seq.
+        let reapproved = plan_approve(
+            &targets_path,
+            PlanApproveInput {
+                template_id: "tpl_1".into(),
+                slug: "nightly-audit".into(),
+                source: "repository".into(),
+                digest: digest_b.clone(),
+                surface: "cli-local".into(),
+                enabled: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(reapproved.record.state, "approved");
+        assert_eq!(reapproved.record.approved_digest, digest_b);
+        assert_eq!(reapproved.record.state_seq, 4);
+        assert!(reapproved.record.enabled);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

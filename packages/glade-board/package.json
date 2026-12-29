@@ -139,6 +139,10 @@
     "./desktop-runtime": {
       "types": "./dist/desktop-runtime.d.ts",
       "default": "./dist/desktop-runtime.js"
+    },
+    "./plan-config": {
+      "types": "./dist/plan-config.d.ts",
+      "default": "./dist/plan-config.js"
     }
   },
   "files": [
