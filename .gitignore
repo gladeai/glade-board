@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.dist-tmp-*/
 target/
 .DS_Store
 *.tgz

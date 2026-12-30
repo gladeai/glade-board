@@ -74,6 +74,9 @@ pnpm install
 pnpm verify   # build, typecheck, public hygiene guard, TS tests, cargo test, oxlint, oxfmt
 ```
 
+`pnpm build` stages each package alongside its current `dist/` before publishing it. On macOS and Linux with Python 3 and filesystem exchange support, publication is atomic. Other environments use consecutive renames with rollback.
+
+
 Preview the docs site locally:
 
 ```sh
