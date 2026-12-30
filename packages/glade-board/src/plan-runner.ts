@@ -143,6 +143,9 @@ export interface PlanRecentRunRecord {
   readonly summary?: string | undefined
   readonly error?: string | undefined
   readonly preSteps?: readonly PlanRecentRunStepRecord[] | undefined
+  readonly backend?: 'claude' | 'codex' | 'google' | undefined
+  readonly model?: string | undefined
+  readonly costUsd?: number | undefined
 }
 
 interface PlanLastRunsFile {
@@ -2533,6 +2536,16 @@ export interface ExecuteAutomationRunOptions {
   readonly agentExecutor: (
     input: AutomationAgentTurnInput,
   ) => Promise<AutomationAgentTurnOutput>
+  readonly onStageChange?: ((stage: 'pre-step' | 'agent') => void) | undefined
+  readonly onPreStepComplete?:
+    | ((step: PlanRecentRunStepRecord) => void)
+    | undefined
+  readonly onTargetResolved?:
+    | ((info: {
+        readonly backend?: 'claude' | 'codex' | 'google' | undefined
+        readonly model?: string | undefined
+      }) => void)
+    | undefined
   readonly gitRunner?: GitCommandRunner | undefined
   readonly signal?: AbortSignal | undefined
   readonly now?: (() => number) | undefined
@@ -2595,6 +2608,8 @@ export async function executeAutomationRun(
   // 2. Compile enforcement eagerly so invalid harness/grant pairings fail closed before locking.
   let harnessInvocation: CompiledHarnessInvocation | undefined
   let browserBinding: BrowserOriginAutomationBinding | undefined
+  let resolvedBackend: 'claude' | 'codex' | 'google' | undefined
+  let resolvedModel: string | undefined
   if (def.enforcement.tier === 'host-narrowed') {
     const colleagueName = def.enforcement.colleague
     const target = options.targetsConfig.targets.find(
@@ -2610,6 +2625,24 @@ export async function executeAutomationRun(
       target,
       effectivePolicy,
     )
+    if (
+      target.backend === 'claude' ||
+      target.backend === 'codex' ||
+      target.backend === 'google'
+    ) {
+      resolvedBackend = target.backend
+    }
+    const targetModel =
+      'model' in target && typeof target.model === 'string'
+        ? target.model.trim()
+        : undefined
+    if (targetModel) {
+      resolvedModel = targetModel.slice(0, 128)
+    }
+    options.onTargetResolved?.({
+      ...(resolvedBackend ? { backend: resolvedBackend } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+    })
   } else if (def.enforcement.tier === 'browser-origin') {
     browserBinding = validateBrowserOriginAutomation(
       def,
@@ -2713,6 +2746,7 @@ export async function executeAutomationRun(
   let emittedProposal: IngestProposalResult | undefined
   let outcome: ExecuteAutomationRunResult | undefined
   let completedPreSteps: readonly PlanRecentRunStepRecord[] = []
+  let measuredCostUsd: number | undefined
   let postedStarted = false
   let postedTerminal = false
 
@@ -2798,6 +2832,7 @@ export async function executeAutomationRun(
 
     // 5. Run deterministic `pre_steps` with `sanitizedAutomationEnv()`.
     if (def.preSteps.length > 0) {
+      options.onStageChange?.('pre-step')
       const preRes = await runAutomationPreSteps({
         runId,
         preSteps: def.preSteps,
@@ -2805,6 +2840,13 @@ export async function executeAutomationRun(
         signal: options.signal,
         now,
         onStep: async (step) => {
+          options.onPreStepComplete?.({
+            stepId: step.stepId,
+            exitCode: step.exitCode ?? 0,
+            durationMs: step.durationMs,
+            ...(step.skippedAgent ? { skippedAgent: true } : {}),
+            summary: step.summary.slice(0, 512),
+          })
           if (!options.board) return
           await options.board.post(channel, {
             text: formatPlanStepBlock(step),
@@ -2919,6 +2961,7 @@ export async function executeAutomationRun(
 
     // 7. Execute bounded agent turn.
     if (!outcome) {
+      options.onStageChange?.('agent')
       const loopBreaker = new ToolCallLoopBreaker(
         effectivePolicy.maxRepeatedToolCalls,
       )
@@ -2935,6 +2978,13 @@ export async function executeAutomationRun(
         signal: options.signal,
       })
       const turnFinishedMs = now()
+      if (
+        typeof turnOut.usage?.costUsd === 'number' &&
+        Number.isFinite(turnOut.usage.costUsd) &&
+        turnOut.usage.costUsd >= 0
+      ) {
+        measuredCostUsd = turnOut.usage.costUsd
+      }
 
       if (options.board) {
         const agentStep: GladePlanStepV1 = {
@@ -3088,6 +3138,9 @@ export async function executeAutomationRun(
       durationMs: Math.max(0, failedMs - startedMs),
       skippedAgent: false,
       ...(completedPreSteps.length > 0 ? { preSteps: completedPreSteps } : {}),
+      ...(resolvedBackend ? { backend: resolvedBackend } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(measuredCostUsd !== undefined ? { costUsd: measuredCostUsd } : {}),
       error: err instanceof Error ? err.message : String(err),
     }).catch(() => undefined)
     throw err
@@ -3133,6 +3186,9 @@ export async function executeAutomationRun(
     ...(finalOutcome.preSteps !== undefined
       ? { preSteps: finalOutcome.preSteps }
       : {}),
+    ...(resolvedBackend ? { backend: resolvedBackend } : {}),
+    ...(resolvedModel ? { model: resolvedModel } : {}),
+    ...(measuredCostUsd !== undefined ? { costUsd: measuredCostUsd } : {}),
   }).catch(() => undefined)
 
   return finalOutcome
@@ -3225,6 +3281,21 @@ export async function runPlanSchedulerTick(options: {
     readonly triggerKind: 'cron'
     readonly startedAt: string
   }) => (() => void) | void
+  readonly onRunStageChange?: (
+    runId: string,
+    stage: 'pre-step' | 'agent',
+  ) => void
+  readonly onRunPreStepComplete?: (
+    runId: string,
+    step: PlanRecentRunStepRecord,
+  ) => void
+  readonly onRunTargetResolved?: (
+    runId: string,
+    info: {
+      readonly backend?: 'claude' | 'codex' | 'google' | undefined
+      readonly model?: string | undefined
+    },
+  ) => void
   readonly gitRunner?: GitCommandRunner | undefined
   readonly signal?: AbortSignal | undefined
   readonly nowMs?: number | undefined
@@ -3351,6 +3422,10 @@ export async function runPlanSchedulerTick(options: {
           ? { prepareWorktree: () => options.prepareWorktreeFor!(auto, runId) }
           : {}),
         agentExecutor: options.agentExecutor,
+        onStageChange: (stage) => options.onRunStageChange?.(runId, stage),
+        onPreStepComplete: (step) =>
+          options.onRunPreStepComplete?.(runId, step),
+        onTargetResolved: (info) => options.onRunTargetResolved?.(runId, info),
         gitRunner: options.gitRunner,
         signal: options.signal,
         now: tickingNow,

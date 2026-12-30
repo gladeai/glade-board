@@ -164,6 +164,10 @@
       "types": "./dist/plan-control.d.ts",
       "default": "./dist/plan-control.js"
     },
+    "./plan-run-detail": {
+      "types": "./dist/plan-run-detail.d.ts",
+      "default": "./dist/plan-run-detail.js"
+    },
     "./plan-cli": {
       "types": "./dist/plan-cli.d.ts",
       "default": "./dist/plan-cli.js"

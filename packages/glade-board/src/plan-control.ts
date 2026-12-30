@@ -39,6 +39,17 @@ import {
 import { computeNextCronTickMs } from './plan-cron.ts'
 import { createAutomationWorktreePreparer } from './plan-executor.ts'
 import {
+  isValidPlanRunId,
+  PLAN_RUN_PRE_STEPS_MAX,
+  readBoundedRunnerActivity,
+  readBoundedRunnerFinalText,
+  sanitizePreStepsForWire,
+  sanitizeTerminalRunForWire,
+  type PlanRunBackend,
+  type PlanRunDetailSnapshot,
+  type PlanRunDetailStage,
+} from './plan-run-detail.ts'
+import {
   claimProposalExecutionOnce,
   computeProposalHydrationHint,
   denyProposalExecutionOnce,
@@ -58,6 +69,7 @@ import {
   type ExecuteAutomationRunResult,
   type GitCommandRunner,
   type PlanRecentRunRecord,
+  type PlanRecentRunStepRecord,
   type ProposalHydrationHint,
 } from './plan-runner.ts'
 import {
@@ -141,6 +153,13 @@ export interface PlanActiveRunSnapshot {
   readonly interactive: boolean
   readonly startedAt: string
 }
+
+export type {
+  PlanRunBackend,
+  PlanRunDetailActivity,
+  PlanRunDetailSnapshot,
+  PlanRunDetailStage,
+} from './plan-run-detail.ts'
 
 export interface PlanControlInboxSnapshot {
   readonly machineId: string
@@ -410,6 +429,15 @@ export class PlanControlHub {
 
   private readonly templateNonces = new Map<string, string>()
   private readonly activeRuns = new Map<string, PlanActiveRunSnapshot>()
+  private readonly activeRunMeta = new Map<
+    string,
+    {
+      stage: Exclude<PlanRunDetailStage, 'finished'>
+      preSteps: PlanRecentRunStepRecord[]
+      backend?: PlanRunBackend | undefined
+      model?: string | undefined
+    }
+  >()
   private readonly shutdownCtrl = new AbortController()
   private approvalMutationChain: Promise<void> = Promise.resolve()
   private outboxFlushChain: Promise<void> = Promise.resolve()
@@ -476,8 +504,140 @@ export class PlanControlHub {
 
   registerActiveRun(run: PlanActiveRunSnapshot): () => void {
     this.activeRuns.set(run.runId, run)
+    this.activeRunMeta.set(run.runId, { stage: 'starting', preSteps: [] })
     return () => {
       this.activeRuns.delete(run.runId)
+      this.activeRunMeta.delete(run.runId)
+    }
+  }
+
+  updateActiveRunStage(
+    runId: string,
+    stage: Exclude<PlanRunDetailStage, 'finished'>,
+  ): void {
+    const meta = this.activeRunMeta.get(runId)
+    if (meta) {
+      meta.stage = stage
+    }
+  }
+
+  recordActiveRunPreStep(runId: string, step: PlanRecentRunStepRecord): void {
+    const meta = this.activeRunMeta.get(runId)
+    if (meta && meta.preSteps.length < PLAN_RUN_PRE_STEPS_MAX) {
+      meta.preSteps.push(step)
+    }
+  }
+
+  setActiveRunTarget(
+    runId: string,
+    info: {
+      readonly backend?: PlanRunBackend | undefined
+      readonly model?: string | undefined
+    },
+  ): void {
+    const meta = this.activeRunMeta.get(runId)
+    if (!meta) return
+    if (info.backend) meta.backend = info.backend
+    if (info.model) meta.model = info.model
+  }
+
+  /**
+   * Read-only local snapshot for `GET /v1/plans/runs/:runId` over `control.sock`.
+   * Resolves strictly by canonical `run_<16hex>` against persisted terminal
+   * latest runs (preferred during teardown) or active runs in memory; never
+   * falls back to slug lookup or orphan run directories.
+   */
+  async getRunDetail(runId: string): Promise<PlanRunDetailSnapshot> {
+    this.assertOpen()
+    if (!isValidPlanRunId(runId)) {
+      throw new PlanControlIpcError(
+        400,
+        'invalid_run_id',
+        'runId must match canonical run_<16 lowercase hex> format.',
+      )
+    }
+
+    const lastRuns = await loadPlanLastRuns(this.rootDir).catch(() => [])
+    const terminal = lastRuns.find((r) => r.runId === runId)
+    if (terminal) {
+      const preSteps = terminal.preSteps ?? []
+      if (preSteps.length > PLAN_RUN_PRE_STEPS_MAX) {
+        throw new PlanControlIpcError(
+          500,
+          'pre_steps_overflow',
+          'Recorded pre-steps exceed bounded snapshot limit.',
+        )
+      }
+      const finalRes = await readBoundedRunnerFinalText(this.rootDir, runId)
+      const activityRes = await readBoundedRunnerActivity(this.rootDir, runId, {
+        finished: true,
+        backend: terminal.backend,
+        omitFinalText: finalRes.finalText,
+        omitFinalTextTruncated: finalRes.finalTruncated,
+      })
+      return {
+        run: sanitizeTerminalRunForWire(terminal),
+        stage: 'finished',
+        preSteps: sanitizePreStepsForWire(preSteps),
+        activity: activityRes.activity,
+        activityTruncated: activityRes.activityTruncated,
+        ...(finalRes.finalText !== undefined
+          ? { finalText: finalRes.finalText }
+          : {}),
+        finalTruncated: finalRes.finalTruncated,
+        ...(terminal.backend !== undefined
+          ? { backend: terminal.backend }
+          : {}),
+        ...(terminal.model !== undefined
+          ? { model: terminal.model.slice(0, 128) }
+          : {}),
+        ...(terminal.costUsd !== undefined &&
+        Number.isFinite(terminal.costUsd) &&
+        terminal.costUsd >= 0
+          ? { costUsd: terminal.costUsd }
+          : {}),
+      }
+    }
+
+    const active = this.activeRuns.get(runId)
+    if (!active) {
+      throw new PlanControlIpcError(
+        404,
+        'run_not_found',
+        'Automation run not found.',
+      )
+    }
+
+    const meta = this.activeRunMeta.get(runId)
+    const stage: PlanRunDetailStage = meta?.stage ?? 'starting'
+    const preSteps = meta ? sanitizePreStepsForWire(meta.preSteps) : []
+    const [activityRes, finalRes] = await Promise.all([
+      readBoundedRunnerActivity(this.rootDir, runId, {
+        finished: false,
+        backend: meta?.backend,
+      }),
+      readBoundedRunnerFinalText(this.rootDir, runId),
+    ])
+    return {
+      run: {
+        runId: active.runId,
+        slug: active.slug,
+        title: active.title.slice(0, 512),
+        project: active.project.slice(0, 512),
+        triggerKind: active.triggerKind,
+        interactive: active.interactive,
+        startedAt: active.startedAt,
+      },
+      stage,
+      preSteps,
+      activity: activityRes.activity,
+      activityTruncated: activityRes.activityTruncated,
+      ...(finalRes.finalText !== undefined
+        ? { finalText: finalRes.finalText }
+        : {}),
+      finalTruncated: finalRes.finalTruncated,
+      ...(meta?.backend !== undefined ? { backend: meta.backend } : {}),
+      ...(meta?.model !== undefined ? { model: meta.model.slice(0, 128) } : {}),
     }
   }
 
@@ -1639,6 +1799,9 @@ export class PlanControlHub {
             }
           : {}),
         agentExecutor: executor,
+        onStageChange: (stage) => this.updateActiveRunStage(runId, stage),
+        onPreStepComplete: (step) => this.recordActiveRunPreStep(runId, step),
+        onTargetResolved: (info) => this.setActiveRunTarget(runId, info),
         gitRunner: this.gitRunner,
         signal: this.shutdownCtrl.signal,
         now: this.nowMs,

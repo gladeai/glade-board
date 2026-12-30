@@ -60,6 +60,7 @@ import {
   type PlanLocalDecisionResult,
   type PlanManualRunInput,
   type PlanManualRunResult,
+  type PlanRunDetailSnapshot,
   type PlanToggleInput,
   type PlanToggleResult,
 } from './plan-control.ts'
@@ -2124,6 +2125,40 @@ export async function startDesktopControlIpcServer(options: {
         return
       }
 
+      if (req.method === 'GET' && url.pathname.startsWith('/v1/plans/runs/')) {
+        if (!options.planHub) {
+          sendJson(res, 501, {
+            error: {
+              code: 'plans_unavailable',
+              message:
+                'Local Plan confirmation routes are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const rawSegment = url.pathname.slice('/v1/plans/runs/'.length)
+        if (!rawSegment || rawSegment.includes('/')) {
+          throw new PlanControlIpcError(
+            400,
+            'invalid_run_id',
+            'runId must be a single canonical run_<16 lowercase hex> segment.',
+          )
+        }
+        let decodedRunId: string
+        try {
+          decodedRunId = decodeURIComponent(rawSegment)
+        } catch {
+          throw new PlanControlIpcError(
+            400,
+            'invalid_run_id',
+            'Malformed runId encoding.',
+          )
+        }
+        const detail = await options.planHub.getRunDetail(decodedRunId)
+        sendJson(res, 200, detail)
+        return
+      }
+
       if (req.method === 'POST' && url.pathname === '/v1/plans/decisions') {
         if (!options.planHub) {
           sendJson(res, 501, {
@@ -2408,6 +2443,7 @@ export interface DesktopControlIpcClient {
     reason?: DesktopGrantEndReason | undefined,
   ): Promise<DesktopLeadSessionCloseResult>
   getPlansInbox(): Promise<PlanControlInboxSnapshot>
+  getPlanRunDetail(runId: string): Promise<PlanRunDetailSnapshot>
   submitPlanDecision(
     input: PlanLocalDecisionInput,
   ): Promise<PlanLocalDecisionResult>
@@ -2597,6 +2633,15 @@ export function createDesktopControlIpcClient(options?: {
         socketPath,
         'GET',
         '/v1/plans/inbox',
+        undefined,
+        timeoutMs,
+      )
+    },
+    getPlanRunDetail(runId) {
+      return sendIpcJsonRequest(
+        socketPath,
+        'GET',
+        `/v1/plans/runs/${encodeURIComponent(runId)}`,
         undefined,
         timeoutMs,
       )
