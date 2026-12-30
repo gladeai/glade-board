@@ -136,6 +136,33 @@ describe('plan-run-detail (GET /v1/plans/runs/:runId)', () => {
       { kind: 'error', text: 'Read step error' },
       { kind: 'result', text: 'Agent turn completed' },
     ])
+
+    // When a finished run exposes final.txt, omit the duplicated trailing report
+    // text from activity while keeping intermediate commentary intact.
+    const longReport = `# Morning Report\n\n${'x'.repeat(1500)}`
+    const dedupeJsonl = [
+      JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: 'Working on report.' }] },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: longReport }] },
+      }),
+      JSON.stringify({ type: 'result', subtype: 'success', is_error: false }),
+    ].join('\n')
+    const deduped = normalizeRunnerEventsTail(dedupeJsonl, {
+      droppedLeadingBytes: false,
+      precedingByteWasNewline: true,
+      finished: true,
+      backend: 'claude',
+      omitFinalText: longReport,
+    })
+    assert.deepEqual(deduped.activity, [
+      { kind: 'text', text: 'Working on report.' },
+      { kind: 'result', text: 'Agent turn completed' },
+    ])
+    assert.equal(deduped.activityTruncated, false)
   })
 
   it('bounds final.txt at 256 KiB UTF-8 boundaries, caps activity at 40 entries, and blocks symlinks', async (t) => {

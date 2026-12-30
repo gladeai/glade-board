@@ -569,13 +569,13 @@ export class PlanControlHub {
           'Recorded pre-steps exceed bounded snapshot limit.',
         )
       }
-      const [activityRes, finalRes] = await Promise.all([
-        readBoundedRunnerActivity(this.rootDir, runId, {
-          finished: true,
-          backend: terminal.backend,
-        }),
-        readBoundedRunnerFinalText(this.rootDir, runId),
-      ])
+      const finalRes = await readBoundedRunnerFinalText(this.rootDir, runId)
+      const activityRes = await readBoundedRunnerActivity(this.rootDir, runId, {
+        finished: true,
+        backend: terminal.backend,
+        omitFinalText: finalRes.finalText,
+        omitFinalTextTruncated: finalRes.finalTruncated,
+      })
       return {
         run: sanitizeTerminalRunForWire(terminal),
         stage: 'finished',

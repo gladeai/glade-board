@@ -399,6 +399,8 @@ export function normalizeRunnerEventsTail(
     readonly precedingByteWasNewline: boolean
     readonly finished: boolean
     readonly backend?: PlanRunBackend | undefined
+    readonly omitFinalText?: string | undefined
+    readonly omitFinalTextTruncated?: boolean | undefined
   },
 ): {
   readonly activity: readonly PlanRunDetailActivity[]
@@ -424,7 +426,7 @@ export function normalizeRunnerEventsTail(
     lines.pop()
   }
 
-  const normalized: PlanRunDetailActivity[] = []
+  const rawEntries: PlanRunDetailActivity[] = []
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
     if (!trimmed) continue
@@ -435,29 +437,56 @@ export function normalizeRunnerEventsTail(
       continue
     }
     if (!isRecord(parsed)) continue
-    const entries = normalizeEventRecord(parsed, options.backend)
-    for (const entry of entries) {
-      const clipped = clipUtf16(entry.text, PLAN_RUN_ACTIVITY_MAX_TEXT)
-      if (clipped.clipped) truncated = true
-      const text = clipped.text.trim()
-      if (!text) continue
-      const next: PlanRunDetailActivity = {
-        kind: entry.kind,
-        text,
-        ...(entry.at ? { at: entry.at } : {}),
+    for (const entry of normalizeEventRecord(parsed, options.backend)) {
+      if (entry.text.trim()) {
+        rawEntries.push(entry)
       }
-      // Collapse consecutive identical tool/error updates (especially Google step_update polls).
-      const prev = normalized.at(-1)
-      if (
-        prev &&
-        prev.kind === next.kind &&
-        prev.text === next.text &&
-        (next.kind === 'tool' || next.kind === 'error')
-      ) {
-        continue
-      }
-      normalized.push(next)
     }
+  }
+
+  // When a finished run already exposes its full report in finalText, do not
+  // duplicate that exact final assistant message inside the activity timeline
+  // (where clipping to 1024 chars would dump raw truncated Markdown above the report).
+  const trimmedFinal = options.finished ? options.omitFinalText?.trim() : undefined
+  if (trimmedFinal) {
+    for (let i = rawEntries.length - 1; i >= 0; i--) {
+      const candidate = rawEntries[i]!
+      if (candidate.kind === 'result') continue
+      if (candidate.kind === 'text') {
+        const candidateText = candidate.text.trim()
+        const matches = options.omitFinalTextTruncated
+          ? candidateText.startsWith(trimmedFinal)
+          : candidateText === trimmedFinal
+        if (matches) {
+          rawEntries.splice(i, 1)
+        }
+      }
+      break
+    }
+  }
+
+  const normalized: PlanRunDetailActivity[] = []
+  for (const entry of rawEntries) {
+    const clipped = clipUtf16(entry.text, PLAN_RUN_ACTIVITY_MAX_TEXT)
+    if (clipped.clipped) truncated = true
+    const text = clipped.text.trim()
+    if (!text) continue
+    const next: PlanRunDetailActivity = {
+      kind: entry.kind,
+      text,
+      ...(entry.at ? { at: entry.at } : {}),
+    }
+    // Collapse consecutive identical tool/error updates (especially Google step_update polls).
+    const prev = normalized.at(-1)
+    if (
+      prev &&
+      prev.kind === next.kind &&
+      prev.text === next.text &&
+      (next.kind === 'tool' || next.kind === 'error')
+    ) {
+      continue
+    }
+    normalized.push(next)
   }
 
   if (normalized.length > PLAN_RUN_ACTIVITY_MAX_ENTRIES) {
@@ -477,6 +506,8 @@ export async function readBoundedRunnerActivity(
   options: {
     readonly finished: boolean
     readonly backend?: PlanRunBackend | undefined
+    readonly omitFinalText?: string | undefined
+    readonly omitFinalTextTruncated?: boolean | undefined
   },
 ): Promise<{
   readonly activity: readonly PlanRunDetailActivity[]
@@ -521,6 +552,8 @@ export async function readBoundedRunnerActivity(
       precedingByteWasNewline,
       finished: options.finished,
       backend: options.backend,
+      omitFinalText: options.omitFinalText,
+      omitFinalTextTruncated: options.omitFinalTextTruncated,
     })
   } catch {
     return { activity: [], activityTruncated: false }
