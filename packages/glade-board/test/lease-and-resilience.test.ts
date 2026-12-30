@@ -11,14 +11,18 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, it } from 'node:test'
+import { describe, it, type TestContext } from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import {
+  createAssignment,
   readCollaborationThread,
   type GladeAssignmentV1,
 } from '@gladeai/glade-board-protocol/collaboration'
 import type { BoardClaim } from '@gladeai/glade-board-protocol/board'
-import { isProviderSetupGateError } from '../src/ahp-runner.ts'
+import { isProviderSetupGateError, pollAhpAction } from '../src/ahp-runner.ts'
+import { loadWarmWorktreeState } from '../src/predecessor.ts'
+import { resolveGladeWorkerBinary } from '../src/worker-bin.ts'
 import { createAgentDelegationExecutor } from '../src/executor.ts'
 import { readWorkerPresence } from '../src/presence.ts'
 import {
@@ -452,26 +456,96 @@ describe('runWorkerTask lease-renewal resilience and monotonic safety fence', ()
   })
 })
 
+describe('AHP poll budget', () => {
+  for (const mode of ['progress', 'stall', 'heartbeat'] as const) {
+    it(`honors the ${mode} budget without counting repeated observations`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
+      const expected =
+        mode === 'progress' ? 45_000 : mode === 'stall' ? 30_000 : 60_000
+      const polling = pollAhpAction({
+        conversationRef: 'ref',
+        signal: new AbortController().signal,
+        inactivityMs: 30_000,
+        hardCapMs: 60_000,
+        async read(command) {
+          if (command === 'result')
+            return mode === 'progress' && Date.now() >= 45_000
+              ? JSON.stringify({
+                  status: 'terminal',
+                  turn: { state: 'complete' },
+                })
+              : '{"status":"unknown"}'
+          const now = new Date().toISOString()
+          return JSON.stringify({
+            owner: {
+              state: 'running',
+              updatedAt: mode === 'heartbeat' ? now : 'fixed',
+            },
+            observation: {
+              observedAt: now,
+              lastChangedAt: mode === 'progress' ? now : 'fixed',
+            },
+          })
+        },
+      }).then((result) => ({ result, ended: Date.now() }))
+      for (let i = 0; i <= 20; i++) {
+        await setImmediate()
+        t.mock.timers.tick(3000)
+      }
+      const { result, ended } = await polling
+      assert.equal(ended, expected)
+      assert.equal(result.kind, mode === 'progress' ? 'terminal' : 'uncertain')
+    })
+  }
+
+  it('rechecks the exact result once when the owner needs recovery', async () => {
+    const commands: string[] = []
+    const result = await pollAhpAction({
+      conversationRef: 'ref',
+      signal: new AbortController().signal,
+      async read(command) {
+        commands.push(command)
+        if (command === 'status') return '{"owner":{"state":"needs-recovery"}}'
+        return commands.length === 1
+          ? '{"status":"unknown"}'
+          : '{"status":"not-dispatched","reason":"Closed"}'
+      },
+    })
+    assert.deepEqual(commands, ['result', 'status', 'result'])
+    assert.equal(result.kind, 'not_sent')
+  })
+})
+
 async function createFakeAhpBinary(
   dir: string,
-  ownerState: 'running' | 'stopped',
+  ownerState: 'running' | 'stopped' | 'needs-recovery',
   launchedMarkerPath: string,
 ): Promise<string> {
   const script = join(dir, `fake-ahp-${ownerState}.mjs`)
   await writeFile(
     script,
     `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
 const args = process.argv.slice(2)
-if (args[0] === 'agent' && args[1] === 'ps') {
+const assignment = { version: 1, operation: 'a'.repeat(64), key: 'work-astra', kind: 'start' }
+const resultFile = ${JSON.stringify(join(dir, 'result.json'))}
+if (args[0] === 'worktree') {
+  execFileSync(${JSON.stringify(await resolveGladeWorkerBinary())}, args, { stdio: 'inherit' })
+} else if (args[0] === 'agent' && args[1] === 'ps') {
   process.stdout.write(JSON.stringify([{ host: { instanceId: 'test-instance-1' } }]) + '\\n')
 } else if (args[0] === 'action' && args[1] === 'prepare') {
   process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
 } else if (args[0] === 'action' && args[1] === 'launch') {
-  process.stdout.write(JSON.stringify({ status: 'accepted', assignment: { id: 'act-test' } }) + '\\n')
+  mkdirSync(join(args[2], assignment.operation), { recursive: true })
+  writeFileSync(join(args[2], assignment.operation, 'record.json'), '{}')
+  process.stdout.write(JSON.stringify({ status: 'accepted', assignment }) + '\\n')
 } else if (args[0] === 'action' && args[1] === 'result') {
   writeFileSync(${JSON.stringify(launchedMarkerPath)}, process.cwd())
-  process.stdout.write(JSON.stringify({ status: 'pending' }) + '\\n')
+  const result = existsSync(resultFile) ? JSON.parse(readFileSync(resultFile, 'utf8')) : { status: 'unknown' }
+  const ref = JSON.parse(readFileSync(args[3], 'utf8')).assignment
+  process.stdout.write(JSON.stringify({ ...result, [result.status === 'not-dispatched' ? 'action' : 'assignment']: ref }) + '\\n')
 } else if (args[0] === 'action' && args[1] === 'status') {
   process.stdout.write(JSON.stringify({ owner: { state: ${JSON.stringify(ownerState)} } }) + '\\n')
 } else {
@@ -612,6 +686,186 @@ describe('AHP detached-owner worktree retention on abort', () => {
       true,
       'executeTurn() must not delete worktreeDir in finally before worker.ts publication',
     )
+  })
+})
+
+describe('AHP reconciliation', () => {
+  async function setup(t: TestContext, workspaceMode: 'none' | 'worktree') {
+    const { handle } = await httpBoard(t)
+    const rootDir = await realpath(
+      await mkdtemp(join(tmpdir(), 'glade-ahp-reconcile-')),
+    )
+    t.after(() => rm(rootDir, { recursive: true, force: true }))
+    const repoDir = join(rootDir, 'repo')
+    if (workspaceMode === 'worktree') await initTempGitRepo(repoDir)
+    const marker = join(rootDir, 'workspace.txt')
+    const binaryPath = await createFakeAhpBinary(
+      rootDir,
+      'needs-recovery',
+      marker,
+    )
+    const runsDir = join(rootDir, 'runs')
+    const target = {
+      kind: 'colleague',
+      name: 'work-astra',
+      profile: 'worker',
+      backend: 'ahp',
+      model: 'test-model',
+      provider: 'test',
+      code: binaryPath,
+    } as const
+    const executor = createAgentDelegationExecutor({
+      target,
+      binaryPath,
+      runsDir,
+      gladeRootDir: rootDir,
+    })
+    const channel = 'delegation/reconcile'
+    const task = await createAssignment(handle, channel, {
+      assignmentId: 'assign-late',
+      project: {
+        name: 'example/repo',
+        ...(workspaceMode === 'worktree' ? { workspace: repoDir } : {}),
+        workspaceMode,
+      },
+      target: { profile: target.profile, constraints: {} },
+      guidance: { artifactDigest: 'test', revision: 'v1' },
+      brief: { promptHash: 'sha256:late', summary: 'Change worktree' },
+      reviewPolicy: 'independent_review',
+    })
+    const outcome = await runWorkerTask({
+      board: handle,
+      taskId: task.id,
+      executor,
+      attemptId: 'att-late',
+    })
+    assert.equal(outcome.status, 'needs_reconciliation')
+    const worktree = await readFile(marker, 'utf8')
+    t.after(() => rm(worktree, { recursive: true, force: true }))
+    const sweep = () =>
+      runSupervisedWorkers({
+        boardUrl: process.env.BOARD_URL!,
+        rootDir,
+        channel,
+        binaryPath,
+        configPath: join(rootDir, 'targets.toml'),
+        signal: new AbortController().signal,
+        once: true,
+        skipDoctor: true,
+        loadConfig: async () => ({
+          targets: [target],
+          aliases: [],
+          projects: [],
+        }),
+      })
+    const read = async () =>
+      readCollaborationThread(await handle.readThread(task.id))
+    return {
+      rootDir,
+      runsDir,
+      repoDir,
+      worktree,
+      handle,
+      task,
+      sweep,
+      read,
+      marker,
+    }
+  }
+
+  for (const status of ['not-dispatched', 'terminal'] as const) {
+    it(`settles a late failure with the original attempt's delivery (${status})`, async (t) => {
+      const { rootDir, sweep, read } = await setup(t, 'none')
+      await writeFile(
+        join(rootDir, 'result.json'),
+        JSON.stringify(
+          status === 'not-dispatched'
+            ? { status, reason: 'Closed before dispatch' }
+            : {
+                status,
+                turn: { state: 'error' },
+                completion: { status: 'error' },
+              },
+        ),
+      )
+      await sweep()
+      const settled = await read()
+      assert.equal(settled.taskState?.blockKind, 'awaiting_review')
+      assert.equal(
+        settled.deliveries.at(-1)?.data.transportState,
+        status === 'not-dispatched' ? 'not_sent' : 'answered',
+      )
+      assert.equal(settled.verdicts[0]?.data.outcome, 'failed')
+      assert.equal(settled.verdicts[0]?.data.attemptId, 'att-late')
+    })
+  }
+
+  it('harvests a late reply and checkpoint exactly once across supervisor restarts', async (t) => {
+    const {
+      rootDir,
+      runsDir,
+      repoDir,
+      worktree,
+      handle,
+      task,
+      sweep,
+      read,
+      marker,
+    } = await setup(t, 'worktree')
+    await sweep()
+    assert.equal((await read()).taskState?.blockKind, 'needs_reconciliation')
+    await writeFile(join(worktree, 'late.txt'), 'retained changes')
+    await writeFile(
+      join(rootDir, 'result.json'),
+      JSON.stringify({
+        status: 'terminal',
+        turn: {
+          state: 'complete',
+          responseParts: [{ kind: 'markdown', content: 'Late answer' }],
+        },
+        completion: { status: 'complete' },
+      }),
+    )
+    const sidecar = join(runsDir, 'threads', task.id, 'worktree-state.json')
+    const original = await readFile(sidecar, 'utf8')
+    await writeFile(
+      sidecar,
+      JSON.stringify({ ...JSON.parse(original), worktreeDir: repoDir }),
+    )
+    await sweep()
+    const refused = await read()
+    assert.equal(refused.taskState?.blockKind, 'needs_reconciliation')
+    assert.equal(refused.verdicts.length, 0)
+    assert.equal(
+      refused.deliveries.at(-1)?.data.transportState,
+      'sent_unanswered',
+    )
+    await writeFile(sidecar, original)
+    await sweep()
+    const settled = await read()
+    assert.equal(settled.taskState?.blockKind, 'awaiting_review')
+    assert.deepEqual(
+      settled.deliveries.map((d) => d.data.transportState),
+      ['started', 'sent_unanswered', 'answered'],
+    )
+    const verdict = settled.verdicts[0]!.data
+    assert.equal(verdict.attemptId, 'att-late')
+    assert.equal(verdict.outcome, 'completed_turn')
+    assert.match(verdict.summary, /Late answer/)
+    assert.deepEqual(verdict.checkpoint?.files, ['late.txt'])
+    const state = await loadWarmWorktreeState(
+      runsDir,
+      settled.deliveries.at(-1)?.data.conversationRef,
+    )
+    assert.equal(state?.baseOid, verdict.checkpoint?.commitOid)
+    // Even a stale hold with a verdict must never trigger a second publication.
+    await handle.tasks.unblock(task.id)
+    await handle.tasks.block(task.id, 'stale', { kind: 'needs_reconciliation' })
+    await rm(marker)
+    await sweep()
+    assert.equal(await pathExists(marker), false)
+    assert.equal(settled.verdicts.length, 1)
+    assert.deepEqual((await read()).verdicts, settled.verdicts)
   })
 })
 
