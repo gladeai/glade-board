@@ -552,6 +552,17 @@ function extractBaseToolName(spec: string): string {
   return (idx === -1 ? spec : spec.slice(0, idx)).trim()
 }
 
+function normalizeClaudeAllowedToolRule(spec: string): string {
+  // Claude Code's `--allowedTools` matcher applies `Edit(<pattern>)` rules to
+  // both `Edit` and `Write` tool invocations; `Write(<pattern>)` is not matched
+  // under `--permission-mode dontAsk`.
+  const trimmed = spec.trim()
+  if (trimmed.startsWith('Write(') && trimmed.endsWith(')')) {
+    return `Edit${trimmed.slice('Write'.length)}`
+  }
+  return trimmed
+}
+
 /**
  * Compile Slice 1 `host-narrowed` access & enforcement constraints onto grounded
  * `glade-worker` harness flags. Fails closed whenever a target backend cannot
@@ -604,15 +615,18 @@ export function compileHostNarrowedHarnessArgs(
             }
           }
         }
-        // `--tools` takes base tool names (no `(...)` specifiers); `--allowed-tools` preserves scoped rules like `Bash(git status)`.
+        // `--tools` takes base tool names (no `(...)` specifiers); `--allowed-tools` preserves scoped rules like `Bash(git status)` and normalizes `Write(<path>)` -> `Edit(<path>)` for Claude Code's matcher.
         const baseTools = [
           ...new Set(requestedAllowed.map(extractBaseToolName)),
+        ]
+        const compiledAllowed = [
+          ...new Set(requestedAllowed.map(normalizeClaudeAllowedToolRule)),
         ]
         args.push(
           '--tools',
           baseTools.join(','),
           '--allowed-tools',
-          requestedAllowed.join(','),
+          compiledAllowed.join(','),
         )
       }
       envOverrides.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1'
