@@ -118,6 +118,7 @@ describe('version leases, stale MCP detection, and fail-closed localBoardStatus'
         {},
         {
           rootDir: dir,
+          cwd: dir,
           configPath: badTomlPath,
         },
       )) as {

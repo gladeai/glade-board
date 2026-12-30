@@ -1,7 +1,7 @@
 use super::{
     jsonl::{
         IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta,
-        top_level_json_string_field,
+        read_byte_range, top_level_json_string_field,
     },
     paths::{
         is_inside_root, is_noise_cwd, parse_github_slug_from_origin_url, path_basename,
@@ -13,11 +13,12 @@ use super::{
         query_data_version,
     },
     types::{
-        DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, DiagnosticCode, ListSessionsOptions,
-        LocalSessionMetadata, LocalSessionSummary, LocalTranscriptPage, ProviderDiagnostic,
-        ReadTranscriptOptions, SessionCapabilities, SessionStatus, TranscriptResult,
-        TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta, WorkStepKind,
-        WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
+        DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, DiagnosticCode, EndingSource, ListSessionsOptions,
+        LocalSessionMetadata, LocalSessionSummary, LocalTranscriptPage, PendingPromptProjection,
+        PromptKind, ProviderDiagnostic, ReadTranscriptOptions, SessionActivity,
+        SessionCapabilities, SessionEndingProjection, TranscriptResult, TranscriptTurn,
+        TranscriptTurnRole, TurnOutcome, TurnStatus, WorkBlockMeta, WorkStepKind, WorkStepSummary,
+        epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms, system_time_to_ms,
     },
 };
 use crate::service::user_home_dir;
@@ -423,6 +424,264 @@ impl IncrementalParser for CodexParser {
     }
 }
 
+const TAIL_WINDOW_BYTES: u64 = 64 * 1024;
+const RUNNING_FRESHNESS_MS: i64 = 5 * 60_000;
+
+fn codex_prompt(
+    name: &str,
+    payload: &Value,
+    call_id: Option<&str>,
+    at: &str,
+) -> Option<PendingPromptProjection> {
+    let (kind, fallback) = match name {
+        "request_user_input" | "request_user_input_request" | "ask_user" => {
+            (PromptKind::AskUser, "Waiting for your answer")
+        }
+        "exec_approval_request"
+        | "apply_patch_approval_request"
+        | "approval_request"
+        | "request_permissions"
+        | "request_permissions_request" => (PromptKind::Permission, "Waiting for approval"),
+        _ => return None,
+    };
+    // Response items encode function arguments as JSON strings; event_msg uses fields directly.
+    let args = payload
+        .get("arguments")
+        .or_else(|| payload.get("input"))
+        .unwrap_or(payload);
+    let decoded = args
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let args = decoded.as_ref().unwrap_or(args);
+    let question = args["questions"].get(0).unwrap_or(args);
+    let title = [
+        "question",
+        "title",
+        "message",
+        "reason",
+        "justification",
+        "header",
+    ]
+    .iter()
+    .find_map(|key| question[*key].as_str().filter(|s| !s.trim().is_empty()))
+    .unwrap_or(fallback);
+    let options = ["options", "choices", "available_decisions"]
+        .iter()
+        .find_map(|key| question[*key].as_array())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|v| v.as_str().or_else(|| v["label"].as_str()))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+    Some(PendingPromptProjection {
+        kind,
+        tool_call_id: call_id.map(str::to_owned),
+        title: title.to_owned(),
+        options,
+        multi_select: question["multi_select"]
+            .as_bool()
+            .or_else(|| question["multiSelect"].as_bool()),
+        raised_at: at.to_owned(),
+    })
+}
+
+#[derive(Default)]
+struct CodexTurn {
+    id: Option<String>,
+    at: Option<String>,
+    started: bool,
+    open_tools: HashSet<String>,
+    prompts: Vec<PendingPromptProjection>,
+    outcome: Option<TurnOutcome>,
+    error: Option<String>,
+}
+
+impl CodexTurn {
+    fn record(&mut self, entry: &Value, fallback_at: &str) {
+        let payload = &entry["payload"];
+        let ty = entry["type"].as_str().unwrap_or_default();
+        let event = payload["type"].as_str().unwrap_or_default();
+        let at = entry["timestamp"].as_str().unwrap_or(fallback_at);
+        let turn_id = payload["turn_id"].as_str();
+        let call_id = payload["call_id"]
+            .as_str()
+            .or_else(|| payload["request_id"].as_str())
+            .or_else(|| payload["item"]["id"].as_str());
+        let prompt = match (ty, event) {
+            ("event_msg", _) => codex_prompt(event, payload, call_id, at),
+            ("response_item", "function_call" | "custom_tool_call") => codex_prompt(
+                payload["name"].as_str().unwrap_or_default(),
+                payload,
+                call_id,
+                at,
+            ),
+            _ => None,
+        };
+        let changed = self.id.as_deref().zip(turn_id).is_some_and(|(a, b)| a != b);
+        match (ty, event) {
+            ("event_msg", "turn_started" | "task_started") => {
+                *self = Self {
+                    started: true,
+                    ..Self::default()
+                };
+            }
+            ("turn_context", _) if turn_id.is_some() => {
+                if changed {
+                    *self = Self::default();
+                }
+                self.started = self.outcome.is_none();
+            }
+            ("event_msg", "user_message") | ("response_item", "message")
+                if event == "user_message" || payload["role"] == "user" =>
+            {
+                // A user message often follows task_started, but can also open a new turn alone.
+                if changed || self.outcome.is_some() {
+                    *self = Self::default();
+                }
+                self.started = true;
+                self.open_tools.clear();
+                self.prompts.clear();
+            }
+            // Delayed results from older turns must not finish the current turn.
+            _ if changed && self.started => return,
+            ("event_msg", "thread_rolled_back") | ("compacted", _) => *self = Self::default(),
+            ("event_msg", "task_complete" | "turn_complete" | "turn_completed") => {
+                self.finish(TurnOutcome::Completed);
+            }
+            ("response_item", "message")
+                if payload["role"] == "assistant"
+                    && payload["phase"] == "final_answer"
+                    && (payload["status"].is_null() || payload["status"] == "completed") =>
+            {
+                self.finish(TurnOutcome::Completed);
+            }
+            ("event_msg", "turn_aborted" | "task_aborted" | "turn_interrupted") => {
+                self.finish(TurnOutcome::Aborted);
+            }
+            ("event_msg", "error" | "turn_failed" | "task_failed") => {
+                self.finish(TurnOutcome::Failed);
+                self.error = Some(
+                    payload["message"]
+                        .as_str()
+                        .or_else(|| payload["error"]["message"].as_str())
+                        .or_else(|| payload["error"].as_str())
+                        .unwrap_or("Codex turn failed")
+                        .to_owned(),
+                );
+            }
+            ("response_item", "function_call_output" | "custom_tool_call_output")
+            | (
+                "event_msg",
+                "exec_command_end"
+                | "patch_apply_end"
+                | "mcp_tool_call_end"
+                | "request_user_input_response"
+                | "request_permissions_response"
+                | "exec_approval_response"
+                | "apply_patch_approval_response"
+                | "approval_response"
+                | "item_completed",
+            ) => {
+                if changed || !self.open_tools.remove(call_id.unwrap_or_default()) {
+                    return;
+                }
+                self.prompts
+                    .retain(|p| p.tool_call_id.as_deref() != call_id);
+            }
+            ("response_item", "function_call" | "custom_tool_call")
+            | (
+                "event_msg",
+                "exec_command_begin" | "patch_apply_begin" | "mcp_tool_call_begin" | "item_started",
+            ) => {
+                self.open_tool(call_id, prompt, changed);
+            }
+            _ if prompt.is_some() => self.open_tool(call_id, prompt, changed),
+            _ => return,
+        }
+        if let Some(id) = turn_id {
+            self.id = Some(id.to_owned());
+        }
+        self.at = Some(at.to_owned());
+    }
+
+    fn open_tool(
+        &mut self,
+        call_id: Option<&str>,
+        prompt: Option<PendingPromptProjection>,
+        changed: bool,
+    ) {
+        if changed || self.outcome.is_some() {
+            *self = Self::default();
+        }
+        self.open_tools
+            .insert(call_id.unwrap_or_default().to_owned());
+        self.prompts
+            .retain(|p| p.tool_call_id.as_deref() != call_id);
+        self.prompts.extend(prompt);
+    }
+
+    fn finish(&mut self, outcome: TurnOutcome) {
+        *self = Self {
+            id: self.id.take(),
+            outcome: Some(outcome),
+            ..Self::default()
+        };
+    }
+
+    fn ending(mut self, fresh: bool, fallback_at: &str) -> SessionEndingProjection {
+        let activity = if self.outcome.is_some() {
+            SessionActivity::Ended
+        } else if fresh && (self.started || !self.open_tools.is_empty()) {
+            SessionActivity::Running
+        } else {
+            SessionActivity::Idle
+        };
+        let ending = SessionEndingProjection::new(
+            EndingSource::CodexRollout,
+            self.at.unwrap_or_else(|| fallback_at.to_owned()),
+            self.id,
+            activity,
+            self.outcome.unwrap_or(TurnOutcome::Unknown),
+        );
+        if let Some(prompt) = self.prompts.pop() {
+            ending.with_prompt(prompt)
+        } else if let Some(error) = self.error {
+            ending.with_error(&error)
+        } else {
+            ending
+        }
+    }
+}
+
+fn inspect_codex_tail(path: &Path, now: i64, fallback_at: &str) -> Option<SessionEndingProjection> {
+    let meta = fs::metadata(path).ok()?;
+    let size = meta.len();
+    let start = size.saturating_sub(TAIL_WINDOW_BYTES);
+    let bytes = read_byte_range(path, start, size - start).ok()?;
+    let mut lines = bytes.split(|b| *b == b'\n');
+    if start > 0 {
+        lines.next(); // The window can begin in the middle of a JSON record.
+    }
+    let mut turn = CodexTurn::default();
+    for line in lines.filter(|line| !line.trim_ascii().is_empty()) {
+        if let Ok(entry) = serde_json::from_slice::<Value>(line)
+            && entry["type"].is_string()
+            && entry["payload"].is_object()
+        {
+            turn.record(&entry, fallback_at);
+        } else {
+            // Do not present an earlier completion if the newest record is unreadable.
+            turn = CodexTurn::default();
+        }
+    }
+    let mtime = meta.modified().ok().map(system_time_to_ms);
+    let fresh = mtime.is_some_and(|ms| now.saturating_sub(ms) < RUNNING_FRESHNESS_MS);
+    Some(turn.ending(fresh, fallback_at))
+}
+
 #[derive(Debug, Clone)]
 struct CachedCodexRow {
     id: String,
@@ -630,14 +889,14 @@ impl CodexProvider {
             if out.len() >= limit {
                 break;
             }
-            if let Some(summary) = self.build_summary(row) {
+            if let Some(summary) = self.build_summary(row, now) {
                 out.push(summary);
             }
         }
         Ok(out)
     }
 
-    fn build_summary(&self, row: &CachedCodexRow) -> Option<LocalSessionSummary> {
+    fn build_summary(&self, row: &CachedCodexRow, now: i64) -> Option<LocalSessionSummary> {
         let native_id = row.id.trim();
         if native_id.is_empty() || !is_safe_id(native_id, true) || self.is_noise_row(row) {
             return None;
@@ -666,14 +925,19 @@ impl CodexProvider {
         };
         let title = scrub_and_truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
 
+        let ending = self
+            .authorized_rollout(row.rollout_path.as_deref())
+            .and_then(|path| inspect_codex_tail(&path, now, &updated_at))
+            .unwrap_or_else(|| CodexTurn::default().ending(false, &updated_at));
         Some(LocalSessionSummary {
             host: "codex".to_string(),
             native_id: native_id.to_string(),
             host_label: "Codex".to_string(),
             title,
             project: Some(project),
-            status: SessionStatus::Idle,
-            status_detail: None,
+            status: ending.status(),
+            status_detail: ending.status_detail(),
+            ending: Some(ending),
             updated_at,
             created_at,
             model: None,
@@ -789,7 +1053,7 @@ impl CodexProvider {
                 new_max = row.updated_at;
             }
             if row.updated_at >= cutoff_sec
-                && let Some(summary) = self.build_summary(&row)
+                && let Some(summary) = self.build_summary(&row, now)
             {
                 upserted.push(summary);
             }
@@ -808,6 +1072,26 @@ impl CodexProvider {
         })
     }
 
+    pub(super) fn refresh_summary(&self, id: &str, now: i64) -> Option<LocalSessionSummary> {
+        if let Some(row) = self.row_cache.get(id) {
+            return self.build_summary(row, now);
+        }
+        let row = self.read_thread(id).ok()??;
+        self.build_summary(&row, now)
+    }
+
+    fn read_thread(&self, id: &str) -> Result<Option<CachedCodexRow>, String> {
+        let Some(db_path) = find_newest_codex_state_db(&self.codex_dir) else {
+            return Ok(None);
+        };
+        let conn = open_readonly(&db_path).map_err(|e| e.to_string())?;
+        Ok(conn.query_row(
+            "SELECT id, title, name, preview, source, cwd, git_origin_url, updated_at, created_at, rollout_path
+             FROM threads WHERE id = ?1 AND archived = 0 LIMIT 1",
+            [id], map_codex_row,
+        ).ok())
+    }
+
     pub fn transcript_path(&self, native_id: &str) -> Result<Option<PathBuf>, String> {
         if !is_safe_id(native_id, true) || self.exclude_ids.contains(native_id) {
             return Ok(None);
@@ -818,21 +1102,7 @@ impl CodexProvider {
             }
             row.rollout_path.clone()
         } else {
-            let Some(db_path) = find_newest_codex_state_db(&self.codex_dir) else {
-                return Ok(None);
-            };
-            let conn = open_readonly(&db_path).map_err(|e| e.to_string())?;
-            let row = conn
-                .query_row(
-                    "SELECT id, title, name, preview, source, cwd, git_origin_url, updated_at, created_at, rollout_path
-                     FROM threads
-                     WHERE id = ?1 AND archived = 0
-                     LIMIT 1",
-                    params![native_id],
-                    map_codex_row,
-                )
-                .ok();
-            let Some(row) = row else {
+            let Some(row) = self.read_thread(native_id)? else {
                 return Ok(None);
             };
             if self.is_noise_row(&row) {
@@ -840,17 +1110,15 @@ impl CodexProvider {
             }
             row.rollout_path
         };
-        let Some(rollout) = rollout_path else {
-            return Ok(None);
-        };
-        let rollout_pb = Path::new(&rollout);
-        if !rollout_pb.is_absolute() {
-            return Ok(None);
+        Ok(self.authorized_rollout(rollout_path.as_deref()))
+    }
+
+    fn authorized_rollout(&self, rollout: Option<&str>) -> Option<PathBuf> {
+        let path = Path::new(rollout?);
+        if !path.is_absolute() {
+            return None;
         }
-        let Some(authorized) = is_inside_root(&self.sessions_dir, rollout_pb) else {
-            return Ok(None);
-        };
-        Ok(authorized.is_file().then_some(authorized))
+        is_inside_root(&self.sessions_dir, path).filter(|path| path.is_file())
     }
 
     pub fn resolve_readable_session(
@@ -933,10 +1201,102 @@ fn map_codex_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedCodexRow> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::{BlockerKind, SessionStatus};
     use super::*;
     use rusqlite::Connection;
     use serde_json::json;
     use tempfile::tempdir;
+
+    const AT: &str = "2026-12-17T00:00:00.000Z";
+
+    fn event(payload: Value) -> Value {
+        json!({"timestamp": AT, "type": "event_msg", "payload": payload})
+    }
+
+    fn response(payload: Value) -> Value {
+        json!({"timestamp": AT, "type": "response_item", "payload": payload})
+    }
+
+    fn ending(records: &[Value]) -> SessionEndingProjection {
+        let mut turn = CodexTurn::default();
+        for record in records {
+            turn.record(record, AT);
+        }
+        turn.ending(true, AT)
+    }
+
+    #[test]
+    fn codex_latest_turn_replaces_prior_errors_and_approvals() {
+        let mut records = vec![event(json!({"type": "task_started", "turn_id": "one"}))];
+        let running = ending(&records);
+        assert_eq!(running.activity, SessionActivity::Running);
+        assert_eq!(running.evidence.source, EndingSource::CodexRollout);
+        records.push(event(
+            json!({"type": "error", "message": "Provider unavailable"}),
+        ));
+        let failure = ending(&records);
+        assert_eq!(failure.last_turn_outcome, TurnOutcome::Failed);
+        assert_eq!(failure.status(), SessionStatus::Failed);
+        assert_eq!(failure.blocker.unwrap().kind, BlockerKind::Error);
+
+        records.push(event(json!({"type": "turn_started", "turn_id": "two"})));
+        records.push(event(json!({
+            "type": "exec_approval_request", "call_id": "exec1", "reason": "Run the tests?",
+            "available_decisions": ["approve", "deny"]
+        })));
+        records.push(event(json!({"type": "task_complete", "turn_id": "one"})));
+        let pending = ending(&records);
+        assert_eq!(pending.status(), SessionStatus::AwaitingInput);
+        assert_eq!(pending.last_turn_outcome, TurnOutcome::Unknown);
+        let prompt = pending.pending_prompt.unwrap();
+        assert_eq!(prompt.kind, PromptKind::Permission);
+        assert_eq!(prompt.title, "Run the tests?");
+        assert_eq!(prompt.options.unwrap(), ["approve", "deny"]);
+        records.push(event(
+            json!({"type": "turn_aborted", "reason": "interrupted"}),
+        ));
+        let aborted = ending(&records);
+        assert_eq!(aborted.last_turn_outcome, TurnOutcome::Aborted);
+        assert!(aborted.pending_prompt.is_none() && aborted.blocker.is_none());
+
+        records.push(event(json!({"type": "task_started", "turn_id": "three"})));
+        records.push(event(json!({"type": "task_complete", "turn_id": "three"})));
+        records.push(event(json!({"type": "token_count"})));
+        let done = ending(&records);
+        assert_eq!(done.evidence.turn_id.as_deref(), Some("three"));
+        assert_eq!(done.last_turn_outcome, TurnOutcome::Completed);
+        assert_eq!(done.activity, SessionActivity::Ended);
+        assert!(done.pending_prompt.is_none() && done.blocker.is_none());
+    }
+
+    #[test]
+    fn codex_tracks_matching_tool_output_and_structured_question_options() {
+        let mut records = vec![response(json!({
+            "type": "function_call", "name": "request_user_input", "call_id": "ask1",
+            "arguments": json!({"questions": [{
+                "question": "Which target?", "multiSelect": false,
+                "options": [{"label": "Mac"}, {"label": "Linux"}]
+            }]}).to_string()
+        }))];
+        records.push(response(
+            json!({"type": "function_call_output", "call_id": "other"}),
+        ));
+        let prompt = ending(&records).pending_prompt.unwrap();
+        assert_eq!(prompt.tool_call_id.as_deref(), Some("ask1"));
+        assert_eq!(prompt.raised_at, AT);
+        assert_eq!(prompt.kind, PromptKind::AskUser);
+        assert_eq!(prompt.title, "Which target?");
+        assert_eq!(prompt.options.unwrap(), ["Mac", "Linux"]);
+        assert_eq!(prompt.multi_select, Some(false));
+        records.push(response(
+            json!({"type": "function_call_output", "call_id": "ask1"}),
+        ));
+        let answered = ending(&records);
+        assert!(answered.pending_prompt.is_none());
+        assert_eq!(answered.last_turn_outcome, TurnOutcome::Unknown);
+        records.push(response(json!({"type": "message", "role": "assistant", "content": [{"text": "Done! Approve?"}]})));
+        assert_eq!(ending(&records), answered);
+    }
 
     #[test]
     fn codex_filters_preambles_and_discovers_newest_state_db() {
@@ -1014,6 +1374,7 @@ mod tests {
         let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].native_id, "thr-1");
+        assert_eq!(listed[0].status, SessionStatus::Running);
         assert_eq!(listed[0].project.as_deref(), Some("gladeai/glade-board"));
 
         let res = provider.read_transcript("thr-1", &ReadTranscriptOptions::default());
@@ -1030,6 +1391,28 @@ mod tests {
             provider.read_transcript("thr-noise", &ReadTranscriptOptions::default()),
             TranscriptResult::NotFound
         );
+
+        // Refresh tail evidence even when the SQLite row hasn't changed.
+        let complete = event(json!({"type": "task_complete", "turn_id": "t1"}));
+        fs::write(
+            &rollout_path,
+            format!("{}\n{complete}\n", "x".repeat(TAIL_WINDOW_BYTES as usize)),
+        )
+        .unwrap();
+        let mut outcome = || {
+            provider
+                .list_sessions(&ListSessionsOptions::default())
+                .unwrap()[0]
+                .ending
+                .as_ref()
+                .unwrap()
+                .last_turn_outcome
+        };
+        assert_eq!(outcome(), TurnOutcome::Completed);
+        fs::write(&rollout_path, format!("{complete}\n{{bad json")).unwrap();
+        assert_eq!(outcome(), TurnOutcome::Unknown);
+        fs::remove_file(&rollout_path).unwrap();
+        assert_eq!(outcome(), TurnOutcome::Unknown);
 
         // C4: relative rollout_path is rejected fail-closed
         let conn = Connection::open(&db_path).unwrap();

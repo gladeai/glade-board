@@ -8,12 +8,13 @@ use super::{
     },
     types::{
         ChecklistStep, ChecklistStepStatus, DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, DiagnosticCode,
-        ListSessionsOptions, LocalSessionMetadata, LocalSessionSummary, LocalTranscriptPage,
-        ProviderDiagnostic, QuestionBlockMeta, QuestionPromptItem, ReadTranscriptOptions,
-        SessionCapabilities, SessionStatus, TranscriptResult, TranscriptTurn, TranscriptTurnRole,
-        TurnStatus, UserQuoteSegment, WorkBlockMeta, WorkStepKind, WorkStepSummary, epoch_ms_to_iso,
-        is_safe_id, normalize_whitespace, now_ms, parse_iso_to_ms, parse_sqlite_iso,
-        truncate_chars,
+        EndingSource, ListSessionsOptions, LocalSessionMetadata, LocalSessionSummary,
+        LocalTranscriptPage, PendingPromptProjection, PromptKind, ProviderDiagnostic,
+        QuestionBlockMeta, QuestionPromptItem, ReadTranscriptOptions, SessionActivity,
+        SessionCapabilities, SessionEndingProjection, TranscriptResult, TranscriptTurn,
+        TranscriptTurnRole, TurnOutcome, TurnStatus, UserQuoteSegment, WorkBlockMeta, WorkStepKind,
+        WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
+        parse_iso_to_ms, parse_sqlite_iso, truncate_chars,
     },
 };
 use crate::service::user_home_dir;
@@ -513,12 +514,13 @@ fn build_work_headline(focus: Option<&str>, steps: &[WorkStepSummary]) -> String
 }
 
 fn parse_ask_question_items(val: Option<&Value>) -> Option<Vec<QuestionPromptItem>> {
-    let raw = val.and_then(Value::as_str)?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let Value::Array(parsed) = serde_json::from_str::<Value>(raw).ok()? else {
-        return None;
+    let decoded;
+    let parsed = match val? {
+        Value::String(raw) => {
+            decoded = serde_json::from_str::<Value>(raw).ok()?;
+            decoded.as_array()?
+        }
+        value => value.as_array()?,
     };
     let mut items = Vec::new();
     for item in parsed {
@@ -604,53 +606,123 @@ fn parse_ask_question_answers(content: &str) -> HashMap<usize, String> {
     map
 }
 
-pub fn has_pending_ask_question_in_tail(transcript_path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(transcript_path) else {
-        return false;
-    };
+fn antigravity_tail_event(transcript_path: &Path, running: bool) -> Option<Value> {
+    let meta = fs::metadata(transcript_path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
-        return false;
+        return None;
     }
     let size = meta.len();
     let chunk_len = size.min(32_768);
-    let Ok(buf) = read_byte_range(transcript_path, size - chunk_len, chunk_len) else {
-        return false;
-    };
+    let buf = read_byte_range(transcript_path, size - chunk_len, chunk_len).ok()?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.split('\n');
     if size > chunk_len {
         let _ = lines.next();
     }
-    let mut pending_ask = false;
-    for raw in lines {
-        let line = raw.trim();
-        if !line.starts_with('{') {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
-        let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
-        if ty == "PLANNER_RESPONSE" {
-            let has_ask = entry
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|calls| {
-                    calls
-                        .iter()
-                        .any(|tc| tc.get("name").and_then(Value::as_str) == Some("ask_question"))
-                });
-            pending_ask = has_ask;
-        } else if ty == "GENERIC" {
-            if pending_ask && status == "DONE" {
-                pending_ask = false;
-            }
-        } else if ty == "USER_INPUT" || ty == "ERROR_MESSAGE" {
-            pending_ask = false;
+    for raw in lines.rev().filter(|line| !line.trim().is_empty()) {
+        // Never look past a partially written latest record to an older turn's outcome.
+        let entry: Value = serde_json::from_str(raw).ok()?;
+        match entry.get("type")?.as_str()? {
+            "CHECKPOINT" | "SYSTEM_MESSAGE" => continue,
+            // While the DB reports a live run, look behind tool progress for ask_question.
+            "GENERIC" if running && entry["status"] == "RUNNING" => continue,
+            _ => return Some(entry),
         }
     }
-    pending_ask
+    None
+}
+
+fn antigravity_ask(entry: &Value) -> Option<&Value> {
+    if entry["type"] != "PLANNER_RESPONSE" {
+        return None;
+    }
+    entry["tool_calls"]
+        .as_array()?
+        .iter()
+        .find(|tc| tc["name"] == "ask_question")
+}
+
+fn antigravity_ending(
+    run_status: &str,
+    updated_at: &str,
+    entry: &Value,
+) -> SessionEndingProjection {
+    let running = run_status == "CASCADE_RUN_STATUS_RUNNING";
+    let at = entry["created_at"].as_str().unwrap_or(updated_at);
+    let ty = entry["type"].as_str().unwrap_or_default();
+    let status = entry["status"].as_str().unwrap_or_default();
+    let pending = if running {
+        antigravity_ask(entry)
+    } else {
+        None
+    };
+    // SQLite's running state wins over the previous turn's final event. DONE on a
+    // tool or a planner response dispatching tools isn't a turn completion.
+    let outcome = match run_status {
+        "CASCADE_RUN_STATUS_RUNNING" => TurnOutcome::Unknown,
+        "CASCADE_RUN_STATUS_FAILED" | "CASCADE_RUN_STATUS_ERROR" => TurnOutcome::Failed,
+        "CASCADE_RUN_STATUS_CANCELED"
+        | "CASCADE_RUN_STATUS_CANCELLED"
+        | "CASCADE_RUN_STATUS_ABORTED" => TurnOutcome::Aborted,
+        "CASCADE_RUN_STATUS_COMPLETED" => TurnOutcome::Completed,
+        "CASCADE_RUN_STATUS_TIMED_OUT" => TurnOutcome::TimedOut,
+        _ => match (ty, status) {
+            ("ERROR_MESSAGE", _) | ("PLANNER_RESPONSE", "ERROR" | "FAILED") => TurnOutcome::Failed,
+            ("PLANNER_RESPONSE" | "GENERIC", "CANCELED" | "CANCELLED" | "ABORTED") => {
+                TurnOutcome::Aborted
+            }
+            ("PLANNER_RESPONSE", "TIMED_OUT") => TurnOutcome::TimedOut,
+            ("PLANNER_RESPONSE", "DONE")
+                if entry["tool_calls"].is_null()
+                    || entry["tool_calls"].as_array().is_some_and(Vec::is_empty) =>
+            {
+                TurnOutcome::Completed
+            }
+            _ => TurnOutcome::Unknown,
+        },
+    };
+    let activity = if running {
+        SessionActivity::Running
+    } else if outcome == TurnOutcome::Unknown {
+        SessionActivity::Idle
+    } else {
+        SessionActivity::Ended
+    };
+    let recorded_at = if run_status == "CASCADE_RUN_STATUS_IDLE" || pending.is_some() {
+        at
+    } else {
+        updated_at
+    };
+    let ending = SessionEndingProjection::new(
+        EndingSource::AntigravityDb,
+        recorded_at.to_string(),
+        None,
+        activity,
+        outcome,
+    );
+    if let Some(call) = pending {
+        let question = parse_ask_question_items(call["args"].get("questions"))
+            .and_then(|items| items.into_iter().next());
+        return ending.with_prompt(PendingPromptProjection {
+            kind: PromptKind::AskUser,
+            tool_call_id: call["id"].as_str().map(str::to_string),
+            title: question
+                .as_ref()
+                .map(|q| q.question.clone())
+                .unwrap_or_else(|| "Waiting for your answer".to_string()),
+            multi_select: question.as_ref().and_then(|q| q.multi_select),
+            options: question.map(|q| q.options),
+            raised_at: at.to_string(),
+        });
+    }
+    if outcome == TurnOutcome::Failed {
+        let message = entry["error"]
+            .as_str()
+            .or_else(|| entry["content"].as_str().filter(|_| ty == "ERROR_MESSAGE"))
+            .unwrap_or("Antigravity run failed");
+        return ending.with_error(message);
+    }
+    ending
 }
 
 struct PendingAntigravityWork {
@@ -1408,15 +1480,13 @@ impl AntigravityProvider {
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        let awaiting_input = is_running && has_pending_ask_question_in_tail(&transcript_path);
-
-        let status = if awaiting_input {
-            SessionStatus::AwaitingInput
-        } else if is_running {
-            SessionStatus::Running
-        } else {
-            SessionStatus::Idle
-        };
+        let event = is_inside_root(&self.brain_dir, &transcript_path)
+            .and_then(|path| antigravity_tail_event(&path, is_running));
+        let ending = antigravity_ending(
+            &row.status,
+            &updated_at,
+            event.as_ref().unwrap_or(&Value::Null),
+        );
 
         Some(LocalSessionSummary {
             host: "antigravity".to_string(),
@@ -1424,8 +1494,9 @@ impl AntigravityProvider {
             host_label: "Antigravity".to_string(),
             title,
             project: Some(project),
-            status,
-            status_detail: awaiting_input.then(|| "Waiting for your answer".to_string()),
+            status: ending.status(),
+            status_detail: ending.status_detail(),
+            ending: Some(ending),
             updated_at,
             created_at: None,
             model: None,
@@ -1442,6 +1513,25 @@ impl AntigravityProvider {
                 native_href: Some(format!("conversation://{native_id}")),
             }),
         })
+    }
+
+    pub(super) fn refresh_summary(&self, id: &str, cutoff: i64) -> Option<LocalSessionSummary> {
+        if let Some(row) = self.row_cache.get(id) {
+            return self.build_summary(row, cutoff);
+        }
+        if !self.is_readable(id) {
+            return None;
+        }
+        let row = open_readonly(&self.db_path)
+            .ok()?
+            .query_row(
+                "SELECT conversation_id, title, preview, status, workspace_uris, last_modified_time
+             FROM conversation_summaries WHERE conversation_id = ?1",
+                [id],
+                map_antigravity_row,
+            )
+            .ok()?;
+        self.build_summary(&row, cutoff)
     }
 
     pub fn scan_delta(
@@ -1633,6 +1723,7 @@ pub fn parse_antigravity_transcript_jsonl(text: &str, is_running: bool) -> Vec<T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sessions::types::SessionStatus;
     use rusqlite::Connection;
     use serde_json::json;
     use tempfile::tempdir;
@@ -1698,6 +1789,34 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_endings_distinguish_turn_completion_from_tool_steps() {
+        let at = "2026-12-16T20:00:00.000Z";
+        let idle = |event: Value| antigravity_ending("CASCADE_RUN_STATUS_IDLE", at, &event);
+        let completed = json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":"Retry?"});
+        assert_eq!(
+            idle(completed.clone()).last_turn_outcome,
+            TurnOutcome::Completed
+        );
+        let running = antigravity_ending("CASCADE_RUN_STATUS_RUNNING", at, &completed);
+        assert_eq!(running.status(), SessionStatus::Running);
+        assert_eq!(running.last_turn_outcome, TurnOutcome::Unknown);
+        for event in [
+            Value::Null,
+            json!({"type":"PLANNER_RESPONSE", "content":"Finished"}),
+            json!({"type":"PLANNER_RESPONSE", "status":"DONE", "tool_calls":[{"name":"read_file"}]}),
+            json!({"type":"GENERIC", "status":"DONE"}),
+        ] {
+            assert_eq!(idle(event).last_turn_outcome, TurnOutcome::Unknown);
+        }
+        let failed =
+            idle(json!({"type":"ERROR_MESSAGE", "status":"DONE", "error":"Request failed"}));
+        assert_eq!(failed.status(), SessionStatus::Failed);
+        assert_eq!(failed.blocker.unwrap().summary, "Request failed");
+        let aborted = idle(json!({"type":"PLANNER_RESPONSE", "status":"CANCELED"}));
+        assert_eq!(aborted.last_turn_outcome, TurnOutcome::Aborted);
+    }
+
+    #[test]
     fn discovers_antigravity_sessions_with_sqlite_watermark_and_pending_question() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("conversation_summaries.db");
@@ -1755,7 +1874,7 @@ mod tests {
                     "content": "",
                     "tool_calls": [{
                         "name": "ask_question",
-                        "args": { "questions": "[{\"question\":\"Ship?\",\"options\":[\"Yes\",\"No\"]}]" }
+                        "args": { "questions": "[{\"question\":\"Ship?\",\"options\":[\"Yes\",\"No\"],\"is_multi_select\":true}]" }
                     }]
                 })
             ),
@@ -1767,6 +1886,14 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].native_id, "conv-1");
         assert_eq!(listed[0].status, SessionStatus::AwaitingInput);
+        let ending = listed[0].ending.as_ref().unwrap();
+        assert_eq!(ending.evidence.source, EndingSource::AntigravityDb);
+        assert_eq!(ending.last_turn_outcome, TurnOutcome::Unknown);
+        let prompt = ending.pending_prompt.as_ref().unwrap();
+        assert_eq!(prompt.title, "Ship?");
+        assert_eq!(prompt.options.as_ref().unwrap(), &["Yes", "No"]);
+        assert_eq!(prompt.multi_select, Some(true));
+        assert_eq!(prompt.raised_at, now_iso);
         assert!(provider.watermark().is_some());
 
         let page = provider.read_transcript("conv-1", &ReadTranscriptOptions::default());
@@ -1776,6 +1903,16 @@ mod tests {
         assert_eq!(page.turns.len(), 2);
         assert_eq!(page.turns[1].role, TranscriptTurnRole::Question);
         assert!(page.turns[1].question.as_ref().unwrap().pending);
+
+        let transcript = logs_dir.join("transcript.jsonl");
+        let mut answered = fs::read_to_string(&transcript).unwrap();
+        answered.push_str(r#"{"type":"GENERIC","status":"DONE"}"#);
+        fs::write(&transcript, answered).unwrap();
+        let listed = provider
+            .list_sessions(&ListSessionsOptions::default())
+            .unwrap();
+        assert_eq!(listed[0].status, SessionStatus::Running);
+        assert!(listed[0].ending.as_ref().unwrap().pending_prompt.is_none());
 
         // A10: archived conversations cannot be read even when transcript.jsonl exists
         let arch_logs = provider

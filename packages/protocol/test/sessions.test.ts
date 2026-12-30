@@ -16,6 +16,7 @@ import {
   redactSessionSummaryForWire,
   SESSION_BOARD_SCHEMAS,
   validateSessionInspectPayload,
+  type SessionEndingProjection,
   type SessionSummary,
   type TranscriptTurn,
 } from '../src/sessions.ts'
@@ -263,6 +264,109 @@ describe('protocol/sessions', () => {
           sessions: [{ ...summary, local: { cwd: '/private' } }],
         }),
     )
+  })
+
+  it('round-trips optional @2 ending evidence and allowlists every nested field', () => {
+    const recordedAt = '2026-12-27T12:34:56.123456-08:00'
+    const prompt = {
+      kind: 'ask_user',
+      toolCallId: 'call_2',
+      title: 'Run tests?',
+      options: ['Yes', 'No'],
+      multiSelect: false,
+      raisedAt: recordedAt,
+    } as const
+    const ending = {
+      activity: 'idle',
+      lastTurnOutcome: 'unknown',
+      pendingPrompt: prompt,
+      blocker: { kind: 'prompt', summary: prompt.title },
+      evidence: {
+        source: 'copilot_sdk_jsonl',
+        turnId: 'turn:2',
+        recordedAt,
+        supersedesPriorTurns: true,
+      },
+    } as const satisfies SessionEndingProjection
+    const summary: SessionSummary = {
+      ref: { machineId: 'mac:Studio', host: 'copilot', nativeId: 'sdk-1' },
+      hostLabel: 'Copilot',
+      title: 'Check build',
+      status: 'awaiting_input',
+      updatedAt: recordedAt,
+      capabilities: {
+        transcript: true,
+        stream: false,
+        reply: false,
+        approvals: false,
+      },
+    }
+    const frame = {
+      machineId: summary.ref.machineId,
+      publishedAt: recordedAt,
+      ttlMs: 60_000,
+      sessions: [summary],
+    }
+    const { validate } = gladeSessionsV2FrameSchema['~standard']
+    assert.deepEqual(validate(frame), { value: frame })
+    const local = { cwd: '/private/session' }
+    const extra = {
+      ...ending,
+      local,
+      evidence: { ...ending.evidence, local },
+      pendingPrompt: { ...prompt, local },
+      blocker: { ...ending.blocker, local },
+    }
+    const wire = { ...summary, ending }
+    assert.deepEqual(
+      redactSessionSummaryForWire({ ...summary, ending: extra }),
+      wire,
+    )
+    const validateEnding = (value: unknown) =>
+      validate({ ...frame, sessions: [{ ...summary, ending: value }] })
+    assert.deepEqual(validateEnding(extra), {
+      value: { ...frame, sessions: [wire] },
+    })
+    for (const invalid of [
+      null,
+      {},
+      { ...ending, activity: 'done' },
+      { ...ending, lastTurnOutcome: 'idle' },
+      ...[
+        { source: 'inferred' },
+        { turnId: '/private/path' },
+        { turnId: 'a'.repeat(129) },
+        { recordedAt: '2026-02-30T00:00:00Z' },
+        { supersedesPriorTurns: false },
+      ].map((change) => ({
+        ...ending,
+        evidence: { ...ending.evidence, ...change },
+      })),
+      ...[
+        { kind: 'unknown' },
+        { title: '🌲'.repeat(257) },
+        { options: Array(33).fill('a') },
+        { options: [42] },
+        { options: ['🌲'.repeat(81)] },
+        { multiSelect: 1 },
+        { toolCallId: 'file:///tmp/secret' },
+        { raisedAt: '2026-12-27' },
+      ].map((change) => ({
+        ...ending,
+        pendingPrompt: { ...prompt, ...change },
+      })),
+      ...[
+        { kind: 'noop' },
+        { summary: 'x'.repeat(513) },
+        { retryCount: -1 },
+        { retryCount: 1.5 },
+      ].map((change) => ({
+        ...ending,
+        blocker: { ...ending.blocker, ...change },
+      })),
+    ]) {
+      assert.ok('issues' in validateEnding(invalid), JSON.stringify(invalid))
+    }
   })
 
   it('validates and preserves additive Stage 1 originKind, lineage, and turn metrics on glade.sessions@1', () => {

@@ -2,6 +2,7 @@ pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod copilot;
+mod ending;
 pub mod engine;
 pub mod inspect;
 pub mod jsonl;

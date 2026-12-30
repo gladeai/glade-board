@@ -10,12 +10,13 @@ use super::{
     },
     scrub::{scrub_and_truncate_chars, scrub_and_truncate_with_ellipsis, scrub_text},
     types::{
-        DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, ListSessionsOptions, LocalSessionMetadata,
-        LocalSessionSummary, LocalTranscriptPage, ProviderDiagnostic, QuestionBlockMeta,
-        QuestionPromptItem, ReadTranscriptOptions, SessionCapabilities, SessionStatus,
-        TranscriptResult, TranscriptTurn, TranscriptTurnRole, TurnStatus, WorkBlockMeta,
-        WorkStepKind, WorkStepSummary, epoch_ms_to_iso, is_safe_id, normalize_whitespace, now_ms,
-        system_time_to_ms, truncate_chars,
+        DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, EndingSource, ListSessionsOptions,
+        LocalSessionMetadata, LocalSessionSummary, LocalTranscriptPage, PendingPromptProjection,
+        PromptKind, ProviderDiagnostic, QuestionBlockMeta, QuestionPromptItem,
+        ReadTranscriptOptions, SessionActivity, SessionCapabilities, SessionEndingProjection,
+        SessionStatus, TranscriptResult, TranscriptTurn, TranscriptTurnRole, TurnOutcome,
+        TurnStatus, WorkBlockMeta, WorkStepKind, WorkStepSummary, epoch_ms_to_iso, is_safe_id,
+        normalize_whitespace, now_ms, system_time_to_ms, truncate_chars,
     },
 };
 use crate::service::user_home_dir;
@@ -901,12 +902,37 @@ impl IncrementalParser for ClaudeCodeParser {
 }
 
 struct TailStatusResult {
-    status: SessionStatus,
-    status_detail: Option<String>,
+    ending: SessionEndingProjection,
     model: Option<String>,
     cwd: Option<String>,
     last_prompt: Option<String>,
     has_conversation: bool,
+}
+
+fn claude_prompt(block: &Value, at: &str) -> PendingPromptProjection {
+    let question = block["input"]
+        .as_object()
+        .and_then(parse_claude_ask_user_question_items)
+        .and_then(|items| items.into_iter().next());
+    PendingPromptProjection {
+        kind: PromptKind::AskUser,
+        tool_call_id: block["id"].as_str().map(str::to_string),
+        title: question
+            .as_ref()
+            .map(|q| q.question.clone())
+            .unwrap_or_else(|| "Waiting for input".to_string()),
+        multi_select: question.as_ref().and_then(|q| q.multi_select),
+        options: question.map(|q| q.options),
+        raised_at: at.to_string(),
+    }
+}
+
+fn claude_api_error(entry: &Value) -> String {
+    entry["error"]
+        .as_str()
+        .or_else(|| entry["error"]["message"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| extract_tool_result_text(entry["message"].get("content")))
 }
 
 fn inspect_claude_code_tail_chunk(
@@ -919,10 +945,13 @@ fn inspect_claude_code_tail_chunk(
     if skip_first_line {
         let _ = lines.next();
     }
-    let mut pending_questions: Vec<(String, String)> = Vec::new();
+    let mut pending_questions: Vec<PendingPromptProjection> = Vec::new();
     let mut open_tools: HashSet<String> = HashSet::new();
     let mut in_turn = false;
-    let mut last_error = false;
+    let mut outcome = TurnOutcome::Unknown;
+    let mut last_error = None;
+    let mut turn_id = None;
+    let mut recorded_at = epoch_ms_to_iso(mtime_ms);
     let mut model: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut last_prompt: Option<String> = None;
@@ -930,10 +959,18 @@ fn inspect_claude_code_tail_chunk(
 
     for (i, raw_line) in lines.enumerate() {
         let line = raw_line.trim();
-        if !might_be_relevant_claude_line(line, true) {
+        if line.is_empty() || (line.starts_with('{') && !might_be_relevant_claude_line(line, true))
+        {
             continue;
         }
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            // A partial latest record may have superseded any earlier terminal marker.
+            outcome = TurnOutcome::Unknown;
+            pending_questions.clear();
+            open_tools.clear();
+            in_turn = false;
+            turn_id = None;
+            recorded_at = epoch_ms_to_iso(mtime_ms);
             continue;
         };
         if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
@@ -948,6 +985,12 @@ fn inspect_claude_code_tail_chunk(
             cwd = Some(c.to_string());
         }
         let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let timestamp = || {
+            entry["timestamp"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| epoch_ms_to_iso(mtime_ms))
+        };
 
         match ty {
             "last-prompt" => {
@@ -976,22 +1019,33 @@ fn inspect_claude_code_tail_chunk(
                             && let Some(id) = item.get("tool_use_id").and_then(Value::as_str)
                         {
                             had_tool_result = true;
-                            pending_questions.retain(|(qid, _)| qid != id);
+                            pending_questions.retain(|q| q.tool_call_id.as_deref() != Some(id));
                             open_tools.remove(id);
                         }
                     }
                 }
-                let human_text = message
-                    .map(extract_user_text_from_message)
-                    .unwrap_or_default();
-                if !human_text.is_empty() {
+                let user_input = message
+                    .is_some_and(|msg| !extract_user_text_from_message(msg).is_empty())
+                    || entry["message"]["content"]
+                        .as_array()
+                        .is_some_and(|blocks| {
+                            blocks
+                                .iter()
+                                .any(|b| b["type"] == "image" || b["type"] == "document")
+                        });
+                if user_input {
                     pending_questions.clear();
                     open_tools.clear();
+                    turn_id = entry["turnId"]
+                        .as_str()
+                        .or_else(|| entry["promptId"].as_str())
+                        .map(str::to_string);
+                }
+                if user_input || had_tool_result {
+                    recorded_at = timestamp();
                     in_turn = true;
-                    last_error = false;
-                } else if had_tool_result {
-                    in_turn = true;
-                    last_error = false;
+                    outcome = TurnOutcome::Unknown;
+                    last_error = None;
                 }
             }
             "assistant" => {
@@ -1005,97 +1059,107 @@ fn inspect_claude_code_tail_chunk(
                 {
                     model = Some(msg_model.to_string());
                 }
-                if entry.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
-                    last_error = true;
+                recorded_at = timestamp();
+                if let Some(id) = entry["turnId"].as_str() {
+                    turn_id = Some(id.to_string());
+                }
+                last_error = None;
+                outcome = match entry["message"]["stop_reason"].as_str() {
+                    Some("end_turn" | "stop_sequence") => TurnOutcome::Completed,
+                    Some("max_tokens" | "model_context_window_exceeded") => TurnOutcome::Truncated,
+                    Some("aborted" | "interrupted" | "cancelled" | "canceled") => {
+                        TurnOutcome::Aborted
+                    }
+                    Some("timeout" | "timed_out") => TurnOutcome::TimedOut,
+                    Some("error") => TurnOutcome::Failed,
+                    _ => TurnOutcome::Unknown,
+                };
+                if entry["isApiErrorMessage"] == true || outcome == TurnOutcome::Failed {
+                    outcome = TurnOutcome::Failed;
+                    last_error = Some(claude_api_error(&entry));
+                }
+                if outcome != TurnOutcome::Unknown {
+                    pending_questions.clear();
+                    open_tools.clear();
                     in_turn = false;
                     continue;
                 }
-                let mut has_tool_use = false;
-                let mut has_text = false;
-                if let Some(content) = message.and_then(|m| m.get("content")) {
-                    if let Some(s) = content.as_str() {
-                        if !s.trim().is_empty() {
-                            has_text = true;
-                        }
-                    } else if let Some(arr) = content.as_array() {
-                        for item in arr {
-                            let Some(rec) = item.as_object() else {
-                                continue;
-                            };
-                            match rec.get("type").and_then(Value::as_str) {
-                                Some("text") => {
-                                    if rec
-                                        .get("text")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|s| !s.trim().is_empty())
-                                    {
-                                        has_text = true;
-                                    }
-                                }
-                                Some("tool_use") => {
-                                    has_tool_use = true;
-                                    let id = rec
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| format!("anon-{i}"));
-                                    if rec.get("name").and_then(Value::as_str)
-                                        == Some("AskUserQuestion")
-                                    {
-                                        let q_text = rec
-                                            .get("input")
-                                            .and_then(Value::as_object)
-                                            .and_then(parse_claude_ask_user_question_items)
-                                            .and_then(|items| items.into_iter().next())
-                                            .map(|item| item.question)
-                                            .unwrap_or_else(|| "Waiting for input".to_string());
-                                        pending_questions.retain(|(qid, _)| qid != &id);
-                                        pending_questions.push((id, q_text));
-                                    } else {
-                                        open_tools.insert(id);
-                                    }
-                                }
-                                _ => {}
+                let mut has_tool_use = entry["message"]["stop_reason"] == "tool_use";
+                let content = &entry["message"]["content"];
+                let mut has_text = content.as_str().is_some_and(|s| !s.trim().is_empty());
+                if let Some(blocks) = content.as_array() {
+                    for block in blocks {
+                        if block["type"] == "text" {
+                            has_text |=
+                                block["text"].as_str().is_some_and(|s| !s.trim().is_empty());
+                        } else if block["type"] == "tool_use" {
+                            has_tool_use = true;
+                            let id = block["id"].as_str();
+                            if block["name"] == "AskUserQuestion" {
+                                pending_questions.retain(|q| q.tool_call_id.as_deref() != id);
+                                pending_questions.push(claude_prompt(block, &recorded_at));
+                            } else {
+                                open_tools.insert(
+                                    id.map(str::to_string)
+                                        .unwrap_or_else(|| format!("anon-{i}")),
+                                );
                             }
                         }
                     }
                 }
                 if has_tool_use {
                     in_turn = true;
-                    last_error = false;
                 } else if has_text {
                     in_turn = false;
-                    last_error = false;
                 }
             }
             "system" => {
                 let subtype = entry.get("subtype").and_then(Value::as_str).unwrap_or("");
-                if subtype == "stop_hook_summary" || subtype == "turn_duration" {
+                if subtype == "api_error" {
+                    recorded_at = timestamp();
+                    outcome = TurnOutcome::Failed;
+                    last_error = Some(claude_api_error(&entry));
+                }
+                if matches!(subtype, "stop_hook_summary" | "turn_duration" | "api_error") {
+                    // Lifecycle bookkeeping ends activity but does not prove a successful turn.
                     in_turn = false;
                     open_tools.clear();
-                } else if subtype == "api_error" {
-                    last_error = true;
-                    in_turn = false;
+                    pending_questions.clear();
                 }
             }
             _ => {}
         }
     }
 
-    let mut status = SessionStatus::Idle;
-    let mut status_detail = None;
-    if let Some((_, first_q)) = pending_questions.first() {
-        status = SessionStatus::AwaitingInput;
-        status_detail = Some(scrub_and_truncate_with_ellipsis(first_q, 80));
-    } else if last_error && !in_turn {
-        status = SessionStatus::Failed;
-    } else if (in_turn || !open_tools.is_empty()) && now - mtime_ms < RUNNING_FRESHNESS_MS {
-        status = SessionStatus::Running;
+    let activity = if outcome != TurnOutcome::Unknown {
+        SessionActivity::Ended
+    } else if !pending_questions.is_empty()
+        || ((in_turn || !open_tools.is_empty()) && now - mtime_ms < RUNNING_FRESHNESS_MS)
+    {
+        SessionActivity::Running
+    } else {
+        SessionActivity::Idle
+    };
+    let mut ending = SessionEndingProjection::new(
+        EndingSource::ClaudeJsonl,
+        recorded_at,
+        turn_id,
+        activity,
+        outcome,
+    );
+    if let Some(prompt) = pending_questions.into_iter().next() {
+        ending = ending.with_prompt(prompt);
+    } else if outcome == TurnOutcome::Failed {
+        ending = ending.with_error(
+            last_error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Claude Code API error"),
+        );
     }
 
     TailStatusResult {
-        status,
-        status_detail,
+        ending,
         model,
         cwd,
         last_prompt,
@@ -1125,7 +1189,7 @@ pub fn inspect_claude_code_tail_status(
         mtime_ms,
         now,
     );
-    (res.status, res.status_detail)
+    (res.ending.status(), res.ending.status_detail())
 }
 
 #[derive(Debug, Clone)]
@@ -1140,8 +1204,7 @@ struct CachedClaudeMeta {
     model: Option<String>,
     is_sidechain_only: bool,
     has_conversation: bool,
-    tail_status: SessionStatus,
-    tail_status_detail: Option<String>,
+    ending: SessionEndingProjection,
 }
 
 fn read_claude_session_meta(
@@ -1257,8 +1320,7 @@ fn read_claude_session_meta(
         model: resolved_model,
         is_sidechain_only: saw_sidechain && !saw_non_sidechain,
         has_conversation: has_conversation || tail.has_conversation,
-        tail_status: tail.status,
-        tail_status_detail: tail.status_detail,
+        ending: tail.ending,
     })
 }
 
@@ -1557,13 +1619,12 @@ impl ClaudeCodeProvider {
                 continue;
             }
 
-            let status = if meta.tail_status == SessionStatus::Running
+            let mut ending = meta.ending;
+            if ending.status() == SessionStatus::Running
                 && now - item.mtime_ms >= RUNNING_FRESHNESS_MS
             {
-                SessionStatus::Idle
-            } else {
-                meta.tail_status
-            };
+                ending.activity = SessionActivity::Idle;
+            }
 
             let project = meta
                 .cwd
@@ -1584,10 +1645,9 @@ impl ClaudeCodeProvider {
                 host_label: "Claude Code".to_string(),
                 title,
                 project: Some(project),
-                status,
-                status_detail: (status == meta.tail_status)
-                    .then_some(meta.tail_status_detail)
-                    .flatten(),
+                status: ending.status(),
+                status_detail: ending.status_detail(),
+                ending: Some(ending),
                 updated_at: epoch_ms_to_iso(item.mtime_ms),
                 created_at: meta.created_at,
                 model: meta.model,
@@ -1707,6 +1767,43 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn claude_endings_require_structured_markers_and_supersede_prior_errors() {
+        let tail = |text: &str| inspect_claude_code_tail_chunk(text, false, 0, 1).ending;
+        let error = json!({
+            "type":"assistant", "isApiErrorMessage": true,
+            "message":{"stop_reason":"stop_sequence", "content":[{"type":"text","text":"Request failed"}]}
+        });
+        let failed = tail(&error.to_string());
+        assert_eq!(failed.status(), SessionStatus::Failed);
+        assert_eq!(failed.last_turn_outcome, TurnOutcome::Failed);
+        assert_eq!(failed.blocker.unwrap().summary, "Request failed");
+
+        let user = json!({"type":"user", "promptId":"turn-2", "message":{"content":"Retry"}});
+        let done = json!({"type":"assistant", "message":{"stop_reason":"end_turn"}});
+        let hook = json!({"type":"system", "subtype":"stop_hook_summary"});
+        let recovered = tail(&format!("{error}\n{user}\n{done}\n{hook}"));
+        assert_eq!(recovered.last_turn_outcome, TurnOutcome::Completed);
+        assert_eq!(recovered.evidence.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(recovered.status(), SessionStatus::Idle);
+        assert!(recovered.blocker.is_none());
+
+        let prose = json!({"type":"assistant", "message":{"content":"All done. Retry?"}});
+        assert_eq!(
+            tail(&format!("{done}\n{user}\n{prose}\n{hook}")).last_turn_outcome,
+            TurnOutcome::Unknown
+        );
+        assert_eq!(
+            tail(&format!("{done}\n{{")).last_turn_outcome,
+            TurnOutcome::Unknown
+        );
+        let cutoff = json!({"type":"assistant", "message":{"stop_reason":"max_tokens"}});
+        assert_eq!(
+            tail(&cutoff.to_string()).last_turn_outcome,
+            TurnOutcome::Truncated
+        );
+    }
+
+    #[test]
     fn parses_claude_code_jsonl_work_blocks_questions_and_filters_noise() {
         let dir = tempdir().unwrap();
         let proj = dir.path().join("projects").join("-srv-demo-glade-board");
@@ -1770,6 +1867,14 @@ mod tests {
         let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].status, SessionStatus::AwaitingInput);
+        let ending = listed[0].ending.as_ref().unwrap();
+        assert_eq!(ending.evidence.source, EndingSource::ClaudeJsonl);
+        assert_eq!(ending.last_turn_outcome, TurnOutcome::Unknown);
+        let prompt = ending.pending_prompt.as_ref().unwrap();
+        assert_eq!(prompt.tool_call_id.as_deref(), Some("ask-1"));
+        assert_eq!(prompt.raised_at, now_iso);
+        assert_eq!(prompt.title, "Proceed?");
+        assert_eq!(prompt.options.as_ref().unwrap(), &["Yes", "No"]);
         assert_eq!(listed[0].model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(listed[0].title, "Refactor session discovery");
 
@@ -1801,6 +1906,15 @@ mod tests {
         assert_eq!(no_work.turns[0].text, "Refactor session discovery");
         assert_eq!(no_work.turns[1].text, "Checking files.");
         assert_eq!(no_work.turns[2].role, TranscriptTurnRole::Question);
+
+        let mut answered = fs::read_to_string(&ask_path).unwrap();
+        answered.push_str(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ask-1"}]}}"#);
+        fs::write(&ask_path, answered).unwrap();
+        let listed = provider
+            .list_sessions(&ListSessionsOptions::default())
+            .unwrap();
+        assert_eq!(listed[0].status, SessionStatus::Running);
+        assert!(listed[0].ending.as_ref().unwrap().pending_prompt.is_none());
 
         // Traversal blocked
         assert_eq!(

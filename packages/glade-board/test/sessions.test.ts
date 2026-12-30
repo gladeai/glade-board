@@ -1184,6 +1184,110 @@ describe('sessions providers, Rust watch engine, and Board remoting', () => {
     )
   })
 
+  it('scrubs @2 ending projections on publish and receive and rejects malformed peer evidence', async () => {
+    const board = createVercelBoard({
+      backend: localBoardBackend({ memory: true }),
+    })
+    const now = new Date().toISOString()
+    const token = 'ghp_1234567890abcdefghij1234567890'
+    const ending = {
+      activity: 'idle',
+      lastTurnOutcome: 'unknown',
+      evidence: {
+        source: 'codex_rollout',
+        turnId: token,
+        recordedAt: now,
+        supersedesPriorTurns: true,
+      },
+      pendingPrompt: {
+        kind: 'permission',
+        title: 'Allow access to /srv/private/repo?',
+        options: ['Yes', 'No', `Key ${token}`, 'C:\\private\\repo'],
+        toolCallId: 'call-2',
+        multiSelect: false,
+        raisedAt: now,
+      },
+      blocker: {
+        kind: 'prompt',
+        summary: `Review ${token} at file:///private/repo`,
+      },
+    } as const
+    const summary = (machineId: string): SessionSummary => ({
+      ref: { machineId, host: 'codex', nativeId: 'c1' },
+      hostLabel: 'Codex',
+      title: 'Check build',
+      status: 'awaiting_input',
+      statusDetail: ending.pendingPrompt.title,
+      ending,
+      updatedAt: now,
+      capabilities: {
+        transcript: true,
+        stream: false,
+        reply: false,
+        approvals: false,
+      },
+    })
+    await publishMachineSessionPresence(board, {
+      machineId: 'local',
+      sessions: [summary('local')],
+      agentReads: 'summaries',
+    })
+    const { messages } = await board
+      .channel(SESSIONS_PRESENCE_CHANNEL)
+      .messages()
+    assert.doesNotMatch(JSON.stringify(messages[0]?.blocks), /ghp_|private/)
+    for (const machineId of ['peer', 'invalid', 'legacy']) {
+      const session = summary(machineId)
+      const projection =
+        machineId === 'invalid'
+          ? { ...ending, evidence: {} }
+          : machineId === 'legacy'
+            ? undefined
+            : ending
+      await board.post(SESSIONS_PRESENCE_CHANNEL, {
+        text: formatBoardBlock('glade.sessions@2', {
+          machineId,
+          publishedAt: now,
+          ttlMs: 60_000,
+          sessions: [{ ...session, ending: projection }],
+        }),
+        noSync: true,
+      })
+    }
+    const { sessions } =
+      await createBoardSessionBridge(board).listRemoteSessions()
+    assert.deepEqual(sessions.map((s) => s.ref.machineId).sort(), [
+      'legacy',
+      'local',
+      'peer',
+    ])
+    assert.doesNotMatch(JSON.stringify(sessions), /ghp_|private/)
+    assert.equal(
+      sessions.find((s) => s.ref.machineId === 'legacy')?.ending,
+      undefined,
+    )
+    const published = sessions.find((s) => s.ref.machineId === 'local')?.ending
+    assert.deepEqual(
+      published,
+      sessions.find((s) => s.ref.machineId === 'peer')?.ending,
+    )
+    assert.equal(published?.evidence.turnId, undefined)
+    assert.equal(published?.pendingPrompt?.toolCallId, 'call-2')
+    assert.deepEqual(published?.pendingPrompt?.options, [
+      'Yes',
+      'No',
+      'Key [REDACTED]',
+      '[REDACTED_PATH]',
+    ])
+    const agent = createBoardSessionBridge(board, {
+      requestProfile: SESSION_READER_PROFILE,
+    })
+    const restricted = (await agent.listRemoteSessions()).sessions[0]?.ending
+    assert.equal(restricted?.pendingPrompt?.kind, 'permission')
+    assert.equal(restricted?.pendingPrompt?.options, undefined)
+    assert.doesNotMatch(JSON.stringify(restricted), /Allow access|Review/)
+  })
+
   it('self-registers only presence @2 for a missing snapshot or tombstone schema', async () => {
     for (const tombstone of [false, true]) {
       const board = createVercelBoard({

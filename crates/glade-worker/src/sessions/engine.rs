@@ -7,9 +7,10 @@ use super::{
     scrub::scrub_session_summary,
     sqlite_watermark::{SqliteScanDelta, SqliteWatermark},
     types::{
-        DEFAULT_LIST_LIMIT, DiagnosticCode, ListSessionsOptions, ListSessionsResponse,
-        LocalSessionSummary, ProviderDiagnostic, ReadTranscriptOptions, SessionRef, SessionSummary,
-        TranscriptPage, TranscriptResult, WatchEvent, default_machine_id, epoch_ms_to_iso, now_ms,
+        DEFAULT_LIST_LIMIT, DEFAULT_MAX_AGE_MS, DiagnosticCode, ListSessionsOptions,
+        ListSessionsResponse, LocalSessionSummary, ProviderDiagnostic, ReadTranscriptOptions,
+        SessionRef, SessionSummary, TranscriptPage, TranscriptResult, WatchEvent,
+        default_machine_id, epoch_ms_to_iso, now_ms,
     },
 };
 use notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode, Watcher};
@@ -406,6 +407,21 @@ impl SessionEngine {
         out
     }
 
+    fn upsert_summary(
+        &mut self,
+        key: String,
+        mut local: LocalSessionSummary,
+        events: &mut Vec<WatchEvent>,
+    ) {
+        scrub_session_summary(&mut local);
+        let session = local.into_session_summary(&self.machine_id);
+        let digest = digest_session(&session);
+        if self.session_digests.get(&key) != Some(&digest) {
+            self.session_digests.insert(key, digest);
+            events.push(WatchEvent::SessionUpserted { session });
+        }
+    }
+
     fn apply_full_provider_snapshot(
         &mut self,
         hosts: &[&str],
@@ -415,20 +431,13 @@ impl SessionEngine {
         let prev_keys = self.known_keys_for_hosts(hosts);
         let mut seen_keys = HashSet::new();
 
-        for mut local in summaries {
+        for local in summaries {
             if !self.is_enabled(&local.host) {
                 continue;
             }
-            scrub_session_summary(&mut local);
             let key = session_key(&local.host, &local.native_id);
             seen_keys.insert(key.clone());
-            let summary = local.into_session_summary(&self.machine_id);
-            let digest = digest_session(&summary);
-            let changed = self.session_digests.get(&key) != Some(&digest);
-            if changed {
-                self.session_digests.insert(key, digest);
-                events.push(WatchEvent::SessionUpserted { session: summary });
-            }
+            self.upsert_summary(key, local, events);
         }
 
         for (old_host, old_id) in prev_keys {
@@ -463,11 +472,10 @@ impl SessionEngine {
                 removed_ids,
                 ..
             } => {
-                for mut local in upserted {
+                for local in upserted {
                     if !self.is_enabled(&local.host) {
                         continue;
                     }
-                    scrub_session_summary(&mut local);
                     let native_id = local.native_id.clone();
                     let host = local.host.clone();
                     // If a session's host classification changed (e.g. copilot -> vscode-copilot),
@@ -487,13 +495,7 @@ impl SessionEngine {
                             }
                         }
                     }
-                    let summary = local.into_session_summary(&self.machine_id);
-                    let key = session_key(&host, &native_id);
-                    let digest = digest_session(&summary);
-                    if self.session_digests.get(&key) != Some(&digest) {
-                        self.session_digests.insert(key, digest);
-                        events.push(WatchEvent::SessionUpserted { session: summary });
-                    }
+                    self.upsert_summary(session_key(&host, &native_id), local, events);
                 }
                 for removed_id in removed_ids {
                     for host in hosts {
@@ -604,17 +606,34 @@ impl SessionEngine {
             }
         }
 
-        // Check incremental transcript tails for every tracked session.
+        // Turn events and AHP overlays can change independently of the session
+        // index. Refresh only affected summaries, even for events without prose.
+        let now = opts.now_ms.unwrap_or_else(now_ms);
+        let cutoff = now.saturating_sub(opts.max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS));
         let tracked_keys: Vec<String> = self.session_digests.keys().cloned().collect();
         for key in tracked_keys {
             let Some((host, native_id)) = split_session_key(&key) else {
                 continue;
             };
             let prev = self.transcript_cursors.get(&key).cloned();
-            let Some(delta) = self.read_transcript_delta_for(host, native_id, prev.as_ref()) else {
-                continue;
-            };
-            let cursor_changed = prev.as_ref() != Some(&delta.cursor);
+            let delta = self.read_transcript_delta_for(host, native_id, prev.as_ref());
+            let cursor_changed = delta
+                .as_ref()
+                .is_some_and(|d| prev.as_ref() != Some(&d.cursor));
+            let overlay_changed =
+                host == "vscode-copilot" && self.copilot.overlay_changed(native_id);
+            if cursor_changed || overlay_changed {
+                let local = match host {
+                    "codex" => self.codex.refresh_summary(native_id, now),
+                    "antigravity" => self.antigravity.refresh_summary(native_id, cutoff),
+                    "copilot" | "vscode-copilot" => self.copilot.refresh_summary(native_id, now),
+                    _ => None,
+                };
+                if let Some(local) = local.filter(|s| s.host == host) {
+                    self.upsert_summary(key.clone(), local, &mut events);
+                }
+            }
+            let Some(delta) = delta else { continue };
             if cursor_changed {
                 self.transcript_cursors
                     .insert(key.clone(), delta.cursor.clone());
@@ -884,6 +903,65 @@ mod tests {
             e,
             WatchEvent::SessionRemoved { r#ref } if r#ref.native_id == "sess-alpha"
         )));
+    }
+
+    #[test]
+    fn watch_tracks_sdk_prompt_and_ahp_failure_without_session_index_updates() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("session-state/session1");
+        fs::create_dir_all(&state).unwrap();
+        let db = Connection::open(dir.path().join("session-store.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (id, cwd, repository, summary, created_at, updated_at)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('session1', NULL, NULL, 'Test', NULL, ?1)",
+            [epoch_ms_to_iso(now_ms())],
+        )
+        .unwrap();
+        let events = state.join("events.jsonl");
+        fs::write(&events, "{\"type\":\"assistant.turn_start\"}\n").unwrap();
+        let host = dir.path().join("agent-host.db");
+        let ahp = Connection::open(&host).unwrap();
+        ahp.execute_batch(r#"
+            CREATE TABLE chats_v2(chat_uri, owner_session_uri, origin, archived, provider_data, metadata, tombstoned);
+            INSERT INTO chats_v2 VALUES ('chat', 'copilotcli:/owner', NULL, 0, '{"sdkSessionId":"session1"}', '{}', 0);
+            CREATE TABLE local_turns(turn_id, chat_uri, seq, payload);
+            PRAGMA journal_mode=WAL;
+        "#).unwrap();
+        let config = SessionsConfig {
+            enabled_providers: HashSet::from(["vscode-copilot".to_string()]),
+            copilot_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let opts = ListSessionsOptions::default();
+        let make_engine = || {
+            let mut engine = SessionEngine::new(config.clone());
+            engine.copilot.agent_host_db_path = host.clone();
+            engine
+        };
+        let cursor = make_engine().list_sessions(&opts).cursor;
+        let mut resumed = make_engine();
+        let mut file = fs::OpenOptions::new().append(true).open(&events).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"permission.requested", "data":{"requestId":"approval"}})
+        )
+        .unwrap();
+        let caught_up = resumed.bootstrap_or_catchup(Some(&cursor), &opts).unwrap();
+        assert!(caught_up.iter().any(|event| matches!(event, WatchEvent::SessionUpserted { session } if session.ending.as_ref().unwrap().pending_prompt.is_some())));
+        assert!(resumed.poll_delta(&opts).is_empty());
+        ahp.execute(
+            "INSERT INTO local_turns VALUES ('t1', 'chat', 1, ?1)",
+            [json!({"startedAt": epoch_ms_to_iso(now_ms()+1000), "state":"error"}).to_string()],
+        )
+        .unwrap();
+        assert!(resumed.poll_delta(&opts).iter().any(|event| matches!(event,
+            WatchEvent::SessionUpserted { session } if session.status == crate::sessions::types::SessionStatus::Failed
+        )));
+        assert!(resumed.poll_delta(&opts).is_empty());
     }
 
     #[test]

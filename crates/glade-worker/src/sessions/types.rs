@@ -27,6 +27,98 @@ pub enum SessionStatus {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionActivity {
+    Running,
+    Idle,
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Aborted,
+    TimedOut,
+    Truncated,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptKind {
+    AskUser,
+    Permission,
+    DesktopHandoff,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPromptProjection {
+    pub kind: PromptKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_select: Option<bool>,
+    pub raised_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockerKind {
+    Prompt,
+    Error,
+    RetryLoop,
+    DeliveryWedged,
+    DelegateWaiting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBlocker {
+    pub kind: BlockerKind,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EndingSource {
+    AhpLocalTurns,
+    CopilotSdkJsonl,
+    CodexRollout,
+    ClaudeJsonl,
+    AntigravityDb,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EndingEvidence {
+    pub source: EndingSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub recorded_at: String,
+    pub supersedes_prior_turns: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEndingProjection {
+    pub activity: SessionActivity,
+    pub last_turn_outcome: TurnOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_prompt: Option<PendingPromptProjection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<SessionBlocker>,
+    pub evidence: EndingEvidence,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCapabilities {
     pub transcript: bool,
@@ -145,6 +237,8 @@ pub struct LocalSessionSummary {
     pub project: Option<String>,
     pub status: SessionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ending: Option<SessionEndingProjection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status_detail: Option<String>,
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,6 +274,7 @@ impl LocalSessionSummary {
             title: self.title,
             project: self.project,
             status: self.status,
+            ending: self.ending,
             status_detail: self.status_detail,
             updated_at: self.updated_at,
             created_at: self.created_at,
@@ -208,6 +303,8 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     pub status: SessionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ending: Option<SessionEndingProjection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_detail: Option<String>,
     pub updated_at: String,

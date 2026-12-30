@@ -20,7 +20,6 @@ import {
   MAX_SESSION_SEARCH_MAX_AGE_HOURS,
   MAX_SESSION_SEARCH_QUERY_CHARS,
   MIN_SESSION_INSPECT_MAX_CHARS,
-  redactSessionSummaryForWire,
   SESSION_READER_PROFILE,
   validateSessionInspectOp,
   type InspectIncludeActivity,
@@ -507,7 +506,7 @@ const SESSION_TOOL_DEFINITIONS = [
   {
     name: 'session_list',
     description:
-      'List recent local and remote top-level agent sessions across harnesses (VS Code Copilot, Antigravity, Codex, Claude Code, Copilot CLI) and machines (Mac + Windows). Read-only; available to owner interactive lead sessions only.',
+      'List recent local and remote top-level agent sessions across harnesses (VS Code Copilot, Antigravity, Codex, Claude Code, Copilot CLI) and machines (Mac + Windows). When available, ending reports activity, last turn outcome, pending prompt, blocker, and evidence. Read-only; available to owner interactive lead sessions only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1077,9 +1076,6 @@ export async function handleBoardMcpToolCall(
           ) {
             return false
           }
-          if (statusFilter && s.status !== statusFilter) {
-            return false
-          }
           if (projectFilter) {
             const proj = (s.project ?? '').toLowerCase()
             const cwd = (s.local?.cwd ?? '').toLowerCase()
@@ -1089,10 +1085,10 @@ export async function handleBoardMcpToolCall(
           }
           return true
         })
+        // Match paths locally, then filter by the legacy status projected from ending.
+        .map((s) => scrubWireSessionSummary(s))
+        .filter((s) => !statusFilter || s.status === statusFilter)
         .slice(0, limit)
-        // RFC 0010 (C8 / B3): omit local filesystem paths after internal project
-        // matching and scrub every summary field as a defense-in-depth backstop.
-        .map((s) => scrubWireSessionSummary(redactSessionSummaryForWire(s)))
       return {
         localMachineId,
         count: filtered.length,
