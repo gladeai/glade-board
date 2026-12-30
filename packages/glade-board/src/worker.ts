@@ -476,6 +476,8 @@ export interface RunWorkerTaskOptions {
   readonly attemptId?: string | undefined
   readonly leaseSeconds?: number | undefined
   readonly signal?: AbortSignal | undefined
+  /** Let the supervisor pause new claims even when the lease keeper retries locally. */
+  readonly onRenewError?: (err: unknown) => void
   /** Optional timing overrides for deterministic lease-renewal tests. */
   readonly leaseTimings?: LeaseRenewalTimings | undefined
   /** Optional supervisor-hosted desktop broker manager for RFC 0008 grants. */
@@ -903,7 +905,10 @@ export async function runWorkerTask(
     let onAbort: (() => void) | undefined
     try {
       return await Promise.race([
-        held!.renew(options.leaseSeconds),
+        held!.renew(options.leaseSeconds).catch((err: unknown) => {
+          options.onRenewError?.(err)
+          throw err
+        }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             const err = new Error(

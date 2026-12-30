@@ -77,6 +77,7 @@ import {
   type SessionSharingConfig,
   type TargetsConfig,
 } from './targets.ts'
+import { createWorkerPoller } from './worker-polling.ts'
 import {
   createFileClaimStore,
   runWorkerTask,
@@ -383,7 +384,17 @@ export async function runSupervisedWorkers(
   let delegationEventsCtrl: AbortController | null = null
   let delegationEventsLive = false
 
+  // The ready query has no `for` filter. Share it, then match locally and
+  // perform each claim through the matching profile's own scoped client.
+  const polling = createWorkerPoller(() =>
+    raw.tasks.list({
+      channel: opts.channel,
+      state: 'ready',
+      limit: 30,
+    }),
+  )
   const wakeAllWorkers = () => {
+    polling.invalidate()
     for (const wake of workerWakers) {
       try {
         wake()
@@ -482,7 +493,8 @@ export async function runSupervisedWorkers(
                 }
               }
             }
-          } catch {
+          } catch (err) {
+            polling.observe(err)
             // Stream closed or errored; reconnect with backoff while fallback polling stays active.
           } finally {
             delegationEventsLive = false
@@ -583,7 +595,8 @@ export async function runSupervisedWorkers(
             onCanceled()
           }
         }
-      } catch {
+      } catch (err) {
+        polling.observe(err)
         // Best-effort gap reconciliation; lease renewal remains authoritative.
       }
     }
@@ -613,7 +626,8 @@ export async function runSupervisedWorkers(
             break
           }
         }
-      } catch {
+      } catch (err) {
+        polling.observe(err)
         // Stream closed or aborted; lease renewal safety fence remains active.
       }
     })()
@@ -688,7 +702,7 @@ export async function runSupervisedWorkers(
             })),
           }
         : { targets }),
-    }).catch(() => undefined)
+    }).catch(polling.observe)
   }
 
   const startWorkerLoop = (target: DelegationTarget) => {
@@ -767,7 +781,11 @@ export async function runSupervisedWorkers(
           runsDir: join(paths.rootDir, 'runs'),
           gladeRootDir: paths.rootDir,
           configPath: opts.configPath,
-          getBoardPolicies: () => readBoardProjectPolicies(raw).catch(() => []),
+          getBoardPolicies: () =>
+            readBoardProjectPolicies(raw).catch((err: unknown) => {
+              polling.observe(err)
+              return []
+            }),
           onProviderDegraded,
         })
 
@@ -835,6 +853,7 @@ export async function runSupervisedWorkers(
               claimStore,
               desktopManager: desktopHost,
               watchTaskCancellation,
+              onRenewError: polling.observe,
               signal: runCtrl.signal,
             })
             const reasonSuffix = outcome.leaseLossReason
@@ -855,6 +874,7 @@ export async function runSupervisedWorkers(
               )
             }
           } catch (err) {
+            polling.observe(err)
             if (!opts.signal.aborted && !draining) {
               logError(
                 `[glade-board worker:${executor.profile}] task #${taskId} failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -911,11 +931,7 @@ export async function runSupervisedWorkers(
                 if (until <= nowMs) taskCooldownUntil.delete(id)
               }
 
-              const page = await scopedClient.tasks.list({
-                channel: opts.channel,
-                state: 'ready',
-                limit: 30,
-              })
+              const page = await polling.ready(claimCtrl.signal)
               backoffMs = 1000
               let claimedAny = false
 
@@ -963,17 +979,15 @@ export async function runSupervisedWorkers(
 
                 const directWorkspaceKey =
                   await resolveDirectWorkspaceLockKey(preflight)
+                const busy = () =>
+                  inFlightTaskIds.has(taskId) ||
+                  (directWorkspaceKey &&
+                    activeDirectWorkspaces.has(directWorkspaceKey))
+                if (busy()) continue
+                await polling.beforeClaim(claimCtrl.signal)
+                // Another worker may have acquired either lock while we waited.
                 if (opts.signal.aborted || draining) break
-                if (inFlightTaskIds.has(taskId)) continue
-                if (
-                  directWorkspaceKey &&
-                  activeDirectWorkspaces.has(directWorkspaceKey)
-                ) {
-                  // Direct (non-worktree) checkout is currently busy on this
-                  // machine; leave this task ready and check other tasks.
-                  continue
-                }
-
+                if (busy()) continue
                 inFlightTaskIds.add(taskId)
                 if (directWorkspaceKey) {
                   activeDirectWorkspaces.set(directWorkspaceKey, taskId)
@@ -1032,10 +1046,12 @@ export async function runSupervisedWorkers(
                     waitMs = remaining
                   }
                 }
-                await waitForWake(waitMs)
+                await waitForWake(waitMs + Math.random() * 200)
               }
             } else {
               // Fallback for minimal Board test doubles without tasks.list().
+              await polling.beforeClaim(claimCtrl.signal)
+              if (opts.signal.aborted || draining) break
               const next = await scopedClient.tasks.claim(
                 { channel: opts.channel, wait: 30 },
                 { signal: claimCtrl.signal },
@@ -1052,14 +1068,17 @@ export async function runSupervisedWorkers(
               if (opts.once) break
             }
           } catch (err) {
+            const sharedDelay = polling.observe(err)
             if (opts.signal.aborted || draining) break
             // Isolate per-worker failures so one claim_lost or transient network
             // error never crashes sibling workers.
             logError(
-              `[glade-board worker:${executor.profile}] error (backing off ${String(backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
+              `[glade-board worker:${executor.profile}] error (${sharedDelay ? 'shared cooldown' : 'backing off'} ${String(sharedDelay ?? backoffMs)}ms): ${err instanceof Error ? err.message : String(err)}`,
             )
-            await waitForWake(backoffMs)
-            backoffMs = Math.min(backoffMs * 2, 30_000)
+            if (sharedDelay === undefined) {
+              await waitForWake(backoffMs)
+              backoffMs = Math.min(backoffMs * 2, 30_000)
+            }
           }
         }
         if (inFlight.size > 0) {
@@ -1311,6 +1330,7 @@ export async function runSupervisedWorkers(
     try {
       await ensureCollaborationSchemas(raw)
     } catch (err) {
+      polling.observe(err)
       // Retry on a subsequent poll if transient; never fail delegation workers.
       sessionSchemasEnsured = false
       if (!loggedSessionPresenceError) {
@@ -1384,6 +1404,7 @@ export async function runSupervisedWorkers(
         }
       } while (sessionPresenceState.pending && canRunSessionPresence())
     } catch (err) {
+      polling.observe(err)
       if (!loggedSessionPresenceError) {
         loggedSessionPresenceError = true
         logError(
@@ -1511,6 +1532,7 @@ export async function runSupervisedWorkers(
       lastSessionPublishedAtMs = published.publishedAtMs
       loggedSessionPresenceError = false
     } catch (err) {
+      polling.observe(err)
       if (!loggedSessionPresenceError) {
         loggedSessionPresenceError = true
         logError(
@@ -1552,6 +1574,7 @@ export async function runSupervisedWorkers(
         loggedSessionRpcError = false
       } while (sessionRpcState.pending && canPollSessionRpc())
     } catch (err) {
+      polling.observe(err)
       if (!loggedSessionRpcError) {
         loggedSessionRpcError = true
         logError(
@@ -1925,7 +1948,10 @@ export async function runSupervisedWorkers(
         machineId,
         machineName: state.machineName,
         currentVersion: opts.boardVersion,
-      }).catch(() => null)
+      }).catch((err: unknown) => {
+        polling.observe(err)
+        return null
+      })
       fleetPollInFlight = false
       if (!directive || isShuttingDown()) return
       pendingFleetUpdate = directive

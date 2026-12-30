@@ -13,7 +13,10 @@ import {
   ensureCollaborationSchemas,
 } from '../src/index.ts'
 
-export async function httpBoard(t: TestContext) {
+export async function httpBoard(
+  t: TestContext,
+  intercept?: (url: URL) => Response | undefined,
+) {
   const backend = board({
     backend: local({ memory: true }),
     authenticate: async () => ({
@@ -30,16 +33,19 @@ export async function httpBoard(t: TestContext) {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort()
     })
-    const response = await backend.fetch(
-      new Request(`http://127.0.0.1${req.url}`, {
-        method: req.method ?? 'GET',
-        headers: req.headers as Record<string, string>,
-        signal: ac.signal,
-        ...(req.method !== 'GET' && req.method !== 'HEAD'
-          ? { body: await buffer(req) }
-          : {}),
-      }),
-    )
+    const url = new URL(`http://127.0.0.1${req.url}`)
+    const response =
+      intercept?.(url) ??
+      (await backend.fetch(
+        new Request(url, {
+          method: req.method ?? 'GET',
+          headers: req.headers as Record<string, string>,
+          signal: ac.signal,
+          ...(req.method !== 'GET' && req.method !== 'HEAD'
+            ? { body: await buffer(req) }
+            : {}),
+        }),
+      ))
     if (res.writableEnded || res.destroyed) return
     const bytes = Buffer.from(await response.arrayBuffer())
     if (corrupt && bytes.equals(corrupt)) bytes[0] = 0x41
