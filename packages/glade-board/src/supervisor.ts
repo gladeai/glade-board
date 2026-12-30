@@ -1805,6 +1805,12 @@ export async function runSupervisedWorkers(
               interactive: false,
               startedAt,
             }),
+          onRunStageChange: (runId, stage) =>
+            planControlHub.updateActiveRunStage(runId, stage),
+          onRunPreStepComplete: (runId, step) =>
+            planControlHub.recordActiveRunPreStep(runId, step),
+          onRunTargetResolved: (runId, info) =>
+            planControlHub.setActiveRunTarget(runId, info),
           agentExecutor: effectivePlanAgentExecutor,
           signal: opts.signal,
         })
