@@ -151,6 +151,27 @@ export interface ExecResult {
   readonly stderr: string
 }
 
+export function quoteWindowsCmdArg(arg: string): string {
+  if (arg.length > 0 && !/[\s"&|<>()^%!;,=]/.test(arg)) {
+    return arg
+  }
+  const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')
+  return `"${escaped}"`
+}
+
+export function buildWindowsCmdInvocation(
+  command: string,
+  args: readonly string[],
+): { readonly command: string; readonly args: readonly string[] } {
+  const quotedCommand = `"${command.replace(/"/g, '""')}"`
+  const commandLine = [quotedCommand, ...args.map(quoteWindowsCmdArg)].join(' ')
+  return {
+    command: process.env.ComSpec || 'cmd.exe',
+    // /s strips the single outer pair of quotes and executes commandLine verbatim.
+    args: ['/d', '/s', '/c', `"${commandLine}"`],
+  }
+}
+
 export function runSubprocess(
   command: string,
   args: readonly string[],
@@ -172,13 +193,16 @@ export function runSubprocess(
     const isWinCmd =
       process.platform === 'win32' && /\.(cmd|bat)$/i.test(command)
     const useProcessGroup = process.platform !== 'win32'
-    const child = spawn(command, [...args], {
+    const invocation = isWinCmd
+      ? buildWindowsCmdInvocation(command, args)
+      : { command, args }
+    const child = spawn(invocation.command, [...invocation.args], {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       ...(useProcessGroup ? { detached: true } : {}),
-      ...(isWinCmd ? { shell: true } : {}),
+      ...(isWinCmd ? { windowsVerbatimArguments: true } : {}),
     })
     let stdout = ''
     let stderr = ''
