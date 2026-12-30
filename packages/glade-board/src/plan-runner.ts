@@ -2536,9 +2536,7 @@ export interface ExecuteAutomationRunOptions {
   readonly agentExecutor: (
     input: AutomationAgentTurnInput,
   ) => Promise<AutomationAgentTurnOutput>
-  readonly onStageChange?:
-    | ((stage: 'pre-step' | 'agent') => void)
-    | undefined
+  readonly onStageChange?: ((stage: 'pre-step' | 'agent') => void) | undefined
   readonly onPreStepComplete?:
     | ((step: PlanRecentRunStepRecord) => void)
     | undefined

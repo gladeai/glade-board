@@ -286,7 +286,13 @@ function normalizeEventRecord(
           ? ev.result.status.toUpperCase()
           : ''
       return status === 'SUCCESS'
-        ? [{ kind: 'result', text: 'Agent turn completed', ...(at ? { at } : {}) }]
+        ? [
+            {
+              kind: 'result',
+              text: 'Agent turn completed',
+              ...(at ? { at } : {}),
+            },
+          ]
         : [{ kind: 'error', text: 'Agent turn failed', ...(at ? { at } : {}) }]
     }
     return []
@@ -324,7 +330,13 @@ function normalizeEventRecord(
     if (evType === 'result') {
       const ok = ev.subtype === 'success' && ev.is_error === false
       return ok
-        ? [{ kind: 'result', text: 'Agent turn completed', ...(at ? { at } : {}) }]
+        ? [
+            {
+              kind: 'result',
+              text: 'Agent turn completed',
+              ...(at ? { at } : {}),
+            },
+          ]
         : [{ kind: 'error', text: 'Agent turn failed', ...(at ? { at } : {}) }]
     }
   }
@@ -385,7 +397,9 @@ function normalizeEventRecord(
       ]
     }
     if (evType === 'turn.failed' || evType === 'error') {
-      return [{ kind: 'error', text: 'Agent turn failed', ...(at ? { at } : {}) }]
+      return [
+        { kind: 'error', text: 'Agent turn failed', ...(at ? { at } : {}) },
+      ]
     }
   }
 
@@ -447,7 +461,9 @@ export function normalizeRunnerEventsTail(
   // When a finished run already exposes its full report in finalText, do not
   // duplicate that exact final assistant message inside the activity timeline
   // (where clipping to 1024 chars would dump raw truncated Markdown above the report).
-  const trimmedFinal = options.finished ? options.omitFinalText?.trim() : undefined
+  const trimmedFinal = options.finished
+    ? options.omitFinalText?.trim()
+    : undefined
   if (trimmedFinal) {
     for (let i = rawEntries.length - 1; i >= 0; i--) {
       const candidate = rawEntries[i]!

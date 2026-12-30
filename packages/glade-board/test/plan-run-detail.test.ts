@@ -36,7 +36,7 @@ describe('plan-run-detail (GET /v1/plans/runs/:runId)', () => {
             {
               type: 'tool_use',
               name: 'Read',
-              input: { file_path: '/Users/secret/file.txt' },
+              input: { file_path: '/tmp/secret/file.txt' },
             },
             { type: 'text', text: 'Checking inputs.' },
           ],
@@ -58,7 +58,11 @@ describe('plan-run-detail (GET /v1/plans/runs/:runId)', () => {
     })
     assert.deepEqual(activeClaude.activity, [
       { kind: 'tool', text: 'Read', at: '2026-06-11T12:00:01.000Z' },
-      { kind: 'text', text: 'Checking inputs.', at: '2026-06-11T12:00:01.000Z' },
+      {
+        kind: 'text',
+        text: 'Checking inputs.',
+        at: '2026-06-11T12:00:01.000Z',
+      },
       { kind: 'result', text: 'Agent turn completed' },
     ])
     assert.equal(activeClaude.activityTruncated, false)
@@ -181,7 +185,9 @@ describe('plan-run-detail (GET /v1/plans/runs/:runId)', () => {
     const finalRes = await readBoundedRunnerFinalText(rootDir, runId)
     assert.equal(finalRes.finalTruncated, true)
     assert.ok(finalRes.finalText !== undefined)
-    assert.ok(Buffer.byteLength(finalRes.finalText, 'utf8') <= PLAN_RUN_FINAL_MAX_BYTES)
+    assert.ok(
+      Buffer.byteLength(finalRes.finalText, 'utf8') <= PLAN_RUN_FINAL_MAX_BYTES,
+    )
     assert.ok(!finalRes.finalText.includes('\ufffd'))
 
     // > 40 activity entries -> keep newest 40 and flag truncated
@@ -305,7 +311,9 @@ describe('plan-run-detail (GET /v1/plans/runs/:runId)', () => {
       `${JSON.stringify({
         type: 'assistant',
         timestamp: '2026-06-11T12:00:05.000Z',
-        message: { content: [{ type: 'tool_use', name: 'Read', input: { secret: 1 } }] },
+        message: {
+          content: [{ type: 'tool_use', name: 'Read', input: { secret: 1 } }],
+        },
       })}\n`,
       'utf8',
     )
@@ -355,7 +363,10 @@ describe('plan-run-detail (GET /v1/plans/runs/:runId)', () => {
     assert.equal(finishedDetail.finalText, '# Morning Prep\n\nAll done.')
     assert.equal(finishedDetail.finalTruncated, false)
     assert.equal(finishedDetail.costUsd, 0.42)
-    assert.equal('status' in finishedDetail.run && finishedDetail.run.status, 'ok')
+    assert.equal(
+      'status' in finishedDetail.run && finishedDetail.run.status,
+      'ok',
+    )
     assert.equal('preSteps' in finishedDetail.run, false)
     release()
   })

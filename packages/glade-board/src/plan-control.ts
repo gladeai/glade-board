@@ -46,7 +46,6 @@ import {
   sanitizePreStepsForWire,
   sanitizeTerminalRunForWire,
   type PlanRunBackend,
-  type PlanRunDetailActivity,
   type PlanRunDetailSnapshot,
   type PlanRunDetailStage,
 } from './plan-run-detail.ts'
@@ -638,9 +637,7 @@ export class PlanControlHub {
         : {}),
       finalTruncated: finalRes.finalTruncated,
       ...(meta?.backend !== undefined ? { backend: meta.backend } : {}),
-      ...(meta?.model !== undefined
-        ? { model: meta.model.slice(0, 128) }
-        : {}),
+      ...(meta?.model !== undefined ? { model: meta.model.slice(0, 128) } : {}),
     }
   }
 

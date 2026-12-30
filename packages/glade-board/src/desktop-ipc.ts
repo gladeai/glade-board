@@ -2125,10 +2125,7 @@ export async function startDesktopControlIpcServer(options: {
         return
       }
 
-      if (
-        req.method === 'GET' &&
-        url.pathname.startsWith('/v1/plans/runs/')
-      ) {
+      if (req.method === 'GET' && url.pathname.startsWith('/v1/plans/runs/')) {
         if (!options.planHub) {
           sendJson(res, 501, {
             error: {
