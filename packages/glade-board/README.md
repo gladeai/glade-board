@@ -2,9 +2,16 @@
 
 `@vercel/board` adapter, CLI, MCP server, and supervised multi-machine worker runtime for `@gladeai/glade-board-protocol`.
 
-Projects the runtime-portable `BoardHandle` contract onto hosted Vercel Board, local `vb serve`, or in-process `@vercel/board/backend-local` (`local({ memory: true })`), keeping `@gladeai/glade-board-protocol` browser-safe with zero `@vercel/board` dependency.
+Projects the runtime-portable `BoardHandle` contract onto hosted Vercel Board, local `vb serve`, or in-process `@vercel/board/backend-local` (`local({ memory: true })`), keeping `@gladeai/glade-board-protocol` browser-safe with no runtime dependency on `@vercel/board`.
 
 Each release of `@gladeai/glade-board` ships its matching `glade-worker` native Rust binary via lockstep platform-specific `optionalDependencies` (`@gladeai/glade-board-darwin-arm64`, `@gladeai/glade-board-darwin-x64`, `@gladeai/glade-board-linux-x64`, `@gladeai/glade-board-win32-x64`, `@gladeai/glade-board-win32-arm64`) — no postinstall scripts and no runtime binary downloads.
+
+## Worker polling
+
+Workers in one supervisor share ready-task reads and stagger new claims. A Board
+rate limit pauses discovery and new claims across profiles, including event-driven
+wakeups. The supervisor honors Board's retry delay and backs off on repeated
+throttling. In-flight turns keep renewing their leases and posting results.
 
 ## Canceling a delegation
 

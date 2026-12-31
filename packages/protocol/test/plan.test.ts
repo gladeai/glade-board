@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { board } from '@vercel/board'
+import { local } from '@vercel/board/backend-local'
+import { parseSchemaId } from '@vercel/board/schemas'
 import type { BoardAuthor, BoardMessage, BoardThread } from '../src/board.ts'
 import { gladeDelegationProtocol } from '../src/collaboration.ts'
 import { gladeDesktopProtocol } from '../src/desktop.ts'
@@ -418,43 +421,29 @@ describe('glade-plan.*@1 protocol (RFC 0011)', () => {
     )
   })
 
-  it('satisfies Ajv strictRequired and @vercel/board 64-subschema limit for all PLAN_BOARD_SCHEMAS', () => {
-    const walk = (node: unknown, path: string, issues: string[]): number => {
-      if (!node || typeof node !== 'object') return 0
-      const obj = node as Record<string, unknown>
-      let count = 1
-      if (Array.isArray(obj.required)) {
-        const props =
-          obj.properties && typeof obj.properties === 'object'
-            ? (obj.properties as Record<string, unknown>)
-            : {}
-        for (const req of obj.required) {
-          if (typeof req === 'string' && !(req in props)) {
-            issues.push(`${path} missing property for required "${req}"`)
+  it('registers every plan schema on an in-memory Board and declares all required properties', async () => {
+    const client = board({ backend: local({ memory: true }) })
+    for (const entry of PLAN_BOARD_SCHEMAS) {
+      const id = parseSchemaId(entry.schema)
+      assert.ok(id, entry.schema)
+      const { schema } = await client.createSchema({
+        ...id,
+        description: entry.description,
+        schema: entry.jsonSchema,
+      })
+      // The local SDK enforces Board's structural limits but not hosted Ajv's
+      // strictRequired. Check that extra invariant on the registered definition.
+      JSON.stringify(schema.schema, function (key, value) {
+        if (key === 'required' && Array.isArray(value)) {
+          for (const name of value) {
+            assert.ok(
+              Object.hasOwn(this.properties ?? {}, name),
+              `${entry.schema}: undeclared required property ${name}`,
+            )
           }
         }
-      }
-      if (obj.properties && typeof obj.properties === 'object') {
-        for (const [k, v] of Object.entries(
-          obj.properties as Record<string, unknown>,
-        )) {
-          count += walk(v, `${path}.properties.${k}`, issues)
-        }
-      }
-      if (obj.items && typeof obj.items === 'object') {
-        count += walk(obj.items, `${path}.items`, issues)
-      }
-      return count
-    }
-
-    for (const entry of PLAN_BOARD_SCHEMAS) {
-      const issues: string[] = []
-      const subschemas = walk(entry.jsonSchema, entry.schema, issues)
-      assert.deepEqual(issues, [], `strictRequired issues in ${entry.schema}`)
-      assert.ok(
-        subschemas <= 64,
-        `${entry.schema} exceeded 64-subschema limit (${String(subschemas)})`,
-      )
+        return value
+      })
     }
   })
 

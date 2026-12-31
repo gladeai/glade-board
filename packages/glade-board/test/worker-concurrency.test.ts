@@ -14,6 +14,7 @@ import {
   runSupervisedWorkers,
 } from '../src/supervisor.ts'
 import { loadTargetsConfig, type TargetsConfig } from '../src/targets.ts'
+import { createWorkerPoller } from '../src/worker-polling.ts'
 import type { DelegationExecutor } from '../src/worker.ts'
 import { httpBoard } from './http-board.ts'
 
@@ -59,6 +60,123 @@ function makeAttested(machine: string): AttestedWorker {
     },
   }
 }
+
+describe('shared Board polling', () => {
+  it('coalesces ready lists and holds a sibling claim after another profile receives 429', async (t) => {
+    const claims: { path: string; at: number }[] = []
+    const reads: number[] = []
+    const srv = await httpBoard(t, (url) => {
+      if (
+        url.pathname.endsWith('/tasks') &&
+        url.searchParams.get('state') === 'ready'
+      )
+        reads.push(performance.now())
+      if (!url.pathname.endsWith('/claim')) return
+      claims.push({ path: url.pathname, at: performance.now() })
+      if (claims.length === 1) {
+        return Response.json(
+          { error: { code: 'rate_limited', message: 'Too Many Requests' } },
+          { status: 429, headers: { 'Retry-After': '2' } },
+        )
+      }
+    })
+    const rootDir = await mkdtemp(join(tmpdir(), 'glade-throttle-'))
+    t.after(() => rm(rootDir, { recursive: true, force: true }))
+    const profiles = ['personal-astra', 'work-astra']
+    for (const profile of profiles) {
+      await createAssignment(
+        srv.handle,
+        'delegation/queue',
+        makeAssignment({
+          id: profile,
+          profile,
+          project: 'acme/queue',
+          workspaceMode: 'none',
+        }),
+      )
+    }
+    const executed: string[] = []
+    await runSupervisedWorkers({
+      boardUrl: process.env.BOARD_URL!,
+      rootDir,
+      configPath: join(rootDir, 'targets.toml'),
+      binaryPath: '/unused/glade-worker',
+      channel: 'delegation/',
+      skipDoctor: true,
+      once: true,
+      signal: AbortSignal.timeout(8_000),
+      loadConfig: async () => ({
+        targets: profiles.map((name) => ({
+          name,
+          kind: 'colleague',
+          backend: 'codex',
+          model: 'test',
+        })),
+        aliases: [],
+        projects: [],
+      }),
+      createExecutor: ({ target }) => ({
+        profile: target.name,
+        attested: makeAttested('mac:test'),
+        async executeTurn({ assignment }) {
+          executed.push(`${target.name}:${assignment.assignmentId}`)
+          return {
+            kind: 'terminal',
+            outcome: 'completed_turn',
+            hasWrittenReply: true,
+            summary: 'done',
+          }
+        },
+      }),
+    })
+    assert.deepEqual(
+      executed.sort(),
+      profiles.map((p) => `${p}:${p}`),
+    )
+    assert.equal(claims.length, 3)
+    const first = claims[0]!
+    assert.equal(reads.filter((at) => at <= first.at).length, 1)
+    assert.ok(reads.slice(1).every((at) => at - first.at >= 1_990))
+    const sibling = claims.find((c) => c.path !== first.path)
+    assert.ok(
+      sibling && sibling.at - first.at >= 1_990,
+      'sibling must wait for Retry-After',
+    )
+  })
+
+  it('refreshes a sibling woken by an event during an older ready read', async () => {
+    let reads = 0
+    const polling = createWorkerPoller(async () => ++reads)
+    const { signal } = new AbortController()
+    const first = polling.ready(signal)
+    polling.invalidate()
+    const sibling = polling.ready(signal)
+    assert.equal(await first, 1)
+    assert.equal(await sibling, 2)
+  })
+
+  it('rechecks extended cooldowns across wakeups and aborts admission on drain', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    t.mock.method(performance, 'now', () => Date.now())
+    let reads = 0
+    const polling = createWorkerPoller(async () => ++reads)
+    const ctrl = new AbortController()
+    polling.observe(new Error("Vercel's API rate-limited 5 tries in 22s"))
+    const waiting = polling.ready(ctrl.signal)
+    t.mock.timers.tick(1_000)
+    polling.invalidate()
+    polling.observe({ status: 429, retryAfter: 5 })
+    t.mock.timers.tick(1_000)
+    await Promise.resolve()
+    assert.equal(reads, 0)
+    t.mock.timers.tick(4_000)
+    assert.equal(await waiting, 1)
+    polling.observe({ code: 'rate_limited' })
+    const claim = polling.beforeClaim(ctrl.signal)
+    ctrl.abort()
+    await assert.rejects(claim, { name: 'AbortError' })
+  })
+})
 
 describe('worker concurrency, direct-workspace mutex, and zero-spin machine preflight', () => {
   it('runs multiple projects on the same target concurrently and serializes only same-directory direct checkouts', async (t) => {
