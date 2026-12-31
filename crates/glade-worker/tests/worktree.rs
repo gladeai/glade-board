@@ -73,6 +73,8 @@ fn assert_standalone_worktree(attempt: &Path, expected_head: &str, bare: &Path) 
         ("core.fsmonitor", "false"),
         ("core.longpaths", "true"),
         ("core.autocrlf", "false"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
     ] {
         assert_eq!(git(attempt, &["config", "--local", "--get", key]), value);
     }

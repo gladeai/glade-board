@@ -244,6 +244,8 @@ fn hardened_git_command(disable_autocrlf: bool) -> Command {
         "core.fsmonitor=false",
         "-c",
         "core.longpaths=true",
+        "-c",
+        "commit.gpgsign=false",
     ]);
     if disable_autocrlf {
         cmd.args(["-c", "core.autocrlf=false"]);
@@ -613,6 +615,8 @@ fn seed_attempt_repository(bare_dir: &Path, worktree_dir: &Path, oid: &str) -> R
         ("core.fsmonitor", "false"),
         ("core.longpaths", "true"),
         ("core.autocrlf", "false"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
     ] {
         run_attempt_setup_git(&["-C", attempt, "config", "--local", key, value])?;
     }

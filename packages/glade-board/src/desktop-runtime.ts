@@ -21,7 +21,7 @@ import {
   type DesktopRememberStandingGrantHandlerInput,
   type RunningDesktopControlIpcServer,
 } from './desktop-ipc.ts'
-import { createMacOsDesktopNotifier } from './desktop-notify.ts'
+import { createDesktopLocalNotifier } from './desktop-notify.ts'
 import {
   DESKTOP_MCP_SERVER_NAME,
   startDesktopAttemptBridgeServer,
@@ -349,8 +349,8 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
     if (typeof options.notifyOnPendingRequest === 'function') {
       this.pendingRequestNotifier = options.notifyOnPendingRequest
     } else if (options.notifyOnPendingRequest !== false) {
-      const macNotifier = createMacOsDesktopNotifier()
-      this.pendingRequestNotifier = (snapshot) => macNotifier.notify(snapshot)
+      const localNotifier = createDesktopLocalNotifier()
+      this.pendingRequestNotifier = (snapshot) => localNotifier.notify(snapshot)
     } else {
       this.pendingRequestNotifier = undefined
     }

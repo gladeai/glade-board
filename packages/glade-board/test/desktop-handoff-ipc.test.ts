@@ -33,7 +33,10 @@ import {
   formatHandoffInboxText,
   runHandoffCliCommand,
 } from '../src/handoff-cli.ts'
-import { createMacOsDesktopNotifier } from '../src/desktop-notify.ts'
+import {
+  createDesktopLocalNotifier,
+  createMacOsDesktopNotifier,
+} from '../src/desktop-notify.ts'
 import { httpBoard } from './http-board.ts'
 
 async function makeTempDir(t: TestContext): Promise<string> {
@@ -988,5 +991,39 @@ describe('RFC 0008 Slice 4: mode-0600 audit WAL, outbox, confirmation IPC, and h
     const joined = argv.join(' ')
     assert.match(joined, /https:\/\/github\.com/)
     assert.equal(joined.includes('SECRET_UNTRUSTED_INJECTION'), false)
+
+    // Windows toast notifications are likewise opt-in, deduped, and exclude untrusted reason text.
+    const winDefaultCalls: {
+      args: readonly string[]
+      env: NodeJS.ProcessEnv
+    }[] = []
+    const winDefaultNotifier = createDesktopLocalNotifier({
+      platform: 'win32',
+      env: {},
+      runPowerShell: (args, env) => winDefaultCalls.push({ args, env }),
+    })
+    winDefaultNotifier.notify(sampleReq)
+    assert.equal(winDefaultCalls.length, 0)
+
+    const winOptInCalls: { args: readonly string[]; env: NodeJS.ProcessEnv }[] =
+      []
+    const winOptInNotifier = createDesktopLocalNotifier({
+      platform: 'win32',
+      env: { GLADE_DESKTOP_NOTIFICATIONS: '1' },
+      runPowerShell: (args, env) => winOptInCalls.push({ args, env }),
+    })
+    winOptInNotifier.notify(sampleReq)
+    winOptInNotifier.notify(sampleReq)
+    assert.equal(winOptInCalls.length, 1)
+    assert.equal(winOptInCalls[0]!.args[0], '-NoProfile')
+    assert.match(winOptInCalls[0]!.env.GLADE_TOAST_TITLE ?? '', /Glade Desktop/)
+    assert.match(
+      winOptInCalls[0]!.env.GLADE_TOAST_BODY ?? '',
+      /https:\/\/github\.com/,
+    )
+    assert.equal(
+      JSON.stringify(winOptInCalls[0]).includes('SECRET_UNTRUSTED_INJECTION'),
+      false,
+    )
   })
 })
