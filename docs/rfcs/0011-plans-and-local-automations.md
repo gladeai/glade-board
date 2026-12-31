@@ -23,7 +23,7 @@ Today, recurring local agent tasks force a broken choice between unmonitored Lau
 # 0 7 * * 1-5 claude -p "$(cat ~/scripts/audit-prompt.txt)" --dangerously-skip-permissions
 ```
 
-After this RFC, automations live as declarative TOML definitions backed by digest-pinned `PlanTemplate` approvals, deterministic `pre_steps`, lease-fenced scheduling, and single-use `Proposed Plan` escalations:
+After this RFC, automations live as declarative TOML definitions backed by digest-pinned `PlanTemplate` approvals, declared `[[inputs]]` with explicit missing-input policy, linear deterministic `[[pre_steps]]` and `[[post_steps]]` with per-step credential isolation, lease-fenced scheduling, and single-use `Proposed Plan` escalations:
 
 ```toml
 # After: .glade/automations/nightly-dependency-audit.toml (digest-pinned, non-interactive)
@@ -246,7 +246,7 @@ Two real-world mutations test the safety boundary immediately:
 
 Five mundane operational hazards are designed into the contract from day one rather than patched later:
 
-- **Expired credentials (`auth_required`):** If a Slice 1 `browser-origin` persona or Slice 2 SCB credential binding has an expired OAuth token or session, the run terminates cleanly as first-class `status: 'auth_required'` with an exact reconnect command (never disguised as a generic crash or stalled prompt) and collapses to a single updating Tier 2 card per `(automationSlug, authScope)`.
+- **Expired credentials (`auth_required`) and declared `[[inputs]]`:** Every automation declares its external data dependencies under `[[inputs]]` (`on_missing = "required" | "optional"`, optional `needs = ["<credential>"]`). Before starting the model turn, the broker probes required credentials and evaluates `[[pre_steps]]` input health deterministically, writing a broker-owned `input-coverage.json` manifest into the run directory rather than trusting model prose to self-report gaps. If any `required` input fails or its credential is expired, the run refuses to start the LLM turn and terminates cleanly as `status: 'auth_required'` (or `status: 'failed'` for non-auth failures) with an exact reconnect URL/command, collapsing to a single updating Tier 2 card per `(automationSlug, authScope)`. A human may still explicitly authorize a one-off degraded run by passing a run-scoped input waiver (`POST /v1/plans/run { slug, waive: ["<input>"] }`), which runs immediately as `degraded` without mutating the `PlanTemplate` or inventing a `Proposed Plan`.
 - **Laptop sleep and dark-wake:** If the developer's laptop sleeps through 7:00 AM and wakes at 8:15 AM (within `missed_window = "2h"`), `supervisor.ts` observes macOS wake transitions and fires **once** with zero catch-up storm across missed days. If the laptop wakes at 10:30 AM (outside `missed_window`), the missed 7:00 AM tick is recorded as cleanly skipped.
 - **Overlap locking across manual and scheduled triggers:** If the developer clicks **Run now** while the 7:00 AM run still holds the automation's singleton overlap claim, the overlapping trigger fails closed as `skipped_overlap` rather than spawning two concurrent worktrees against the same schedule. Crash recovery via `sweepAutomationClaims()` reconciles orphaned claims cleanly on restart.
 - **Runaway background spend or tool loops:** Per-automation `max_turns`, `max_budget_usd`, machine-level `UsageGate` caps, and repeated-tool-call circuit breakers terminate runaway background runs as `degraded` or `failed` before they burn through daily token budgets overnight.
@@ -283,9 +283,67 @@ export interface AutomationCapabilities {
 
 #### Canonical digest and standing approval persistence
 
-Automation TOML files use standard `snake_case` keys (`missed_window`, `workspace_mode`, `max_budget_usd`, `pre_steps`, `coordination`), which the supervisor normalizes to `camelCase` protocol fields (`missedWindow`, `workspaceMode`, `maxBudgetUsd`, `preSteps`, `coordination`) before hashing and wire serialization. The optional top-level `coordination` field (`'local' | 'board'`) defaults to `'local'` for `source = 'local'` automations and `'board'` for `source = 'repository'` automations (a single-machine user may set `coordination = "local"` explicitly on a repo automation to run offline via a local lockfile).
+Automation TOML files use standard `snake_case` keys (`missed_window`, `workspace_mode`, `max_budget_usd`, `pre_steps`, `post_steps`, `on_missing`, `coordination`), which the supervisor normalizes to `camelCase` protocol fields (`missedWindow`, `workspaceMode`, `maxBudgetUsd`, `preSteps`, `postSteps`, `onMissing`, `coordination`) before hashing and wire serialization. The optional top-level `coordination` field (`'local' | 'board'`) defaults to `'local'` for `source = 'local'` automations and `'board'` for `source = 'repository'` automations (a single-machine user may set `coordination = "local"` explicitly on a repo automation to run offline via a local lockfile).
 
-The supervisor computes one canonical SHA-256 hex **`definitionDigest`** using JSON Canonicalization Scheme (JCS, `RFC 8785`) over the entire normalized automation definition: `schema`, `slug`, `project`, `coordination`, `schedule` (`cron`, `timezone`, `missedWindow`, trigger kind), `policy` (`interactiveApproval`, `maxTurns`, `maxBudgetUsd`, local `UsageGate` overrides), `preSteps`, `access`, `enforcement`, and `agent` (`canProposePlans` plus the exact bytes of `prompt_file` / inline `prompt`). Any change to those fields invalidates the standing approval and moves the template to `pending`.
+The supervisor computes one canonical SHA-256 hex **`definitionDigest`** using JSON Canonicalization Scheme (JCS, `RFC 8785`) over the entire normalized automation definition: `schema`, `slug`, `project`, `coordination`, `schedule` (`cron`, `timezone`, `missedWindow`, trigger kind), `policy` (`interactiveApproval`, `maxTurns`, `maxBudgetUsd`, local `UsageGate` overrides), `inputs`, `preSteps`, `postSteps`, `access`, `enforcement`, and `agent` (`canProposePlans` plus the exact bytes of `prompt_file` / inline `prompt`). Any change to those fields—including demoting a `required` input to `optional` or adding a `post_steps` command—invalidates the standing approval and moves the template to `pending`.
+
+#### Declared `[[inputs]]`, linear `[[post_steps]]`, and machine-local `[credentials.<name>]`
+
+Dogfooding RFC 0011 on real daily briefing automations revealed two complementary structural gaps in a `pre_steps`-only pipeline:
+
+1. **Silent Plan deviation when an input degrades:** When a pre-step collects multiple feeds (calendars, email, issue trackers) and one fails, letting the model turn proceed anyway silently changes the Plan's epistemic guarantees—forcing downstream UIs to guess whether a quiet section meant "nothing urgent" or "source unchecked."
+2. **Affordance traps when deterministic post-synthesis writes force `Bash` onto the agent turn:** Giving a pure-synthesis model turn `Bash` + database credentials solely so it can run two deterministic import/sync commands at the end violates least privilege and invites benign-but-unintended shell calls even under narrow `--allowedTools` rules.
+
+RFC 0011 resolves both cleanly inside the linear `pre_steps -> agent -> post_steps` pipeline without introducing a general workflow DAG or parked/stageable run state:
+
+```toml
+# Portable repository automation (.glade/automations/morning-prep.toml)
+[[inputs]]
+id = "personal-gmail"
+label = "Personal Gmail"
+on_missing = "required"          # "required" (fail closed before LLM) | "optional" (record degraded)
+needs = ["daily-google-personal"]
+
+[[inputs]]
+id = "notion-meetings"
+label = "Notion Meetings"
+on_missing = "optional"
+needs = ["work-kit"]
+
+[[pre_steps]]
+id = "gather-inputs"
+command = ["node", "app/scripts/morning-prep-inputs.ts", "--output", "scratch/morning-prep-inputs.json"]
+credentials = ["work-kit", "daily-google-personal", "daily-neon"]
+coverage_file = "scratch/morning-prep-inputs.json"
+
+[agent]
+# Pure synthesis: zero Bash, zero network, zero credentials.
+# Writes structured artifact to $GLADE_RUN_DIR/brief.json (or workspace scratch path).
+allowed_tools = ["Read", "Write"]
+
+[[post_steps]]
+id = "import-brief"
+command = ["node", "app/scripts/daily-store.ts", "brief", "import", "$GLADE_RUN_DIR/brief.json", "--inputs", "scratch/morning-prep-inputs.json"]
+credentials = ["daily-neon"]
+run_if = "agent_ok"              # "agent_ok" (default) | "always"
+```
+
+- **Portable declarations vs. machine-local fulfillment (`[credentials.<name>]`):** Repository TOML files name abstract credential handles (`needs = ["daily-google-personal"]`, `credentials = ["daily-neon"]`) and never embed local binaries, URLs, or secrets. Each workstation binds those handles under `[credentials.<name>]` in `~/.config/agent-delegation/targets.toml` (Slice 1: `probe` command/check + `reconnect` URL or CLI command + optional env/keychain binding; Slice 2: upgrades transparently to an SCB Authoring Grant without changing any repo TOML file):
+
+```toml
+# Machine-local fulfillment (~/.config/agent-delegation/targets.toml)
+[credentials.daily-google-personal]
+probe = ["node", "app/scripts/daily-store.ts", "gmail", "list", "--max", "1", "--json"]
+reconnect_url = "https://daily.localhost/api/connect/google-personal"
+
+[credentials.work-kit]
+probe = ["kit", "call", "gmail", "gmail_users_getProfile", "{\"userId\":\"me\"}"]
+reconnect_command = "kit login"
+```
+
+- **Broker-owned input coverage & fail-closed gate:** Before launching the agent turn, `supervisor.ts` evaluates every declared `[[inputs]]` entry from `[credentials.<name>]` probes and any `pre_steps` `coverage_file`, writes an immutable broker-owned **`input-coverage.json`** into `runs/<runId>/`, and mirrors the structured summary on `glade-plan.run@1`. If any `required` input is unavailable and not explicitly waived for this run, `supervisor.ts` refuses to invoke the LLM turn, finishes `auth_required` (when credential-bound) or `failed`, and surfaces the exact `reconnect_url` / `reconnect_command` from `[credentials.<name>]`. If only `optional` inputs are unavailable, the run proceeds and finishes `degraded` with `inputCoverage` recorded deterministically by the broker.
+- **Linear `[[post_steps]]` with per-step credential isolation:** `[[post_steps]]` execute sequentially via `sanitizedAutomationEnv()` after the agent turn exits cleanly (`run_if = "agent_ok"` by default), receiving only their own declared `credentials` (plus `GLADE_RUN_DIR` and read access to the agent's output artifact). Pure-synthesis agent turns can therefore hold `credentials = []` and zero `Bash` tool access while deterministic import, persistence, or notification commands run under explicit broker-verified steps.
+- **Run-scoped human input waiver (not a `Proposed Plan`):** When a `required` input is down and the operator intentionally wants a one-off partial run right now (*"Run once without Personal Gmail"*), the operator triggers an explicit local manual run carrying `waive: ["personal-gmail"]` over `control.sock` (`POST /v1/plans/run { slug, waive?: string[] }`). The supervisor records `waivedInputs` on `glade-plan.trigger@1`, bypasses only the named required-input gates for that single run, marks the resulting `Execution Plan` `degraded` with `waivedInputs` visible in `inputCoverage`, and leaves the standing `PlanTemplate` completely unchanged. Waivers are **not** modeled as `Proposed Plans` (a waiver narrows input requirements for one human-triggered run rather than escalating authority for an agent-discovered action), and unattended cron ticks never carry waivers.
 
 Standing `PlanTemplate` approvals and local schedule toggles are persisted **strictly on the local machine** using the exact trust pattern shipped in [RFC 0008](0008-lease-bound-desktop-grants-and-human-handoff.md) (`addDesktopStandingGrantViaWorker` invoking `glade-worker config desktop-allow --json` in `crates/glade-worker/src/config.rs`). On verified local confirmation over `control.sock`, the broker calls an atomic `glade-worker config plan-approve --json` write persisting `{ templateId, slug, source, enabled, approvedDigest, approvedAt, approvedBySurface, approvalSeq }` in mode-`0600` **`<configDir>/plan-approvals.json`** (sibling to `targets.toml` under `~/.config/agent-delegation/` or `%APPDATA%\agent-delegation\`). Keeping `enabled` in `plan-approvals.json` outside `definitionDigest` guarantees that pausing and resuming an already-approved automation never invalidates its digest approval and never approves a `pending` template.
 
@@ -431,6 +489,16 @@ export interface GladePlanTemplateV1 {
   readonly updatedAt: string
 }
 
+export interface PlanInputCoverageEntry {
+  readonly id: string
+  readonly onMissing: 'required' | 'optional'
+  readonly status: 'ok' | 'missing' | 'auth_required' | 'waived'
+  readonly credential?: string | undefined
+  readonly error?: string | undefined
+  readonly reconnectUrl?: string | undefined
+  readonly reconnectCommand?: string | undefined
+}
+
 export interface GladePlanTriggerV1 {
   readonly runId: string
   readonly templateId: string
@@ -440,6 +508,8 @@ export interface GladePlanTriggerV1 {
   readonly triggerKey: string
   readonly scheduledAt?: string | undefined
   readonly missedWindowDisposition?: 'on-time' | 'coalesced-wake' | 'skipped-outside-window' | undefined
+  /** Human-authorized, run-scoped required-input waivers (manual local triggers only; never set on cron). */
+  readonly waivedInputs?: readonly string[] | undefined
   readonly origin: { readonly kind: 'automation'; readonly surface?: 'cli-local' | 'workbench-local' | 'scheduler' | undefined }
   readonly triggeredAt: string
 }
@@ -447,7 +517,7 @@ export interface GladePlanTriggerV1 {
 export interface GladePlanStepV1 {
   readonly runId: string
   readonly stepId: string
-  readonly kind: 'pre-step' | 'agent-turn'
+  readonly kind: 'pre-step' | 'agent-turn' | 'post-step'
   readonly exitCode?: number | undefined
   readonly durationMs: number
   readonly skippedAgent?: boolean | undefined
@@ -465,7 +535,10 @@ export interface GladePlanRunV1 {
   readonly phase: 'started' | 'completed'
   readonly status: PlanRunStatus
   readonly authScope?: string | undefined
+  readonly reconnectUrl?: string | undefined
   readonly reconnectCommand?: string | undefined
+  /** Broker-computed input coverage snapshot (never LLM-authored). */
+  readonly inputCoverage?: readonly PlanInputCoverageEntry[] | undefined
   readonly usage?: {
     readonly turns?: number | undefined
     readonly costUsd?: number | undefined
@@ -558,7 +631,7 @@ Rather than creating a second local daemon or socket, RFC 0011 extends [RFC 0008
 1. **Explicit `control.sock` HTTP routes:** Alongside `desktop-ipc.ts`'s existing `GET /v1/health`, `GET /v1/inbox` (extended in Slice 1 to include read-only `standingGrants` from `targets.toml` `[desktop.standing_grants]` so Tier 3 can display standing browser permissions), `POST /v1/decisions`, and `POST /v1/grants/:id/{revoke,focus}` routes, the broker adds three Plan endpoints over the same mode-`0600` socket:
    - `GET /v1/plans/inbox` — returns locally pending `PlanTemplate` approvals (classified deterministically into Tier 2 vs. Tier 3), locally verified `Proposed Plans` (with in-memory `brokerNonce` and live `hydrationHint`), active automation runs, and deduplicated `auth_required` items.
    - `POST /v1/plans/decisions` — validates `{ targetKind, targetId, targetDigest, decision, confirmationSurface, brokerNonce }` (`definitionDigest` for templates; `proposalDigest` for proposals), fsyncs the local WAL, persists `plan-approvals.json` or runs fresh preflight + dispatch, and enqueues `glade-plan.decision@1`.
-   - `POST /v1/plans/run` — triggers an explicit local manual run (`Run now`) for an already-approved automation slug (never bypassing `pending` template approval).
+   - `POST /v1/plans/run` — triggers an explicit local manual run (`Run now`) for an already-approved automation slug (never bypassing `pending` template approval), optionally accepting `{ slug, waive?: string[] }` to waive named `required` `[[inputs]]` for that single human-initiated run only (`glade-plan.trigger@1.waivedInputs`, resulting run recorded as `degraded`).
    - `POST /v1/plans/toggle` — pauses or resumes (`enabled: boolean`) an already-approved automation in `plan-approvals.json` without modifying `definitionDigest` or approving a `pending` template.
 2. **Shared local-only confirmation surfaces:** `workbench-local` (gated by `checkLocalDesktopConfirmation()` in Workbench's `app/src/lib/server/desktop.ts` plus strict origin enforcement in `app/src/hooks.server.ts`, described in Section 6), loopback-only `inspector-local`, and `cli-local` (`glade-board plan list | inspect | approve | deny | revoke | pause | resume | run`) all talk exclusively to `control.sock`.
 3. **Local WAL + write-ahead `plans/control` outbox:** Before persisting a template approval (`glade-worker config plan-approve`) or starting a `Proposed Plan` preflight/execution, the broker fsyncs the decision into its mode-`0600` audit WAL (`<rootDir>/plans/audit-wal.jsonl`) and writes `glade-plan.decision@1` to `plans/control` using `<targetId>:decision:<brokerNonce>`. Transient Board network blips flush reliably via the outbox without blocking local offline operation or losing audit records.
@@ -582,11 +655,11 @@ On macOS, the supervisor listens for system sleep/wake notifications (`IOPMrootD
 
 For `coordination: 'board'` schedules, each automation slug owns one **singleton lock task** on `automations/<slug>` claimed as a fenced `HeldBoardTask` for the duration of a run and released on exit, persisted in a dedicated automation claim store (`<rootDir>/plans/claims/`). If a scheduled or manual trigger arrives while that singleton task is already claimed (locally or on a peer machine), the supervisor records `glade-plan.run@1` (`status: 'skipped_overlap'`) immediately and does not launch a second run. On supervisor startup after a crash, a dedicated **`sweepAutomationClaims()`** reducer over `glade-plan.*@1` frames (separate from `worker.ts`'s `glade@1` `sweepPersistedClaims()`) reconciles orphaned lock claims without replaying uncertain runs (`replay: 'never'`).
 
-#### Deterministic `pre_steps` with `sanitizedAutomationEnv()`
+#### Deterministic `pre_steps` and `post_steps` with `sanitizedAutomationEnv()` and per-step credentials
 
-`pre_steps` run sequentially via `subprocess.ts` inside the materialized workspace/worktree prior to starting any model session. When `skip_agent_if_exit_zero = true` and a check exits `0`, the run completes `ok` with zero LLM invocation.
+`pre_steps` run sequentially via `subprocess.ts` inside the materialized workspace/worktree prior to starting any model session, and `post_steps` run sequentially after the model session exits cleanly (`run_if = "agent_ok"` by default; optional `"always"`). When a `pre_steps` check exits `0` with `skip_agent_if_exit_zero = true`, the run completes `ok` with zero LLM invocation (and skips `agent_ok` `post_steps`). When any declared `required` `[[inputs]]` entry fails or reports `auth_required` and is not in `trigger.waivedInputs`, the supervisor aborts before starting the agent turn so the model never synthesizes against missing required data.
 
-In `packages/glade-board/src/subprocess.ts`, the existing `sanitizedEnv()` helper strips LLM provider prefixes (`AGY_LLM_GATEWAY_`, `ANTHROPIC_`, `OPENAI_`, `GEMINI_`), five specific Google auth keys (`GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_GENAI_USE_VERTEXAI`), and `CLAUDE_CODE_USE_{BEDROCK,VERTEX,FOUNDRY}`, and sets `GLADE_ORIGIN_KIND = 'agent'`. Slice 1 introduces a dedicated **`sanitizedAutomationEnv()`** for `pre_steps` that inherits those strips, also scrubs ambient cloud, git, and package-registry tokens (`GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `NPM_TOKEN`, `VERCEL_TOKEN`, etc.) unless explicitly configured by an approved credential binding, and sets `GLADE_AUTOMATION_RUN = '1'` and `GLADE_ORIGIN_KIND = 'automation'` without mutating interactive delegation environments. In Slice 1 `host-narrowed`, repository-controlled build files (`package.json` scripts, `.npmrc`, git hooks) still execute under the local OS user identity; untrusted-repo `pre_steps` move inside `scb-sandbox` microVMs in Slice 2.
+In `packages/glade-board/src/subprocess.ts`, the existing `sanitizedEnv()` helper strips LLM provider prefixes (`AGY_LLM_GATEWAY_`, `ANTHROPIC_`, `OPENAI_`, `GEMINI_`), five specific Google auth keys (`GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_GENAI_USE_VERTEXAI`), and `CLAUDE_CODE_USE_{BEDROCK,VERTEX,FOUNDRY}`, and sets `GLADE_ORIGIN_KIND = 'agent'`. Slice 1 introduces a dedicated **`sanitizedAutomationEnv()`** for `pre_steps` and `post_steps` that inherits those strips, also scrubs ambient cloud, git, and package-registry tokens (`GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `NPM_TOKEN`, `VERCEL_TOKEN`, etc.) unless explicitly configured by that step's approved `credentials` handles (`[credentials.<name>]` in `targets.toml` in Slice 1, SCB Authoring Grants in Slice 2), and sets `GLADE_AUTOMATION_RUN = '1'`, `GLADE_RUN_DIR`, and `GLADE_ORIGIN_KIND = 'automation'` without mutating interactive delegation environments. Because each step declares its own minimal `credentials` list, pure-synthesis agent turns can run with `credentials = []` and zero `Bash` tool access while `pre_steps` gather inputs and `post_steps` perform deterministic imports. In Slice 1 `host-narrowed`, repository-controlled build files (`package.json` scripts, `.npmrc`, git hooks) still execute under the local OS user identity; untrusted-repo `pre_steps` and `post_steps` move inside `scb-sandbox` microVMs in Slice 2.
 
 #### Budget, turn, `UsageGate`, and loop circuit breakers
 
@@ -791,6 +864,12 @@ A stricter security posture would refuse to model `host-narrowed` at all and req
 
 While `scb-sandbox` is unequivocally the stronger containment boundary—and the target destination in Slice 2 for credential-bearing and write-capable automations—blocking Slice 1 on universal microVM execution would fail developers' actual local workflows. Many high-value daily automations rely immediately on local repository checkouts, host-native harnesses, local toolchains, or RFC 0008 `browser-origin` personas tied to macOS Keychain and Touch ID. Refusing to support those honestly inside `glade-board` simply pushes developers back to unmonitored `launchd` scripts with zero digest pinning, zero overlap locks, and zero `Proposed Plan` gating. Labeling `host-narrowed` transparently in Slice 1 captures immediate safety wins—digest pinning, non-interactive `Proposed Plans`, deterministic `pre_steps`, and unified visibility—while giving operators a clean, zero-protocol-change upgrade path to `scb-sandbox` in Slice 2.
 
+### Alternative 4: Add a `stageable` / paused-mid-run lifecycle state for partial inputs
+
+Instead of failing closed on missing `required` `[[inputs]]` with an explicit human run-scoped `waive` trigger, an automation could declare `stageable = true` so a run pauses after `pre_steps` and waits for the operator to either reconnect the missing credential or resume with partial data.
+
+We reject `stageable` because it reintroduces workflow-DAG and parked-session lifecycle complexity that conflicts directly with RFC 0011's core invariant (*unattended runs finish cleanly and never pause mid-execution*). Failing closed before the LLM turn with broker-owned `input-coverage.json` plus a single-click reconnect link and an optional human run-scoped waiver (`POST /v1/plans/run { slug, waive }`) solves the exact same operator need with zero parked state, zero stale-worktree reconciliation, and a single linear `pre_steps -> agent -> post_steps` execution model.
+
 ## Prior Art
 
 - **[Vercel's Plan contract (`how-vercel-agent-accesses-production-safely`)](https://vercel.com/blog/how-vercel-agent-accesses-production-safely):** Directly inspired the three-way separation between standing `PlanTemplate`, 1:1 `Execution Plan`, and single-use `Proposed Plan`, the invariant that unattended runs finish cleanly and propose follow-up Plans instead of pausing mid-turn, and the 4-part `Intent` / `Work` / `Access` / `Enforcement` review grammar.
@@ -814,6 +893,14 @@ Slice 1 uses a run-directory `proposal-candidate.json` file parsed and independe
 ### Slice 3 event-trigger (`type: 'board'`) rate-limiting and cycle prevention
 
 Before enabling Board-event triggers in Slice 3, we need explicit fan-out caps and causal-chain cycle guards (`causalDepth` and trigger allowlists) so two peer machines watching overlapping channels can never trigger an infinite automation ping-pong loop.
+
+### Open alignment questions for cross-team Plan & SCB review
+
+Three targeted naming and boundary questions are intentionally flagged for alignment with Vercel's broader Plan and SCB authors before freezing RFC 0011 into `available`:
+
+1. **Canonical name for run-scoped human input waivers:** Is `waive` on `POST /v1/plans/run` / `glade-plan.trigger@1.waivedInputs` the right shared vocabulary, or should it align with another term in the upstream Plan contract (for example, `overrideMissingInputs` or `allowDegradedInputs`)?
+2. **Pinning `pre_steps` / `post_steps` script bytes by default vs. opt-in:** In Slice 1, `definitionDigest` pins the normalized TOML commands and `prompt_file` bytes, while referenced repo scripts (`app/scripts/*.ts`) evolve with git commits. Should hashing referenced local script bytes into `definitionDigest` be opt-in per step (`pin_files = [...]`) or default-on once Slice 2 `scb-sandbox` lands?
+3. **Per-step credential handles and SCB per-resource grant alignment:** How tightly should `[credentials.<name>]` in Slice 1 `targets.toml` mirror the exact per-resource Authoring Grant shape shared across Plans, Vercel Connect/Kit, and SCB v0.1 so Slice 2 migration is strictly additive?
 
 ## Future Possibilities
 
