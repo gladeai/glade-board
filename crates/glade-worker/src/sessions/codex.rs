@@ -5,7 +5,7 @@ use super::{
     },
     paths::{
         is_inside_root, is_noise_cwd, parse_github_slug_from_origin_url, path_basename,
-        resolve_git_repo_slug_from_dir,
+        resolve_projects_for_workspace_paths,
     },
     scrub::scrub_and_truncate_with_ellipsis,
     sqlite_watermark::{
@@ -906,11 +906,14 @@ impl CodexProvider {
         let created_at = (row.created_at > 0)
             .then(|| epoch_ms_to_iso(row.created_at.saturating_mul(1000)));
 
-        let project = row
+        let explicit_repo = row
             .git_origin_url
             .as_deref()
-            .and_then(parse_github_slug_from_origin_url)
-            .or_else(|| row.cwd.as_deref().and_then(resolve_git_repo_slug_from_dir))
+            .and_then(parse_github_slug_from_origin_url);
+        let cwd_slice: Vec<String> = row.cwd.iter().cloned().collect();
+        let (resolved_project, _) =
+            resolve_projects_for_workspace_paths(explicit_repo.as_deref(), &cwd_slice);
+        let project = resolved_project
             .or_else(|| row.cwd.as_deref().map(path_basename))
             .unwrap_or_else(|| "Codex".to_string());
 
@@ -935,6 +938,7 @@ impl CodexProvider {
             host_label: "Codex".to_string(),
             title,
             project: Some(project),
+            projects: None,
             status: ending.status(),
             status_detail: ending.status_detail(),
             ending: Some(ending),
@@ -951,6 +955,7 @@ impl CodexProvider {
             local: Some(LocalSessionMetadata {
                 cwd: row.cwd.clone(),
                 workspace_paths: row.cwd.as_ref().map(|c| vec![c.clone()]),
+                workspace_file: None,
                 native_href: Some(format!(
                     "codex://threads/{}",
                     encode_uri_component(native_id)

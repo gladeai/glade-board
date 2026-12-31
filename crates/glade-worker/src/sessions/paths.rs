@@ -6,11 +6,331 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
-fn repo_slug_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+const NEGATIVE_REPO_SLUG_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+struct RepoSlugCacheEntry {
+    slug: Option<String>,
+    cached_at: Instant,
+}
+
+fn repo_slug_cache() -> &'static Mutex<HashMap<String, RepoSlugCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, RepoSlugCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone)]
+struct WorkspacesTomlCache {
+    path: PathBuf,
+    mtime_ms: u128,
+    len: u64,
+    entries: Vec<(PathBuf, String)>,
+}
+
+fn workspaces_toml_cache() -> &'static Mutex<Option<WorkspacesTomlCache>> {
+    static CACHE: OnceLock<Mutex<Option<WorkspacesTomlCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// True when `value` is a canonical `owner/repo` slug with safe ASCII characters
+/// (rejecting `.` and `..` path traversal segments).
+pub fn is_canonical_repo_slug(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return false;
+    }
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return false;
+    };
+    if owner.is_empty()
+        || repo.is_empty()
+        || repo.contains('/')
+        || matches!(owner, "." | "..")
+        || matches!(repo, "." | "..")
+    {
+        return false;
+    }
+    let is_seg = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    is_seg(owner) && is_seg(repo)
+}
+
+/// Compare two normalized workspace paths for deduplication (case-insensitive and
+/// `/` vs `\` insensitive on Windows, exact on POSIX).
+pub fn workspace_paths_equal(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Decode a `file://` URI (case-insensitive) or pass through a non-empty local filesystem path,
+/// rejecting remote/virtual URI schemes (e.g. `vscode-remote://`, `vscode-vfs://`).
+pub fn file_uri_to_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_str = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let normalized_scheme = format!("file://{}", &trimmed[7..]);
+        url::Url::parse(&normalized_scheme)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .map(|p| p.to_string_lossy().to_string())?
+    } else if trimmed.contains("://") {
+        // Reject remote or virtual URI schemes instead of treating them as local paths.
+        return None;
+    } else {
+        trimmed.to_string()
+    };
+    if path_str.is_empty() {
+        return None;
+    }
+    Some(normalize_workspace_path(&path_str))
+}
+
+pub fn normalize_workspace_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.len() <= 1 {
+        return trimmed.to_string();
+    }
+    // Preserve Windows drive roots like `C:\` or `C:/`.
+    if trimmed.len() == 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'/' | b'\\')
+    {
+        return trimmed.to_string();
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        trimmed[..1].to_string()
+    } else if stripped.len() == 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+    {
+        trimmed[..3].to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return user_home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return user_home_dir().join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn canonical_compare_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let without_verbatim = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| raw.into_owned());
+        normalize_workspace_path(&without_verbatim.replace('/', "\\")).to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalize_workspace_path(&raw)
+    }
+}
+
+fn default_workspaces_toml_path() -> PathBuf {
+    if let Ok(explicit) = env::var("EXO3_WORKSPACES_TOML")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("workspaces.toml");
+    }
+    user_home_dir().join(".config").join("workspaces.toml")
+}
+
+fn parse_workspaces_toml_entries(content: &str) -> Vec<(PathBuf, String)> {
+    let Ok(doc) = toml::from_str::<toml::Value>(content) else {
+        return Vec::new();
+    };
+    let Some(table) = doc.get("workspaces").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for (key, val) in table {
+        if !is_canonical_repo_slug(key) {
+            continue;
+        }
+        let Some(root_str) = val
+            .get("root")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        entries.push((expand_tilde_path(root_str), key.trim().to_string()));
+    }
+    // Prefer longest (most specific) root when workspaces are nested.
+    entries.sort_by(|a, b| b.0.as_os_str().len().cmp(&a.0.as_os_str().len()));
+    entries
+}
+
+fn load_workspaces_toml_entries_from(path: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let len = meta.len();
+
+    if let Ok(guard) = workspaces_toml_cache().lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.path == path
+        && cached.mtime_ms == mtime_ms
+        && cached.len == len
+    {
+        return cached.entries.clone();
+    }
+
+    let entries = fs::read_to_string(path)
+        .map(|raw| parse_workspaces_toml_entries(&raw))
+        .unwrap_or_default();
+
+    if let Ok(mut guard) = workspaces_toml_cache().lock() {
+        *guard = Some(WorkspacesTomlCache {
+            path: path.to_path_buf(),
+            mtime_ms,
+            len,
+            entries: entries.clone(),
+        });
+    }
+    entries
+}
+
+/// Resolve a canonical `owner/repo` slug by matching `dir` against registered roots
+/// in `~/.config/workspaces.toml` (honoring `EXO3_WORKSPACES_TOML` / `XDG_CONFIG_HOME`).
+pub fn resolve_workspace_slug_from_dir(dir: &str) -> Option<String> {
+    let path = default_workspaces_toml_path();
+    let entries = load_workspaces_toml_entries_from(&path);
+    resolve_workspace_slug_from_entries(dir, &entries)
+}
+
+fn resolve_workspace_slug_from_entries(
+    dir: &str,
+    entries: &[(PathBuf, String)],
+) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let cand_s = canonical_compare_path(Path::new(dir));
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let mut best: Option<(usize, String)> = None;
+    for (root, slug) in entries {
+        let root_s = canonical_compare_path(root);
+        if root_s.is_empty() {
+            continue;
+        }
+        let matches = cand_s == root_s
+            || cand_s
+                .strip_prefix(&root_s)
+                .is_some_and(|rest| rest.starts_with(sep));
+        if matches && best.as_ref().is_none_or(|(len, _)| root_s.len() > *len) {
+            best = Some((root_s.len(), slug.clone()));
+        }
+    }
+    best.map(|(_, slug)| slug)
+}
+
+/// If `dir` is inside a pruned worktree path (`.../<repo>.worktrees/<branch>[/...]`),
+/// walk up to 6 ancestor levels to locate `<repo>.worktrees` and return the sibling
+/// main checkout path (`.../<repo>`) when that directory exists.
+fn worktree_sibling_checkout(dir: &str) -> Option<String> {
+    let mut cur = Path::new(dir);
+    for _ in 0..6 {
+        let parent = cur.parent()?;
+        if let Some(parent_name) = parent.file_name().and_then(|s| s.to_str())
+            && let Some(repo_name) = parent_name.strip_suffix(".worktrees")
+            && !repo_name.is_empty()
+            && let Some(grand) = parent.parent()
+        {
+            let sibling = grand.join(repo_name);
+            if sibling.is_dir() {
+                return Some(sibling.to_string_lossy().to_string());
+            }
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Resolve canonical `owner/repo` project slugs across an optional explicit repository
+/// and one or more workspace root paths (Git `origin` remote first, then `~/.config/workspaces.toml`,
+/// including sibling main-checkout resolution for pruned `<repo>.worktrees/<branch>` paths).
+///
+/// Returns `(primary_project, multi_projects)` where `multi_projects` is `Some(...)`
+/// only when 2+ distinct canonical `owner/repo` slugs are present (capped at 32).
+pub fn resolve_projects_for_workspace_paths(
+    explicit_repo: Option<&str>,
+    workspace_paths: &[String],
+) -> (Option<String>, Option<Vec<String>>) {
+    let mut seen = HashSet::new();
+    let mut slugs = Vec::new();
+    let mut push_slug = |slug: String| {
+        let trimmed = slug.trim();
+        if !is_canonical_repo_slug(trimmed) {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if slugs.len() < 32 && seen.insert(key) {
+            slugs.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(repo) = explicit_repo {
+        push_slug(repo.to_string());
+    }
+    for dir in workspace_paths {
+        let slug = resolve_git_repo_slug_from_dir(dir)
+            .or_else(|| resolve_workspace_slug_from_dir(dir))
+            .or_else(|| {
+                worktree_sibling_checkout(dir).and_then(|sibling| {
+                    resolve_git_repo_slug_from_dir(&sibling)
+                        .or_else(|| resolve_workspace_slug_from_dir(&sibling))
+                })
+            });
+        if let Some(slug) = slug {
+            push_slug(slug);
+        }
+    }
+
+    let primary = slugs.first().cloned();
+    let multi = (slugs.len() >= 2).then_some(slugs);
+    (primary, multi)
 }
 
 pub fn parse_github_slug_from_origin_url(raw_url: &str) -> Option<String> {
@@ -47,22 +367,37 @@ pub fn parse_github_slug_from_origin_url(raw_url: &str) -> Option<String> {
 }
 
 /// Resolve canonical `org/repo` slug from a local directory's `.git/config`
-/// (handles normal clones and `.git` worktree pointer files), cached per dir.
+/// (handles normal clones and `.git` worktree pointer files), cached per dir
+/// (with a bounded TTL for negative lookups so newly initialized repos recover).
 pub fn resolve_git_repo_slug_from_dir(dir: &str) -> Option<String> {
+    let now = Instant::now();
     if let Ok(guard) = repo_slug_cache().lock()
         && let Some(cached) = guard.get(dir)
+        && (cached.slug.is_some()
+            || now.saturating_duration_since(cached.cached_at) < NEGATIVE_REPO_SLUG_CACHE_TTL)
     {
-        return cached.clone();
+        return cached.slug.clone();
     }
 
     let found = lookup_git_repo_slug_uncached(Path::new(dir));
     if let Ok(mut guard) = repo_slug_cache().lock() {
-        guard.insert(dir.to_string(), found.clone());
+        guard.insert(
+            dir.to_string(),
+            RepoSlugCacheEntry {
+                slug: found.clone(),
+                cached_at: now,
+            },
+        );
     }
     found
 }
 
 fn lookup_git_repo_slug_uncached(dir: &Path) -> Option<String> {
+    // Do not walk up into unrelated ancestor `.git` directories (e.g. a dotfiles repo)
+    // when `dir` no longer exists (such as a pruned worktree).
+    if !dir.exists() {
+        return None;
+    }
     let mut cur = dir.to_path_buf();
     for _ in 0..6 {
         let dot_git = cur.join(".git");
@@ -590,6 +925,106 @@ mod tests {
         assert!(claude_ids.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
         assert!(claude_ids.contains("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb"));
         assert!(!claude_ids.contains("11111111-2222-3333-4444-555555555555"));
+    }
+
+    #[test]
+    fn resolves_workspace_toml_and_multiroot_project_slugs() {
+        let tmp = tempdir().unwrap();
+        let nested_root = tmp.path().join("Axiomatic").join("site");
+        let child_dir = nested_root.join("app");
+        let outer_root = tmp.path().join("Axiomatic");
+        fs::create_dir_all(&child_dir).unwrap();
+
+        let toml_content = format!(
+            "version = 1\n\
+             [workspaces.\"design-axioms/outer\"]\n\
+             root = {:?}\n\
+             [workspaces.\"design-axioms/axioms-site\"]\n\
+             root = {:?}\n\
+             [workspaces.\"not-a-canonical-slug\"]\n\
+             root = {:?}\n",
+            outer_root.to_string_lossy(),
+            nested_root.to_string_lossy(),
+            tmp.path().to_string_lossy()
+        );
+        let entries = parse_workspaces_toml_entries(&toml_content);
+        // Longest root wins for nested workspaces, non-canonical keys are ignored.
+        assert_eq!(
+            resolve_workspace_slug_from_entries(&child_dir.to_string_lossy(), &entries).as_deref(),
+            Some("design-axioms/axioms-site")
+        );
+        assert_eq!(
+            resolve_workspace_slug_from_entries(&outer_root.to_string_lossy(), &entries).as_deref(),
+            Some("design-axioms/outer")
+        );
+
+        // Multi-root resolution deduplicates and emits `projects` only when 2+ repos exist.
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        fs::create_dir_all(repo_a.join(".git")).unwrap();
+        fs::create_dir_all(repo_b.join(".git")).unwrap();
+        fs::write(
+            repo_a.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:org/alpha.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_b.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/org/beta.git\n",
+        )
+        .unwrap();
+
+        let (primary_single, multi_single) = resolve_projects_for_workspace_paths(
+            None,
+            &[repo_a.to_string_lossy().to_string()],
+        );
+        assert_eq!(primary_single.as_deref(), Some("org/alpha"));
+        assert_eq!(multi_single, None);
+
+        let (primary_multi, multi_both) = resolve_projects_for_workspace_paths(
+            Some("org/alpha"),
+            &[
+                repo_a.to_string_lossy().to_string(),
+                repo_b.to_string_lossy().to_string(),
+            ],
+        );
+        assert_eq!(primary_multi.as_deref(), Some("org/alpha"));
+        assert_eq!(
+            multi_both.as_deref(),
+            Some(&["org/alpha".to_string(), "org/beta".to_string()][..])
+        );
+
+        // Pruned `<repo>.worktrees/<branch>[/...]` resolves via sibling `<repo>` checkout,
+        // even when an ancestor directory contains an unrelated `.git` (e.g. dotfiles repo).
+        fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        fs::write(
+            tmp.path().join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:org/ancestor-dotfiles.git\n",
+        )
+        .unwrap();
+        let pruned_wt = tmp
+            .path()
+            .join("repo-b.worktrees")
+            .join("feat")
+            .join("merged-branch")
+            .join("packages")
+            .join("app");
+        let (primary_pruned, multi_pruned) = resolve_projects_for_workspace_paths(
+            None,
+            &[pruned_wt.to_string_lossy().to_string()],
+        );
+        assert_eq!(primary_pruned.as_deref(), Some("org/beta"));
+        assert_eq!(multi_pruned, None);
+
+        // Remote/virtual URI schemes are ignored and traversal slugs are rejected.
+        assert_eq!(
+            file_uri_to_path("vscode-remote://ssh-remote+box/srv/demo/repo"),
+            None
+        );
+        assert_eq!(file_uri_to_path("vscode-vfs://github/org/repo"), None);
+        assert!(!is_canonical_repo_slug("../secret"));
+        assert!(!is_canonical_repo_slug("org/.."));
+        assert!(!is_canonical_repo_slug("./repo"));
     }
 
     #[test]

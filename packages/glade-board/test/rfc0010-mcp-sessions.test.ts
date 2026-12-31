@@ -472,9 +472,14 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
               },
               local: {
                 cwd: '/srv/private/secret-checkout',
-                workspacePaths: ['/srv/private/secret-checkout'],
+                workspacePaths: [
+                  '/srv/private/secret-checkout',
+                  '/srv/private/secondary-root',
+                ],
+                workspaceFile: '/srv/private/stack.code-workspace',
                 nativeHref: 'claude://local',
               },
+              projects: ['example/app', 'example/exo3'],
             },
           ],
           diagnostics: [],
@@ -518,6 +523,37 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
     assert.equal(listed.count, 1)
     assert.equal(listed.sessions[0]!.local, undefined)
     assert.equal(listed.sessions[0]!.ending?.lastTurnOutcome, 'failed')
+
+    // Secondary workspace root & wire-safe projects[] both match project filter while keeping local stripped
+    const bySecondaryRoot = (await handleBoardMcpToolCall(
+      'session_list',
+      { project: 'secondary-root' },
+      {
+        allowSessionTools: true,
+        machineId: 'mac:Local',
+        sessionRegistry: fakeRegistry,
+      },
+    )) as {
+      count: number
+      sessions: { local?: unknown; projects?: readonly string[] }[]
+    }
+    assert.equal(bySecondaryRoot.count, 1)
+    assert.equal(bySecondaryRoot.sessions[0]!.local, undefined)
+    assert.deepEqual(bySecondaryRoot.sessions[0]!.projects, [
+      'example/app',
+      'example/exo3',
+    ])
+
+    const bySecondarySlug = (await handleBoardMcpToolCall(
+      'session_list',
+      { project: 'example/exo3' },
+      {
+        allowSessionTools: true,
+        machineId: 'mac:Local',
+        sessionRegistry: fakeRegistry,
+      },
+    )) as { count: number }
+    assert.equal(bySecondarySlug.count, 1)
     assert.equal(listed.sessions[0]!.ending?.blocker?.retryCount, 3)
     assert.doesNotMatch(JSON.stringify(listed), /AKIAIOSFODNN7EXAMPLE|private/)
 

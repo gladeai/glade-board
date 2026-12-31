@@ -6,9 +6,9 @@ use super::{
         read_byte_range,
     },
     paths::{
-        default_copilot_runs_dir, is_inside_root, is_noise_cwd,
-        load_delegated_ids_from_manifests_and_tombstones, path_basename,
-        resolve_git_repo_slug_from_dir,
+        default_copilot_runs_dir, file_uri_to_path, is_inside_root, is_noise_cwd,
+        load_delegated_ids_from_manifests_and_tombstones, normalize_workspace_path, path_basename,
+        resolve_projects_for_workspace_paths, workspace_paths_equal,
     },
     scrub::{scrub_and_truncate_with_ellipsis, scrub_text},
     sqlite_watermark::{
@@ -42,7 +42,7 @@ const AHP_HEADER_READ_BYTES: u64 = 4096;
 const RUNNING_FRESHNESS_MS: i64 = 5 * 60_000;
 const TAIL_SCAN_MAX_BYTES: u64 = 262_144;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentHostChatMeta {
     chat_uri: String,
     title: Option<String>,
@@ -50,6 +50,47 @@ struct AgentHostChatMeta {
     archived: bool,
     native_href: Option<String>,
     parent_sdk_id: Option<String>,
+    working_directories: Vec<String>,
+    workspace_file: Option<String>,
+}
+
+fn parse_sessions_v2_multiroot(payload_json: &str) -> (Vec<String>, Option<String>) {
+    let Ok(v) = serde_json::from_str::<Value>(payload_json) else {
+        return (Vec::new(), None);
+    };
+    let data = v.get("data").unwrap_or(&v);
+    let mut dirs = Vec::new();
+    let push_dir = |dirs: &mut Vec<String>, raw: &str| {
+        if let Some(path) = file_uri_to_path(raw)
+            && !dirs
+                .iter()
+                .any(|existing: &String| workspace_paths_equal(existing, &path))
+        {
+            dirs.push(path);
+        }
+    };
+
+    if let Some(arr) = data.get("workingDirectories").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_dir(&mut dirs, s);
+            }
+        }
+    }
+    if dirs.is_empty()
+        && let Some(single) = data.get("workingDirectory").and_then(Value::as_str)
+    {
+        push_dir(&mut dirs, single);
+    }
+
+    let workspace_file = data
+        .get("_meta")
+        .and_then(|m| m.get("multiRoot"))
+        .and_then(|mr| mr.get("workspaceFile"))
+        .and_then(Value::as_str)
+        .and_then(file_uri_to_path);
+
+    (dirs, workspace_file)
 }
 
 fn default_vscode_agent_host_db_path() -> PathBuf {
@@ -789,6 +830,7 @@ pub struct CopilotProvider {
     ahp_prefixes: HashSet<String>,
     delegated_session_ids: HashSet<String>,
     agent_host_scan_at: Option<i64>,
+    agent_host_probe: Option<DbFileProbe>,
     host_has_local_turns: bool,
     overlay_probes: HashMap<String, DbFileProbe>,
     agent_host_meta: HashMap<String, AgentHostChatMeta>,
@@ -830,6 +872,7 @@ impl CopilotProvider {
             ahp_prefixes: HashSet::new(),
             delegated_session_ids: HashSet::new(),
             agent_host_scan_at: None,
+            agent_host_probe: None,
             host_has_local_turns: false,
             overlay_probes: HashMap::new(),
             agent_host_meta: HashMap::new(),
@@ -842,27 +885,42 @@ impl CopilotProvider {
         self
     }
 
-    fn load_agent_host_metadata(&mut self, now: i64) {
-        if let Some(last) = self.agent_host_scan_at
+    /// Reload VS Code `agent-host.db` metadata when the DB file probe changed or TTL expired.
+    /// Returns `true` if `agent_host_meta` changed.
+    fn load_agent_host_metadata(&mut self, now: i64) -> bool {
+        let Some(probe) = probe_db_files(&self.agent_host_db_path) else {
+            let changed = !self.agent_host_meta.is_empty();
+            self.agent_host_meta.clear();
+            self.agent_host_probe = None;
+            self.agent_host_scan_at = Some(now);
+            return changed;
+        };
+        if self.agent_host_probe.as_ref() == Some(&probe)
+            && let Some(last) = self.agent_host_scan_at
             && now - last < AGENT_HOST_DB_TTL_MS
         {
-            return;
-        }
-        self.agent_host_scan_at = Some(now);
-        if !self.agent_host_db_path.is_file() {
-            self.agent_host_meta.clear();
-            return;
+            return false;
         }
         let Ok(conn) = open_readonly(&self.agent_host_db_path) else {
-            return;
+            // Do not advance scan watermark on transient lock/open failure so next poll retries.
+            return false;
         };
         self.host_has_local_turns = conn.table_exists(None, "local_turns").unwrap_or(false);
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT owner_session_uri, origin, archived, provider_data, metadata, chat_uri
+        let has_sessions_v2 = conn.table_exists(None, "sessions_v2").unwrap_or(false);
+        let join_sql = "SELECT c.owner_session_uri, c.origin, c.archived, c.provider_data, c.metadata, c.chat_uri, s.payload
+             FROM chats_v2 c
+             LEFT JOIN sessions_v2 s ON c.owner_session_uri = s.session_uri
+             WHERE c.tombstoned = 0";
+        let fallback_sql = "SELECT owner_session_uri, origin, archived, provider_data, metadata, chat_uri, NULL
              FROM chats_v2
-             WHERE tombstoned = 0",
-        ) else {
-            return;
+             WHERE tombstoned = 0";
+        let stmt_res = if has_sessions_v2 {
+            conn.prepare(join_sql).or_else(|_| conn.prepare(fallback_sql))
+        } else {
+            conn.prepare(fallback_sql)
+        };
+        let Ok(mut stmt) = stmt_res else {
+            return false;
         };
         let Ok(rows) = stmt.query_map([], |row| {
             Ok((
@@ -872,9 +930,10 @@ impl CopilotProvider {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         }) else {
-            return;
+            return false;
         };
 
         struct ParsedAgentHostRow {
@@ -884,14 +943,23 @@ impl CopilotProvider {
             origin_kind: Option<String>,
             title: Option<String>,
             archived: bool,
+            working_directories: Vec<String>,
+            workspace_file: Option<String>,
         }
 
         let mut parsed_rows: Vec<ParsedAgentHostRow> = Vec::new();
         let mut owner_uri_to_primary_sdk: HashMap<String, String> = HashMap::new();
 
         for item in rows.flatten() {
-            let (owner_uri, origin_json, archived_int, provider_data_json, metadata_json, chat_uri) =
-                item;
+            let (
+                owner_uri,
+                origin_json,
+                archived_int,
+                provider_data_json,
+                metadata_json,
+                chat_uri,
+                session_payload_json,
+            ) = item;
             let Some(pd_str) = provider_data_json else {
                 continue;
             };
@@ -926,6 +994,10 @@ impl CopilotProvider {
                         .map(str::to_string)
                 })
             });
+            let (working_directories, workspace_file) = session_payload_json
+                .as_deref()
+                .map(parse_sessions_v2_multiroot)
+                .unwrap_or_default();
             let archived = archived_int.unwrap_or(0) != 0;
             if !matches!(origin_kind.as_deref(), Some("sideChat" | "tool"))
                 && let Some(uri) = owner_uri.as_deref()
@@ -941,6 +1013,8 @@ impl CopilotProvider {
                 origin_kind,
                 title,
                 archived,
+                working_directories,
+                workspace_file,
             });
         }
 
@@ -972,10 +1046,16 @@ impl CopilotProvider {
                     archived: row.archived,
                     native_href,
                     parent_sdk_id,
+                    working_directories: row.working_directories,
+                    workspace_file: row.workspace_file,
                 },
             );
         }
+        let changed = map != self.agent_host_meta;
         self.agent_host_meta = map;
+        self.agent_host_probe = Some(probe);
+        self.agent_host_scan_at = Some(now);
+        changed
     }
 
     pub fn watermark(&self) -> Option<&SqliteWatermark> {
@@ -1059,6 +1139,16 @@ impl CopilotProvider {
         if self.exclude_ids.contains(&row.id)
             || self.delegated_session_ids.contains(&row.id)
             || is_noise_cwd(row.cwd.as_deref())
+        {
+            return true;
+        }
+        if row.cwd.is_none()
+            && let Some(meta) = self.agent_host_meta.get(&row.id)
+            && !meta.working_directories.is_empty()
+            && meta
+                .working_directories
+                .iter()
+                .all(|d| is_noise_cwd(Some(d.as_str())))
         {
             return true;
         }
@@ -1261,14 +1351,38 @@ impl CopilotProvider {
             ("copilot", "Copilot")
         };
 
+        let mut workspace_paths: Vec<String> = Vec::new();
+        let mut push_workspace_path = |raw: &str| {
+            let norm = normalize_workspace_path(raw);
+            if norm.is_empty() {
+                return;
+            }
+            let exists = workspace_paths
+                .iter()
+                .any(|existing| workspace_paths_equal(existing, &norm));
+            if !exists {
+                workspace_paths.push(norm);
+            }
+        };
+        if let Some(cwd) = row.cwd.as_deref() {
+            push_workspace_path(cwd);
+        }
+        if let Some(meta) = ah_meta {
+            for dir in &meta.working_directories {
+                push_workspace_path(dir);
+            }
+        }
+
         let repo = row
             .repository
             .as_deref()
             .filter(|r| r.contains('/'))
             .map(str::to_string);
-        let project = repo
-            .or_else(|| row.cwd.as_deref().and_then(resolve_git_repo_slug_from_dir))
+        let (resolved_primary, projects) =
+            resolve_projects_for_workspace_paths(repo.as_deref(), &workspace_paths);
+        let project = resolved_primary
             .or_else(|| row.cwd.as_deref().map(path_basename))
+            .or_else(|| workspace_paths.first().map(|p| path_basename(p)))
             .unwrap_or_else(|| host_label.to_string());
 
         // Extract cross-harness `/bootstrap-antigravity-chat <uuid>` lineage
@@ -1336,11 +1450,18 @@ impl CopilotProvider {
         let overlay = ah_meta.and_then(|meta| self.read_local_turn(meta));
         let tail = ending::inspect_tail(&events_path, now, &row.updated_at, overlay);
         let native_href = ah_meta.and_then(|m| m.native_href.clone());
+        let workspace_file = ah_meta.and_then(|m| m.workspace_file.clone());
+        let local_cwd = row.cwd.clone().or_else(|| workspace_paths.first().cloned());
 
-        let local = if row.cwd.is_some() || native_href.is_some() {
+        let local = if local_cwd.is_some()
+            || !workspace_paths.is_empty()
+            || workspace_file.is_some()
+            || native_href.is_some()
+        {
             Some(LocalSessionMetadata {
-                cwd: row.cwd.clone(),
-                workspace_paths: row.cwd.as_ref().map(|c| vec![c.clone()]),
+                cwd: local_cwd,
+                workspace_paths: (!workspace_paths.is_empty()).then_some(workspace_paths),
+                workspace_file,
                 native_href,
             })
         } else {
@@ -1353,6 +1474,7 @@ impl CopilotProvider {
             host_label: host_label.to_string(),
             title,
             project: Some(project),
+            projects,
             status: tail.status,
             ending: Some(tail.ending),
             status_detail: tail.status_detail,
@@ -1377,13 +1499,17 @@ impl CopilotProvider {
     ) -> Result<SqliteScanDelta<LocalSessionSummary>, ProviderDiagnostic> {
         let now = opts.now_ms.unwrap_or_else(now_ms);
         self.load_ahp_worker_prompt_prefixes(now);
-        self.load_agent_host_metadata(now);
+        let meta_changed = self.load_agent_host_metadata(now);
 
         let Some(probe) = probe_db_files(&self.db_path) else {
             self.row_cache.clear();
             self.watermark = None;
             return Ok(SqliteScanDelta::Full(Vec::new()));
         };
+
+        if meta_changed {
+            return Ok(SqliteScanDelta::Full(self.list_sessions(opts)?));
+        }
 
         if let Some(wm) = &self.watermark
             && wm.matches_probe(&probe)
@@ -1593,6 +1719,11 @@ impl CopilotProvider {
                 .flatten()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.agent_host_meta
+                    .get(native_id)
+                    .and_then(|m| m.working_directories.first().cloned())
             });
         Some((authorized, repo_root))
     }
@@ -2082,6 +2213,247 @@ mod tests {
                 "{hidden_id} must not be readable"
             );
         }
+    }
+
+    #[test]
+    fn resolves_multi_root_workspace_paths_workspace_file_and_projects_from_sessions_v2() {
+        // Use `/tmp` on macOS because `is_noise_cwd` filters `/var/folders/` temp dirs.
+        let dir = if cfg!(target_os = "macos") {
+            tempfile::tempdir_in("/tmp").unwrap()
+        } else {
+            tempdir().unwrap()
+        };
+        let copilot_dir = dir.path().join("copilot");
+        fs::create_dir_all(&copilot_dir).unwrap();
+
+        let repo_board = dir.path().join("glade-board");
+        let repo_wb = dir.path().join("workbench");
+        let notes_dir = dir.path().join("locald-antigravity");
+        let repo_locald = dir.path().join("locald");
+        let ws_multi = dir.path().join("glade-board.code-workspace");
+        let ws_locald = notes_dir.join("locald.code-workspace");
+
+        fs::create_dir_all(repo_board.join(".git")).unwrap();
+        fs::create_dir_all(repo_wb.join(".git")).unwrap();
+        fs::create_dir_all(&notes_dir).unwrap();
+        fs::create_dir_all(repo_locald.join(".git")).unwrap();
+        fs::write(
+            repo_board.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:gladeai/glade-board.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_wb.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:gladeai/workbench.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_locald.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:example/locald.git\n",
+        )
+        .unwrap();
+        fs::write(&ws_multi, "{}").unwrap();
+        fs::write(&ws_locald, "{}").unwrap();
+
+        let db = Connection::open(copilot_dir.join("session-store.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                repository TEXT,
+                host_type TEXT,
+                branch TEXT,
+                summary TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );",
+        )
+        .unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-multi', ?1, 'gladeai/glade-board', 'github', 'main', 'Multi-root session', ?2, ?2)",
+            params![repo_board.to_string_lossy().as_ref(), now_iso],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-stranded', ?1, NULL, NULL, NULL, 'Stranded leading folder session', ?2, ?2)",
+            params![notes_dir.to_string_lossy().as_ref(), now_iso],
+        )
+        .unwrap();
+        drop(db);
+
+        let ah_db_path = dir.path().join("agent-host.db");
+        let ah_db = Connection::open(&ah_db_path).unwrap();
+        ah_db
+            .execute_batch(
+                "CREATE TABLE sessions_v2 (
+                    session_uri TEXT PRIMARY KEY NOT NULL,
+                    payload TEXT
+                );
+                CREATE TABLE chats_v2 (
+                    chat_uri TEXT PRIMARY KEY,
+                    owner_session_uri TEXT NOT NULL,
+                    origin TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    provider_data TEXT,
+                    metadata TEXT NOT NULL,
+                    tombstoned INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+
+        let multi_payload = json!({
+            "data": {
+                "workingDirectories": [
+                    url::Url::from_file_path(&repo_board).unwrap().as_str(),
+                    url::Url::from_file_path(&repo_wb).unwrap().as_str(),
+                ],
+                "_meta": {
+                    "multiRoot": {
+                        "workspaceFile": url::Url::from_file_path(&ws_multi).unwrap().as_str(),
+                    }
+                }
+            }
+        })
+        .to_string();
+        let stranded_payload = json!({
+            "data": {
+                "workingDirectories": [
+                    url::Url::from_file_path(&notes_dir).unwrap().as_str(),
+                    url::Url::from_file_path(&repo_locald).unwrap().as_str(),
+                ],
+                "_meta": {
+                    "multiRoot": {
+                        "workspaceFile": url::Url::from_file_path(&ws_locald).unwrap().as_str(),
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        ah_db
+            .execute(
+                "INSERT INTO sessions_v2 VALUES ('copilotcli:/owner-multi', ?1)",
+                params![multi_payload],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO sessions_v2 VALUES ('copilotcli:/owner-stranded', ?1)",
+                params![stranded_payload],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://default/multi', 'copilotcli:/owner-multi', NULL, 0, '{\"sdkSessionId\":\"sdk-multi\"}', '{\"data\":{\"summary\":\"Cross-project coordination\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://default/stranded', 'copilotcli:/owner-stranded', NULL, 0, '{\"sdkSessionId\":\"sdk-stranded\"}', '{\"data\":{\"summary\":\"Active locald work\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        drop(ah_db);
+
+        let mut provider = CopilotProvider::new(
+            Some(copilot_dir),
+            Some(dir.path().join("runs")),
+            None,
+            HashSet::new(),
+        )
+        .with_agent_host_db_path(ah_db_path);
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+
+        let multi = listed.iter().find(|s| s.native_id == "sdk-multi").unwrap();
+        assert_eq!(multi.project.as_deref(), Some("gladeai/glade-board"));
+        assert_eq!(
+            multi.projects.as_deref(),
+            Some(&["gladeai/glade-board".to_string(), "gladeai/workbench".to_string()][..])
+        );
+        let multi_local = multi.local.as_ref().expect("local metadata");
+        assert_eq!(
+            multi_local.workspace_paths.as_deref(),
+            Some(&[
+                repo_board.to_string_lossy().to_string(),
+                repo_wb.to_string_lossy().to_string(),
+            ][..])
+        );
+        assert_eq!(
+            multi_local.workspace_file.as_deref(),
+            Some(ws_multi.to_string_lossy().as_ref())
+        );
+
+        let stranded = listed.iter().find(|s| s.native_id == "sdk-stranded").unwrap();
+        assert_eq!(stranded.project.as_deref(), Some("example/locald"));
+        assert_eq!(stranded.projects, None, "single canonical repo must omit projects[]");
+        let stranded_local = stranded.local.as_ref().expect("local metadata");
+        assert_eq!(
+            stranded_local.workspace_paths.as_deref(),
+            Some(&[
+                notes_dir.to_string_lossy().to_string(),
+                repo_locald.to_string_lossy().to_string(),
+            ][..])
+        );
+        assert_eq!(
+            stranded_local.workspace_file.as_deref(),
+            Some(ws_locald.to_string_lossy().as_ref())
+        );
+
+        // Updating `sessions_v2` in `agent-host.db` invalidates `scan_delta` even when
+        // `session-store.db` is unchanged.
+        let known_ids: HashSet<String> = listed.iter().map(|s| s.native_id.clone()).collect();
+        let unchanged = provider
+            .scan_delta(&ListSessionsOptions::default(), &known_ids)
+            .unwrap();
+        assert!(matches!(unchanged, SqliteScanDelta::Unchanged));
+
+        let repo_extra = dir.path().join("extra");
+        fs::create_dir_all(repo_extra.join(".git")).unwrap();
+        fs::write(
+            repo_extra.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:example/extra.git\n",
+        )
+        .unwrap();
+        let updated_payload = json!({
+            "data": {
+                "workingDirectories": [
+                    url::Url::from_file_path(&notes_dir).unwrap().as_str(),
+                    url::Url::from_file_path(&repo_locald).unwrap().as_str(),
+                    url::Url::from_file_path(&repo_extra).unwrap().as_str(),
+                ],
+                "_meta": {
+                    "multiRoot": {
+                        "workspaceFile": url::Url::from_file_path(&ws_locald).unwrap().as_str(),
+                    }
+                }
+            }
+        })
+        .to_string();
+        let ah_db = Connection::open(&provider.agent_host_db_path).unwrap();
+        ah_db
+            .execute(
+                "UPDATE sessions_v2 SET payload = ?1 WHERE session_uri = 'copilotcli:/owner-stranded'",
+                params![updated_payload],
+            )
+            .unwrap();
+        drop(ah_db);
+
+        let delta = provider
+            .scan_delta(&ListSessionsOptions::default(), &known_ids)
+            .unwrap();
+        let SqliteScanDelta::Full(refreshed) = delta else {
+            panic!("expected Full delta when agent-host.db sessions_v2 changes");
+        };
+        let refreshed_stranded = refreshed
+            .iter()
+            .find(|s| s.native_id == "sdk-stranded")
+            .unwrap();
+        assert_eq!(
+            refreshed_stranded.projects.as_deref(),
+            Some(&["example/locald".to_string(), "example/extra".to_string()][..])
+        );
     }
 
     #[test]
