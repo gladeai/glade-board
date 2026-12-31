@@ -20,7 +20,7 @@ interface StructuredAhpConversationRef {
   readonly assignmentRef: Record<string, unknown>
 }
 
-function parseAhpConversationRef(
+export function parseAhpConversationRef(
   raw: string | undefined,
 ): StructuredAhpConversationRef | null {
   if (!raw) return null
@@ -707,200 +707,252 @@ export async function runAhpColleagueTurn(opts: {
     { mode: 0o600 },
   )
 
-  const parseActionResult = (stdout: string): TurnExecutionResult | null => {
-    try {
-      const parsed = JSON.parse(stdout) as {
+  return pollAhpAction({
+    signal,
+    conversationRef: serializedConversationRef,
+    inactivityMs: Number(env.GLADE_AHP_INACTIVITY_MS),
+    hardCapMs: Number(env.GLADE_AHP_HARD_CAP_MS),
+    onProviderDegraded,
+    async read(command, pollSignal) {
+      const request = command === 'result' ? resultReqPath : statusReqPath
+      const res = await runSubprocess(
+        binaryPath,
+        ['action', command, actionStore, request],
+        { cwd: workspace, env, signal: pollSignal },
+      )
+      return res.code === 0 ? res.stdout : ''
+    },
+  })
+}
+
+export function parseAhpActionResult(
+  stdout: string,
+  serializedConversationRef: string,
+  onProviderDegraded?: (reason: string, remediation: string) => void,
+): Exclude<TurnExecutionResult, { kind: 'uncertain' }> | null {
+  try {
+    const parsed = JSON.parse(stdout) as {
+      readonly status?: string
+      readonly reason?: string
+      readonly completion?: {
         readonly status?: string
-        readonly reason?: string
-        readonly completion?: {
-          readonly status?: string
-          readonly answerText?: string
-        }
-        readonly turn?: {
-          readonly state?: string
-          readonly responseParts?: readonly {
-            readonly kind?: string
-            readonly content?: string
-            readonly error?: { readonly message?: string }
-          }[]
-        }
+        readonly answerText?: string
       }
-      if (parsed.status === 'not-dispatched' || parsed.status === 'rejected') {
-        const reason =
-          parsed.reason ??
-          `AHP action ended before prompt dispatch with status "${parsed.status}".`
-        if (isProviderSetupGateError(reason)) {
-          onProviderDegraded?.(
-            'provider_unconfigured',
-            "Run 'Vercel: Configure' in VS Code, then retry.",
-          )
-        }
-        return {
-          kind: 'not_sent',
-          outcome: 'failed',
-          hasWrittenReply: false,
-          summary: reason,
-          error: reason,
-        }
+      readonly turn?: {
+        readonly state?: string
+        readonly responseParts?: readonly {
+          readonly kind?: string
+          readonly content?: string
+          readonly error?: { readonly message?: string }
+        }[]
       }
-      if (parsed.status === 'terminal' && parsed.turn) {
-        const parts = parsed.turn.responseParts ?? []
-        const completionStatus = parsed.completion?.status
-        if (
-          completionStatus === 'interrupted' ||
-          completionStatus === 'error'
-        ) {
-          const errPart = parts.find((p) => p.kind === 'error')
-          const errMsg =
-            errPart?.error?.message ??
-            `AHP colleague turn ended with completion status "${completionStatus}".`
-          return {
-            kind: 'terminal',
-            outcome:
-              completionStatus === 'interrupted' ? 'interrupted' : 'failed',
-            hasWrittenReply: false,
-            summary: errMsg,
-            conversationRef: serializedConversationRef,
-            error: errMsg,
-          }
-        }
-        if (parsed.turn.state === 'complete') {
-          const reply =
-            parsed.completion?.answerText?.trim() ||
-            parts
-              .filter(
-                (p) => p.kind === 'markdown' && typeof p.content === 'string',
-              )
-              .map((p) => p.content!)
-              .join('\n\n')
-              .trim()
-          return {
-            kind: 'terminal',
-            outcome: 'completed_turn',
-            hasWrittenReply: reply.length > 0,
-            summary: reply || 'AHP colleague turn completed.',
-            conversationRef: serializedConversationRef,
-          }
-        }
+    }
+    if (parsed.status === 'not-dispatched' || parsed.status === 'rejected') {
+      const reason =
+        parsed.reason ??
+        `AHP action ended before prompt dispatch with status "${parsed.status}".`
+      if (isProviderSetupGateError(reason)) {
+        onProviderDegraded?.(
+          'provider_unconfigured',
+          "Run 'Vercel: Configure' in VS Code, then retry.",
+        )
+      }
+      return {
+        kind: 'not_sent',
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: reason,
+        error: reason,
+      }
+    }
+    if (
+      parsed.status === 'terminal' &&
+      parsed.turn &&
+      (parsed.turn.state === 'complete' ||
+        parsed.turn.state === 'error' ||
+        parsed.turn.state === 'cancelled')
+    ) {
+      const parts = parsed.turn.responseParts ?? []
+      const completionStatus = parsed.completion?.status
+      if (completionStatus === 'interrupted' || completionStatus === 'error') {
         const errPart = parts.find((p) => p.kind === 'error')
         const errMsg =
           errPart?.error?.message ??
-          `AHP colleague turn ended in state "${String(parsed.turn.state)}".`
-        if (isProviderSetupGateError(errMsg)) {
-          onProviderDegraded?.(
-            'provider_unconfigured',
-            "Run 'Vercel: Configure' in VS Code, then retry.",
-          )
-        }
+          `AHP colleague turn ended with completion status "${completionStatus}".`
         return {
           kind: 'terminal',
-          outcome: 'failed',
+          outcome:
+            completionStatus === 'interrupted' ? 'interrupted' : 'failed',
           hasWrittenReply: false,
           summary: errMsg,
           conversationRef: serializedConversationRef,
           error: errMsg,
         }
       }
-    } catch {
-      // keep waiting
+      if (parsed.turn.state === 'complete') {
+        const reply =
+          parsed.completion?.answerText?.trim() ||
+          parts
+            .filter(
+              (p) => p.kind === 'markdown' && typeof p.content === 'string',
+            )
+            .map((p) => p.content!)
+            .join('\n\n')
+            .trim()
+        return {
+          kind: 'terminal',
+          outcome: 'completed_turn',
+          hasWrittenReply: reply.length > 0,
+          summary: reply || 'AHP colleague turn completed.',
+          conversationRef: serializedConversationRef,
+        }
+      }
+      const errPart = parts.find((p) => p.kind === 'error')
+      const errMsg =
+        errPart?.error?.message ??
+        `AHP colleague turn ended in state "${String(parsed.turn.state)}".`
+      if (isProviderSetupGateError(errMsg)) {
+        onProviderDegraded?.(
+          'provider_unconfigured',
+          "Run 'Vercel: Configure' in VS Code, then retry.",
+        )
+      }
+      return {
+        kind: 'terminal',
+        outcome: 'failed',
+        hasWrittenReply: false,
+        summary: errMsg,
+        conversationRef: serializedConversationRef,
+        error: errMsg,
+      }
     }
+  } catch {
+    // A malformed response is not terminal evidence.
+  }
+  return null
+}
+
+interface AhpStatus {
+  submission?: { status?: string; delivery?: { state?: string } }
+  owner?: {
+    state?: string
+    detail?: string | null
+    updatedAt?: string | null
+    resourceReads?: number
+  }
+  observation?: { turnId?: string | null; lastChangedAt?: string | null }
+}
+
+function parseStatus(stdout: string): AhpStatus | null {
+  try {
+    const status = JSON.parse(stdout) as AhpStatus
+    return typeof status?.owner?.state === 'string' ? status : null
+  } catch {
     return null
   }
+}
 
-  // Wait for exact terminal result via `action result`
-  const deadline = Date.now() + 15 * 60_000
-  let pollCount = 0
-  while (!signal.aborted && Date.now() < deadline) {
-    pollCount += 1
-    const checkRes = await runSubprocess(
-      binaryPath,
-      ['action', 'result', actionStore, resultReqPath],
-      { cwd: workspace, env, signal },
+function budgetMs(value: number | undefined, fallback: number): number {
+  return value &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= 2_147_483_647
+    ? value
+    : fallback
+}
+
+export async function pollAhpAction(opts: {
+  signal: AbortSignal
+  conversationRef: string
+  inactivityMs?: number
+  hardCapMs?: number
+  onProviderDegraded?:
+    | ((reason: string, remediation: string) => void)
+    | undefined
+  read(command: 'result' | 'status', signal: AbortSignal): Promise<string>
+}): Promise<TurnExecutionResult> {
+  const { signal, conversationRef: serializedConversationRef } = opts
+  const result = async (s: AbortSignal) =>
+    parseAhpActionResult(
+      await opts.read('result', s),
+      serializedConversationRef,
+      opts.onProviderDegraded,
     )
-    if (checkRes.code === 0 && checkRes.stdout.trim()) {
-      const outcome = parseActionResult(checkRes.stdout)
-      if (outcome) return outcome
-    }
-
-    // Periodically check whether the detached owner has already exited without
-    // retaining a terminal result so we don't spin for the remaining 15 minutes.
-    if (pollCount >= 2 && pollCount % 5 === 0 && !signal.aborted) {
-      const statusRes = await runSubprocess(
-        binaryPath,
-        ['action', 'status', actionStore, statusReqPath],
-        { cwd: workspace, env, signal },
-      )
-      if (statusRes.code === 0 && statusRes.stdout.trim()) {
-        try {
-          const parsedStatus = JSON.parse(statusRes.stdout) as {
-            readonly owner?: {
-              readonly state?: string
-              readonly detail?: string | null
-            }
-          }
-          if (parsedStatus.owner?.state === 'needs-recovery') {
-            // Re-check `action result` once in case the owner committed a
-            // terminal result right as it released its lifetime lock.
-            const finalCheck = await runSubprocess(
-              binaryPath,
-              ['action', 'result', actionStore, resultReqPath],
-              { cwd: workspace, env, signal },
-            )
-            if (finalCheck.code === 0 && finalCheck.stdout.trim()) {
-              const outcome = parseActionResult(finalCheck.stdout)
-              if (outcome) return outcome
-            }
-            const detail = parsedStatus.owner.detail?.trim()
-            return {
-              kind: 'uncertain',
-              outcome: 'interrupted',
-              hasWrittenReply: false,
-              summary: detail
-                ? `AHP detached owner stopped before retaining a terminal result: ${detail}`
-                : 'AHP detached owner stopped before retaining a terminal result (requires reconciliation).',
-              conversationRef: serializedConversationRef,
-              retainWorktree: true,
-            }
-          }
-        } catch {
-          // ignore transient parse failure
+  const inactivityMs = budgetMs(opts.inactivityMs, 15 * 60_000)
+  const start = Date.now()
+  const hardDeadline = start + budgetMs(opts.hardCapMs, 60 * 60_000)
+  let idleDeadline = start + inactivityMs
+  const remaining = () => Math.min(idleDeadline, hardDeadline) - Date.now()
+  const pollSignal = () =>
+    AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, remaining()))])
+  let previous: string | undefined
+  let nextStatus = start
+  while (!signal.aborted && remaining() > 0) {
+    const outcome = await result(pollSignal())
+    if (outcome) return outcome
+    if (signal.aborted || remaining() <= 0) break
+    if (Date.now() >= nextStatus) {
+      const status = parseStatus(await opts.read('status', pollSignal()))
+      nextStatus = Date.now() + Math.min(15_000, inactivityMs / 3)
+      if (status?.owner?.state === 'needs-recovery') {
+        // The owner may have published a result while releasing its lifetime lock.
+        const final = await result(pollSignal())
+        if (final) return final
+        const detail =
+          typeof status.owner.detail === 'string'
+            ? status.owner.detail.trim()
+            : ''
+        return {
+          kind: 'uncertain',
+          outcome: 'interrupted',
+          hasWrittenReply: false,
+          summary: detail
+            ? `AHP detached owner stopped before retaining a terminal result: ${detail}`
+            : 'AHP detached owner stopped before retaining a terminal result (requires reconciliation).',
+          conversationRef: serializedConversationRef,
+          retainWorktree: true,
         }
       }
+      if (status) {
+        // Rust publishes updatedAt on owner heartbeat and lastChangedAt on a
+        // new turn digest. observedAt alone advances even for identical samples.
+        const progress = JSON.stringify([
+          status.submission?.status,
+          status.submission?.delivery?.state,
+          status.owner?.state,
+          status.owner?.updatedAt,
+          status.owner?.resourceReads,
+          status.observation?.turnId,
+          status.observation?.lastChangedAt,
+        ])
+        if (
+          previous !== undefined &&
+          previous !== progress &&
+          remaining() > 0
+        ) {
+          idleDeadline = Date.now() + inactivityMs
+        }
+        previous = progress
+      }
     }
-
-    await sleepWithAbort(3000, signal)
+    if (remaining() > 0)
+      await sleepWithAbort(
+        Math.min(3000, Math.ceil(inactivityMs / 10), remaining()),
+        signal,
+      )
   }
 
-  // Determine whether the detached AHP owner is still running before returning
-  // so the executor does not delete an isolated worktree out from under a live
-  // background turn. Uses a fresh short timeout instead of the aborted `signal`.
+  // Never remove the worktree under a live owner, even after caller abort.
   let ownerConfirmedStopped = false
   try {
-    const statusRes = await runSubprocess(
-      binaryPath,
-      ['action', 'status', actionStore, statusReqPath],
-      { cwd: workspace, env, signal: AbortSignal.timeout(5_000) },
-    )
-    if (statusRes.code === 0 && statusRes.stdout.trim()) {
-      const parsedStatus = JSON.parse(statusRes.stdout) as {
-        readonly owner?: { readonly state?: string }
-      }
-      const ownerState = parsedStatus.owner?.state
-      if (ownerState === 'stopped' || ownerState === 'needs-recovery') {
-        ownerConfirmedStopped = true
-        // If we stopped polling because the deadline expired (not caller abort),
-        // check `action result` one last time in case a terminal result landed.
-        if (!signal.aborted) {
-          const finalCheck = await runSubprocess(
-            binaryPath,
-            ['action', 'result', actionStore, resultReqPath],
-            { cwd: workspace, env, signal: AbortSignal.timeout(5_000) },
-          )
-          if (finalCheck.code === 0 && finalCheck.stdout.trim()) {
-            const outcome = parseActionResult(finalCheck.stdout)
-            if (outcome) return outcome
-          }
-        }
+    const cleanup = AbortSignal.timeout(5_000)
+    const ownerState = parseStatus(await opts.read('status', cleanup))?.owner
+      ?.state
+    if (ownerState === 'stopped' || ownerState === 'needs-recovery') {
+      ownerConfirmedStopped = true
+      if (!signal.aborted) {
+        const final = await result(cleanup)
+        if (final) return final
       }
     }
   } catch {
@@ -915,9 +967,9 @@ export async function runAhpColleagueTurn(opts: {
       ? ownerConfirmedStopped
         ? 'AHP colleague turn aborted after detached owner stopped without a retained terminal result.'
         : 'AHP colleague turn aborted while detached owner is still running; worktree retained for reconciliation.'
-      : 'AHP colleague turn outcome remains uncertain after polling expired; detached owner may still finish (requires reconciliation).',
+      : `AHP colleague turn reached the ${hardDeadline <= idleDeadline ? 'hard polling cap' : 'inactivity limit'}; detached owner may still finish (requires reconciliation).`,
     conversationRef: serializedConversationRef,
-    retainWorktree: !ownerConfirmedStopped,
+    retainWorktree: !signal.aborted || !ownerConfirmedStopped,
   }
 }
 

@@ -421,6 +421,66 @@ export type TurnExecutionResult =
   | UncertainTurnExecutionResult
   | NotSentTurnExecutionResult
 
+export async function prepareTurnVerdict(
+  workerHandle: BoardHandle,
+  taskId: string,
+  assignmentId: string,
+  attemptId: string,
+  result: TerminalTurnExecutionResult | NotSentTurnExecutionResult,
+  checkpointExport?: ExportedCheckpoint,
+) {
+  let checkpoint: GladeCheckpointRef | undefined
+  let attachments: readonly BoardAttachment[] | undefined
+  let summary = result.summary
+  if (checkpointExport) {
+    if (!workerHandle.upload) {
+      throw new Error(
+        'BoardHandle does not support upload(); cannot publish worktree checkpoint attachment.',
+      )
+    }
+    const cp = checkpointExport
+    const uploaded = await workerHandle.upload({
+      name: `checkpoint-${attemptId}.bundle`,
+      data: cp.bundleBytes,
+      contentType: 'application/octet-stream',
+    })
+    attachments = [uploaded]
+    checkpoint = {
+      attachmentId: uploaded.id,
+      baseOid: cp.baseOid,
+      commitOid: cp.commitOid,
+      treeOid: cp.treeOid,
+      sha256: cp.sha256,
+      files: cp.files,
+      diffstat: cp.diffstat,
+    }
+    const manifestBlock = [
+      '',
+      '### Checkpoint',
+      `- Commit: \`${cp.commitOid}\` (base \`${cp.baseOid}\`)`,
+      `- Files (${String(cp.files.length)}): ${cp.files.slice(0, 20).join(', ')}${cp.files.length > 20 ? `, ... (+${String(cp.files.length - 20)} more)` : ''}`,
+      cp.diffstat ? `\n\`\`\`\n${cp.diffstat}\n\`\`\`` : '',
+      `- Fetch locally: \`glade-board fetch ${taskId}\``,
+    ]
+      .filter((line) => line.length > 0)
+      .join('\n')
+    summary = `${summary.trimEnd()}\n${manifestBlock}`
+  }
+
+  const verdict: GladeVerdictV1 = {
+    assignmentId,
+    attemptId,
+    contributionId: `contrib-${attemptId}`,
+    outcome: result.outcome,
+    hasWrittenReply: result.hasWrittenReply,
+    summary,
+    artifactRefs: result.kind === 'terminal' ? result.artifactRefs : undefined,
+    ...(checkpoint ? { checkpoint } : {}),
+    error: result.error,
+  }
+  return { verdict, attachments }
+}
+
 export interface DelegationExecutor {
   readonly profile: string
   readonly attested: AttestedWorker
@@ -1362,55 +1422,14 @@ export async function runWorkerTask(
       lastChangedAt: new Date().toISOString(),
     })
 
-    let checkpoint: GladeCheckpointRef | undefined
-    let attachments: readonly BoardAttachment[] | undefined
-    let summary = result.summary
-    if (result.checkpointExport) {
-      if (!workerHandle.upload) {
-        throw new Error(
-          'BoardHandle does not support upload(); cannot publish worktree checkpoint attachment.',
-        )
-      }
-      const cp = result.checkpointExport
-      const uploaded = await workerHandle.upload({
-        name: `checkpoint-${attemptId}.bundle`,
-        data: cp.bundleBytes,
-        contentType: 'application/octet-stream',
-      })
-      attachments = [uploaded]
-      checkpoint = {
-        attachmentId: uploaded.id,
-        baseOid: cp.baseOid,
-        commitOid: cp.commitOid,
-        treeOid: cp.treeOid,
-        sha256: cp.sha256,
-        files: cp.files,
-        diffstat: cp.diffstat,
-      }
-      const manifestBlock = [
-        '',
-        '### Checkpoint',
-        `- Commit: \`${cp.commitOid}\` (base \`${cp.baseOid}\`)`,
-        `- Files (${String(cp.files.length)}): ${cp.files.slice(0, 20).join(', ')}${cp.files.length > 20 ? `, ... (+${String(cp.files.length - 20)} more)` : ''}`,
-        cp.diffstat ? `\n\`\`\`\n${cp.diffstat}\n\`\`\`` : '',
-        `- Fetch locally: \`glade-board fetch ${taskId}\``,
-      ]
-        .filter((line) => line.length > 0)
-        .join('\n')
-      summary = `${summary.trimEnd()}\n${manifestBlock}`
-    }
-
-    const verdict: GladeVerdictV1 = {
+    const { verdict, attachments } = await prepareTurnVerdict(
+      workerHandle,
+      taskId,
       assignmentId,
       attemptId,
-      contributionId: `contrib-${attemptId}`,
-      outcome: result.outcome,
-      hasWrittenReply: result.hasWrittenReply,
-      summary,
-      artifactRefs: result.artifactRefs,
-      ...(checkpoint ? { checkpoint } : {}),
-      error: result.error,
-    }
+      result,
+      result.checkpointExport,
+    )
     const verdictMsg = await postVerdictAndHold(
       workerHandle,
       held!,

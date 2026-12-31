@@ -7,6 +7,7 @@ import {
   type SessionRegistry,
   type SessionSummary,
 } from '@gladeai/glade-board-protocol/sessions'
+import { sweepAhpReconciliation } from './ahp-reconciliation.ts'
 import { DesktopRuntimeHost } from './desktop-runtime.ts'
 import { createBoardHandleControlPoster } from './desktop-wal.ts'
 import {
@@ -1152,6 +1153,33 @@ export async function runSupervisedWorkers(
         ? config.targets.filter((t) => t.name === opts.targetFilter)
         : config.targets
 
+      // Reading retained results does not require a live editor or a ready doctor.
+      const harvested = await sweepAhpReconciliation({
+        board: handle,
+        rootDir: paths.rootDir,
+        machineId,
+        binaryPath: opts.binaryPath,
+        channel: opts.channel,
+        tasks: raw.tasks,
+        claimStore,
+        profiles: new Map(
+          selectedTargets.flatMap((t) =>
+            t.kind === 'colleague' && t.backend === 'ahp'
+              ? [[t.name, t.profile || t.name] as const]
+              : [],
+          ),
+        ),
+        inFlight: inFlightTaskIds,
+        signal: opts.signal,
+        isShuttingDown,
+        logError,
+      })
+      if (harvested)
+        logInfo(
+          `[glade-board] harvested ${String(harvested)} retained AHP result(s)`,
+        )
+      if (isShuttingDown()) return
+
       if (opts.skipDoctor) {
         await desktopHost
           .syncState({ config: config.desktop })
@@ -1714,8 +1742,6 @@ export async function runSupervisedWorkers(
       `[glade-board] reconciled ${String(sweptPlans.swept)} automation claim(s) from previous run`,
     )
   }
-  void runReaperPass(true)
-
   if (process.platform === 'win32' && !opts.once) {
     void syncBoardServiceRegistration({
       rootDir: opts.rootDir,
@@ -1729,6 +1755,7 @@ export async function runSupervisedWorkers(
       .catch(() => undefined)
   }
   await reconcile(true)
+  void runReaperPass(true)
 
   if (opts.once) {
     try {

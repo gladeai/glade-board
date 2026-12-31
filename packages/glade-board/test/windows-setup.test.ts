@@ -20,6 +20,11 @@ import {
   syncBoardServiceRegistration,
 } from '../src/service.ts'
 import { initTargetsToml, seedBoardProjectPolicies } from '../src/setup.ts'
+import {
+  buildWindowsCmdInvocation,
+  quoteWindowsCmdArg,
+  runSubprocess,
+} from '../src/subprocess.ts'
 import { loadTargetsConfig, resolveColleagueViaWorker } from '../src/targets.ts'
 import { resolveGladeWorkerBinary } from '../src/worker-bin.ts'
 
@@ -472,4 +477,52 @@ it('prints per-file tails for service and local logs from the CLI', async (t) =>
     assert.ok(combined.includes(`==> ${file} <==\n${line}`))
   }
   assert.doesNotMatch(combined, /old/)
+})
+
+it('quotes Windows .cmd/.bat arguments without shell-splitting spaces or metacharacters', async (t) => {
+  assert.equal(quoteWindowsCmdArg('worktree'), 'worktree')
+  assert.equal(quoteWindowsCmdArg(''), '""')
+  assert.equal(
+    quoteWindowsCmdArg('glade-board checkpoint assign-late (att-late)'),
+    '"glade-board checkpoint assign-late (att-late)"',
+  )
+  assert.equal(quoteWindowsCmdArg('a\\b\\'), 'a\\b\\')
+  assert.equal(quoteWindowsCmdArg('a b\\'), '"a b\\\\"')
+  assert.equal(quoteWindowsCmdArg('say "hi"'), '"say \\"hi\\""')
+
+  const inv = buildWindowsCmdInvocation('C:\\Temp\\Board & Test\\shim.cmd', [
+    'worktree',
+    'export',
+    '--message',
+    'glade-board checkpoint assign-late (att-late)',
+  ])
+  assert.deepEqual(inv.args.slice(0, 3), ['/d', '/s', '/c'])
+  assert.equal(
+    inv.args[3],
+    '""C:\\Temp\\Board & Test\\shim.cmd" worktree export --message "glade-board checkpoint assign-late (att-late)""',
+  )
+
+  if (process.platform === 'win32') {
+    const { rootDir } = await fixture(t)
+    const script = join(rootDir, 'echo-args.mjs')
+    const cmd = join(rootDir, 'echo-args.cmd')
+    await writeFile(
+      script,
+      'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n',
+    )
+    await writeFile(
+      cmd,
+      `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`,
+    )
+    const expected = [
+      'worktree',
+      'export',
+      '--message',
+      'glade-board checkpoint assign-late (att-late)',
+      'a & b',
+    ]
+    const res = await runSubprocess(cmd, expected, { env: process.env })
+    assert.equal(res.code, 0, res.stderr)
+    assert.deepEqual(JSON.parse(res.stdout), expected)
+  }
 })
