@@ -16,18 +16,20 @@ pub(crate) struct RegisteredWorkspaceRoot {
 }
 
 pub(crate) fn default_workspaces_toml_path() -> PathBuf {
-    if let Ok(explicit) = env::var("EXO3_WORKSPACES_TOML")
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit.trim());
+    for var in ["DEV_WORKSPACES_CONFIG", "EXO3_WORKSPACES_TOML"] {
+        if let Ok(explicit) = env::var(var)
+            && !explicit.trim().is_empty()
+        {
+            return PathBuf::from(explicit.trim());
+        }
     }
     let home = user_home_dir();
     #[cfg(target_os = "windows")]
-    let base = env::var("APPDATA")
+    let base = env::var("LOCALAPPDATA")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        .unwrap_or_else(|| home.join("AppData").join("Local"));
     #[cfg(not(target_os = "windows"))]
     let base = env::var("XDG_CONFIG_HOME")
         .ok()

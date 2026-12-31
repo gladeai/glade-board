@@ -55,17 +55,43 @@ struct AgentHostChatMeta {
     workspace_paths: Vec<String>,
 }
 
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    // Single-letter prefixes (`C:\...`, `C:/...`) are Windows drive paths, not URI schemes.
+    let bytes = scheme.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn decode_file_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = url::Url::parse(trimmed).ok()?;
+    if url.scheme() != "file" {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    let normalized = normalize_lexical_path(&path);
+    let out = normalized.to_string_lossy().to_string();
+    (!out.is_empty()).then_some(out)
+}
+
 fn decode_file_uri_or_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let path = if trimmed.starts_with("file://") {
-        url::Url::parse(trimmed).ok()?.to_file_path().ok()?
-    } else {
-        PathBuf::from(trimmed)
-    };
-    let normalized = normalize_lexical_path(&path);
+    if has_uri_scheme(trimmed) {
+        return decode_file_uri(trimmed);
+    }
+    let normalized = normalize_lexical_path(Path::new(trimmed));
     let out = normalized.to_string_lossy().to_string();
     (!out.is_empty()).then_some(out)
 }
@@ -74,6 +100,13 @@ fn push_unique_workspace_path(dest: &mut Vec<String>, seen: &mut HashSet<String>
     let Some(path) = decode_file_uri_or_path(raw) else {
         return;
     };
+    push_unique_decoded_path(dest, seen, path);
+}
+
+fn push_unique_decoded_path(dest: &mut Vec<String>, seen: &mut HashSet<String>, path: String) {
+    if path.is_empty() {
+        return;
+    }
     #[cfg(windows)]
     let key = path.to_ascii_lowercase();
     #[cfg(not(windows))]
@@ -182,8 +215,9 @@ fn read_workspace_file_folders(workspace_file_path: &str) -> Vec<String> {
     let Ok(raw) = fs::read_to_string(ws_path) else {
         return Vec::new();
     };
-    let parsed = serde_json::from_str::<Value>(&raw).or_else(|_| {
-        serde_json::from_str::<Value>(&strip_jsonc_comments_and_trailing_commas(&raw))
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let parsed = serde_json::from_str::<Value>(raw).or_else(|_| {
+        serde_json::from_str::<Value>(&strip_jsonc_comments_and_trailing_commas(raw))
     });
     let Ok(val) = parsed else {
         return Vec::new();
@@ -195,8 +229,15 @@ fn read_workspace_file_folders(workspace_file_path: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for entry in folders {
-        if let Some(uri) = entry.get("uri").and_then(Value::as_str) {
-            push_unique_workspace_path(&mut out, &mut seen, uri);
+        if let Some(uri) = entry
+            .get("uri")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(decoded) = decode_file_uri(uri) {
+                push_unique_decoded_path(&mut out, &mut seen, decoded);
+            }
         } else if let Some(rel_or_abs) = entry
             .get("path")
             .and_then(Value::as_str)
@@ -2665,8 +2706,8 @@ mod tests {
         fs::create_dir_all(&registered_dir).unwrap();
         fs::create_dir_all(&sibling_prefix_dir).unwrap();
 
-        // JSONC `.code-workspace` file with `//` comments, `file://` URI, relative `.`,
-        // absolute folder path, and trailing commas.
+        // JSONC `.code-workspace` file with UTF-8 BOM, `//` comments, empty `uri` falling back
+        // to `path`, remote URI skipped, relative `.`, absolute folder path, and trailing commas.
         let wrapper_dir = dir.path().join("workspaces").join("locald-wrapper");
         fs::create_dir_all(&wrapper_dir).unwrap();
         let ws_file = wrapper_dir.join("locald.code-workspace");
@@ -2674,10 +2715,11 @@ mod tests {
         fs::write(
             &ws_file,
             format!(
-                "// Leading wrapper + main repository\n\
+                "\u{feff}// Leading wrapper + main repository\n\
                  {{\n\
                    \"folders\": [\n\
-                     {{ \"name\": \"Notes\", \"path\": \".\", }},\n\
+                     {{ \"name\": \"Remote\", \"uri\": \"vscode-remote://ssh-remote+box/srv/app\" }},\n\
+                     {{ \"name\": \"Notes\", \"uri\": \"\", \"path\": \".\", }},\n\
                      {{ \"name\": \"Repo\", \"path\": {registered_json}, }},\n\
                    ],\n\
                    /* comment with url-like text */\n\
@@ -2767,7 +2809,10 @@ mod tests {
             .unwrap()
             .to_string();
         let wrapper_uri = url::Url::from_file_path(&wrapper_dir).unwrap().to_string();
-        let git_repo_uri = url::Url::from_file_path(&git_repo_dir).unwrap().to_string();
+        let git_repo_uri = url::Url::from_file_path(&git_repo_dir)
+            .unwrap()
+            .to_string()
+            .replacen("file://", "FILE://", 1);
         let ws_file_uri = url::Url::from_file_path(&ws_file).unwrap().to_string();
         let deleted_wt_uri = url::Url::from_file_path(dir.path().join("deleted-worktree"))
             .unwrap()
@@ -2788,7 +2833,12 @@ mod tests {
                 params![
                     json!({
                         "data": {
-                            "workingDirectories": [notes_uri, git_repo_uri]
+                            "workingDirectories": [
+                                "vscode-remote://ssh-remote+box/srv/app",
+                                "untitled:Untitled-1",
+                                notes_uri,
+                                git_repo_uri
+                            ]
                         }
                     })
                     .to_string()
@@ -2878,6 +2928,12 @@ mod tests {
             .as_ref()
             .and_then(|l| l.workspace_paths.as_ref())
             .unwrap();
+        assert!(
+            git_paths
+                .iter()
+                .all(|p| !p.contains("vscode-remote") && !p.contains("untitled:")),
+            "non-file URIs must be ignored rather than turned into bogus local paths: {git_paths:?}"
+        );
         assert!(
             git_paths.contains(&notes_dir.to_string_lossy().to_string()),
             "workspace_paths should include leading workingDirectory: {git_paths:?}"
