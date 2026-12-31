@@ -19,6 +19,12 @@ export interface ProtocolFrameSpec<
   readonly description?: string | undefined
   readonly by?: readonly Role[] | undefined
   readonly noSync?: boolean | undefined
+  /**
+   * Optional allowlist of block versions accepted when reducing threads
+   * (defaults to `[protocol.version]`). Used when a frame evolves to `@2`
+   * because Board schema registrations are immutable while `@1` remains live.
+   */
+  readonly acceptedVersions?: readonly number[] | undefined
 }
 
 export type FramePayload<Spec> =
@@ -231,7 +237,10 @@ export function reduceProtocolThread<
         })
         continue
       }
-      if (blk.version !== protocol.version) {
+      const versionAccepted =
+        blk.version === protocol.version ||
+        (spec.acceptedVersions?.includes(blk.version) ?? false)
+      if (!versionAccepted) {
         diagnostics.push({
           messageId: msg.id,
           code: 'unsupported_version',

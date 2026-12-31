@@ -9,7 +9,6 @@ import { resolveGladeWorkerBinary } from './worker-bin.ts'
 export const MAX_CHECKPOINT_BUNDLE_BYTES = 4 * 1024 * 1024
 
 const BLOCKED_SECRET_PATTERNS = [
-  /(^|\/)\.env($|\.)/i,
   /(^|\/)id_(rsa|ed25519|ecdsa)$/i,
   /\.pem$/i,
   /\.p12$/i,
@@ -17,9 +16,31 @@ const BLOCKED_SECRET_PATTERNS = [
   /\.key$/i,
 ] as const
 
+const ALLOWED_ENV_TEMPLATE_BASENAMES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.dist',
+  '.env.schema',
+])
+
 export function isBlockedSecretPath(relPath: string): boolean {
   const normalized = relPath.replaceAll('\\', '/')
-  return BLOCKED_SECRET_PATTERNS.some((re) => re.test(normalized))
+  if (BLOCKED_SECRET_PATTERNS.some((re) => re.test(normalized))) {
+    return true
+  }
+  const lower = normalized.toLowerCase()
+  const basename = lower.slice(lower.lastIndexOf('/') + 1)
+  if (basename === '.env') return true
+  if (basename.startsWith('.env.')) {
+    const isTemplate =
+      ALLOWED_ENV_TEMPLATE_BASENAMES.has(basename) ||
+      basename.endsWith('.example') ||
+      basename.endsWith('.sample') ||
+      basename.endsWith('.template')
+    return !isTemplate
+  }
+  return false
 }
 
 export function slugifyProject(projectName: string): string {

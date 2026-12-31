@@ -300,8 +300,23 @@ pub fn run(
         "completedAt": now_iso(),
     });
     write_json_atomic(&run_dir.join("completion.json"), &completion)?;
-    if !ok && resume_id.is_some() {
-        eprintln!("Codex resume failed; see completion.json for thread identity and tool errors");
+    if !ok {
+        let reason = if !tool_errors.is_empty() {
+            tool_errors.join("; ")
+        } else if !has_written_reply {
+            "codex did not write a final reply".to_string()
+        } else if !events.completed {
+            "codex turn did not emit turn.completed".to_string()
+        } else {
+            format!("codex exited with code {exit_code}")
+        };
+        if resume_id.is_some() {
+            eprintln!(
+                "Codex resume failed ({reason}); see completion.json for thread identity and tool errors"
+            );
+        } else {
+            eprintln!("Codex turn failed ({reason}); see completion.json for details");
+        }
     }
     Ok(if ok {
         0
@@ -410,27 +425,36 @@ fn predecessor_thread(
         .as_deref()
         .ok_or("missing predecessor thread.started UUID")?;
     let current_errors = events.tool_errors(true);
+    let legacy_declined_errors = events.legacy_declined_tool_errors();
     let all_item_errors = events.tool_errors(false);
     let recorded_recovered = completion.get("recoveredToolErrors");
-    // Only real failures (e.g. declined items) need review. Receipts written
-    // before recovered tool errors were forgiven listed every failed item and
-    // carry no recoveredToolErrors; Board may explicitly review those too.
-    // Require the entire list in order against the event evidence.
+    // Receipts written before recovered failed/declined tool errors were
+    // forgiven listed failed or declined items in `toolErrors`. Board may
+    // explicitly review those legacy receipts too; require the entire list in
+    // order against the event evidence.
     let matches_receipt = |errors: &[&str]| completion["toolErrors"] == json!(errors);
+    let is_legacy_declined_receipt = reviewed_failure
+        && !legacy_declined_errors.is_empty()
+        && matches_receipt(&legacy_declined_errors)
+        && recorded_recovered
+            .is_some_and(|recorded| *recorded == json!(events.legacy_failed_recovered_errors()));
     let receipt_agrees = if reviewed_failure {
         (!current_errors.is_empty() && matches_receipt(&current_errors))
+            || is_legacy_declined_receipt
             || (recorded_recovered.is_none()
                 && !all_item_errors.is_empty()
                 && matches_receipt(&all_item_errors))
     } else {
         current_errors.is_empty() && matches_receipt(&current_errors)
     };
+    let recovered_agrees = is_legacy_declined_receipt
+        || recorded_recovered
+            .is_none_or(|recorded| *recorded == json!(events.recovered_tool_errors(true)));
     if completion["threadId"] != id
         || !events.completed
         || events.turn_failed
         || !receipt_agrees
-        || recorded_recovered
-            .is_some_and(|recorded| *recorded != json!(events.recovered_tool_errors(true)))
+        || !recovered_agrees
         || (!intent["resumedThreadId"].is_null() && intent["resumedThreadId"] != id)
     {
         return Err("predecessor completion and event evidence disagree".into());
@@ -603,7 +627,8 @@ struct Events {
 
 impl Events {
     // A turn that exits 0, writes its reply and completes without turn.failed
-    // recovered from its failed tool items; only declined items still count.
+    // recovered from its failed or declined tool items (e.g. non-fatal sandbox
+    // or temp-cleanup rejections that the model worked around before completing).
     fn recovered(&self, successful_process_and_reply: bool) -> bool {
         successful_process_and_reply && self.completed && !self.turn_failed
     }
@@ -612,7 +637,10 @@ impl Events {
         let recovered = self.recovered(successful_process_and_reply);
         self.failures
             .iter()
-            .filter(|failure| !(recovered && failure.kind == FailureKind::Failed))
+            .filter(|failure| {
+                !(recovered
+                    && matches!(failure.kind, FailureKind::Failed | FailureKind::Declined))
+            })
             .map(|failure| failure.detail.as_str())
             .collect()
     }
@@ -621,6 +649,24 @@ impl Events {
         if !self.recovered(successful_process_and_reply) {
             return Vec::new();
         }
+        self.failures
+            .iter()
+            .filter(|failure| matches!(failure.kind, FailureKind::Failed | FailureKind::Declined))
+            .map(|failure| &failure.diagnostic)
+            .collect()
+    }
+
+    // Legacy v0.9.2 compatibility for `--reviewed-tool-failure` on receipts
+    // written before declined items were treated as recovered on completed turns.
+    fn legacy_declined_tool_errors(&self) -> Vec<&str> {
+        self.failures
+            .iter()
+            .filter(|failure| matches!(failure.kind, FailureKind::Declined | FailureKind::Turn))
+            .map(|failure| failure.detail.as_str())
+            .collect()
+    }
+
+    fn legacy_failed_recovered_errors(&self) -> Vec<&Value> {
         self.failures
             .iter()
             .filter(|failure| failure.kind == FailureKind::Failed)
@@ -1142,13 +1188,13 @@ mod classifier_tests {
     }
 
     #[test]
-    fn completed_turns_forgive_failed_items_but_not_declined_or_turn_failures() {
+    fn completed_turns_forgive_recovered_failed_and_declined_items_but_not_turn_failures() {
         let failed = json!({"type":"item.completed","item":{"type":"command_execution",
             "command":"diff -u a b","exit_code":1,"status":"failed","aggregated_output":"-a\n+b"}});
         let mcp = json!({"type":"item.completed","item":{"type":"mcp_tool_call",
             "server":"desktop","tool":"browser_click","status":"failed","error":{"message":"stale ref"}}});
         let declined = json!({"type":"item.completed","item":{"type":"command_execution",
-            "command":"rm -rf /","status":"declined"}});
+            "command":"del %TEMP%\\probe.tmp","status":"declined"}});
         let done = json!({"type":"turn.completed"});
 
         let clean = events(&[failed.clone(), mcp.clone(), done.clone()]);
@@ -1163,14 +1209,36 @@ mod classifier_tests {
         assert_eq!(clean.tool_errors(false).len(), 2);
         assert!(clean.recovered_tool_errors(false).is_empty());
 
-        let policy = events(&[failed.clone(), declined, done]);
-        assert_eq!(policy.tool_errors(true), ["item declined: command_execution"]);
-        assert_eq!(policy.recovered_tool_errors(true).len(), 1);
+        // A completed exit-0 turn with a non-fatal declined item succeeds and records it in recoveredToolErrors.
+        let policy = events(&[failed.clone(), declined.clone(), done]);
+        assert!(policy.tool_errors(true).is_empty());
+        let policy_recovered = policy.recovered_tool_errors(true);
+        assert_eq!(policy_recovered.len(), 2);
+        assert_eq!(
+            policy_recovered[1]["detail"],
+            "item declined: command_execution"
+        );
+        // Unsuccessful turns still keep declined items as errors.
+        assert_eq!(
+            policy.tool_errors(false),
+            [
+                "item failed: command_execution",
+                "item declined: command_execution"
+            ]
+        );
 
-        let provider = events(&[failed, json!({"type":"turn.failed","message":"boom"})]);
+        let provider = events(&[
+            failed,
+            declined,
+            json!({"type":"turn.failed","message":"boom"}),
+        ]);
         assert_eq!(
             provider.tool_errors(true),
-            ["item failed: command_execution", "boom"]
+            [
+                "item failed: command_execution",
+                "item declined: command_execution",
+                "boom"
+            ]
         );
         assert!(provider.recovered_tool_errors(true).is_empty());
     }
