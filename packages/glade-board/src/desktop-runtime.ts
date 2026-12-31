@@ -20,8 +20,12 @@ import {
   type DesktopLeadSessionRegisterResult,
   type DesktopRememberStandingGrantHandlerInput,
   type RunningDesktopControlIpcServer,
+  type SupervisorDrainInput,
+  type SupervisorDrainResult,
+  type SupervisorHealthDetails,
 } from './desktop-ipc.ts'
 import { createDesktopLocalNotifier } from './desktop-notify.ts'
+import type { BoardMcpHub } from './mcp-hub.ts'
 import {
   DESKTOP_MCP_SERVER_NAME,
   startDesktopAttemptBridgeServer,
@@ -269,6 +273,13 @@ export interface DesktopRuntimeHostOptions {
     | undefined
   /** Optional RFC 0011 Plan confirmation hub served on the same `control.sock`. */
   readonly planHub?: PlanControlHub | undefined
+  /** Optional supervisor-hosted Board MCP dispatcher served on `control.sock`. */
+  readonly mcpHub?: BoardMcpHub | undefined
+  readonly supervisorVersion?: string | undefined
+  readonly onSupervisorHealth?: (() => SupervisorHealthDetails) | undefined
+  readonly onSupervisorDrain?:
+    | ((input: SupervisorDrainInput) => Promise<SupervisorDrainResult>)
+    | undefined
 }
 
 /**
@@ -308,6 +319,14 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
     | ((snapshot: DesktopPendingRequestSnapshot) => void)
     | undefined
   private readonly planHub: PlanControlHub | undefined
+  private readonly mcpHub: BoardMcpHub | undefined
+  private readonly supervisorVersion: string | undefined
+  private readonly onSupervisorHealth:
+    | (() => SupervisorHealthDetails)
+    | undefined
+  private readonly onSupervisorDrain:
+    | ((input: SupervisorDrainInput) => Promise<SupervisorDrainResult>)
+    | undefined
 
   private desktopConfig: DesktopConfig | undefined
   private doctorHealth: DoctorDesktopHealth | undefined
@@ -355,6 +374,10 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
       this.pendingRequestNotifier = undefined
     }
     this.planHub = options.planHub
+    this.mcpHub = options.mcpHub
+    this.supervisorVersion = options.supervisorVersion
+    this.onSupervisorHealth = options.onSupervisorHealth
+    this.onSupervisorDrain = options.onSupervisorDrain
   }
 
   get controlHub(): DesktopHandoffControlHub | null {
@@ -390,7 +413,12 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
       input.config.mode !== 'off' &&
       (input.doctor === undefined || input.doctor.ready)
 
-    if (!desktopEnabled && !this.planHub) {
+    if (
+      !desktopEnabled &&
+      !this.planHub &&
+      !this.mcpHub &&
+      !this.onSupervisorDrain
+    ) {
       return
     }
 
@@ -473,6 +501,10 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
       const controlServer = await startDesktopControlIpcServer({
         hub,
         planHub: this.planHub,
+        mcpHub: this.mcpHub,
+        supervisorVersion: this.supervisorVersion,
+        onSupervisorHealth: this.onSupervisorHealth,
+        onSupervisorDrain: this.onSupervisorDrain,
         rootDir: this.rootDir,
         socketPath: this.controlSocketPath,
         onRegisterLeadSession: (input) => this.registerLeadSession(input),
@@ -971,6 +1003,44 @@ export class DesktopRuntimeHost implements WorkerDesktopAttemptManager {
       }
     }
     return reaped
+  }
+
+  async waitForActiveGrantsToSettle(timeoutMs = 30_000): Promise<{
+    readonly settled: boolean
+    readonly activeGrants: number
+    readonly pendingRequests: number
+  }> {
+    const sample = () => {
+      if (!this.hub) {
+        return { activeGrants: 0, pendingRequests: 0 }
+      }
+      const inbox = this.hub.getInboxSnapshot()
+      return {
+        activeGrants: inbox.grants.length,
+        pendingRequests: inbox.requests.length,
+      }
+    }
+    const initial = sample()
+    if (initial.activeGrants === 0 && initial.pendingRequests === 0) {
+      return { settled: true, ...initial }
+    }
+    const clamped = Math.max(0, Math.floor(timeoutMs))
+    if (clamped === 0) {
+      return { settled: false, ...initial }
+    }
+    const deadline = Date.now() + clamped
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 200))
+      const cur = sample()
+      if (cur.activeGrants === 0 && cur.pendingRequests === 0) {
+        return { settled: true, ...cur }
+      }
+    }
+    const final = sample()
+    return {
+      settled: final.activeGrants === 0 && final.pendingRequests === 0,
+      ...final,
+    }
   }
 
   async close(): Promise<void> {

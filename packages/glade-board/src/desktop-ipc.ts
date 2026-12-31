@@ -64,8 +64,13 @@ import {
   type PlanToggleInput,
   type PlanToggleResult,
 } from './plan-control.ts'
+import type { BoardMcpHub, BoardMcpRpcCallInput } from './mcp-hub.ts'
+import {
+  DESKTOP_CONTROL_TOOL_DEFINITIONS,
+  STATIC_BROWSER_TOOL_DEFINITIONS,
+} from './desktop-shim.ts'
 
-const MAX_IPC_BODY_BYTES = 256 * 1024
+const MAX_IPC_BODY_BYTES = 1024 * 1024
 const MAX_RECENT_RECEIPTS = 12
 const RECENT_RECEIPT_TTL_MS = 10 * 60 * 1_000
 const VALID_CONFIRMATION_SURFACES = new Set<DesktopConfirmationSurface>([
@@ -2040,6 +2045,34 @@ export interface DesktopLeadSessionCloseResult {
   readonly closed: boolean
 }
 
+export interface SupervisorHealthDetails {
+  readonly version?: string | undefined
+  readonly draining?: boolean | undefined
+  readonly activeWorkerTasks?: number | undefined
+  readonly inFlightMcpCalls?: number | undefined
+}
+
+export interface SupervisorDrainInput {
+  readonly reason?: string | undefined
+  readonly restart?: boolean | undefined
+  readonly waitMs?: number | undefined
+}
+
+export interface SupervisorDrainResult {
+  readonly ok: true
+  readonly draining: true
+  readonly drained: boolean
+  readonly restartRequested: boolean
+  readonly pid: number
+  readonly version?: string | undefined
+  readonly remaining: {
+    readonly workers: number
+    readonly mcpCalls: number
+    readonly activeGrants: number
+    readonly pendingRequests: number
+  }
+}
+
 export interface RunningDesktopControlIpcServer {
   readonly socketPath: string
   close(): Promise<void>
@@ -2048,6 +2081,12 @@ export interface RunningDesktopControlIpcServer {
 export async function startDesktopControlIpcServer(options: {
   readonly hub: DesktopHandoffControlHub
   readonly planHub?: PlanControlHub | undefined
+  readonly mcpHub?: BoardMcpHub | undefined
+  readonly supervisorVersion?: string | undefined
+  readonly onSupervisorHealth?: (() => SupervisorHealthDetails) | undefined
+  readonly onSupervisorDrain?:
+    | ((input: SupervisorDrainInput) => Promise<SupervisorDrainResult>)
+    | undefined
   readonly rootDir?: string | undefined
   readonly socketPath?: string | undefined
   readonly onRegisterLeadSession?:
@@ -2094,12 +2133,166 @@ export async function startDesktopControlIpcServer(options: {
 
       if (req.method === 'GET' && url.pathname === '/v1/health') {
         const inbox = options.hub.getInboxSnapshot()
+        const sup = options.onSupervisorHealth?.()
         sendJson(res, 200, {
           ok: true,
           pid: process.pid,
+          ...((sup?.version ?? options.supervisorVersion)
+            ? { version: sup?.version ?? options.supervisorVersion }
+            : {}),
+          draining: sup?.draining === true,
           activeGrants: inbox.grants.length,
           pendingRequests: inbox.requests.length,
+          activeWorkerTasks: sup?.activeWorkerTasks ?? 0,
+          inFlightMcpCalls:
+            sup?.inFlightMcpCalls ?? options.mcpHub?.inFlightCount ?? 0,
           plansEnabled: Boolean(options.planHub),
+          mcpEnabled: Boolean(options.mcpHub),
+        })
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/supervisor/drain') {
+        if (!options.onSupervisorDrain) {
+          sendJson(res, 501, {
+            error: {
+              code: 'drain_unavailable',
+              message:
+                'Cooperative supervisor drain is not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const rawBody = (await readJsonBody(
+          req,
+        )) as Partial<SupervisorDrainInput>
+        const result = await options.onSupervisorDrain({
+          ...(typeof rawBody.reason === 'string' && rawBody.reason.trim()
+            ? { reason: rawBody.reason.trim().slice(0, 120) }
+            : {}),
+          ...(typeof rawBody.restart === 'boolean'
+            ? { restart: rawBody.restart }
+            : {}),
+          ...(typeof rawBody.waitMs === 'number' &&
+          Number.isFinite(rawBody.waitMs)
+            ? { waitMs: rawBody.waitMs }
+            : {}),
+        })
+        sendJson(res, 200, result)
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/v1/mcp/tools') {
+        if (!options.mcpHub) {
+          sendJson(res, 501, {
+            error: {
+              code: 'mcp_unavailable',
+              message:
+                'Supervisor-hosted Board MCP routes are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const fencedParam = url.searchParams.get('fenced')
+        const fenced = fencedParam === '1' || fencedParam === 'true'
+        sendJson(res, 200, options.mcpHub.listTools({ fenced }))
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/mcp/call') {
+        if (!options.mcpHub) {
+          sendJson(res, 501, {
+            error: {
+              code: 'mcp_unavailable',
+              message:
+                'Supervisor-hosted Board MCP routes are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const rawBody = (await readJsonBody(
+          req,
+        )) as Partial<BoardMcpRpcCallInput>
+        const connectionId =
+          typeof rawBody.connectionId === 'string'
+            ? rawBody.connectionId.trim()
+            : ''
+        const name = typeof rawBody.name === 'string' ? rawBody.name.trim() : ''
+        if (!connectionId || !name) {
+          throw new DesktopControlIpcError(
+            400,
+            'invalid_mcp_call',
+            'MCP call requires non-empty connectionId and name.',
+          )
+        }
+        const argsObj =
+          typeof rawBody.arguments === 'object' &&
+          rawBody.arguments !== null &&
+          !Array.isArray(rawBody.arguments)
+            ? rawBody.arguments
+            : {}
+        const result = await options.mcpHub.callTool({
+          connectionId,
+          name,
+          arguments: argsObj,
+          fenced: rawBody.fenced === true,
+          ...(typeof rawBody.clientPid === 'number' &&
+          Number.isInteger(rawBody.clientPid) &&
+          rawBody.clientPid > 0
+            ? { clientPid: rawBody.clientPid }
+            : {}),
+          ...(typeof rawBody.originHost === 'string' &&
+          rawBody.originHost.trim()
+            ? { originHost: rawBody.originHost.trim() }
+            : {}),
+          ...(typeof rawBody.originSessionId === 'string' &&
+          rawBody.originSessionId.trim()
+            ? { originSessionId: rawBody.originSessionId.trim() }
+            : {}),
+          ...(typeof rawBody.originLabel === 'string' &&
+          rawBody.originLabel.trim()
+            ? { originLabel: rawBody.originLabel.trim() }
+            : {}),
+          ...(typeof rawBody.cwd === 'string' && rawBody.cwd.trim()
+            ? { cwd: rawBody.cwd.trim() }
+            : {}),
+        })
+        sendJson(res, 200, result)
+        return
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/mcp/close') {
+        if (!options.mcpHub) {
+          sendJson(res, 501, {
+            error: {
+              code: 'mcp_unavailable',
+              message:
+                'Supervisor-hosted Board MCP routes are not enabled on this control server.',
+            },
+          })
+          return
+        }
+        const rawBody = (await readJsonBody(req)) as {
+          readonly connectionId?: string | undefined
+        }
+        const connectionId =
+          typeof rawBody.connectionId === 'string'
+            ? rawBody.connectionId.trim()
+            : ''
+        const closed = connectionId
+          ? options.mcpHub.closeConnection(connectionId)
+          : false
+        sendJson(res, 200, { ok: true, closed })
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/v1/desktop/tools') {
+        sendJson(res, 200, {
+          version: options.supervisorVersion ?? '0.0.0',
+          tools: [
+            ...STATIC_BROWSER_TOOL_DEFINITIONS,
+            ...DESKTOP_CONTROL_TOOL_DEFINITIONS,
+          ],
         })
         return
       }
@@ -2420,10 +2613,19 @@ export interface DesktopControlIpcClient {
   health(): Promise<{
     readonly ok: boolean
     readonly pid: number
+    readonly version?: string | undefined
+    readonly draining?: boolean | undefined
     readonly activeGrants: number
     readonly pendingRequests: number
+    readonly activeWorkerTasks?: number | undefined
+    readonly inFlightMcpCalls?: number | undefined
     readonly plansEnabled?: boolean | undefined
+    readonly mcpEnabled?: boolean | undefined
   }>
+  drainSupervisor(
+    input?: SupervisorDrainInput,
+    options?: { readonly timeoutMs?: number | undefined },
+  ): Promise<SupervisorDrainResult>
   getInbox(): Promise<DesktopHandoffInboxSnapshot>
   submitDecision(
     input: DesktopLocalDecisionInput,
@@ -2572,6 +2774,16 @@ export function createDesktopControlIpcClient(options?: {
         '/v1/health',
         undefined,
         timeoutMs,
+      )
+    },
+    drainSupervisor(input = {}, callOpts) {
+      const waitMs = input.waitMs ?? 30_000
+      return sendIpcJsonRequest(
+        socketPath,
+        'POST',
+        '/v1/supervisor/drain',
+        input,
+        callOpts?.timeoutMs ?? Math.max(timeoutMs, waitMs + 5_000),
       )
     },
     getInbox() {

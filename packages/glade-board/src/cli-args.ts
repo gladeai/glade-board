@@ -344,9 +344,9 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
   },
   'desktop-mcp': {
     usage:
-      'desktop-mcp [--project <org/repo>] [--origin-host <host>] [--origin-session <id>] [--origin-label <text>] [--dir <home>]',
+      'desktop-mcp [--project <org/repo>] [--origin-host <host>] [--origin-session <id>] [--origin-label <text>] [--dir <home>] [--standalone]',
     summary:
-      'Run the stdio MCP server for direct interactive lead-chat browser sessions (backed by the local desktop broker)',
+      'Run the stdio MCP server for direct interactive lead-chat browser sessions (native Rust edge backed by the local supervisor)',
     options: [
       'Options:',
       '  --project <org/repo>   Project identifier for policy/persona lookup (defaults to Git origin or cwd)',
@@ -354,6 +354,7 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
       '  --origin-session <id>  Calling chat/session ID for Workbench lineage attachment',
       '  --origin-label <text>  Optional short label shown in local confirmation UIs',
       '  --dir <home>           Managed glade-board home directory override',
+      '  --standalone           Run the legacy Node stdio server instead of the native Rust edge',
       '  -h, --help             Show this help message',
     ],
     valueFlags: new Set([
@@ -366,8 +367,16 @@ const COMMAND_HELP_SPECS: Readonly<Record<CliHelpTopic, CommandHelpSpec>> = {
     showInGlobalHelp: true,
   },
   mcp: {
-    usage: 'mcp [--dir <home>] [--config <path>]',
-    summary: 'Run the stdio MCP server for Board delegation callers',
+    usage: 'mcp [--dir <home>] [--config <path>] [--standalone]',
+    summary:
+      'Run the stdio MCP server for Board delegation callers (native Rust edge backed by the local supervisor)',
+    options: [
+      'Options:',
+      '  --dir <home>      Managed glade-board home directory override',
+      '  --config <path>   Path to targets.toml',
+      '  --standalone      Run standalone in-process Node MCP server without the local supervisor',
+      '  -h, --help        Show this help message',
+    ],
     valueFlags: new Set(COMMON_CONTEXT_VALUE_FLAGS),
     showInGlobalHelp: true,
   },

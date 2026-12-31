@@ -1538,7 +1538,7 @@ export async function handleBoardMcpToolCall(
           originLabel:
             typeof args.originLabel === 'string' ? args.originLabel : undefined,
         },
-        env: process.env,
+        env,
       })
       if (!provenance.ok) {
         return {
@@ -1588,7 +1588,7 @@ export async function handleBoardMcpToolCall(
         threadId: args.threadId,
         assignmentId: args.assignmentId,
         reason: args.reason,
-        ...cancellationOrigin(args),
+        ...cancellationOrigin(args, env),
       })
     }
 
@@ -1605,7 +1605,7 @@ export async function handleBoardMcpToolCall(
         }
       }
       const consumer = resolveInspectConsumer({
-        env: process.env,
+        env,
         sessionId:
           typeof args.sessionId === 'string' ? args.sessionId : undefined,
       })
@@ -1622,7 +1622,7 @@ export async function handleBoardMcpToolCall(
     }
 
     case 'board_review': {
-      const originHost = normalizeOriginHost(process.env.GLADE_ORIGIN_HOST)
+      const originHost = normalizeOriginHost(env.GLADE_ORIGIN_HOST)
       const originLabel =
         typeof args.originLabel === 'string' && args.originLabel.trim()
           ? args.originLabel.replace(/\s+/g, ' ').trim().slice(0, 140)
@@ -1630,7 +1630,7 @@ export async function handleBoardMcpToolCall(
       const originSessionId =
         typeof args.originSessionId === 'string' && args.originSessionId.trim()
           ? args.originSessionId.trim()
-          : process.env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
+          : env.GLADE_ORIGIN_SESSION_ID?.trim() || undefined
       const transcriptTaint = options.taintTracker?.snapshot()
       return coordinator.review({
         threadId: String(args.threadId ?? ''),

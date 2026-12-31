@@ -8,8 +8,14 @@ import {
   type SessionSummary,
 } from '@gladeai/glade-board-protocol/sessions'
 import { sweepAhpReconciliation } from './ahp-reconciliation.ts'
+import {
+  DesktopControlIpcError,
+  type SupervisorDrainInput,
+  type SupervisorDrainResult,
+} from './desktop-ipc.ts'
 import { DesktopRuntimeHost } from './desktop-runtime.ts'
 import { createBoardHandleControlPoster } from './desktop-wal.ts'
+import { BoardMcpHub } from './mcp-hub.ts'
 import {
   createAgentDelegationExecutor,
   resolveWorkerWorkspace,
@@ -574,6 +580,18 @@ export async function runSupervisedWorkers(
       nonceStore: planNonceStore,
       agentExecutor: effectivePlanAgentExecutor,
     })
+  const mcpHub = new BoardMcpHub({
+    rootDir: paths.rootDir,
+    configPath: opts.configPath,
+    binaryPath: opts.binaryPath,
+    version: opts.boardVersion,
+    machineId,
+    ...(opts.sessionRegistry ? { sessionRegistry: opts.sessionRegistry } : {}),
+  })
+  let localDrainInProgress = false
+  let triggerCooperativeDrain:
+    | ((input: SupervisorDrainInput) => Promise<SupervisorDrainResult>)
+    | null = null
   const ownsDesktopHost = !opts.desktopHost
   const desktopHost =
     opts.desktopHost ??
@@ -583,6 +601,24 @@ export async function runSupervisedWorkers(
       binaryPath: opts.binaryPath,
       boardPoster: createBoardHandleControlPoster(handle),
       planHub: planControlHub,
+      mcpHub,
+      supervisorVersion: opts.boardVersion,
+      onSupervisorHealth: () => ({
+        version: opts.boardVersion,
+        draining: isShuttingDown(),
+        activeWorkerTasks: activeTasks().length,
+        inFlightMcpCalls: mcpHub.inFlightCount,
+      }),
+      onSupervisorDrain: async (input) => {
+        if (!triggerCooperativeDrain) {
+          throw new DesktopControlIpcError(
+            503,
+            'supervisor_not_ready',
+            'Supervisor drain controller is not active yet.',
+          )
+        }
+        return triggerCooperativeDrain(input)
+      },
       ...(opts.loadDesktopBroker ? { loadBroker: opts.loadDesktopBroker } : {}),
     })
 
@@ -686,7 +722,8 @@ export async function runSupervisedWorkers(
     supervisorSettled ||
     opts.signal.aborted ||
     Boolean(opts.drainSignal?.aborted) ||
-    pendingFleetUpdate !== null
+    pendingFleetUpdate !== null ||
+    localDrainInProgress
 
   const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
     await publishWorkerPresence(raw, {
@@ -1811,6 +1848,7 @@ export async function runSupervisedWorkers(
       if (ownsDesktopHost) {
         await desktopHost.close().catch(() => undefined)
       }
+      mcpHub.close()
       if (ownsPlanHub) {
         planControlHub.close()
       }
@@ -2007,6 +2045,81 @@ export async function runSupervisedWorkers(
       void drainAllWorkers().then(finish)
     }
 
+    let cooperativeDrainPromise: Promise<SupervisorDrainResult> | null = null
+    triggerCooperativeDrain = async (
+      input: SupervisorDrainInput,
+    ): Promise<SupervisorDrainResult> => {
+      if (cooperativeDrainPromise) {
+        return cooperativeDrainPromise
+      }
+      localDrainInProgress = true
+      const restartRequested = input.restart !== false
+      const reason = input.reason ?? 'local_upgrade'
+      const waitMs = Math.max(
+        0,
+        Math.min(120_000, Math.floor(input.waitMs ?? 30_000)),
+      )
+      logInfo(
+        `[glade-board] cooperative supervisor drain requested (${reason}, restart=${String(restartRequested)}, waitMs=${String(waitMs)})`,
+      )
+      stopTimers()
+
+      cooperativeDrainPromise = (async (): Promise<SupervisorDrainResult> => {
+        const workersDrain = drainAllWorkers()
+        const timedWorkers =
+          waitMs > 0
+            ? Promise.race([
+                workersDrain.then(() => true),
+                new Promise<boolean>((r) => {
+                  const t = setTimeout(() => r(false), waitMs)
+                  t.unref?.()
+                }),
+              ])
+            : Promise.resolve(workerLoops.size === 0)
+        const [workersSettled, mcpSettled, desktopSettled] = await Promise.all([
+          timedWorkers,
+          mcpHub.waitForIdle(waitMs),
+          desktopHost.waitForActiveGrantsToSettle(waitMs),
+        ])
+        const remaining = {
+          workers: activeTasks().length,
+          mcpCalls: mcpHub.inFlightCount,
+          activeGrants: desktopSettled.activeGrants,
+          pendingRequests: desktopSettled.pendingRequests,
+        }
+        const drained =
+          workersSettled &&
+          mcpSettled &&
+          desktopSettled.settled &&
+          remaining.workers === 0 &&
+          remaining.mcpCalls === 0 &&
+          remaining.activeGrants === 0 &&
+          remaining.pendingRequests === 0
+
+        if (restartRequested) {
+          fleetUpdateResult = {
+            restartRequested: true,
+          }
+        }
+        const exitTimer = setTimeout(() => {
+          finish()
+        }, 75)
+        exitTimer.unref?.()
+
+        return {
+          ok: true,
+          draining: true,
+          drained,
+          restartRequested,
+          pid: process.pid,
+          ...(opts.boardVersion ? { version: opts.boardVersion } : {}),
+          remaining,
+        }
+      })()
+
+      return cooperativeDrainPromise
+    }
+
     let fleetPollInFlight = false
     const checkFleetUpdates = async () => {
       if (opts.disableFleetUpdate || fleetPollInFlight || isShuttingDown())
@@ -2123,6 +2236,7 @@ export async function runSupervisedWorkers(
   if (ownsDesktopHost) {
     await desktopHost.close().catch(() => undefined)
   }
+  mcpHub.close()
   if (ownsPlanHub) {
     planControlHub.close()
   }

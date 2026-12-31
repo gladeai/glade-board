@@ -343,6 +343,7 @@ async function main(): Promise<void> {
       const restarted = await restartBoardService({
         rootDir: rootDirArg,
         launcherPath: paths.launcherPath,
+        workerBin: finalBin,
       }).catch((err: unknown) => ({
         restarted: false,
         migrated: false,

@@ -34,8 +34,10 @@ export interface CancelResult {
   readonly reason: string
 }
 
-export function cancellationOrigin(args: Record<string, unknown> = {}) {
-  const env = process.env
+export function cancellationOrigin(
+  args: Record<string, unknown> = {},
+  env: Readonly<Record<string, string | undefined>> = process.env,
+) {
   const originHost =
     env.GLADE_ORIGIN_HOST ??
     (typeof args.originHost === 'string' ? args.originHost : '')
