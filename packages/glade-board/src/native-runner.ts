@@ -152,6 +152,51 @@ export async function runNativeProviderTurn(opts: {
     }
   }
   if (res.code !== 0) {
+    let errorDetail = res.stderr.trim() || res.stdout.trim()
+    if (!errorDetail) {
+      const completionRaw = await readTextIfExists(
+        join(subRunDir, 'completion.json'),
+      )
+      if (completionRaw) {
+        try {
+          const parsed = JSON.parse(completionRaw) as {
+            readonly toolErrors?: unknown
+            readonly failures?: unknown
+          }
+          if (
+            Array.isArray(parsed.toolErrors) &&
+            parsed.toolErrors.length > 0
+          ) {
+            errorDetail = parsed.toolErrors
+              .filter((e): e is string => typeof e === 'string' && e.length > 0)
+              .join('; ')
+          } else if (
+            Array.isArray(parsed.failures) &&
+            parsed.failures.length > 0
+          ) {
+            errorDetail = parsed.failures
+              .map((f) => {
+                if (typeof f === 'string') return f
+                if (f && typeof f === 'object') {
+                  const rec = f as {
+                    readonly code?: unknown
+                    readonly detail?: unknown
+                  }
+                  const parts = [rec.code, rec.detail].filter(
+                    (p): p is string => typeof p === 'string' && p.length > 0,
+                  )
+                  return parts.join(': ')
+                }
+                return ''
+              })
+              .filter((s) => s.length > 0)
+              .join('; ')
+          }
+        } catch {
+          // Ignore malformed completion.json and fall back to exit code.
+        }
+      }
+    }
     return {
       kind: 'terminal',
       outcome: 'failed',
@@ -160,7 +205,9 @@ export async function runNativeProviderTurn(opts: {
         finalText ??
         `glade-worker ${target.backend} exited with code ${String(res.code)}.`,
       conversationRef: opaqueRunRef,
-      error: res.stderr.trim() || res.stdout.trim(),
+      error:
+        errorDetail ||
+        `glade-worker ${target.backend} exited with code ${String(res.code)}.`,
     }
   }
   return {

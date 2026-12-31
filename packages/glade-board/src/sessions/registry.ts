@@ -84,6 +84,8 @@ export const DEFAULT_SESSION_PRESENCE_TTL_MS = 5 * 60_000
 export const DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS = 15_000
 export const SESSION_PRESENCE_READ_LIMIT = 200
 export const DEFAULT_SESSION_RPC_TIMEOUT_MS = 10_000
+export const DEFAULT_SESSION_SEARCH_RPC_TIMEOUT_MS = 25_000
+export const DEFAULT_REMOTE_SEARCH_DEADLINE_MS = 15_000
 export const DEFAULT_AGENT_READ_RATE_LIMIT = 20
 export const DEFAULT_AGENT_READ_RATE_WINDOW_MS = 60_000
 const MAX_INLINE_PAGE_BYTES = 6 * 1024
@@ -2026,6 +2028,7 @@ export async function publishMachineSessionPresence(
 
 export interface BoardSessionBridgeOptions {
   readonly rpcTimeoutMs?: number | undefined
+  readonly searchRpcTimeoutMs?: number | undefined
   readonly pollIntervalMs?: number | undefined
   /**
    * When set (e.g. `'session-reader'` for `glade-board mcp`), posts RPC
@@ -2042,10 +2045,60 @@ export function createBoardSessionBridge(
   options: BoardSessionBridgeOptions = {},
 ): RemoteSessionBridge {
   const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_SESSION_RPC_TIMEOUT_MS
+  const searchRpcTimeoutMs =
+    options.searchRpcTimeoutMs ??
+    options.rpcTimeoutMs ??
+    DEFAULT_SESSION_SEARCH_RPC_TIMEOUT_MS
   const pollIntervalMs = options.pollIntervalMs ?? 350
   const requestProfile = options.requestProfile
   const isAgentReader = Boolean(requestProfile)
   const requestedBy = options.requestedBy
+
+  async function checkRemotePeerOnline(
+    targetMachineId: string,
+  ): Promise<
+    | { readonly online: true; readonly ageMs: number }
+    | { readonly online: false }
+  > {
+    try {
+      const nowMs = Date.now()
+      const messages = await readOwnerChannelRecords(
+        raw,
+        SESSIONS_PRESENCE_CHANNEL,
+        { limit: SESSION_PRESENCE_READ_LIMIT },
+      )
+      let newest: {
+        readonly createdMs: number
+        readonly ttlMs: number
+      } | null = null
+      for (const msg of messages) {
+        const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
+        if (createdMs === null) continue
+        const data =
+          extractValidatedBlockData(
+            msg,
+            'glade.sessions',
+            gladeSessionsV2FrameSchema,
+            2,
+          ) ??
+          extractValidatedBlockData(
+            msg,
+            'glade.sessions',
+            gladeSessionsFrameSchema,
+          )
+        if (!data || data.machineId !== targetMachineId) continue
+        if (!newest || createdMs > newest.createdMs) {
+          newest = { createdMs, ttlMs: data.ttlMs }
+        }
+      }
+      if (newest && nowMs - newest.createdMs <= newest.ttlMs) {
+        return { online: true, ageMs: Math.max(0, nowMs - newest.createdMs) }
+      }
+    } catch {
+      // Best-effort presence check; fall back to offline classification.
+    }
+    return { online: false }
+  }
 
   async function sendRemoteInspectRpc(
     targetMachineId: string,
@@ -2058,6 +2111,8 @@ export function createBoardSessionBridge(
         readonly message?: string | undefined
       }
   > {
+    const effectiveTimeoutMs =
+      op.kind === 'search' ? searchRpcTimeoutMs : rpcTimeoutMs
     const requestId = `ireq-${randomUUID().slice(0, 12)}`
     const reqPayload: GladeSessionInspectRequestV1 = {
       requestId,
@@ -2112,7 +2167,7 @@ export function createBoardSessionBridge(
       }
     }
 
-    const deadline = Date.now() + rpcTimeoutMs
+    const deadline = Date.now() + effectiveTimeoutMs
     while (Date.now() < deadline) {
       const replies = await readOwnerThreadReplies(raw, threadId, {
         limit: 20,
@@ -2195,10 +2250,20 @@ export function createBoardSessionBridge(
       await new Promise((r) => setTimeout(r, pollIntervalMs))
     }
 
+    const presence = await checkRemotePeerOnline(targetMachineId)
+    const timeoutSec = Math.max(1, Math.round(effectiveTimeoutMs / 1000))
+    if (presence.online) {
+      const ageSec = Math.round(presence.ageMs / 1000)
+      return {
+        status: 'error',
+        code: 'timeout',
+        message: `Remote machine ${targetMachineId} is online (last presence ${String(ageSec)}s ago) but did not reply to session ${op.kind} within ${String(timeoutSec)}s (possible slow scan or Board rate limit).`,
+      }
+    }
     return {
       status: 'offline',
       code: 'offline',
-      message: `Remote machine ${targetMachineId} did not respond within ${Math.round(rpcTimeoutMs / 1000)}s.`,
+      message: `Remote machine ${targetMachineId} appears offline (no active session presence) and did not respond within ${String(timeoutSec)}s.`,
     }
   }
 
@@ -2379,9 +2444,18 @@ export function createBoardSessionBridge(
         await new Promise((r) => setTimeout(r, pollIntervalMs))
       }
 
+      const presence = await checkRemotePeerOnline(ref.machineId)
+      const timeoutSec = Math.max(1, Math.round(rpcTimeoutMs / 1000))
+      if (presence.online) {
+        const ageSec = Math.round(presence.ageMs / 1000)
+        return {
+          status: 'error',
+          reason: `timeout: Remote machine ${ref.machineId} is online (last presence ${String(ageSec)}s ago) but did not reply within ${String(timeoutSec)}s.`,
+        }
+      }
       return {
         status: 'offline',
-        reason: `Remote machine ${ref.machineId} did not respond within ${Math.round(rpcTimeoutMs / 1000)}s.`,
+        reason: `Remote machine ${ref.machineId} did not respond within ${String(timeoutSec)}s.`,
       }
     },
 
@@ -2579,6 +2653,18 @@ export function createBoardSessionBridge(
   }
 }
 
+export interface SessionRpcLogEvent {
+  readonly requestId: string
+  readonly op: 'transcript' | SessionInspectOpV1['kind']
+  readonly caller: 'owner' | 'agent'
+  readonly host?: string | undefined
+  readonly status: 'ok' | 'not_found' | 'refused' | 'error' | 'skipped_stale'
+  readonly errorCode?: string | undefined
+  readonly delivery: 'inline' | 'attachment' | 'none'
+  readonly truncated?: boolean | undefined
+  readonly durationMs: number
+}
+
 export interface ServeSessionRpcOptions {
   readonly machineId: string
   readonly share: SessionShareMode
@@ -2588,6 +2674,10 @@ export interface ServeSessionRpcOptions {
   readonly agentReadRateLimit?: number | undefined
   /** Sliding window duration in ms for `session-reader` rate limiting (default 60s). */
   readonly agentReadRateWindowMs?: number | undefined
+  /** Responder-side deadline for remote `search` ops so partial hits return before caller timeout. */
+  readonly searchDeadlineMs?: number | undefined
+  /** Structured responder RPC log sink (receives safe metadata only; never query text or prose). */
+  readonly onRpcEvent?: ((event: SessionRpcLogEvent) => void) | undefined
   readonly registry: SessionRegistry
   readonly answeredRequestIds: Set<string>
   readonly nowMs?: number | undefined
@@ -2661,10 +2751,21 @@ export async function handlePendingSessionRpcRequests(
       if (req.targetMachineId !== opts.machineId) continue
       if (opts.answeredRequestIds.has(req.requestId)) continue
 
+      const caller = kind === 'profile' ? 'agent' : 'owner'
       const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
       if (createdMs === null || nowMs - createdMs > MAX_RPC_REQUEST_AGE_MS) {
+        opts.onRpcEvent?.({
+          requestId: req.requestId,
+          op: 'transcript',
+          caller,
+          host: req.host,
+          status: 'skipped_stale',
+          delivery: 'none',
+          durationMs: 0,
+        })
         continue
       }
+      const startedAtMs = Date.now()
 
       // Board-backed idempotency: skip if this machine already replied on the thread
       // (protects against duplicate uploads after a supervisor restart).
@@ -2840,6 +2941,21 @@ export async function handlePendingSessionRpcRequests(
         noSync: true,
         ...(replyAttachments ? { attachments: [...replyAttachments] } : {}),
       })
+      opts.onRpcEvent?.({
+        requestId: req.requestId,
+        op: 'transcript',
+        caller,
+        host: req.host,
+        status: replyPayload.status,
+        ...(replyPayload.error ? { errorCode: replyPayload.error } : {}),
+        delivery: replyPayload.attachment
+          ? 'attachment'
+          : replyPayload.page
+            ? 'inline'
+            : 'none',
+        ...(replyPayload.truncated ? { truncated: true } : {}),
+        durationMs: Math.max(0, Date.now() - startedAtMs),
+      })
       opts.answeredRequestIds.add(req.requestId)
       answeredMap.set(req.requestId, nowMs)
       handled += 1
@@ -2854,10 +2970,22 @@ export async function handlePendingSessionRpcRequests(
     if (!inspectReq || inspectReq.targetMachineId !== opts.machineId) continue
     if (opts.answeredRequestIds.has(inspectReq.requestId)) continue
 
+    const inspectCaller = kind === 'profile' ? 'agent' : 'owner'
+    const inspectHost = 'host' in inspectReq.op ? inspectReq.op.host : undefined
     const createdMs = parseServerTimestampMs(msg.createdAt, nowMs)
     if (createdMs === null || nowMs - createdMs > MAX_RPC_REQUEST_AGE_MS) {
+      opts.onRpcEvent?.({
+        requestId: inspectReq.requestId,
+        op: inspectReq.op.kind,
+        caller: inspectCaller,
+        ...(inspectHost ? { host: inspectHost } : {}),
+        status: 'skipped_stale',
+        delivery: 'none',
+        durationMs: 0,
+      })
       continue
     }
+    const inspectStartedAtMs = Date.now()
 
     const existingReplies = await readOwnerThreadReplies(raw, msg.id, {
       limit: 10,
@@ -2935,6 +3063,8 @@ export async function handlePendingSessionRpcRequests(
             limit: op.limit,
             maxAgeHours: op.maxAgeHours,
             maxChars: op.maxChars,
+            deadlineMs:
+              opts.searchDeadlineMs ?? DEFAULT_REMOTE_SEARCH_DEADLINE_MS,
           })
         }
       } else if (!opts.registry.inspectSession) {
@@ -3083,6 +3213,21 @@ export async function handlePendingSessionRpcRequests(
       await ensureSessionBoardSchema(raw, GLADE_SESSION_INSPECT_RESPONSE_SCHEMA)
       await postReply()
     }
+    opts.onRpcEvent?.({
+      requestId: inspectReq.requestId,
+      op: inspectReq.op.kind,
+      caller: inspectCaller,
+      ...(inspectHost ? { host: inspectHost } : {}),
+      status: replyPayload.status,
+      ...(replyPayload.error ? { errorCode: replyPayload.error } : {}),
+      delivery: replyPayload.attachment
+        ? 'attachment'
+        : replyPayload.result
+          ? 'inline'
+          : 'none',
+      ...(replyPayload.truncated ? { truncated: true } : {}),
+      durationMs: Math.max(0, Date.now() - inspectStartedAtMs),
+    })
     opts.answeredRequestIds.add(inspectReq.requestId)
     answeredMap.set(inspectReq.requestId, nowMs)
     handled += 1

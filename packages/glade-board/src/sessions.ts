@@ -2,9 +2,11 @@ export * from '@gladeai/glade-board-protocol/sessions'
 export {
   createBoardSessionBridge,
   createSessionRegistry,
+  DEFAULT_REMOTE_SEARCH_DEADLINE_MS,
   DEFAULT_SESSION_PRESENCE_MIN_PUBLISH_INTERVAL_MS,
   DEFAULT_SESSION_PRESENCE_TTL_MS,
   DEFAULT_SESSION_RPC_TIMEOUT_MS,
+  DEFAULT_SESSION_SEARCH_RPC_TIMEOUT_MS,
   handlePendingSessionRpcRequests,
   publishMachineSessionPresence,
   publishSessionPresenceTombstone,
@@ -20,6 +22,7 @@ export {
   type LocalSessionsWorkerOptions,
   type RemoteSessionBridge,
   type ServeSessionRpcOptions,
+  type SessionRpcLogEvent,
   type SessionWatchEvent,
   type WatchSessionsOptions,
 } from './sessions/registry.ts'

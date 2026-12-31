@@ -7,7 +7,9 @@ import {
   claimedNativeCancelReason,
   decideCancellation,
   GLADE_CANCEL_SCHEMA,
+  GLADE_CANCEL_V2_SCHEMA,
   gladeCancelV1Schema,
+  gladeCancelV2Schema,
   MAX_CANCEL_REASON,
   nativeCancelReason,
   readCollaborationThread,
@@ -32,8 +34,10 @@ export interface CancelResult {
   readonly reason: string
 }
 
-export function cancellationOrigin(args: Record<string, unknown> = {}) {
-  const env = process.env
+export function cancellationOrigin(
+  args: Record<string, unknown> = {},
+  env: Readonly<Record<string, string | undefined>> = process.env,
+) {
   const originHost =
     env.GLADE_ORIGIN_HOST ??
     (typeof args.originHost === 'string' ? args.originHost : '')
@@ -193,8 +197,8 @@ export async function cancelRound(
         }
         const posted = await board.reply(threadId, {
           text: board.block(
-            GLADE_CANCEL_SCHEMA,
-            await parseSchema(gladeCancelV1Schema, frame),
+            GLADE_CANCEL_V2_SCHEMA,
+            await parseSchema(gladeCancelV2Schema, frame),
           ),
           noSync: true,
           idempotencyKey: `${threadId}:${assignmentId}:cancel`,

@@ -61,8 +61,9 @@ interface WorkerSyncRegistrationJson extends SyncBoardServiceRegistrationResult 
 async function runWorkerServiceJson<T>(
   args: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
+  explicitBin?: string | undefined,
 ): Promise<T> {
-  const bin = await resolveGladeWorkerBinary({ env })
+  const bin = await resolveGladeWorkerBinary({ env, explicitPath: explicitBin })
   const res = await runSubprocess(bin, ['service', ...args, '--json'], { env })
   if (res.code !== 0) {
     const detail = res.stderr.trim() || res.stdout.trim()
@@ -236,6 +237,9 @@ export async function restartBoardService(
     readonly rootDir?: string | undefined
     readonly configPath?: string | undefined
     readonly launcherPath?: string | undefined
+    readonly workerBin?: string | undefined
+    readonly force?: boolean | undefined
+    readonly drainTimeoutMs?: number | undefined
     readonly platform?: NodeJS.Platform | undefined
     readonly runPowerShell?: ((script: string) => Promise<string>) | undefined
   } = {},
@@ -245,6 +249,13 @@ export async function restartBoardService(
   if (opts.rootDir) args.push('--dir', resolve(opts.rootDir))
   if (opts.configPath) args.push('--config', resolve(opts.configPath))
   if (opts.launcherPath) args.push('--launcher', resolve(opts.launcherPath))
+  if (opts.force) args.push('--force')
+  if (opts.drainTimeoutMs !== undefined) {
+    args.push(
+      '--drain-timeout-ms',
+      String(Math.max(0, Math.floor(opts.drainTimeoutMs))),
+    )
+  }
 
   if (platform === 'win32' && opts.runPowerShell) {
     const res = await runWorkerServiceJson<WorkerRestartJson>([
@@ -283,7 +294,11 @@ export async function restartBoardService(
     }
   }
 
-  const res = await runWorkerServiceJson<WorkerRestartJson>(args)
+  const res = await runWorkerServiceJson<WorkerRestartJson>(
+    args,
+    process.env,
+    opts.workerBin,
+  )
   return {
     restarted: res.restarted,
     migrated: res.migrated,

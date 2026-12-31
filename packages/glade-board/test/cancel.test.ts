@@ -19,6 +19,7 @@ import {
   loadResourceManifest,
   registerProvisionalResource,
 } from '../src/resources.ts'
+import { listBoardThreads } from '../src/threads.ts'
 import { runWorkerTask, type DelegationExecutor } from '../src/worker.ts'
 import { httpBoard } from './http-board.ts'
 
@@ -534,4 +535,92 @@ test('RFC 0009 Slice 5: runWorkerTask stops detached AHP owner on task_canceled 
   })
   assert.equal(drainOutcome.status, 'lease_lost')
   assert.equal(existsSync(markerPath), false)
+})
+
+test('canceling a claimed task succeeds via glade.cancel@2 on a Board with an immutable legacy glade.cancel@1 schema', async (t) => {
+  // Simulate a pre-RFC-0009 hosted Board where immutable glade.cancel@1 only
+  // allows previousState: 'ready' | 'blocked'.
+  const { assign, handle, client } = await httpBoard(
+    t,
+    undefined,
+    async (raw) => {
+      await raw.createSchema({
+        name: 'glade.cancel',
+        version: 1,
+        description: 'Legacy glade.cancel@1 restricting previousState',
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'assignmentId',
+            'reason',
+            'requestedAt',
+            'coordinator',
+            'previousState',
+          ],
+          properties: {
+            assignmentId: { type: 'string', minLength: 1 },
+            reason: { type: 'string', minLength: 1, maxLength: 500 },
+            requestedAt: { type: 'string', minLength: 1 },
+            coordinator: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['host', 'sessionId'],
+              properties: {
+                host: { type: 'string', minLength: 1 },
+                sessionId: { type: 'string', minLength: 1 },
+              },
+            },
+            previousState: { type: 'string', enum: ['ready', 'blocked'] },
+            previousBlockKind: {
+              type: 'string',
+              enum: [
+                'missing_workspace',
+                'needs_reconciliation',
+                'awaiting_review',
+              ],
+            },
+            verdictMessageId: { type: 'string', minLength: 1 },
+            attemptId: { type: 'string', minLength: 1 },
+          },
+        },
+      })
+    },
+  )
+
+  const { id: claimedId, by } = await assign('legacy-claimed-1', origin)
+  const { held } = await handle.as('worker').tasks.claim(claimedId)
+
+  const canceled = await cancelRound(handle, by, {
+    ...input,
+    threadId: claimedId,
+    assignmentId: 'legacy-claimed-1',
+    reason: 'Rate-limited worker crashed',
+  })
+  assert.equal(canceled.status, 'canceled')
+  await assert.rejects(held.renew())
+
+  const view = await coordinator.inspect(claimedId)
+  assert.equal(view.taskState?.state, 'canceled')
+  assert.equal(view.disposition, 'canceled_by_coordinator')
+  assert.equal(view.cancellations.length, 1)
+  assert.equal(view.cancellations[0]?.data.previousState, 'claimed')
+
+  const { message: root, replies } = await client.thread(claimedId)
+  const cancelReply = replies.find((r) =>
+    r.blocks?.some((b) => b.schema === 'glade.cancel'),
+  )
+  assert.equal(
+    cancelReply?.blocks?.find((b) => b.schema === 'glade.cancel')?.version,
+    2,
+  )
+  assert.equal(
+    delegationProjector({ root, replies })?.sections[0]?.status?.label,
+    'Canceled by coordinator',
+  )
+
+  const listed = await listBoardThreads(client, { state: 'all' })
+  const summary = listed.find((entry) => entry.threadId === claimedId)
+  assert.equal(summary?.disposition, 'canceled_by_coordinator')
+  assert.equal(summary?.cancelOrigin, 'coordinator')
 })

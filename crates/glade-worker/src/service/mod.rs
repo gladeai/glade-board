@@ -380,6 +380,8 @@ struct CommonServiceFlags {
     startup_fallback: bool,
     fallback_reason: Option<String>,
     dry_run: bool,
+    force: bool,
+    drain_timeout_ms: Option<u64>,
     json: bool,
 }
 
@@ -402,6 +404,8 @@ fn parse_common_flags(args: &[String]) -> Result<CommonServiceFlags, String> {
         startup_fallback: false,
         fallback_reason: None,
         dry_run: false,
+        force: false,
+        drain_timeout_ms: None,
         json: false,
     };
 
@@ -460,6 +464,17 @@ fn parse_common_flags(args: &[String]) -> Result<CommonServiceFlags, String> {
             "--dry-run" => {
                 flags.dry_run = true;
                 i += 1;
+            }
+            "--force" => {
+                flags.force = true;
+                i += 1;
+            }
+            "--drain-timeout-ms" => {
+                let raw = take_flag_value(args, &mut i, "--drain-timeout-ms")?;
+                flags.drain_timeout_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --drain-timeout-ms value: {raw}"))?,
+                );
             }
             "--json" => {
                 flags.json = true;
@@ -626,6 +641,98 @@ fn run_status(args: &[String]) -> Result<String, String> {
     }
 }
 
+fn try_cooperative_supervisor_drain(
+    root_dir: &Path,
+    drain_timeout_ms: u64,
+) -> Option<RestartResult> {
+    use crate::local_ipc::{resolve_control_socket_path, send_local_http_json_blocking};
+    use std::time::{Duration, Instant};
+
+    let socket_path = resolve_control_socket_path(Some(root_dir), None);
+    let health = send_local_http_json_blocking(
+        &socket_path,
+        "GET",
+        "/v1/health",
+        None,
+        None,
+        Duration::from_millis(1000),
+    )
+    .ok()?;
+    let old_pid = health.get("pid").and_then(|v| v.as_u64())?;
+
+    let drain_body = serde_json::json!({
+        "reason": "service_restart",
+        "restart": true,
+        "waitMs": drain_timeout_ms,
+    });
+    let drain_resp = send_local_http_json_blocking(
+        &socket_path,
+        "POST",
+        "/v1/supervisor/drain",
+        Some(&drain_body),
+        None,
+        Duration::from_millis(drain_timeout_ms.saturating_add(5_000)),
+    )
+    .ok()?;
+    let drained = drain_resp
+        .get("drained")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // Wait up to 15s for launchd / Windows supervisor loop to relaunch a fresh PID.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut old_exited = false;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        match send_local_http_json_blocking(
+            &socket_path,
+            "GET",
+            "/v1/health",
+            None,
+            None,
+            Duration::from_millis(750),
+        ) {
+            Ok(next) => {
+                if let Some(new_pid) = next.get("pid").and_then(|v| v.as_u64())
+                    && new_pid != old_pid
+                {
+                    let version_note = next
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .map(|v| format!(" v{v}"))
+                        .unwrap_or_default();
+                    return Some(RestartResult {
+                        restarted: true,
+                        migrated: false,
+                        detail: format!(
+                            "cooperative drain and restart (pid {old_pid} -> {new_pid}{version_note})"
+                        ),
+                        register_script: None,
+                        restart_script: None,
+                    });
+                }
+            }
+            Err(_) => {
+                old_exited = true;
+            }
+        }
+    }
+
+    if drained && old_exited {
+        return Some(RestartResult {
+            restarted: true,
+            migrated: false,
+            detail: format!(
+                "cooperative drain completed (pid {old_pid} exited; awaiting service relaunch)"
+            ),
+            register_script: None,
+            restart_script: None,
+        });
+    }
+
+    None
+}
+
 fn run_restart(args: &[String]) -> Result<String, String> {
     let flags = parse_common_flags(args)?;
     let home_dir = flags.home_dir.unwrap_or_else(user_home_dir);
@@ -638,6 +745,22 @@ fn run_restart(args: &[String]) -> Result<String, String> {
         .launcher
         .map(|l| absolutize(Path::new(&l)).to_string_lossy().to_string());
     let path_env = flags.path_env.unwrap_or_else(current_process_path);
+
+    if !flags.dry_run
+        && !flags.emit_scripts
+        && !flags.force
+        && flags.platform == ServicePlatform::current()
+    {
+        let drain_timeout_ms = flags.drain_timeout_ms.unwrap_or(30_000);
+        if let Some(result) = try_cooperative_supervisor_drain(&root_dir, drain_timeout_ms) {
+            return if flags.json {
+                serde_json::to_string(&result)
+                    .map_err(|e| format!("failed to serialize JSON: {e}"))
+            } else {
+                Ok(result.detail)
+            };
+        }
+    }
 
     let result = match flags.platform {
         ServicePlatform::Darwin => macos::restart_mac_service(&macos::MacInstallRequest {

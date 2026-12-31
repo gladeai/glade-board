@@ -1,8 +1,10 @@
 export { GrantAuditLog } from './audit.ts'
 export type { RedactedAuditEntry, RedactedAuditOutcome } from './audit.ts'
 export {
+  activateWindowsChromeWindow,
   buildChromeLaunchOptions,
   createPlaywrightDesktopBroker,
+  defaultZeroFocusStartup,
   REQUIRED_BROWSER_FEATURES,
 } from './broker.ts'
 export type { BuiltChromeLaunchOptions } from './broker.ts'

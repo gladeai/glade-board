@@ -8,8 +8,14 @@ import {
   type SessionSummary,
 } from '@gladeai/glade-board-protocol/sessions'
 import { sweepAhpReconciliation } from './ahp-reconciliation.ts'
+import {
+  DesktopControlIpcError,
+  type SupervisorDrainInput,
+  type SupervisorDrainResult,
+} from './desktop-ipc.ts'
 import { DesktopRuntimeHost } from './desktop-runtime.ts'
 import { createBoardHandleControlPoster } from './desktop-wal.ts'
+import { BoardMcpHub } from './mcp-hub.ts'
 import {
   createAgentDelegationExecutor,
   resolveWorkerWorkspace,
@@ -87,14 +93,14 @@ import {
 } from './worker.ts'
 
 export const SUPERVISOR_REPROBE_INTERVAL_MS = 120_000
-export const DOCTOR_PROBE_TIMEOUT_MS = 30_000
+export const DOCTOR_PROBE_TIMEOUT_MS = 45_000
 export const SESSION_RPC_FALLBACK_INTERVAL_MS = 60_000
 export const DEFAULT_WORKER_CONCURRENCY = 3
 export const MAX_WORKER_CONCURRENCY = 16
 export const DELEGATION_FALLBACK_POLL_MS = 15_000
 export const DELEGATION_NO_SSE_POLL_MS = 2_000
 const MISSING_WORKSPACE_COOLDOWN_MS = 15_000
-const WRONG_MACHINE_COOLDOWN_MS = 10_000
+const WRONG_MACHINE_COOLDOWN_MS = 5 * 60_000
 /**
  * Consecutive unready `glade-worker doctor` probes required before draining a
  * previously healthy active worker (except explicit `provider_unconfigured`,
@@ -111,54 +117,72 @@ interface ReadyTaskPreflight {
   readonly targetProfile?: string | undefined
 }
 
+function parseAssignmentPreflightData(raw: unknown): ReadyTaskPreflight {
+  if (typeof raw !== 'object' || raw === null) return {}
+  const data = raw as {
+    readonly project?: {
+      readonly name?: unknown
+      readonly workspace?: unknown
+      readonly workspaceMode?: unknown
+    }
+    readonly target?: {
+      readonly profile?: unknown
+      readonly constraints?: {
+        readonly machine?: unknown
+      }
+    }
+  }
+  const mode = data.project?.workspaceMode
+  return {
+    projectName:
+      typeof data.project?.name === 'string' ? data.project.name : undefined,
+    workspace:
+      typeof data.project?.workspace === 'string'
+        ? data.project.workspace
+        : undefined,
+    workspaceMode:
+      mode === 'worktree' || mode === 'none' || mode === 'required'
+        ? mode
+        : undefined,
+    machine:
+      typeof data.target?.constraints?.machine === 'string'
+        ? data.target.constraints.machine
+        : undefined,
+    targetProfile:
+      typeof data.target?.profile === 'string'
+        ? data.target.profile
+        : undefined,
+  }
+}
+
 function extractReadyTaskPreflight(msg: {
   readonly blocks?: unknown
+  readonly text?: unknown
 }): ReadyTaskPreflight {
-  if (!Array.isArray(msg.blocks)) return {}
-  for (const b of msg.blocks as readonly {
-    readonly schema?: unknown
-    readonly data?: unknown
-  }[]) {
-    if (
-      b.schema === 'glade.assignment' &&
-      typeof b.data === 'object' &&
-      b.data !== null
-    ) {
-      const data = b.data as {
-        readonly project?: {
-          readonly name?: unknown
-          readonly workspace?: unknown
-          readonly workspaceMode?: unknown
-        }
-        readonly target?: {
-          readonly profile?: unknown
-          readonly constraints?: {
-            readonly machine?: unknown
-          }
-        }
+  if (Array.isArray(msg.blocks)) {
+    for (const b of msg.blocks as readonly {
+      readonly schema?: unknown
+      readonly data?: unknown
+    }[]) {
+      if (
+        b.schema === 'glade.assignment' &&
+        typeof b.data === 'object' &&
+        b.data !== null
+      ) {
+        return parseAssignmentPreflightData(b.data)
       }
-      const mode = data.project?.workspaceMode
-      return {
-        projectName:
-          typeof data.project?.name === 'string'
-            ? data.project.name
-            : undefined,
-        workspace:
-          typeof data.project?.workspace === 'string'
-            ? data.project.workspace
-            : undefined,
-        workspaceMode:
-          mode === 'worktree' || mode === 'none' || mode === 'required'
-            ? mode
-            : undefined,
-        machine:
-          typeof data.target?.constraints?.machine === 'string'
-            ? data.target.constraints.machine
-            : undefined,
-        targetProfile:
-          typeof data.target?.profile === 'string'
-            ? data.target.profile
-            : undefined,
+    }
+  }
+  // Fallback when tasks.list() omits parsed blocks and returns only raw message text.
+  if (typeof msg.text === 'string' && msg.text.includes('glade.assignment@')) {
+    const match = msg.text.match(
+      /```json#glade\.assignment@\d+\s*\r?\n([\s\S]*?)\r?\n```/,
+    )
+    if (match?.[1]) {
+      try {
+        return parseAssignmentPreflightData(JSON.parse(match[1]))
+      } catch {
+        // Ignore malformed fenced JSON and let claim-time validation handle it.
       }
     }
   }
@@ -556,6 +580,18 @@ export async function runSupervisedWorkers(
       nonceStore: planNonceStore,
       agentExecutor: effectivePlanAgentExecutor,
     })
+  const mcpHub = new BoardMcpHub({
+    rootDir: paths.rootDir,
+    configPath: opts.configPath,
+    binaryPath: opts.binaryPath,
+    version: opts.boardVersion,
+    machineId,
+    ...(opts.sessionRegistry ? { sessionRegistry: opts.sessionRegistry } : {}),
+  })
+  let localDrainInProgress = false
+  let triggerCooperativeDrain:
+    | ((input: SupervisorDrainInput) => Promise<SupervisorDrainResult>)
+    | null = null
   const ownsDesktopHost = !opts.desktopHost
   const desktopHost =
     opts.desktopHost ??
@@ -565,6 +601,24 @@ export async function runSupervisedWorkers(
       binaryPath: opts.binaryPath,
       boardPoster: createBoardHandleControlPoster(handle),
       planHub: planControlHub,
+      mcpHub,
+      supervisorVersion: opts.boardVersion,
+      onSupervisorHealth: () => ({
+        version: opts.boardVersion,
+        draining: isShuttingDown(),
+        activeWorkerTasks: activeTasks().length,
+        inFlightMcpCalls: mcpHub.inFlightCount,
+      }),
+      onSupervisorDrain: async (input) => {
+        if (!triggerCooperativeDrain) {
+          throw new DesktopControlIpcError(
+            503,
+            'supervisor_not_ready',
+            'Supervisor drain controller is not active yet.',
+          )
+        }
+        return triggerCooperativeDrain(input)
+      },
       ...(opts.loadDesktopBroker ? { loadBroker: opts.loadDesktopBroker } : {}),
     })
 
@@ -668,7 +722,8 @@ export async function runSupervisedWorkers(
     supervisorSettled ||
     opts.signal.aborted ||
     Boolean(opts.drainSignal?.aborted) ||
-    pendingFleetUpdate !== null
+    pendingFleetUpdate !== null ||
+    localDrainInProgress
 
   const publishPresence = async (targets: readonly DoctorTargetHealth[]) => {
     await publishWorkerPresence(raw, {
@@ -802,6 +857,9 @@ export async function runSupervisedWorkers(
     void (async () => {
       let backoffMs = 1000
       const taskCooldownUntil = new Map<string, number>()
+      // Track wrong-machine skips separately so they never shorten poll waits
+      // to rush re-claiming a task pinned to another machine.
+      const wrongMachineCooldownUntil = new Map<string, number>()
       let pendingWake = false
       let wakeResolve: (() => void) | null = null
       const signalWake = () => {
@@ -864,7 +922,7 @@ export async function runSupervisedWorkers(
               `[glade-board worker:${executor.profile}] task #${taskId} -> ${outcome.status} (verdict: ${outcome.verdictMessageId ?? 'none'}${reasonSuffix})`,
             )
             if (outcome.status === 'skipped_wrong_machine') {
-              taskCooldownUntil.set(
+              wrongMachineCooldownUntil.set(
                 taskId,
                 Date.now() + WRONG_MACHINE_COOLDOWN_MS,
               )
@@ -931,6 +989,9 @@ export async function runSupervisedWorkers(
               for (const [id, until] of taskCooldownUntil) {
                 if (until <= nowMs) taskCooldownUntil.delete(id)
               }
+              for (const [id, until] of wrongMachineCooldownUntil) {
+                if (until <= nowMs) wrongMachineCooldownUntil.delete(id)
+              }
 
               const page = await polling.ready(claimCtrl.signal)
               backoffMs = 1000
@@ -954,8 +1015,16 @@ export async function runSupervisedWorkers(
                   continue
                 }
                 if (inFlightTaskIds.has(taskId)) continue
+                const nowCheck = Date.now()
                 const cooldownUntil = taskCooldownUntil.get(taskId)
-                if (cooldownUntil !== undefined && cooldownUntil > Date.now()) {
+                if (cooldownUntil !== undefined && cooldownUntil > nowCheck) {
+                  continue
+                }
+                const wrongMachineUntil = wrongMachineCooldownUntil.get(taskId)
+                if (
+                  wrongMachineUntil !== undefined &&
+                  wrongMachineUntil > nowCheck
+                ) {
                   continue
                 }
 
@@ -1598,6 +1667,17 @@ export async function runSupervisedWorkers(
           agentReads: state.sessionAgentReads,
           registry: sessionRegistry,
           answeredRequestIds: answeredSessionRequests,
+          onRpcEvent: (ev) => {
+            const hostPart = ev.host ? ` host=${ev.host}` : ''
+            const errPart = ev.errorCode ? ` (${ev.errorCode})` : ''
+            const truncPart = ev.truncated ? ' truncated=true' : ''
+            const line = `[glade-board sessions/rpc] ${ev.op} req=${ev.requestId} caller=${ev.caller}${hostPart} -> ${ev.status}${errPart} delivery=${ev.delivery}${truncPart} (${String(ev.durationMs)}ms)`
+            if (ev.status === 'error') {
+              logError(line)
+            } else {
+              logInfo(line)
+            }
+          },
         })
         loggedSessionRpcError = false
       } while (sessionRpcState.pending && canPollSessionRpc())
@@ -1768,6 +1848,7 @@ export async function runSupervisedWorkers(
       if (ownsDesktopHost) {
         await desktopHost.close().catch(() => undefined)
       }
+      mcpHub.close()
       if (ownsPlanHub) {
         planControlHub.close()
       }
@@ -1964,6 +2045,81 @@ export async function runSupervisedWorkers(
       void drainAllWorkers().then(finish)
     }
 
+    let cooperativeDrainPromise: Promise<SupervisorDrainResult> | null = null
+    triggerCooperativeDrain = async (
+      input: SupervisorDrainInput,
+    ): Promise<SupervisorDrainResult> => {
+      if (cooperativeDrainPromise) {
+        return cooperativeDrainPromise
+      }
+      localDrainInProgress = true
+      const restartRequested = input.restart !== false
+      const reason = input.reason ?? 'local_upgrade'
+      const waitMs = Math.max(
+        0,
+        Math.min(120_000, Math.floor(input.waitMs ?? 30_000)),
+      )
+      logInfo(
+        `[glade-board] cooperative supervisor drain requested (${reason}, restart=${String(restartRequested)}, waitMs=${String(waitMs)})`,
+      )
+      stopTimers()
+
+      cooperativeDrainPromise = (async (): Promise<SupervisorDrainResult> => {
+        const workersDrain = drainAllWorkers()
+        const timedWorkers =
+          waitMs > 0
+            ? Promise.race([
+                workersDrain.then(() => true),
+                new Promise<boolean>((r) => {
+                  const t = setTimeout(() => r(false), waitMs)
+                  t.unref?.()
+                }),
+              ])
+            : Promise.resolve(workerLoops.size === 0)
+        const [workersSettled, mcpSettled, desktopSettled] = await Promise.all([
+          timedWorkers,
+          mcpHub.waitForIdle(waitMs),
+          desktopHost.waitForActiveGrantsToSettle(waitMs),
+        ])
+        const remaining = {
+          workers: activeTasks().length,
+          mcpCalls: mcpHub.inFlightCount,
+          activeGrants: desktopSettled.activeGrants,
+          pendingRequests: desktopSettled.pendingRequests,
+        }
+        const drained =
+          workersSettled &&
+          mcpSettled &&
+          desktopSettled.settled &&
+          remaining.workers === 0 &&
+          remaining.mcpCalls === 0 &&
+          remaining.activeGrants === 0 &&
+          remaining.pendingRequests === 0
+
+        if (restartRequested) {
+          fleetUpdateResult = {
+            restartRequested: true,
+          }
+        }
+        const exitTimer = setTimeout(() => {
+          finish()
+        }, 75)
+        exitTimer.unref?.()
+
+        return {
+          ok: true,
+          draining: true,
+          drained,
+          restartRequested,
+          pid: process.pid,
+          ...(opts.boardVersion ? { version: opts.boardVersion } : {}),
+          remaining,
+        }
+      })()
+
+      return cooperativeDrainPromise
+    }
+
     let fleetPollInFlight = false
     const checkFleetUpdates = async () => {
       if (opts.disableFleetUpdate || fleetPollInFlight || isShuttingDown())
@@ -2080,6 +2236,7 @@ export async function runSupervisedWorkers(
   if (ownsDesktopHost) {
     await desktopHost.close().catch(() => undefined)
   }
+  mcpHub.close()
   if (ownsPlanHub) {
     planControlHub.close()
   }

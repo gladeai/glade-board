@@ -31,7 +31,9 @@ import {
   createBoardSessionBridge,
   createSessionRegistry,
   handlePendingSessionRpcRequests,
+  publishMachineSessionPresence,
   SESSIONS_RPC_CHANNEL,
+  type SessionRpcLogEvent,
 } from '../src/sessions.ts'
 
 async function startHttpBoard(ownerPrincipal = 'vercel:user:owner') {
@@ -798,6 +800,108 @@ describe('RFC 0012: Non-Linear Session Inspection & Content Search', () => {
       )
     } finally {
       rmSync(dir, { recursive: true, force: true })
+      await srv.close()
+    }
+  })
+
+  it('distinguishes online peer timeout from offline peer, forwards responder search deadlineMs, and logs responder RPC events', async () => {
+    const srv = await startHttpBoard()
+    try {
+      const bridge = createBoardSessionBridge(srv.board, {
+        rpcTimeoutMs: 120,
+        searchRpcTimeoutMs: 120,
+        pollIntervalMs: 30,
+        requestProfile: SESSION_READER_PROFILE,
+      })
+
+      // 1. No presence published -> timeout reports status: 'offline'
+      const offlineRes = await bridge.searchRemoteSessions!({
+        machineId: 'win:OfflineBox',
+        query: 'glade-board',
+      })
+      assert.equal(offlineRes.status, 'offline')
+      assert.equal(offlineRes.code, 'offline')
+
+      // 2. Fresh presence published -> timeout reports status: 'error', code: 'timeout' (not 'offline')
+      await publishMachineSessionPresence(srv.board, {
+        machineId: 'win:OnlineBox',
+        sessions: [],
+        share: 'transcripts',
+        agentReads: 'transcripts',
+        ttlMs: 300_000,
+      })
+      const timeoutRes = await bridge.searchRemoteSessions!({
+        machineId: 'win:OnlineBox',
+        query: 'glade-board',
+      })
+      assert.equal(timeoutRes.status, 'error')
+      assert.equal(timeoutRes.code, 'timeout')
+      assert.match(timeoutRes.message ?? '', /online/i)
+
+      // 3. Responder forwards searchDeadlineMs and emits structured RPC log events without query prose
+      const observedDeadlines: (number | undefined)[] = []
+      const rpcEvents: SessionRpcLogEvent[] = []
+      const stubRegistry: SessionRegistry = {
+        machineId: 'win:LogBox',
+        async listSessions() {
+          return { sessions: [], diagnostics: [] }
+        },
+        async readTranscript() {
+          return { status: 'not_found' }
+        },
+        async searchSessions(opts) {
+          observedDeadlines.push(opts.deadlineMs)
+          return {
+            status: 'ok',
+            untrusted: true,
+            truncated: false,
+            hits: [],
+          }
+        },
+      }
+      const fastBridge = createBoardSessionBridge(srv.board, {
+        rpcTimeoutMs: 2_000,
+        searchRpcTimeoutMs: 2_000,
+        pollIntervalMs: 20,
+        requestProfile: SESSION_READER_PROFILE,
+      })
+      const answered = new Set<string>()
+      let done = false
+      const poller = (async () => {
+        while (!done) {
+          await handlePendingSessionRpcRequests(srv.board, {
+            machineId: 'win:LogBox',
+            share: 'transcripts',
+            agentReads: 'transcripts',
+            searchDeadlineMs: 12_345,
+            onRpcEvent: (ev) => rpcEvents.push(ev),
+            registry: stubRegistry,
+            answeredRequestIds: answered,
+          })
+          if (!done) await new Promise((r) => setTimeout(r, 15))
+        }
+      })()
+      try {
+        const res = await fastBridge.searchRemoteSessions!({
+          machineId: 'win:LogBox',
+          query: 'super-secret-query-phrase',
+        })
+        assert.equal(res.status, 'ok')
+      } finally {
+        done = true
+        await poller
+      }
+      assert.deepEqual(observedDeadlines, [12_345])
+      assert.equal(rpcEvents.length, 1)
+      assert.equal(rpcEvents[0]!.op, 'search')
+      assert.equal(rpcEvents[0]!.caller, 'agent')
+      assert.equal(rpcEvents[0]!.status, 'ok')
+      assert.equal(rpcEvents[0]!.delivery, 'inline')
+      assert.doesNotMatch(
+        JSON.stringify(rpcEvents[0]),
+        /super-secret-query-phrase/,
+      )
+    } finally {
       await srv.close()
     }
   })

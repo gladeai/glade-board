@@ -4,7 +4,7 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 1 | 1 | 3 | 5 | 0 |
+| 2 | 2 | 1 | 3 | 5 | 0 |
 
 ## Accepted (Stage 2)
 
@@ -13,6 +13,7 @@
 ## Proposals (Stage 1)
 
 - [0012: Non-Linear Agent Session Inspection](0012-non-linear-session-inspection.md)
+- [0013: Cross-Machine Virtual Workbench](0013-cross-machine-virtual-workbench.md)
 
 ## Available (Stage 3)
 

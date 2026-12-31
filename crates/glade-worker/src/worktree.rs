@@ -34,7 +34,9 @@ const NULL_HOOKS_PATH: &str = "/dev/null";
 /// Returns `true` if `rel_path` matches a blocked secret filename pattern.
 ///
 /// Mirrors `worktree.ts`:
-/// - `/(^|\/)\.env($|\.)/i`
+/// - `/(^|\/)\.env($|\.)/i` (excluding standard non-secret templates such as
+///   `.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.schema`,
+///   and `.env.*.example`/`.sample`/`.template`)
 /// - `/(^|\/)id_(rsa|ed25519|ecdsa)$/i`
 /// - `/\.pem$/i`
 /// - `/\.p12$/i`
@@ -51,8 +53,19 @@ pub fn is_blocked_secret_path(rel_path: &str) -> bool {
     }
 
     let basename = lower.rsplit('/').next().unwrap_or(&lower);
-    if basename == ".env" || basename.starts_with(".env.") {
+    if basename == ".env" {
         return true;
+    }
+    if basename.starts_with(".env.") {
+        let is_template = matches!(
+            basename,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist" | ".env.schema"
+        ) || basename.ends_with(".example")
+            || basename.ends_with(".sample")
+            || basename.ends_with(".template");
+        if !is_template {
+            return true;
+        }
     }
     if matches!(basename, "id_rsa" | "id_ed25519" | "id_ecdsa") {
         return true;
@@ -231,6 +244,8 @@ fn hardened_git_command(disable_autocrlf: bool) -> Command {
         "core.fsmonitor=false",
         "-c",
         "core.longpaths=true",
+        "-c",
+        "commit.gpgsign=false",
     ]);
     if disable_autocrlf {
         cmd.args(["-c", "core.autocrlf=false"]);
@@ -600,6 +615,8 @@ fn seed_attempt_repository(bare_dir: &Path, worktree_dir: &Path, oid: &str) -> R
         ("core.fsmonitor", "false"),
         ("core.longpaths", "true"),
         ("core.autocrlf", "false"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
     ] {
         run_attempt_setup_git(&["-C", attempt, "config", "--local", key, value])?;
     }
@@ -2393,6 +2410,7 @@ mod tests {
             ".env",
             ".ENV",
             ".env.local",
+            ".env.example.local",
             "apps/web/.env.production",
             "apps\\web\\.env.local",
             ".ssh/id_rsa",
@@ -2414,6 +2432,13 @@ mod tests {
             "src/index.ts",
             "README.md",
             "docs/environment.md",
+            ".env.example",
+            "apps/web/.env.example",
+            "apps\\web\\.env.sample",
+            ".env.template",
+            ".env.dist",
+            ".env.schema",
+            ".env.local.example",
             "src/env.ts",
             "src/id_ed25519.pub",
             "certs/key.txt",
