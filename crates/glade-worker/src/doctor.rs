@@ -395,6 +395,68 @@ fn check_target(
     }
 }
 
+pub(crate) fn resolve_vscode_cli(requested: &str) -> Result<PathBuf, String> {
+    let path = env::var_os("PATH");
+    let dirs: Vec<_> = path
+        .as_deref()
+        .into_iter()
+        .flat_map(env::split_paths)
+        .collect();
+    let mut applications = Vec::new();
+    if cfg!(target_os = "macos") {
+        applications.push(PathBuf::from("/Applications"));
+        if let Some(home) = env::var_os("HOME") {
+            applications.push(PathBuf::from(home).join("Applications"));
+        }
+    }
+    find_vscode_cli(requested, &dirs, &applications)
+        .ok_or_else(|| format!("VS Code CLI `{requested}` not found or not executable. Install VS Code, add its CLI to PATH, or set the target's `code` to its executable path."))
+}
+
+fn find_vscode_cli(requested: &str, dirs: &[PathBuf], applications: &[PathBuf]) -> Option<PathBuf> {
+    let explicit = Path::new(requested);
+    let name = if explicit.components().count() > 1 {
+        if is_executable_file(explicit) {
+            return std::path::absolute(explicit).ok();
+        }
+        // Older macOS configurations pinned VS Code's optional shell symlink.
+        if applications.is_empty() || requested != "/usr/local/bin/code" {
+            return None;
+        }
+        "code"
+    } else {
+        requested
+    };
+    let fallback = (name == "code" && !applications.is_empty()).then_some("code-insiders");
+    for cli in std::iter::once(name).chain(fallback) {
+        for dir in dirs {
+            let candidate = dir.join(cli);
+            if is_executable_file(&candidate) {
+                return std::path::absolute(candidate).ok();
+            }
+            #[cfg(windows)]
+            for ext in ["exe", "cmd", "bat"] {
+                let candidate = candidate.with_extension(ext);
+                if is_executable_file(&candidate) {
+                    return std::path::absolute(candidate).ok();
+                }
+            }
+        }
+        let app = match cli {
+            "code" => "Visual Studio Code.app",
+            "code-insiders" => "Visual Studio Code - Insiders.app",
+            _ => continue,
+        };
+        for root in applications {
+            let candidate = root.join(app).join("Contents/Resources/app/bin").join(cli);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn check_ahp_target(
     name: &str,
     target: &LooseTarget,
@@ -423,12 +485,16 @@ fn check_ahp_target(
         if let Some(cached) = cache.get(&cache_key) {
             cached.clone()
         } else {
-            let mut cmd = Command::new(code_bin);
-            cmd.args(["agent", "ps", "--all", "--json"]);
-            if let Some(profile) = effective_user_data_dir {
-                cmd.args(["--user-data-dir", profile]);
-            }
-            let result = run_command_with_timeout(cmd, Duration::from_secs(10));
+            let result = resolve_vscode_cli(code_bin).and_then(|cli| {
+                let mut cmd = Command::new(cli);
+                cmd.args(["agent", "ps", "--all", "--json"]);
+                if let Some(profile) = effective_user_data_dir {
+                    cmd.args(["--user-data-dir", profile]);
+                }
+                run_command_with_timeout(cmd, Duration::from_secs(10)).map_err(|err| {
+                    format!("Check that `{code_bin} agent ps` runs successfully ({err}).")
+                })
+            });
             cache.insert(cache_key, result.clone());
             result
         }
@@ -448,7 +514,7 @@ fn check_ahp_target(
                 } else {
                     "vscode_cli_missing".into()
                 }),
-                remediation: Some(format!("Ensure `{code_bin}` is on PATH and VS Code is installed ({err}).")),
+                remediation: Some(err),
                 usage: None,
                 details: json!({ "code": code_bin }),
             };
@@ -2257,6 +2323,44 @@ fn format_human_report(report: &DoctorReport) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn vscode_cli_prefers_executable_path_then_application_bundles() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let bins = [dir.path().join("bin")];
+        let apps = [dir.path().join("Applications")];
+        let on_path = bins[0].join("code");
+        let stable = apps[0].join("Visual Studio Code.app/Contents/Resources/app/bin/code");
+        let insiders = apps[0]
+            .join("Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code-insiders");
+        for path in [&on_path, &stable, &insiders] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(find_vscode_cli("code", &bins, &apps), Some(on_path.clone()));
+        fs::set_permissions(&on_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(find_vscode_cli("code", &bins, &apps), Some(stable.clone()));
+        fs::remove_file(stable).unwrap();
+        assert_eq!(find_vscode_cli("code", &bins, &apps), Some(insiders));
+        assert_eq!(find_vscode_cli("custom-code", &bins, &apps), None);
+    }
+
+    #[test]
+    fn doctor_reports_missing_explicit_cli_without_spawn_error() {
+        let dir = tempdir().unwrap();
+        let target: LooseTarget = serde_json::from_value(json!({
+            "backend": "ahp", "code": dir.path().join("missing-code")
+        }))
+        .unwrap();
+        let health = check_ahp_target("editor", &target, None, &Mutex::default());
+        assert_eq!(health.reason.as_deref(), Some("vscode_cli_missing"));
+        let detail = health.remediation.unwrap();
+        assert!(detail.contains("missing-code") && detail.contains("PATH"));
+        assert!(!detail.contains("os error"));
+    }
 
     #[test]
     fn codex_doctor_catches_missing_env_key_and_missing_model_metadata() {

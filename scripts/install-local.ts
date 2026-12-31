@@ -214,7 +214,8 @@ async function main(): Promise<void> {
   const dirty =
     runCapture('git', ['status', '--porcelain'], repoRoot).length > 0
   const buildEpoch = Math.floor(Date.now() / 1000)
-  const devVersion = `${baseVersion}-dev.${shortSha}${dirty ? '.dirty' : ''}.${String(buildEpoch)}`
+  // Same-second rebuilds must get distinct trees, even at the same commit.
+  const devVersion = `${baseVersion}-dev.${shortSha}${dirty ? '.dirty' : ''}.${String(buildEpoch)}-${randomUUID().slice(0, 8)}`
 
   if (!skipBuild) {
     console.log(`==> Building TypeScript packages (pnpm build)...`)
@@ -249,11 +250,10 @@ async function main(): Promise<void> {
     await chmod(paths.rootDir, 0o700).catch(() => undefined)
   }
 
-  const stagingDir = join(
-    paths.versionsDir,
-    `.staging-${devVersion}-${randomUUID().slice(0, 8)}`,
-  )
+  // Keep staging outside the native pruner's `*-dev.*` match.
+  const stagingDir = join(paths.versionsDir, `.staging-${randomUUID()}`)
   const targetDirFinal = join(paths.versionsDir, devVersion)
+  await mkdir(stagingDir)
 
   try {
     const nodeBinaryPath = realpathSync(process.execPath)
@@ -293,9 +293,8 @@ async function main(): Promise<void> {
       )
     }
 
-    if (existsSync(targetDirFinal)) {
-      await rm(targetDirFinal, { recursive: true, force: true })
-    }
+    // Let rename fail on a populated target. Only the lease-aware native
+    // pruner may remove a previously published version.
     await rename(stagingDir, targetDirFinal)
 
     const finalBin = join(targetDirFinal, 'bin', spec.boardBin)

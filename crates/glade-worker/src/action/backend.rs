@@ -2765,7 +2765,13 @@ pub(crate) async fn verify_ahp_desktop_mcp_handshake(
 ) -> crate::desktop_mcp::HarnessVerification {
     use crate::desktop_mcp::{HarnessVerification, probe_desktop_mcp_config};
 
-    let mut command = match code_agent(code_bin, &["endpoints"], user_data_dir) {
+    let abs_code_cli = match crate::doctor::resolve_vscode_cli(code_bin) {
+        Ok(path) => path,
+        Err(detail) => return HarnessVerification::skipped("ahp", detail),
+    };
+    #[cfg(unix)]
+    let code_bin = abs_code_cli.to_string_lossy();
+    let mut command = match code_agent(&code_bin, &["endpoints"], user_data_dir) {
         Ok(cmd) => cmd,
         Err(err) => {
             return HarnessVerification::skipped(
@@ -2820,17 +2826,6 @@ pub(crate) async fn verify_ahp_desktop_mcp_handshake(
     };
     let instance_id = endpoint["instanceId"].as_str().unwrap_or("unknown");
     let profile_path = endpoints["userDataPath"].as_str().unwrap_or("/tmp");
-    let abs_code_cli = if Path::new(code_bin).is_absolute() {
-        std::path::PathBuf::from(code_bin)
-    } else {
-        std::env::var_os("PATH")
-            .and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|dir| dir.join(code_bin))
-                    .find(|cand| cand.is_file())
-            })
-            .unwrap_or_else(|| std::path::PathBuf::from("/usr/local/bin/code"))
-    };
 
     let temp = match tempfile::tempdir() {
         Ok(dir) => dir,

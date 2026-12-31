@@ -901,7 +901,18 @@ impl IncrementalParser for ClaudeCodeParser {
     }
 }
 
+// `claude -p` records sdk-cli even in default permission mode. Older logs
+// without entrypoint metadata should stay visible to interactive callers.
+fn claude_non_interactive(entry: &Value) -> Option<bool> {
+    match entry.get("entrypoint")?.as_str()? {
+        "sdk-cli" | "sdk-ts" | "sdk-py" => Some(true),
+        "cli" => Some(false),
+        _ => None,
+    }
+}
+
 struct TailStatusResult {
+    non_interactive: Option<bool>,
     ending: SessionEndingProjection,
     model: Option<String>,
     cwd: Option<String>,
@@ -956,6 +967,7 @@ fn inspect_claude_code_tail_chunk(
     let mut cwd: Option<String> = None;
     let mut last_prompt: Option<String> = None;
     let mut has_conversation = false;
+    let mut non_interactive = None;
 
     for (i, raw_line) in lines.enumerate() {
         let line = raw_line.trim();
@@ -976,6 +988,7 @@ fn inspect_claude_code_tail_chunk(
         if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
+        non_interactive = non_interactive.or_else(|| claude_non_interactive(&entry));
         if let Some(c) = entry
             .get("cwd")
             .and_then(Value::as_str)
@@ -1159,6 +1172,7 @@ fn inspect_claude_code_tail_chunk(
     }
 
     TailStatusResult {
+        non_interactive,
         ending,
         model,
         cwd,
@@ -1203,6 +1217,7 @@ struct CachedClaudeMeta {
     summary: Option<String>,
     model: Option<String>,
     is_sidechain_only: bool,
+    non_interactive: bool,
     has_conversation: bool,
     ending: SessionEndingProjection,
 }
@@ -1230,6 +1245,7 @@ fn read_claude_session_meta(
     let mut created_at: Option<String> = None;
     let mut title: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut non_interactive = None;
     let mut saw_non_sidechain = false;
     let mut saw_sidechain = false;
     let mut has_conversation = false;
@@ -1254,6 +1270,7 @@ fn read_claude_session_meta(
             continue;
         }
         saw_non_sidechain = true;
+        non_interactive = non_interactive.or_else(|| claude_non_interactive(&entry));
 
         if cwd.is_none()
             && let Some(c) = entry
@@ -1319,6 +1336,7 @@ fn read_claude_session_meta(
         summary: resolved_summary,
         model: resolved_model,
         is_sidechain_only: saw_sidechain && !saw_non_sidechain,
+        non_interactive: non_interactive.or(tail.non_interactive).unwrap_or(false),
         has_conversation: has_conversation || tail.has_conversation,
         ending: tail.ending,
     })
@@ -1653,8 +1671,9 @@ impl ClaudeCodeProvider {
                 model: meta.model,
                 summary: clean_summary,
                 capabilities: SessionCapabilities::READ_ONLY_LOCAL,
-                origin_kind: Some(super::types::SessionOriginKind::Interactive),
-                non_interactive: Some(false),
+                origin_kind: (!meta.non_interactive)
+                    .then_some(super::types::SessionOriginKind::Interactive),
+                non_interactive: Some(meta.non_interactive),
                 lineage: None,
                 last_turn_duration_ms: None,
                 error_retry_count: None,
@@ -1765,6 +1784,48 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn list_classifies_print_sessions_by_main_entrypoint_not_permission_mode() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("projects/demo");
+        fs::create_dir_all(&project).unwrap();
+        for (id, entrypoint, mode) in [
+            ("print", Some("sdk-cli"), "default"),
+            ("interactive", Some("cli"), "dontAsk"),
+            ("legacy", None, "dontAsk"),
+        ] {
+            let sidechain = json!({"type":"user", "isSidechain":true, "entrypoint":"sdk-cli"});
+            let user = json!({"type":"user", "permissionMode":mode, "entrypoint":entrypoint,
+                "message":{"content":"entrypoint: sdk-cli"}});
+            fs::write(
+                project.join(format!("{id}.jsonl")),
+                format!("{sidechain}\n{user}\n"),
+            )
+            .unwrap();
+        }
+        let mut provider =
+            ClaudeCodeProvider::new(Some(dir.path().to_owned()), None, None, HashSet::new());
+        let listed = provider
+            .list_sessions(&ListSessionsOptions::default())
+            .unwrap();
+        assert_eq!(listed.len(), 3);
+        for session in listed {
+            assert_eq!(session.non_interactive, Some(session.native_id == "print"));
+        }
+    }
+
+    #[test]
+    fn print_entrypoint_can_follow_an_oversized_header() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("large.jsonl");
+        let header = json!({"type":"attachment", "data":"x".repeat(HEAD_WINDOW_BYTES as usize)});
+        let assistant = json!({"type":"assistant", "entrypoint":"sdk-cli"});
+        let text = format!("{header}\n{assistant}\n");
+        fs::write(&path, &text).unwrap();
+        let meta = read_claude_session_meta(&path, String::new(), 0, text.len() as u64, 0).unwrap();
+        assert!(meta.non_interactive);
+    }
 
     #[test]
     fn claude_endings_require_structured_markers_and_supersede_prior_errors() {

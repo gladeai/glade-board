@@ -424,6 +424,25 @@ describe('RFC 0010: Agent-Facing MCP Session Tools', () => {
               ref: {
                 machineId: 'mac:Local',
                 host: 'claude-code',
+                nativeId: 'sess-local-probe',
+              },
+              hostLabel: 'Claude Code',
+              title: 'Headless probe',
+              nonInteractive: true,
+              status: 'failed',
+              updatedAt: nowIso,
+              capabilities: {
+                transcript: true,
+                stream: false,
+                reply: false,
+                approvals: false,
+              },
+              local: { cwd: '/srv/private/secret-checkout' },
+            },
+            {
+              ref: {
+                machineId: 'mac:Local',
+                host: 'claude-code',
                 nativeId: 'sess-local-1',
               },
               hostLabel: 'Claude Code',
