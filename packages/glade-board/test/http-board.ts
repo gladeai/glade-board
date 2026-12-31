@@ -16,6 +16,7 @@ import {
 export async function httpBoard(
   t: TestContext,
   intercept?: (url: URL) => Response | undefined,
+  beforeEnsureSchemas?: (client: ReturnType<typeof board>) => Promise<void>,
 ) {
   const backend = board({
     backend: local({ memory: true }),
@@ -74,6 +75,9 @@ export async function httpBoard(
     await server[Symbol.asyncDispose]()
   })
   const client = board()
+  if (beforeEnsureSchemas) {
+    await beforeEnsureSchemas(client)
+  }
   await ensureCollaborationSchemas(client)
   const handle = createVercelBoardHandle(client)
   return {

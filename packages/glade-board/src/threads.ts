@@ -1,5 +1,6 @@
 import type { Board as VercelBoard } from '@vercel/board'
 import {
+  claimedNativeCancelReason,
   MAX_TAINT_SOURCES,
   type AssignmentOrigin,
   type AssignmentReviewer,
@@ -346,7 +347,14 @@ function extractVerifiedCancel(
     readonly noSync?: boolean | undefined
     readonly blocks?: unknown
   } | null,
-): { readonly messageId: string; readonly reason: string } | undefined {
+):
+  | {
+      readonly messageId: string
+      readonly assignmentId: string
+      readonly previousState: 'ready' | 'claimed' | 'blocked'
+      readonly reason: string
+    }
+  | undefined {
   if (!last || !last.noSync || !Array.isArray(last.blocks)) return undefined
   if (meta.reviewer !== 'coordinator' || meta.origin?.kind !== 'agent') {
     return undefined
@@ -355,11 +363,12 @@ function extractVerifiedCancel(
   for (const b of last.blocks as readonly SummaryBlock[]) {
     if (
       b.schema === 'glade.cancel' &&
-      (b.version === undefined || b.version === 1) &&
+      (b.version === undefined || b.version === 1 || b.version === 2) &&
       typeof b.data === 'object' &&
       b.data !== null
     ) {
       const data = b.data as {
+        readonly assignmentId?: unknown
         readonly reason?: unknown
         readonly previousState?: unknown
         readonly previousBlockKind?: unknown
@@ -368,18 +377,35 @@ function extractVerifiedCancel(
           readonly sessionId?: unknown
         }
       }
+      if (
+        typeof data.assignmentId !== 'string' ||
+        data.assignmentId.trim().length === 0
+      ) {
+        continue
+      }
       if (typeof data.reason !== 'string' || data.reason.trim().length === 0) {
         continue
       }
+      const previousState =
+        data.previousState === 'ready' ||
+        data.previousState === 'claimed' ||
+        data.previousState === 'blocked'
+          ? data.previousState
+          : undefined
       const validPrevious =
-        data.previousState === 'ready'
+        previousState === 'ready' || previousState === 'claimed'
           ? !data.previousBlockKind
-          : data.previousState === 'blocked' &&
+          : previousState === 'blocked' &&
             typeof data.previousBlockKind === 'string' &&
             data.previousBlockKind.length > 0
-      if (!validPrevious) continue
+      if (!previousState || !validPrevious) continue
       if (!matchesSummaryOrigin(meta.origin, data.coordinator)) continue
-      return { messageId: last.id, reason: data.reason }
+      return {
+        messageId: last.id,
+        assignmentId: data.assignmentId,
+        previousState,
+        reason: data.reason,
+      }
     }
   }
   return undefined
@@ -452,7 +478,12 @@ function deriveSummaryDisposition(input: {
 
   if (task.state === 'canceled') {
     const expectedReason = verifiedCancel
-      ? `[glade.cancel@1:${verifiedCancel.messageId}] ${verifiedCancel.reason}`
+      ? verifiedCancel.previousState === 'claimed'
+        ? claimedNativeCancelReason(
+            verifiedCancel.assignmentId,
+            verifiedCancel.reason,
+          )
+        : `[glade.cancel@1:${verifiedCancel.messageId}] ${verifiedCancel.reason}`
       : undefined
     if (expectedReason && task.reason === expectedReason) {
       return {

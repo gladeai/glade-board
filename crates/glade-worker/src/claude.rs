@@ -19,7 +19,7 @@ use std::{
 use uuid::Uuid;
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
-const DEFAULT_TOOLS: &str = "Read,Write";
+const DEFAULT_TOOLS: &str = "Read,Write,Edit,Glob,Grep,Bash";
 const DEFAULT_MAX_TURNS: u64 = 40;
 const DEFAULT_MAX_BUDGET_USD: f64 = 5.0;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 1800;

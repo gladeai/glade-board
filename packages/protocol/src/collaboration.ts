@@ -25,6 +25,7 @@ import {
 export * from './round.ts'
 
 export const GLADE_CANCEL_SCHEMA = 'glade.cancel@1' as const
+export const GLADE_CANCEL_V2_SCHEMA = 'glade.cancel@2' as const
 export const GLADE_ASSIGNMENT_SCHEMA = 'glade.assignment@1' as const
 export const GLADE_DELIVERY_SCHEMA = 'glade.delivery@1' as const
 export const GLADE_VERDICT_SCHEMA = 'glade.verdict@1' as const
@@ -774,6 +775,7 @@ const cancelBuilt = createBlockSchema<GladeCancelV1>({
   },
 })
 export const gladeCancelV1Schema = cancelBuilt.schema
+export const gladeCancelV2Schema = cancelBuilt.schema
 
 const steerBuilt = createBlockSchema<GladeSteerV1>({
   type: 'object',
@@ -832,6 +834,7 @@ export const gladeDelegationProtocol = defineProtocol({
       description:
         'Coordinator cancellation of an outstanding delegation round.',
       noSync: true,
+      acceptedVersions: [1, 2],
       schema: gladeCancelV1Schema,
     },
     steer: {
@@ -899,7 +902,23 @@ export const gladeDelegationProtocol = defineProtocol({
 })
 
 export const COLLABORATION_BOARD_SCHEMAS: readonly BoardSchemaRegistration[] =
-  protocolBoardSchemas(gladeDelegationProtocol)
+  Object.freeze([
+    ...protocolBoardSchemas(gladeDelegationProtocol),
+    // Board schema registrations are immutable. Boards initialized before
+    // RFC 0009 Slice 5 retain `glade.cancel@1` with previousState restricted
+    // to ['ready', 'blocked'], so register `glade.cancel@2` alongside it for
+    // `previousState: 'claimed'` audit frames.
+    Object.freeze({
+      schema: GLADE_CANCEL_V2_SCHEMA,
+      description:
+        'Coordinator cancellation of an outstanding or claimed delegation round.',
+      jsonSchema: Object.freeze({
+        ...gladeCancelV2Schema['~standard'].jsonSchema.input({
+          target: 'draft-2020-12',
+        }),
+      }),
+    }),
+  ])
 
 // --- Fail-closed constraint, steering, and replay: 'never' checks ----------
 

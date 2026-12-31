@@ -491,8 +491,14 @@ fn check_ahp_target(
                 if let Some(profile) = effective_user_data_dir {
                     cmd.args(["--user-data-dir", profile]);
                 }
-                run_command_with_timeout(cmd, Duration::from_secs(10)).map_err(|err| {
-                    format!("Check that `{code_bin} agent ps` runs successfully ({err}).")
+                run_command_with_timeout(cmd, Duration::from_secs(15)).map_err(|err| {
+                    if err.contains("timed out") {
+                        format!(
+                            "`{code_bin} agent ps` timed out ({err}). VS Code may be busy or starting up; wait and retry."
+                        )
+                    } else {
+                        format!("Check that `{code_bin} agent ps` runs successfully ({err}).")
+                    }
                 })
             });
             cache.insert(cache_key, result.clone());
@@ -1049,9 +1055,10 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
     let mut cmd = Command::new(&claude_bin);
     let _ = crate::env::scrub_command(&mut cmd);
     cmd.args(["auth", "status"]);
-    let output = match run_command_with_timeout(cmd, Duration::from_secs(10)) {
+    let output = match run_command_with_timeout(cmd, Duration::from_secs(15)) {
         Ok(out) => out,
         Err(err) => {
+            let timed_out = err.contains("timed out");
             return TargetHealth {
                 name: name.to_string(),
                 backend: "claude".into(),
@@ -1059,14 +1066,18 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
                 model: target.model.clone(),
                 ready: false,
                 status: "degraded".into(),
-                reason: Some(if err.contains("timed out") {
+                reason: Some(if timed_out {
                     "claude_auth_status_timeout".into()
                 } else {
                     "claude_cli_missing".into()
                 }),
-                remediation: Some(format!(
-                    "Install Claude Code CLI ({claude_bin}) on PATH ({err})."
-                )),
+                remediation: Some(if timed_out {
+                    format!(
+                        "`{claude_bin} auth status` timed out ({err}). The Claude Code CLI is installed but slow or busy; wait and retry."
+                    )
+                } else {
+                    format!("Install Claude Code CLI ({claude_bin}) on PATH ({err}).")
+                }),
                 usage: None,
                 details: json!({}),
             };
@@ -1188,9 +1199,10 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
     let mut agy_ver_cmd = Command::new("agy");
     let _ = crate::env::scrub_command(&mut agy_ver_cmd);
     agy_ver_cmd.arg("--version");
-    let output = match run_command_with_timeout(agy_ver_cmd, Duration::from_secs(8)) {
+    let output = match run_command_with_timeout(agy_ver_cmd, Duration::from_secs(15)) {
         Ok(out) => out,
         Err(err) => {
+            let timed_out = err.contains("timed out");
             return TargetHealth {
                 name: name.to_string(),
                 backend: "google".into(),
@@ -1198,12 +1210,18 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
                 model: target.model.clone(),
                 ready: false,
                 status: "degraded".into(),
-                reason: Some(if err.contains("timed out") {
+                reason: Some(if timed_out {
                     "agy_cli_timeout".into()
                 } else {
                     "agy_cli_missing".into()
                 }),
-                remediation: Some(format!("Install Antigravity CLI (`agy`) on PATH ({err}).")),
+                remediation: Some(if timed_out {
+                    format!(
+                        "`agy --version` timed out ({err}). The Antigravity CLI is installed but slow or busy; wait and retry."
+                    )
+                } else {
+                    format!("Install Antigravity CLI (`agy`) on PATH ({err}).")
+                }),
                 usage: None,
                 details: json!({}),
             };
@@ -1550,21 +1568,48 @@ fn check_codex_target(name: &str, target: &LooseTarget) -> TargetHealth {
     let mut codex_ver_cmd = Command::new("codex");
     let _ = crate::env::scrub_command(&mut codex_ver_cmd);
     codex_ver_cmd.arg("--version");
-    let codex_bin_ok = run_command_with_timeout(codex_ver_cmd, Duration::from_secs(8))
-        .is_ok_and(|o| o.status.success());
-    if !codex_bin_ok {
-        return TargetHealth {
-            name: name.to_string(),
-            backend: "codex".into(),
-            domain: target.domain.clone(),
-            model: target.model.clone(),
-            ready: false,
-            status: "degraded".into(),
-            reason: Some("codex_cli_missing".into()),
-            remediation: Some("Install `codex` CLI on PATH.".into()),
-            usage: None,
-            details: json!({}),
-        };
+    let codex_ver = run_command_with_timeout(codex_ver_cmd, Duration::from_secs(15));
+    match codex_ver {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            return TargetHealth {
+                name: name.to_string(),
+                backend: "codex".into(),
+                domain: target.domain.clone(),
+                model: target.model.clone(),
+                ready: false,
+                status: "degraded".into(),
+                reason: Some("codex_cli_error".into()),
+                remediation: Some("Verify `codex --version` succeeds on PATH.".into()),
+                usage: None,
+                details: json!({ "exitCode": out.status.code() }),
+            };
+        }
+        Err(err) => {
+            let timed_out = err.contains("timed out");
+            return TargetHealth {
+                name: name.to_string(),
+                backend: "codex".into(),
+                domain: target.domain.clone(),
+                model: target.model.clone(),
+                ready: false,
+                status: "degraded".into(),
+                reason: Some(if timed_out {
+                    "codex_cli_timeout".into()
+                } else {
+                    "codex_cli_missing".into()
+                }),
+                remediation: Some(if timed_out {
+                    format!(
+                        "`codex --version` timed out ({err}). The Codex CLI is installed but slow or busy; wait and retry."
+                    )
+                } else {
+                    format!("Install `codex` CLI on PATH ({err}).")
+                }),
+                usage: None,
+                details: json!({}),
+            };
+        }
     }
 
     let codex_home = target

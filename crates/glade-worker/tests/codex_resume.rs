@@ -307,18 +307,33 @@ fn declined_items_and_unsuccessful_turns_keep_their_errors() {
         assert_eq!(receipt["resumable"], true);
     }
 
-    // Policy rejections still fail the turn and require explicit review.
+    // Non-fatal declined items on completed exit-0 turns (e.g. sandboxed temp
+    // cleanup on Windows) are recovered and recorded in recoveredToolErrors.
     let mut declined = miss.clone();
     declined["status"] = json!("declined");
     write_events(&declined);
-    assert!(!f.run(&f.prior, false, ID, &[]).status.success());
+    assert!(f.run(&f.prior, false, ID, &[]).status.success());
     let receipt = f.read_completion();
+    assert_eq!(receipt["toolErrors"], json!([]));
+    assert_eq!(receipt["recoveredToolErrors"].as_array().unwrap().len(), 2);
     assert_eq!(
-        receipt["toolErrors"],
-        json!(["item declined: command_execution"])
+        receipt["recoveredToolErrors"][1]["detail"],
+        "item declined: command_execution"
     );
-    assert_eq!(receipt["recoveredToolErrors"].as_array().unwrap().len(), 1);
-    assert_eq!(receipt["resumable"], false);
+    assert_eq!(receipt["resumable"], true);
+
+    // Legacy v0.9.2 receipts that failed a completed turn on a declined item
+    // can still be resumed explicitly with --reviewed-tool-failure.
+    let mut legacy_declined = receipt.clone();
+    legacy_declined["ok"] = json!(false);
+    legacy_declined["resumable"] = json!(false);
+    legacy_declined["toolErrors"] = json!(["item declined: command_execution"]);
+    legacy_declined["recoveredToolErrors"] = json!([receipt["recoveredToolErrors"][0].clone()]);
+    fs::write(
+        f.prior.join("completion.json"),
+        legacy_declined.to_string(),
+    )
+    .unwrap();
     fs::remove_file(root.join("events")).unwrap();
     f.refuse(&[]);
     let out = f.run(
@@ -336,7 +351,12 @@ fn declined_items_and_unsuccessful_turns_keep_their_errors() {
     let failed_item = json!({"type":"item.completed","item":miss});
     for tail in ["", r#"{"type":"turn.failed","message":"provider failed"}"#] {
         fs::write(root.join("events"), format!("{failed_item}\n{tail}")).unwrap();
-        assert!(!f.run(&f.prior, false, ID, &[]).status.success());
+        let failed_out = f.run(&f.prior, false, ID, &[]);
+        assert!(!failed_out.status.success());
+        assert!(
+            !String::from_utf8_lossy(&failed_out.stderr).trim().is_empty(),
+            "failed Codex turn must emit a non-empty stderr diagnostic"
+        );
         let receipt = f.read_completion();
         assert_eq!(receipt["toolErrors"][0], "item failed: command_execution");
         assert_eq!(receipt["recoveredToolErrors"], json!([]));

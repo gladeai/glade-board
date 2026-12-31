@@ -113,12 +113,20 @@ async function createSampleRepo(dir: string): Promise<string> {
   return git(dir, 'rev-parse', 'HEAD')
 }
 
-test('isBlockedSecretPath blocks .env and private key filenames', () => {
+test('isBlockedSecretPath blocks .env and private key filenames while allowing .env templates', () => {
   assert.equal(isBlockedSecretPath('.env'), true)
   assert.equal(isBlockedSecretPath('apps/web/.env.local'), true)
+  assert.equal(isBlockedSecretPath('.env.example.local'), true)
   assert.equal(isBlockedSecretPath('.ssh/id_ed25519'), true)
   assert.equal(isBlockedSecretPath('certs/server.pem'), true)
   assert.equal(isBlockedSecretPath('certs/private.key'), true)
+  assert.equal(isBlockedSecretPath('.env.example'), false)
+  assert.equal(isBlockedSecretPath('apps/web/.env.example'), false)
+  assert.equal(isBlockedSecretPath('apps\\web\\.env.sample'), false)
+  assert.equal(isBlockedSecretPath('.env.template'), false)
+  assert.equal(isBlockedSecretPath('.env.dist'), false)
+  assert.equal(isBlockedSecretPath('.env.schema'), false)
+  assert.equal(isBlockedSecretPath('.env.local.example'), false)
   assert.equal(isBlockedSecretPath('src/index.ts'), false)
   assert.equal(isBlockedSecretPath('README.md'), false)
 })
