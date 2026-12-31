@@ -1077,8 +1077,19 @@ export async function handleBoardMcpToolCall(
           }
           if (projectFilter) {
             const proj = (s.project ?? '').toLowerCase()
+            const matchesProjects = (s.projects ?? []).some((p) =>
+              p.toLowerCase().includes(projectFilter),
+            )
             const cwd = (s.local?.cwd ?? '').toLowerCase()
-            if (!proj.includes(projectFilter) && !cwd.includes(projectFilter)) {
+            const matchesWorkspacePaths = (s.local?.workspacePaths ?? []).some(
+              (p) => p.toLowerCase().includes(projectFilter),
+            )
+            if (
+              !proj.includes(projectFilter) &&
+              !matchesProjects &&
+              !cwd.includes(projectFilter) &&
+              !matchesWorkspacePaths
+            ) {
               return false
             }
           }
