@@ -6,9 +6,11 @@ import { join } from 'node:path'
 import test from 'node:test'
 import {
   acquirePersonaLock,
+  activateWindowsChromeWindow,
   ALLOWED_BROWSER_TOOLS,
   buildChromeLaunchOptions,
   buildFetchEnablePatterns,
+  defaultZeroFocusStartup,
   DesktopBrokerError,
   evaluateFetchRequestPolicy,
   evaluateWebSocketPolicy,
@@ -592,6 +594,67 @@ test('buildChromeLaunchOptions preserves private pipe, keychain flags, zero-focu
     ),
     false,
   )
+
+  // Windows enables zero-focus startup by default for headed sessions without macOS-only flags.
+  assert.equal(defaultZeroFocusStartup(false, 'darwin'), true)
+  assert.equal(defaultZeroFocusStartup(false, 'win32'), true)
+  assert.equal(defaultZeroFocusStartup(false, 'linux'), false)
+  assert.equal(defaultZeroFocusStartup(true, 'win32'), false)
+
+  const zeroFocusWin = buildChromeLaunchOptions({
+    userDataDir:
+      'C:\\Users\\alice\\AppData\\Local\\glade-board\\personas\\default',
+    headless: false,
+    zeroFocusStartup: true,
+    allowExtensions: true,
+    downloadPolicy: 'isolated-dir',
+    downloadsDir: 'C:\\Users\\alice\\AppData\\Local\\glade-board\\downloads',
+    platform: 'win32',
+  })
+  assert.equal(zeroFocusWin.zeroFocusWindowViaCdp, true)
+  assert.equal(zeroFocusWin.playwrightOptions?.ignoreDefaultArgs, true)
+  const winArgs = zeroFocusWin.playwrightOptions?.args ?? []
+  assert.ok(winArgs.includes('--remote-debugging-pipe'))
+  assert.ok(winArgs.includes('--no-startup-window'))
+  assert.equal(winArgs.includes('--disable-extensions'), false)
+  const winDisableFeat = winArgs.find((a) =>
+    a.startsWith('--disable-features='),
+  )
+  assert.ok(winDisableFeat)
+  assert.doesNotMatch(winDisableFeat, /MacAppCodeSignClone/)
+  assert.match(winDisableFeat, /AvoidCorsURLLoaderRestartOnRedirect/)
+})
+
+test('activateWindowsChromeWindow passes profile path via env and maps Win32 activation outcomes', async () => {
+  const captured: { args: readonly string[]; dir: string | undefined }[] = []
+  const ok = await activateWindowsChromeWindow(
+    'C:\\Users\\alice\\profile with spaces',
+    async (args, env) => {
+      captured.push({ args, dir: env.GLADE_CHROME_USER_DATA_DIR })
+      return { stdout: 'activated\r\n' }
+    },
+  )
+  assert.deepEqual(ok, { activated: true })
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0]!.args[0], '-NoProfile')
+  assert.equal(captured[0]!.dir, 'C:\\Users\\alice\\profile with spaces')
+  assert.equal(
+    captured[0]!.args.join(' ').includes('profile with spaces'),
+    false,
+    'profile path must travel via env var, not interpolated into PowerShell source',
+  )
+
+  const missing = await activateWindowsChromeWindow('C:\\tmp\\p', async () => ({
+    stdout: 'not_found\n',
+  }))
+  assert.equal(missing.activated, false)
+  assert.match(missing.detail ?? '', /not_found/)
+
+  const failed = await activateWindowsChromeWindow('C:\\tmp\\p', async () => {
+    throw new Error('powershell failed')
+  })
+  assert.equal(failed.activated, false)
+  assert.match(failed.detail ?? '', /powershell failed/)
 })
 
 test('GrantAuditLog strips URL paths/queries and produces canonical SHA-256 auditDigest', () => {

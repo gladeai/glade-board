@@ -120,6 +120,128 @@ async function activateMacOsPid(
   }
 }
 
+const WINDOWS_ACTIVATE_CHROME_SCRIPT = [
+  '$ErrorActionPreference = "Stop"',
+  '$targetDir = $env:GLADE_CHROME_USER_DATA_DIR',
+  'if ([string]::IsNullOrWhiteSpace($targetDir)) { Write-Output "invalid_dir"; exit 0 }',
+  '$normDir = $targetDir.Replace("/", "\\").TrimEnd("\\").ToLowerInvariant()',
+  '$procs = Get-CimInstance Win32_Process -Filter "Name = \'chrome.exe\'"',
+  '$matchPid = $null',
+  'foreach ($p in $procs) {',
+  '  $cmd = [string]$p.CommandLine',
+  '  if ([string]::IsNullOrEmpty($cmd)) { continue }',
+  '  if ($cmd.IndexOf("--type=", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { continue }',
+  '  $normCmd = $cmd.Replace("/", "\\").ToLowerInvariant()',
+  '  if ($normCmd.Contains("--user-data-dir=" + $normDir) -or $normCmd.Contains("--user-data-dir=`"" + $normDir)) {',
+  '    $matchPid = [int]$p.ProcessId',
+  '    break',
+  '  }',
+  '}',
+  'if ($null -eq $matchPid) { Write-Output "not_found"; exit 0 }',
+  'if (-not ("GladeWin32Focus" -as [type])) {',
+  '  Add-Type -TypeDefinition @"',
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class GladeWin32Focus {',
+  '  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);',
+  '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+  '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);',
+  '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+  '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+  '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
+  '  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
+  '  public static IntPtr FindVisibleWindow(uint pid) {',
+  '    IntPtr found = IntPtr.Zero;',
+  '    EnumWindows((hWnd, lParam) => {',
+  '      if (!IsWindowVisible(hWnd)) return true;',
+  '      uint winPid = 0;',
+  '      GetWindowThreadProcessId(hWnd, out winPid);',
+  '      if (winPid == pid) { found = hWnd; return false; }',
+  '      return true;',
+  '    }, IntPtr.Zero);',
+  '    return found;',
+  '  }',
+  '  public static bool ActivateWindow(IntPtr hWnd) {',
+  '    if (hWnd == IntPtr.Zero) return false;',
+  '    ShowWindow(hWnd, IsIconic(hWnd) ? 9 : 5);',
+  '    if (SetForegroundWindow(hWnd)) { BringWindowToTop(hWnd); return true; }',
+  '    IntPtr fg = GetForegroundWindow();',
+  '    uint fgPid = 0;',
+  '    uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;',
+  '    uint curThread = GetCurrentThreadId();',
+  '    bool attached = false;',
+  '    try {',
+  '      if (fgThread != 0 && fgThread != curThread) {',
+  '        attached = AttachThreadInput(curThread, fgThread, true);',
+  '      }',
+  '      BringWindowToTop(hWnd);',
+  '      return SetForegroundWindow(hWnd);',
+  '    } finally {',
+  '      if (attached) AttachThreadInput(curThread, fgThread, false);',
+  '    }',
+  '  }',
+  '}',
+  '"@',
+  '}',
+  '$proc = Get-Process -Id $matchPid -ErrorAction SilentlyContinue',
+  '$hwnd = if ($null -ne $proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero) { $proc.MainWindowHandle } else { [GladeWin32Focus]::FindVisibleWindow([uint32]$matchPid) }',
+  'if ($hwnd -eq [IntPtr]::Zero) { Write-Output "no_window"; exit 0 }',
+  '$ok = [GladeWin32Focus]::ActivateWindow($hwnd)',
+  'if ($ok) { Write-Output "activated" } else { Write-Output "rejected" }',
+].join('\n')
+
+export async function activateWindowsChromeWindow(
+  userDataDir: string,
+  runPowerShell?: (
+    args: readonly string[],
+    env: NodeJS.ProcessEnv,
+  ) => Promise<{ readonly stdout: string }>,
+): Promise<DesktopFocusWindowResult> {
+  const args = [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    WINDOWS_ACTIVATE_CHROME_SCRIPT,
+  ] as const
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GLADE_CHROME_USER_DATA_DIR: userDataDir,
+  }
+  try {
+    const { stdout } = runPowerShell
+      ? await runPowerShell(args, env)
+      : await execFileAsync('powershell.exe', [...args], {
+          timeout: 4_000,
+          windowsHide: true,
+          env,
+        })
+    const outcome = stdout.trim()
+    if (outcome === 'activated') {
+      return { activated: true }
+    }
+    return {
+      activated: false,
+      detail: `Windows Win32 activation returned "${outcome || 'unknown'}" for Chrome profile.`,
+    }
+  } catch (err) {
+    return {
+      activated: false,
+      detail: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
+export function defaultZeroFocusStartup(
+  headless: boolean,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return !headless && (platform === 'darwin' || platform === 'win32')
+}
+
 /**
  * Core Playwright Chromium disabled features preserved across both launch
  * branches so appending macOS-specific switches never clobbers Playwright's
@@ -843,6 +965,9 @@ class PlaywrightDesktopBrokerSession implements DesktopBrokerSession {
       }
       return activateMacOsPid(pid)
     }
+    if (process.platform === 'win32') {
+      return activateWindowsChromeWindow(this.userDataDir)
+    }
     return { activated: true }
   }
 
@@ -1108,8 +1233,7 @@ export function createPlaywrightDesktopBroker(): DesktopBroker {
 
         const headless = options.headless ?? false
         const zeroFocusStartup =
-          options.zeroFocusStartup ??
-          (!headless && process.platform === 'darwin')
+          options.zeroFocusStartup ?? defaultZeroFocusStartup(headless)
         const launch = buildChromeLaunchOptions({
           userDataDir: paths.userDataDir,
           headless,
