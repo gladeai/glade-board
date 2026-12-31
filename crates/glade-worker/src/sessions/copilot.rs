@@ -6,9 +6,10 @@ use super::{
         read_byte_range,
     },
     paths::{
-        default_copilot_runs_dir, is_inside_root, is_noise_cwd,
-        load_delegated_ids_from_manifests_and_tombstones, path_basename,
-        resolve_git_repo_slug_from_dir,
+        RegisteredWorkspaceRoot, default_copilot_runs_dir, default_workspaces_toml_path,
+        is_inside_root, is_noise_cwd, load_delegated_ids_from_manifests_and_tombstones,
+        load_registered_workspace_roots, match_registered_workspace_slug, normalize_lexical_path,
+        path_basename, resolve_git_repo_slug_from_dir,
     },
     scrub::{scrub_and_truncate_with_ellipsis, scrub_text},
     sqlite_watermark::{
@@ -39,6 +40,7 @@ use std::{
 const AHP_SCAN_TTL_MS: i64 = 60_000;
 const AGENT_HOST_DB_TTL_MS: i64 = 15_000;
 const AHP_HEADER_READ_BYTES: u64 = 4096;
+const MAX_WORKSPACE_FILE_BYTES: u64 = 256 * 1024;
 const RUNNING_FRESHNESS_MS: i64 = 5 * 60_000;
 const TAIL_SCAN_MAX_BYTES: u64 = 262_144;
 
@@ -50,6 +52,193 @@ struct AgentHostChatMeta {
     archived: bool,
     native_href: Option<String>,
     parent_sdk_id: Option<String>,
+    workspace_paths: Vec<String>,
+}
+
+fn decode_file_uri_or_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if trimmed.starts_with("file://") {
+        url::Url::parse(trimmed).ok()?.to_file_path().ok()?
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let normalized = normalize_lexical_path(&path);
+    let out = normalized.to_string_lossy().to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+fn push_unique_workspace_path(dest: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
+    let Some(path) = decode_file_uri_or_path(raw) else {
+        return;
+    };
+    #[cfg(windows)]
+    let key = path.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let key = path.clone();
+    if seen.insert(key) {
+        dest.push(path);
+    }
+}
+
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                no_comments.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push(b'\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        no_comments.push(b);
+        i += 1;
+    }
+
+    let mut cleaned = Vec::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    let mut in_str = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_str {
+            cleaned.push(b);
+            if b == b'\\' && j + 1 < no_comments.len() {
+                cleaned.push(no_comments[j + 1]);
+                j += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            cleaned.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut look = j + 1;
+            while look < no_comments.len() && no_comments[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < no_comments.len() && matches!(no_comments[look], b']' | b'}') {
+                j += 1;
+                continue;
+            }
+        }
+        cleaned.push(b);
+        j += 1;
+    }
+    String::from_utf8_lossy(&cleaned).into_owned()
+}
+
+fn read_workspace_file_folders(workspace_file_path: &str) -> Vec<String> {
+    let ws_path = Path::new(workspace_file_path);
+    let Ok(meta) = fs::metadata(ws_path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_WORKSPACE_FILE_BYTES {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(ws_path) else {
+        return Vec::new();
+    };
+    let parsed = serde_json::from_str::<Value>(&raw).or_else(|_| {
+        serde_json::from_str::<Value>(&strip_jsonc_comments_and_trailing_commas(&raw))
+    });
+    let Ok(val) = parsed else {
+        return Vec::new();
+    };
+    let Some(folders) = val.get("folders").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let base_dir = ws_path.parent().unwrap_or_else(|| Path::new(""));
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in folders {
+        if let Some(uri) = entry.get("uri").and_then(Value::as_str) {
+            push_unique_workspace_path(&mut out, &mut seen, uri);
+        } else if let Some(rel_or_abs) = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let joined = if Path::new(rel_or_abs).is_absolute() {
+                PathBuf::from(rel_or_abs)
+            } else {
+                base_dir.join(rel_or_abs)
+            };
+            push_unique_workspace_path(&mut out, &mut seen, &joined.to_string_lossy());
+        }
+    }
+    out
+}
+
+fn parse_session_v2_workspace_paths(
+    working_dirs_json: Option<&str>,
+    workspace_file_raw: Option<&str>,
+    workspace_file_cache: &mut HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(raw_dirs) = working_dirs_json
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw_dirs)
+    {
+        for item in items {
+            if let Some(entry) = item.as_str() {
+                push_unique_workspace_path(&mut out, &mut seen, entry);
+            }
+        }
+    }
+    if let Some(ws_path) = workspace_file_raw.and_then(decode_file_uri_or_path) {
+        let folders = workspace_file_cache
+            .entry(ws_path.clone())
+            .or_insert_with(|| read_workspace_file_folders(&ws_path));
+        for folder in folders {
+            push_unique_workspace_path(&mut out, &mut seen, folder);
+        }
+    }
+    out
 }
 
 fn default_vscode_agent_host_db_path() -> PathBuf {
@@ -780,6 +969,7 @@ pub struct CopilotProvider {
     pub db_path: PathBuf,
     pub state_dir: PathBuf,
     pub agent_host_db_path: PathBuf,
+    pub workspaces_toml_path: PathBuf,
     pub exclude_ids: HashSet<String>,
     store: IncrementalJsonlStore<CopilotParser>,
     watermark: Option<SqliteWatermark>,
@@ -792,6 +982,7 @@ pub struct CopilotProvider {
     host_has_local_turns: bool,
     overlay_probes: HashMap<String, DbFileProbe>,
     agent_host_meta: HashMap<String, AgentHostChatMeta>,
+    registered_workspaces: Vec<RegisteredWorkspaceRoot>,
 }
 
 impl CopilotProvider {
@@ -821,6 +1012,7 @@ impl CopilotProvider {
             db_path,
             state_dir,
             agent_host_db_path: default_vscode_agent_host_db_path(),
+            workspaces_toml_path: default_workspaces_toml_path(),
             exclude_ids,
             store: IncrementalJsonlStore::new(CopilotParser),
             watermark: None,
@@ -833,12 +1025,19 @@ impl CopilotProvider {
             host_has_local_turns: false,
             overlay_probes: HashMap::new(),
             agent_host_meta: HashMap::new(),
+            registered_workspaces: Vec::new(),
         }
     }
 
     #[cfg(test)]
     pub fn with_agent_host_db_path(mut self, path: PathBuf) -> Self {
         self.agent_host_db_path = path;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_workspaces_toml_path(mut self, path: PathBuf) -> Self {
+        self.workspaces_toml_path = path;
         self
     }
 
@@ -849,6 +1048,7 @@ impl CopilotProvider {
             return;
         }
         self.agent_host_scan_at = Some(now);
+        self.registered_workspaces = load_registered_workspace_roots(&self.workspaces_toml_path);
         if !self.agent_host_db_path.is_file() {
             self.agent_host_meta.clear();
             return;
@@ -857,6 +1057,37 @@ impl CopilotProvider {
             return;
         };
         self.host_has_local_turns = conn.table_exists(None, "local_turns").unwrap_or(false);
+
+        let mut owner_uri_to_workspace_paths: HashMap<String, Vec<String>> = HashMap::new();
+        if conn.table_exists(None, "sessions_v2").unwrap_or(false)
+            && let Ok(mut ws_stmt) = conn.prepare(
+                "SELECT session_uri,
+                        json_extract(payload, '$.data.workingDirectories'),
+                        json_extract(payload, '$.data._meta.multiRoot.workspaceFile')
+                 FROM sessions_v2
+                 WHERE payload IS NOT NULL AND json_valid(payload)",
+            )
+            && let Ok(ws_rows) = ws_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+        {
+            let mut workspace_file_cache: HashMap<String, Vec<String>> = HashMap::new();
+            for item in ws_rows.flatten() {
+                let (session_uri, working_dirs_json, workspace_file_raw) = item;
+                let paths = parse_session_v2_workspace_paths(
+                    working_dirs_json.as_deref(),
+                    workspace_file_raw.as_deref(),
+                    &mut workspace_file_cache,
+                );
+                if !paths.is_empty() {
+                    owner_uri_to_workspace_paths.insert(session_uri, paths);
+                }
+            }
+        }
         let Ok(mut stmt) = conn.prepare(
             "SELECT owner_session_uri, origin, archived, provider_data, metadata, chat_uri
              FROM chats_v2
@@ -963,6 +1194,12 @@ impl CopilotProvider {
             } else {
                 None
             };
+            let workspace_paths = row
+                .owner_uri
+                .as_deref()
+                .and_then(|uri| owner_uri_to_workspace_paths.get(uri))
+                .cloned()
+                .unwrap_or_default();
             map.insert(
                 row.sdk_id,
                 AgentHostChatMeta {
@@ -972,6 +1209,7 @@ impl CopilotProvider {
                     archived: row.archived,
                     native_href,
                     parent_sdk_id,
+                    workspace_paths,
                 },
             );
         }
@@ -1261,14 +1499,35 @@ impl CopilotProvider {
             ("copilot", "Copilot")
         };
 
+        let mut workspace_paths = Vec::new();
+        let mut seen_workspace_paths = HashSet::new();
+        if let Some(cwd) = row.cwd.as_deref() {
+            push_unique_workspace_path(&mut workspace_paths, &mut seen_workspace_paths, cwd);
+        }
+        if let Some(meta) = ah_meta {
+            for path in &meta.workspace_paths {
+                push_unique_workspace_path(&mut workspace_paths, &mut seen_workspace_paths, path);
+            }
+        }
+
         let repo = row
             .repository
             .as_deref()
             .filter(|r| r.contains('/'))
             .map(str::to_string);
         let project = repo
-            .or_else(|| row.cwd.as_deref().and_then(resolve_git_repo_slug_from_dir))
-            .or_else(|| row.cwd.as_deref().map(path_basename))
+            .or_else(|| {
+                workspace_paths.iter().find_map(|dir| {
+                    match_registered_workspace_slug(dir, &self.registered_workspaces)
+                        .or_else(|| resolve_git_repo_slug_from_dir(dir))
+                })
+            })
+            .or_else(|| {
+                row.cwd
+                    .as_deref()
+                    .or_else(|| workspace_paths.first().map(String::as_str))
+                    .map(path_basename)
+            })
             .unwrap_or_else(|| host_label.to_string());
 
         // Extract cross-harness `/bootstrap-antigravity-chat <uuid>` lineage
@@ -1337,10 +1596,11 @@ impl CopilotProvider {
         let tail = ending::inspect_tail(&events_path, now, &row.updated_at, overlay);
         let native_href = ah_meta.and_then(|m| m.native_href.clone());
 
-        let local = if row.cwd.is_some() || native_href.is_some() {
+        let local_cwd = row.cwd.clone().or_else(|| workspace_paths.first().cloned());
+        let local = if local_cwd.is_some() || !workspace_paths.is_empty() || native_href.is_some() {
             Some(LocalSessionMetadata {
-                cwd: row.cwd.clone(),
-                workspace_paths: row.cwd.as_ref().map(|c| vec![c.clone()]),
+                cwd: local_cwd,
+                workspace_paths: (!workspace_paths.is_empty()).then_some(workspace_paths),
                 native_href,
             })
         } else {
@@ -2380,5 +2640,282 @@ mod tests {
         }
         let expected: Vec<String> = (1..=10).map(|n| format!("Prompt {n}")).collect();
         assert_eq!(prompts, expected);
+    }
+
+    #[test]
+    fn resolves_multiroot_vscode_project_from_working_directories_and_workspace_file() {
+        let dir = tempdir().unwrap();
+        let copilot_dir = dir.path().join("copilot");
+        fs::create_dir_all(&copilot_dir).unwrap();
+
+        // Real git repo for `workingDirectories` resolution (folder 2 behind a non-git wrapper).
+        let git_repo_dir = dir.path().join("code").join("alpha-repo");
+        fs::create_dir_all(git_repo_dir.join(".git")).unwrap();
+        fs::write(
+            git_repo_dir.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/alpha-repo.git\n",
+        )
+        .unwrap();
+
+        // Registered Exo3 workspace root (no .git needed — matched via workspaces.toml)
+        // plus a sibling directory whose name shares a string prefix (`locald-state`)
+        // to verify component-boundary matching.
+        let registered_dir = dir.path().join("code").join("locald");
+        let sibling_prefix_dir = dir.path().join("code").join("locald-state");
+        fs::create_dir_all(&registered_dir).unwrap();
+        fs::create_dir_all(&sibling_prefix_dir).unwrap();
+
+        // JSONC `.code-workspace` file with `//` comments, `file://` URI, relative `.`,
+        // absolute folder path, and trailing commas.
+        let wrapper_dir = dir.path().join("workspaces").join("locald-wrapper");
+        fs::create_dir_all(&wrapper_dir).unwrap();
+        let ws_file = wrapper_dir.join("locald.code-workspace");
+        let registered_json = serde_json::to_string(&registered_dir.to_string_lossy()).unwrap();
+        fs::write(
+            &ws_file,
+            format!(
+                "// Leading wrapper + main repository\n\
+                 {{\n\
+                   \"folders\": [\n\
+                     {{ \"name\": \"Notes\", \"path\": \".\", }},\n\
+                     {{ \"name\": \"Repo\", \"path\": {registered_json}, }},\n\
+                   ],\n\
+                   /* comment with url-like text */\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+
+        let workspaces_toml = dir.path().join("workspaces.toml");
+        fs::write(
+            &workspaces_toml,
+            format!(
+                "version = 1\n\n[workspaces.\"acme/locald\"]\nroot = {}\n",
+                serde_json::to_string(&registered_dir.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let db = Connection::open(copilot_dir.join("session-store.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                repository TEXT,
+                host_type TEXT,
+                branch TEXT,
+                summary TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );",
+        )
+        .unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+        // 1. Leading non-git cwd, real git repo in workingDirectories[1].
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-multi-git', '/srv/notes-root', NULL, 'github', NULL, 'Multi-root git work', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        // 2. Leading non-git cwd, deleted worktree in workingDirectories[1], live registered repo in .code-workspace.
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-multi-ws', '/srv/locald-wrapper', NULL, 'github', NULL, 'Multi-root workspace file work', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        // 3. Only sibling prefix dir (`locald-state`) — must NOT match `acme/locald`, falls back to basename.
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-prefix-guard', '/srv/plain-notes', NULL, 'github', NULL, 'Prefix boundary check', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        // 4. Corrupt sessions_v2 JSON payload — skipped cleanly, session still listed with cwd fallback.
+        db.execute(
+            "INSERT INTO sessions VALUES ('sdk-corrupt', '/srv/fallback-dir', NULL, 'github', NULL, 'Corrupt payload check', ?1, ?1)",
+            params![now_iso],
+        )
+        .unwrap();
+        drop(db);
+
+        let ah_db_path = dir.path().join("agent-host.db");
+        let ah_db = Connection::open(&ah_db_path).unwrap();
+        ah_db
+            .execute_batch(
+                "CREATE TABLE chats_v2 (
+                    chat_uri TEXT PRIMARY KEY,
+                    owner_session_uri TEXT NOT NULL,
+                    origin TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    provider_data TEXT,
+                    metadata TEXT NOT NULL,
+                    tombstoned INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE sessions_v2 (
+                    session_uri TEXT PRIMARY KEY NOT NULL,
+                    payload TEXT
+                );",
+            )
+            .unwrap();
+
+        let notes_dir = dir.path().join("notes-root");
+        let plain_notes_dir = dir.path().join("plain-notes");
+        fs::create_dir_all(&notes_dir).unwrap();
+        fs::create_dir_all(&plain_notes_dir).unwrap();
+
+        let notes_uri = url::Url::from_file_path(&notes_dir).unwrap().to_string();
+        let plain_notes_uri = url::Url::from_file_path(&plain_notes_dir)
+            .unwrap()
+            .to_string();
+        let wrapper_uri = url::Url::from_file_path(&wrapper_dir).unwrap().to_string();
+        let git_repo_uri = url::Url::from_file_path(&git_repo_dir).unwrap().to_string();
+        let ws_file_uri = url::Url::from_file_path(&ws_file).unwrap().to_string();
+        let deleted_wt_uri = url::Url::from_file_path(dir.path().join("deleted-worktree"))
+            .unwrap()
+            .to_string();
+        let sibling_uri = url::Url::from_file_path(&sibling_prefix_dir)
+            .unwrap()
+            .to_string();
+
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://1', 'copilotcli:/own-1', NULL, 0, '{\"sdkSessionId\":\"sdk-multi-git\"}', '{\"data\":{\"summary\":\"Alpha multi-root\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO sessions_v2 VALUES ('copilotcli:/own-1', ?1)",
+                params![
+                    json!({
+                        "data": {
+                            "workingDirectories": [notes_uri, git_repo_uri]
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://2', 'copilotcli:/own-2', NULL, 0, '{\"sdkSessionId\":\"sdk-multi-ws\"}', '{\"data\":{\"summary\":\"Locald multi-root\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO sessions_v2 VALUES ('copilotcli:/own-2', ?1)",
+                params![
+                    json!({
+                        "data": {
+                            "workingDirectories": [wrapper_uri, deleted_wt_uri],
+                            "_meta": {
+                                "multiRoot": {
+                                    "workspaceFile": ws_file_uri
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://3', 'copilotcli:/own-3', NULL, 0, '{\"sdkSessionId\":\"sdk-prefix-guard\"}', '{\"data\":{\"summary\":\"Prefix guard\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO sessions_v2 VALUES ('copilotcli:/own-3', ?1)",
+                params![
+                    json!({
+                        "data": {
+                            "workingDirectories": [plain_notes_uri, sibling_uri]
+                        }
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+
+        ah_db
+            .execute(
+                "INSERT INTO chats_v2 VALUES ('ahp-chat://4', 'copilotcli:/own-4', NULL, 0, '{\"sdkSessionId\":\"sdk-corrupt\"}', '{\"data\":{\"summary\":\"Corrupt JSON\"}}', 0)",
+                [],
+            )
+            .unwrap();
+        ah_db
+            .execute(
+                "INSERT INTO sessions_v2 VALUES ('copilotcli:/own-4', '{not valid json')",
+                [],
+            )
+            .unwrap();
+        drop(ah_db);
+
+        let mut provider = CopilotProvider::new(
+            Some(copilot_dir),
+            Some(dir.path().join("runs")),
+            None,
+            HashSet::new(),
+        )
+        .with_agent_host_db_path(ah_db_path)
+        .with_workspaces_toml_path(workspaces_toml);
+
+        let listed = provider
+            .list_sessions(&ListSessionsOptions::default())
+            .unwrap();
+
+        let multi_git = listed
+            .iter()
+            .find(|s| s.native_id == "sdk-multi-git")
+            .unwrap();
+        assert_eq!(multi_git.project.as_deref(), Some("acme/alpha-repo"));
+        let git_paths = multi_git
+            .local
+            .as_ref()
+            .and_then(|l| l.workspace_paths.as_ref())
+            .unwrap();
+        assert!(
+            git_paths.contains(&notes_dir.to_string_lossy().to_string()),
+            "workspace_paths should include leading workingDirectory: {git_paths:?}"
+        );
+        assert!(
+            git_paths.contains(&git_repo_dir.to_string_lossy().to_string()),
+            "workspace_paths should include git repo workingDirectory: {git_paths:?}"
+        );
+
+        let multi_ws = listed
+            .iter()
+            .find(|s| s.native_id == "sdk-multi-ws")
+            .unwrap();
+        assert_eq!(multi_ws.project.as_deref(), Some("acme/locald"));
+        let ws_paths = multi_ws
+            .local
+            .as_ref()
+            .and_then(|l| l.workspace_paths.as_ref())
+            .unwrap();
+        assert!(
+            ws_paths.contains(&registered_dir.to_string_lossy().to_string()),
+            "workspace_paths should include folder roots from .code-workspace: {ws_paths:?}"
+        );
+        assert!(
+            ws_paths.contains(&wrapper_dir.to_string_lossy().to_string()),
+            "workspace_paths should resolve relative `.` folder against workspace file dir: {ws_paths:?}"
+        );
+
+        let prefix_guard = listed
+            .iter()
+            .find(|s| s.native_id == "sdk-prefix-guard")
+            .unwrap();
+        assert_eq!(prefix_guard.project.as_deref(), Some("plain-notes"));
+
+        let corrupt = listed
+            .iter()
+            .find(|s| s.native_id == "sdk-corrupt")
+            .unwrap();
+        assert_eq!(corrupt.project.as_deref(), Some("fallback-dir"));
     }
 }

@@ -4,9 +4,145 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
+
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredWorkspaceRoot {
+    pub slug: String,
+    pub lexical_root: PathBuf,
+    pub canonical_root: Option<PathBuf>,
+}
+
+pub(crate) fn default_workspaces_toml_path() -> PathBuf {
+    if let Ok(explicit) = env::var("EXO3_WORKSPACES_TOML")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    let home = user_home_dir();
+    #[cfg(target_os = "windows")]
+    let base = env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    #[cfg(not(target_os = "windows"))]
+    let base = env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    base.join("workspaces.toml")
+}
+
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn path_has_component_prefix(candidate: &Path, root: &Path) -> bool {
+    let mut root_comps = root.components();
+    let mut cand_comps = candidate.components();
+    loop {
+        match (root_comps.next(), cand_comps.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(a), Some(b)) => {
+                #[cfg(windows)]
+                let equal = a
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy());
+                #[cfg(not(windows))]
+                let equal = a == b;
+                if !equal {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn load_registered_workspace_roots(path: &Path) -> Vec<RegisteredWorkspaceRoot> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = toml::from_str::<toml::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(table) = parsed.get("workspaces").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for (key, val) in table {
+        let slug = key.trim();
+        if !slug.contains('/') {
+            continue;
+        }
+        let Some(root_raw) = val
+            .get("root")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let lexical_root = normalize_lexical_path(Path::new(root_raw));
+        let canonical_root = fs::canonicalize(&lexical_root).ok();
+        entries.push(RegisteredWorkspaceRoot {
+            slug: slug.to_string(),
+            lexical_root,
+            canonical_root,
+        });
+    }
+    entries
+}
+
+/// Match `candidate_dir` against registered `~/.config/workspaces.toml` roots,
+/// picking the most specific (deepest) root that equals or contains `candidate_dir`.
+pub(crate) fn match_registered_workspace_slug(
+    candidate_dir: &str,
+    entries: &[RegisteredWorkspaceRoot],
+) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let cand_lexical = normalize_lexical_path(Path::new(candidate_dir));
+    let cand_canon = fs::canonicalize(&cand_lexical).ok();
+
+    let mut best: Option<(usize, &str)> = None;
+    for entry in entries {
+        let matched = if let (Some(c_cand), Some(c_root)) =
+            (cand_canon.as_deref(), entry.canonical_root.as_deref())
+        {
+            path_has_component_prefix(c_cand, c_root).then(|| c_root.components().count())
+        } else {
+            path_has_component_prefix(&cand_lexical, &entry.lexical_root)
+                .then(|| entry.lexical_root.components().count())
+        };
+        if let Some(depth) = matched
+            && best.is_none_or(|(best_depth, _)| depth > best_depth)
+        {
+            best = Some((depth, entry.slug.as_str()));
+        }
+    }
+    best.map(|(_, slug)| slug.to_string())
+}
 
 fn repo_slug_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
