@@ -1057,16 +1057,15 @@ export async function handleBoardMcpToolCall(
         localMachineId,
         diagnostics: bridgeDiags,
       } = await resolveMcpSessionRegistry(options, localOnly)
-      const fetchLimit =
-        projectFilter || hostFilter || machineFilter || statusFilter
-          ? Math.max(limit * 4, 80)
-          : limit
+      // Non-interactive runs can occupy the entire first page even without user filters.
+      const fetchLimit = Math.max(limit * 4, 80)
       const listed = await registry.listSessions({
         limit: fetchLimit,
         ...(maxAgeMs !== undefined ? { maxAgeMs } : {}),
       })
       const filtered = listed.sessions
         .filter((s) => {
+          if (s.nonInteractive === true) return false
           if (hostFilter && s.ref.host.toLowerCase() !== hostFilter) {
             return false
           }
