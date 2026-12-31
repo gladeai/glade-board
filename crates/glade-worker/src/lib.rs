@@ -15,6 +15,8 @@ pub mod install;
 mod invocation;
 pub mod launcher;
 mod lease;
+pub mod local_ipc;
+pub mod mcp_edge;
 mod provider_io;
 pub mod service;
 mod sessions;
@@ -506,6 +508,16 @@ pub async fn run_board_main() {
 
     match launcher::classify_glade_board_route(&args) {
         launcher::TopLevelRoute::NativeFastPath => {
+            if let Some(first) = args.first().map(String::as_str) {
+                if first == "mcp" {
+                    let code = mcp_edge::run_board_mcp_edge(&args[1..]).await;
+                    std::process::exit(code);
+                }
+                if first == "desktop-mcp" {
+                    let code = mcp_edge::run_desktop_mcp_edge(&args[1..]).await;
+                    std::process::exit(code);
+                }
+            }
             run_native_cli(args, BinaryBrand::GladeBoard).await;
         }
         launcher::TopLevelRoute::NodeRuntime => {

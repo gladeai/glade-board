@@ -22,6 +22,16 @@ pub fn classify_glade_board_route(args: &[String]) -> TopLevelRoute {
         "--version" | "-V" | "version" | "capabilities" | "install" | "update" | "service"
         | "sessions" | "config" | "worktree" | "doctor" | "action" | "claude" | "codex"
         | "google" | "ahp" | "--target" => TopLevelRoute::NativeFastPath,
+        "mcp" | "desktop-mcp" => {
+            if args.iter().skip(1).any(|a| {
+                matches!(a.as_str(), "--standalone" | "--help" | "-h" | "--config")
+                    || a.starts_with("--config=")
+            }) {
+                TopLevelRoute::NodeRuntime
+            } else {
+                TopLevelRoute::NativeFastPath
+            }
+        }
         "--config" => match args.get(2).map(String::as_str) {
             Some("doctor" | "config") => TopLevelRoute::NativeFastPath,
             _ => TopLevelRoute::NodeRuntime,
@@ -305,6 +315,10 @@ mod tests {
             vec!["codex", "--help"],
             vec!["google", "--help"],
             vec!["ahp", "--help"],
+            vec!["mcp"],
+            vec!["mcp", "--dir", "/tmp/home"],
+            vec!["desktop-mcp"],
+            vec!["desktop-mcp", "--project", "gladeai/glade-board"],
         ] {
             let owned: Vec<String> = native.into_iter().map(str::to_string).collect();
             assert_eq!(
@@ -319,7 +333,11 @@ mod tests {
             vec!["--help"],
             vec!["-h"],
             vec!["up", "--remote"],
-            vec!["mcp"],
+            vec!["mcp", "--standalone"],
+            vec!["mcp", "--config", "/tmp/custom.toml"],
+            vec!["mcp", "--help"],
+            vec!["desktop-mcp", "--standalone"],
+            vec!["desktop-mcp", "-h"],
             vec!["delegate", "reviewer", "check this"],
             vec!["inspect", "msg_1"],
             vec!["cancel", "msg_1"],

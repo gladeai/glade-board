@@ -89,7 +89,7 @@ When a page requires Touch ID, passkey, MFA, or an SSO redirect:
 
 `DesktopRuntimeHost` hosts two separate local Unix domain sockets (or Windows named pipes) created with mode `0600`:
 
-- **`control.sock` (`DesktopControlIpcServer`):** Human-only local confirmation endpoints (`GET /inbox`, `POST /decisions`, `POST /grants/:id/revoke`). Never exposed to the agent shim.
+- **`control.sock` (`DesktopControlIpcServer`):** Local mode-`0600` supervisor socket hosting human-only confirmation endpoints (`GET /inbox`, `POST /decisions`, `POST /grants/:id/revoke`), native interactive MCP edge RPC (`/v1/mcp/*`, `/v1/desktop/tools`, `/v1/lead/*`), and cooperative upgrade drain (`POST /v1/supervisor/drain`, `GET /v1/health`). Never exposed to the delegated-worker `desktop-shim`.
 - **`shim.sock` (`DesktopAttemptBridgeServer`):** Agent-facing per-attempt bridge authenticated with timing-safe `Bearer GLADE_DESKTOP_ATTEMPT_TOKEN`. Serves only the 16 allowlisted browser tools + `desktop_request`, `desktop_wait`, `desktop_cancel` via `glade-board desktop-shim`. All 19 tools are advertised statically from turn start even when a task begins without a standing grant (`no_active_grant` until an `expand` is approved).
 
 ### Lease-Bound Revocation Barriers
@@ -153,6 +153,7 @@ Interactive human chats (VS Code Copilot, Antigravity, Claude Code, Codex) can c
 - **Connection-bound stdio lease:** Registers lazily on the first `tools/call` (idle editor windows never launch Chrome or clutter Workbench). Standing grants open lazily on the first `browser_*` call. Grants use a **15-minute sliding idle TTL** clamped by a **60-minute hard cap**, tear down immediately on `stdin` EOF / `SIGINT` / `SIGTERM`, and are reaped automatically if the client PID exits abruptly (`SIGKILL`).
 - **Human Revoke semantics:** Clicking Stop/Revoke in Workbench closes Chrome immediately and suppresses silent standing-grant auto-open for the rest of the connection, while still allowing a subsequent explicit human-approved `desktop_request(kind: "expand")` later in the same interactive conversation.
 - **Lineage provenance:** Active grants, pending requests, and `recentlyEnded` receipts carry `sessionKind: "lead"` alongside `originHost`, `originSessionId`, and `originLabel` so Workbench can attach browser approvals and receipts directly to their owning interactive chat.
+- **Native supervisor-backed stdio edge:** Both `glade-board desktop-mcp` and `glade-board mcp` run directly in the native Rust launcher as thin stdio MCP clients of the local supervisor over `control.sock` (no per-chat Node.js process or `hold-lease` pin), reconnecting cleanly across cooperative supervisor upgrades (`POST /v1/supervisor/drain`) and emitting `notifications/tools/list_changed` when the supervisor's tool catalog changes. Pass `--standalone` for daemonless local/test runs.
 
 ---
 
