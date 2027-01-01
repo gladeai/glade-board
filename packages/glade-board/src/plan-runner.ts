@@ -1008,7 +1008,18 @@ export function expandStepArgv(
   runDir?: string | undefined,
 ): readonly string[] {
   if (!runDir) return command
-  return command.map((arg) => arg.replaceAll('$GLADE_RUN_DIR', runDir))
+  return command.map((arg) => {
+    if (arg === '$GLADE_RUN_DIR' || arg === '${GLADE_RUN_DIR}') return runDir
+    if (arg.startsWith('$GLADE_RUN_DIR/')) {
+      return join(runDir, arg.slice('$GLADE_RUN_DIR/'.length))
+    }
+    if (arg.startsWith('${GLADE_RUN_DIR}/')) {
+      return join(runDir, arg.slice('${GLADE_RUN_DIR}/'.length))
+    }
+    return arg
+      .replaceAll('${GLADE_RUN_DIR}', runDir)
+      .replaceAll('$GLADE_RUN_DIR', runDir)
+  })
 }
 
 function resolveContainedFile(rootDir: string, relPath: string): string | null {
