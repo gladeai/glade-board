@@ -222,6 +222,10 @@ pub struct LocalSessionMetadata {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_paths: Option<Vec<String>>,
+    /// Machine-local `.code-workspace` path when opened from a multi-root VS Code workspace.
+    /// Strictly local provenance/open-target hint; stripped before wire publishing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_href: Option<String>,
 }
@@ -235,6 +239,9 @@ pub struct LocalSessionSummary {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Canonical `owner/repo` slugs across all roots of a multi-root workspace (omitted for single-repo sessions).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<String>>,
     pub status: SessionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ending: Option<SessionEndingProjection>,
@@ -273,6 +280,7 @@ impl LocalSessionSummary {
             host_label: self.host_label,
             title: self.title,
             project: self.project,
+            projects: self.projects,
             status: self.status,
             ending: self.ending,
             status_detail: self.status_detail,
@@ -302,6 +310,8 @@ pub struct SessionSummary {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<String>>,
     pub status: SessionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ending: Option<SessionEndingProjection>,

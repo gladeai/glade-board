@@ -1,6 +1,9 @@
 use super::{
     jsonl::{IncrementalJsonlStore, IncrementalParser, IndexedTurn, JsonlCursor, JsonlDelta, read_byte_range},
-    paths::{is_inside_root, path_basename, resolve_git_repo_slug_from_dir},
+    paths::{
+        file_uri_to_path, is_inside_root, path_basename, resolve_projects_for_workspace_paths,
+        workspace_paths_equal,
+    },
     scrub::{scrub_and_truncate_with_ellipsis, scrub_text},
     sqlite_watermark::{
         SqliteScanDelta, SqliteWatermark, is_sqlite_locked_error, open_readonly, probe_db_files,
@@ -34,24 +37,18 @@ pub fn parse_antigravity_workspace_uris(raw: &str) -> Vec<String> {
     let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(trimmed) else {
         return Vec::new();
     };
-    let mut paths = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
     for item in entries {
         let Some(s) = item.as_str() else {
             continue;
         };
-        let s = s.trim();
-        if s.is_empty() {
+        let Some(path_str) = file_uri_to_path(s) else {
             continue;
-        }
-        let path_str = if s.starts_with("file://") {
-            match url::Url::parse(s).ok().and_then(|u| u.to_file_path().ok()) {
-                Some(p) => p.to_string_lossy().to_string(),
-                None => continue,
-            }
-        } else {
-            s.to_string()
         };
-        if !path_str.is_empty() && !paths.contains(&path_str) {
+        if !paths
+            .iter()
+            .any(|existing| workspace_paths_equal(existing, &path_str))
+        {
             paths.push(path_str);
         }
     }
@@ -1462,8 +1459,9 @@ impl AntigravityProvider {
 
         let workspace_paths = parse_antigravity_workspace_uris(&row.workspace_uris);
         let cwd = workspace_paths.first().cloned();
-        let git_repo = cwd.as_deref().and_then(resolve_git_repo_slug_from_dir);
-        let project = git_repo.unwrap_or_else(|| derive_workspace_label(&workspace_paths));
+        let (resolved_primary, projects) =
+            resolve_projects_for_workspace_paths(None, &workspace_paths);
+        let project = resolved_primary.unwrap_or_else(|| derive_workspace_label(&workspace_paths));
 
         let raw_title = if !row.title.trim().is_empty() {
             row.title.trim()
@@ -1494,6 +1492,7 @@ impl AntigravityProvider {
             host_label: "Antigravity".to_string(),
             title,
             project: Some(project),
+            projects,
             status: ending.status(),
             status_detail: ending.status_detail(),
             ending: Some(ending),
@@ -1510,6 +1509,7 @@ impl AntigravityProvider {
             local: Some(LocalSessionMetadata {
                 cwd,
                 workspace_paths: (!workspace_paths.is_empty()).then_some(workspace_paths),
+                workspace_file: None,
                 native_href: Some(format!("conversation://{native_id}")),
             }),
         })
@@ -1935,6 +1935,76 @@ mod tests {
         assert_eq!(
             provider.read_transcript("conv-arch", &ReadTranscriptOptions::default()),
             TranscriptResult::NotFound
+        );
+    }
+
+    #[test]
+    fn resolves_multi_root_projects_across_antigravity_workspace_uris() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("conversation_summaries.db");
+        let brain_dir = dir.path().join("brain");
+        fs::create_dir_all(&brain_dir).unwrap();
+
+        let notes_dir = dir.path().join("notes");
+        let repo_a = dir.path().join("alpha");
+        let repo_b = dir.path().join("beta");
+        fs::create_dir_all(&notes_dir).unwrap();
+        fs::create_dir_all(repo_a.join(".git")).unwrap();
+        fs::create_dir_all(repo_b.join(".git")).unwrap();
+        fs::write(
+            repo_a.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:org/alpha.git\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_b.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:org/beta.git\n",
+        )
+        .unwrap();
+
+        let uris_json = json!([
+            url::Url::from_file_path(&notes_dir).unwrap().as_str(),
+            url::Url::from_file_path(&repo_a).unwrap().as_str(),
+            url::Url::from_file_path(&repo_b).unwrap().as_str(),
+        ])
+        .to_string();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                status TEXT,
+                workspace_uris TEXT,
+                last_modified_time TEXT,
+                parent_conversation_id TEXT,
+                agent_name TEXT,
+                nesting_depth INTEGER,
+                killed INTEGER,
+                source TEXT
+            );",
+        )
+        .unwrap();
+        let now_iso = epoch_ms_to_iso(now_ms());
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-multi', 'Multi-root AG', '', 'CASCADE_RUN_STATUS_COMPLETED', ?1, ?2, '', '', 0, 0, 'IDE')",
+            params![uris_json, now_iso],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut provider = AntigravityProvider::new(Some(db_path), Some(brain_dir));
+        let listed = provider.list_sessions(&ListSessionsOptions::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].project.as_deref(), Some("org/alpha"));
+        assert_eq!(
+            listed[0].projects.as_deref(),
+            Some(&["org/alpha".to_string(), "org/beta".to_string()][..])
+        );
+        assert_eq!(
+            listed[0].local.as_ref().and_then(|l| l.workspace_file.as_deref()),
+            None
         );
     }
 }

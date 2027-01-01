@@ -111,6 +111,11 @@ export interface SessionCapabilities {
 export interface LocalSessionMetadata {
   readonly cwd?: string | undefined
   readonly workspacePaths?: readonly string[] | undefined
+  /**
+   * Machine-local `.code-workspace` path when opened from a multi-root VS Code workspace.
+   * Strictly a local provenance/open-target hint; stripped before wire publishing.
+   */
+  readonly workspaceFile?: string | undefined
   readonly nativeHref?: string | undefined
 }
 
@@ -120,6 +125,8 @@ export interface LocalSessionSummary {
   readonly hostLabel: string
   readonly title: string
   readonly project?: string | undefined
+  /** Canonical `owner/repo` slugs across all roots of a multi-root workspace (omitted for single-repo sessions). */
+  readonly projects?: readonly string[] | undefined
   readonly status: SessionStatus
   readonly ending?: SessionEndingProjection | undefined
   readonly statusDetail?: string | undefined
@@ -302,11 +309,34 @@ export interface SessionRegistry {
 }
 
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+export const MAX_SESSION_PROJECTS = 32
 
 export function isCanonicalRepoSlug(
   value: string | undefined,
 ): value is string {
-  return typeof value === 'string' && REPO_SLUG_RE.test(value.trim())
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (trimmed.length > 256 || !REPO_SLUG_RE.test(trimmed)) return false
+  const [owner, repo] = trimmed.split('/')
+  return owner !== '.' && owner !== '..' && repo !== '.' && repo !== '..'
+}
+
+function cleanWireProjects(
+  projects: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (!Array.isArray(projects) || projects.length === 0) return undefined
+  const seen = new Set<string>()
+  const cleaned: string[] = []
+  for (const item of projects) {
+    if (!isCanonicalRepoSlug(item)) continue
+    const trimmed = item.trim()
+    const key = trimmed.toLowerCase()
+    if (cleaned.length < MAX_SESSION_PROJECTS && !seen.has(key)) {
+      seen.add(key)
+      cleaned.push(trimmed)
+    }
+  }
+  return cleaned.length >= 2 ? cleaned : undefined
 }
 
 /**
@@ -318,9 +348,11 @@ export function redactSessionSummaryForWire(
   summary: SessionSummary,
   options?: { readonly tier?: 'summaries' | 'transcripts' | undefined },
 ): WireSessionSummary {
-  const { local: _local, ending, ...rest } = summary
+  const { local: _local, ending, projects, ...rest } = summary
+  const cleanedProjects = cleanWireProjects(projects)
   const wire = {
     ...rest,
+    ...(cleanedProjects !== undefined ? { projects: cleanedProjects } : {}),
     ...(rest.statusDetail !== undefined
       ? { statusDetail: cleanEndingText(rest.statusDetail, 512) }
       : {}),
@@ -1233,6 +1265,21 @@ function isValidWireSessionSummary(
   ) {
     return false
   }
+  if (so.projects !== undefined) {
+    if (
+      !Array.isArray(so.projects) ||
+      so.projects.length > MAX_SESSION_PROJECTS ||
+      !so.projects.every(
+        (p) =>
+          typeof p === 'string' &&
+          p.length <= 256 &&
+          p === p.trim() &&
+          isCanonicalRepoSlug(p),
+      )
+    ) {
+      return false
+    }
+  }
   if (
     so.statusDetail !== undefined &&
     (typeof so.statusDetail !== 'string' || so.statusDetail.length > 512)
@@ -1576,6 +1623,7 @@ function makeSessionsFrameSchema(version: 1 | 2) {
       if (!isValidWireSessionSummary(s, machineId)) {
         return 'Each wire session entry must carry a valid ref matching machineId, required fields, and no local metadata.'
       }
+      const cleanedProjects = cleanWireProjects(s.projects)
       cleanSessions.push({
         ref: {
           machineId: s.ref.machineId,
@@ -1585,6 +1633,7 @@ function makeSessionsFrameSchema(version: 1 | 2) {
         hostLabel: s.hostLabel,
         title: s.title,
         ...(s.project !== undefined ? { project: s.project } : {}),
+        ...(cleanedProjects !== undefined ? { projects: cleanedProjects } : {}),
         status: s.ending ? statusForEnding(s.ending) : s.status,
         ...(s.ending !== undefined
           ? { ending: cleanSessionEnding(s.ending) }
