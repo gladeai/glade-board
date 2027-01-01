@@ -1271,14 +1271,19 @@ export async function evaluateAutomationInputs(options: {
   const probeTimeoutMs =
     options.probeTimeoutMs ?? DEFAULT_CREDENTIAL_PROBE_TIMEOUT_MS
 
-  // Probe each unique backing grant at most once per run.
+  const probeKeyFor = (resolved: ResolvedCredentialFulfillment): string =>
+    JSON.stringify({
+      grant: resolved.backingGrant,
+      probe: resolved.probe ?? [],
+      preserveEnv: resolved.preserveEnv,
+    })
+
+  // Probe each unique (backingGrant, probe, preserveEnv) tuple at most once per run.
   const grantProbeResults = new Map<
     string,
     {
       readonly ok: boolean
       readonly detail?: string | undefined
-      readonly reconnectUrl?: string | undefined
-      readonly reconnectCommand?: string | undefined
     }
   >()
 
@@ -1291,7 +1296,8 @@ export async function evaluateAutomationInputs(options: {
       }
       const resolved = resolveCredentialFulfillment(need, options.targetsConfig)
       if (!resolved.probe || resolved.probe.length === 0) continue
-      if (grantProbeResults.has(resolved.backingGrant)) continue
+      const pKey = probeKeyFor(resolved)
+      if (grantProbeResults.has(pKey)) continue
 
       const expanded = expandStepArgv(resolved.probe, options.runDir)
       const [cmd, ...args] = expanded
@@ -1319,32 +1325,20 @@ export async function evaluateAutomationInputs(options: {
         }
         const ok = res.code === 0
         const rawOut = (res.stderr || res.stdout).trim()
-        grantProbeResults.set(resolved.backingGrant, {
+        grantProbeResults.set(pKey, {
           ok,
           ...(rawOut ? { detail: rawOut.slice(0, 1024) } : {}),
-          ...(resolved.reconnectUrl
-            ? { reconnectUrl: resolved.reconnectUrl }
-            : {}),
-          ...(resolved.reconnectCommand
-            ? { reconnectCommand: resolved.reconnectCommand }
-            : {}),
         })
       } catch (err) {
         if (options.signal?.aborted) {
           throw err
         }
-        grantProbeResults.set(resolved.backingGrant, {
+        grantProbeResults.set(pKey, {
           ok: false,
           detail: (err instanceof Error ? err.message : String(err)).slice(
             0,
             1024,
           ),
-          ...(resolved.reconnectUrl
-            ? { reconnectUrl: resolved.reconnectUrl }
-            : {}),
-          ...(resolved.reconnectCommand
-            ? { reconnectCommand: resolved.reconnectCommand }
-            : {}),
         })
       } finally {
         clearTimeout(timer)
@@ -1385,18 +1379,18 @@ export async function evaluateAutomationInputs(options: {
 
     // 1. Check credential probe failures first.
     const failedNeed = resolvedNeeds.find((n) => {
-      const probeRes = grantProbeResults.get(n.backingGrant)
+      const probeRes = grantProbeResults.get(probeKeyFor(n))
       return probeRes !== undefined && !probeRes.ok
     })
     if (failedNeed) {
-      const probeRes = grantProbeResults.get(failedNeed.backingGrant)!
+      const probeRes = grantProbeResults.get(probeKeyFor(failedNeed))!
       status = 'auth_required'
       backingGrant = failedNeed.backingGrant
       detail =
         probeRes.detail ??
         `Credential probe for "${failedNeed.backingGrant}" failed.`
-      reconnectUrl = probeRes.reconnectUrl ?? reconnectUrl
-      reconnectCommand = probeRes.reconnectCommand ?? reconnectCommand
+      reconnectUrl = failedNeed.reconnectUrl ?? reconnectUrl
+      reconnectCommand = failedNeed.reconnectCommand ?? reconnectCommand
     } else {
       // 2. Merge pre_step coverage file observation if present.
       const obs = coverageObservations.get(inp.id)
@@ -1408,13 +1402,13 @@ export async function evaluateAutomationInputs(options: {
       } else if (
         resolvedNeeds.length > 0 &&
         resolvedNeeds.every(
-          (n) => grantProbeResults.get(n.backingGrant)?.ok === true,
+          (n) => grantProbeResults.get(probeKeyFor(n))?.ok === true,
         )
       ) {
         status = 'fresh'
       } else {
         const unprobed = resolvedNeeds.find(
-          (n) => grantProbeResults.get(n.backingGrant) === undefined,
+          (n) => grantProbeResults.get(probeKeyFor(n)) === undefined,
         )
         detail = unprobed
           ? `No credential probe or coverage observation established availability for "${unprobed.handle}".`
