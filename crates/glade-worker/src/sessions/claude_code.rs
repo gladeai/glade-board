@@ -6,7 +6,7 @@ use super::{
     paths::{
         default_copilot_runs_dir, is_inside_root, is_noise_cwd,
         load_delegated_ids_from_manifests_and_tombstones, path_basename,
-        resolve_git_repo_slug_from_dir,
+        resolve_projects_for_workspace_paths,
     },
     scrub::{scrub_and_truncate_chars, scrub_and_truncate_with_ellipsis, scrub_text},
     types::{
@@ -1644,11 +1644,10 @@ impl ClaudeCodeProvider {
                 ending.activity = SessionActivity::Idle;
             }
 
-            let project = meta
-                .cwd
-                .as_deref()
-                .and_then(resolve_git_repo_slug_from_dir)
-                .unwrap_or_else(|| derive_project_fallback(meta.cwd.as_deref()));
+            let cwd_slice: Vec<String> = meta.cwd.iter().cloned().collect();
+            let (resolved_project, _) = resolve_projects_for_workspace_paths(None, &cwd_slice);
+            let project =
+                resolved_project.unwrap_or_else(|| derive_project_fallback(meta.cwd.as_deref()));
             let default_title = truncate_chars(&item.native_id, 8);
             let raw_title = meta.title.as_deref().unwrap_or(&default_title);
             let title = scrub_and_truncate_with_ellipsis(&normalize_whitespace(raw_title), 82);
@@ -1663,6 +1662,7 @@ impl ClaudeCodeProvider {
                 host_label: "Claude Code".to_string(),
                 title,
                 project: Some(project),
+                projects: None,
                 status: ending.status(),
                 status_detail: ending.status_detail(),
                 ending: Some(ending),
@@ -1680,6 +1680,7 @@ impl ClaudeCodeProvider {
                 local: meta.cwd.map(|c| LocalSessionMetadata {
                     cwd: Some(c.clone()),
                     workspace_paths: Some(vec![c]),
+                    workspace_file: None,
                     native_href: None,
                 }),
             });

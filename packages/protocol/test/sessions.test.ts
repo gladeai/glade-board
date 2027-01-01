@@ -641,4 +641,108 @@ describe('protocol/sessions', () => {
     assert.ok(validateSessionInspectPayload(searchPayload, 'search'))
     assert.equal(validateSessionInspectPayload(searchPayload, 'orient'), null)
   })
+
+  it('strips local.workspaceFile and validates canonical multi-root projects on wire', () => {
+    const summary: SessionSummary = {
+      ref: {
+        machineId: 'mac:Studio',
+        host: 'vscode-copilot',
+        nativeId: 'sess-multi',
+      },
+      hostLabel: 'VS Code Copilot',
+      title: 'Cross-project coordination',
+      project: 'gladeai/glade-board',
+      projects: [
+        'gladeai/glade-board',
+        'gladeai/workbench',
+        '/srv/private/raw-path',
+        'GLADEAI/WORKBENCH',
+      ],
+      status: 'idle',
+      updatedAt: '2026-12-31T00:00:00.000Z',
+      capabilities: {
+        transcript: true,
+        stream: false,
+        reply: false,
+        approvals: false,
+        archive: false,
+      },
+      local: {
+        cwd: '/workspace/glade-board',
+        workspacePaths: ['/workspace/glade-board', '/workspace/workbench'],
+        workspaceFile: '/workspace/glade-board.code-workspace',
+        nativeHref: 'agent-host-copilotcli:/owner-1',
+      },
+    }
+
+    const wireTranscripts = redactSessionSummaryForWire(summary, {
+      tier: 'transcripts',
+    })
+    assert.equal('local' in wireTranscripts, false)
+    assert.deepEqual(wireTranscripts.projects, [
+      'gladeai/glade-board',
+      'gladeai/workbench',
+    ])
+
+    const wireSummaries = redactSessionSummaryForWire(summary, {
+      tier: 'summaries',
+    })
+    assert.equal('local' in wireSummaries, false)
+    assert.deepEqual(wireSummaries.projects, [
+      'gladeai/glade-board',
+      'gladeai/workbench',
+    ])
+
+    // Single canonical repo omits projects on wire.
+    const wireSingle = redactSessionSummaryForWire({
+      ...summary,
+      projects: ['gladeai/glade-board', '/invalid/path'],
+    })
+    assert.equal('projects' in wireSingle, false)
+
+    // Wire schema accepts valid multi-root projects and rejects non-canonical paths.
+    const okV2 = gladeSessionsV2FrameSchema['~standard'].validate({
+      machineId: 'mac:Studio',
+      publishedAt: '2026-12-31T00:00:00.000Z',
+      ttlMs: 60_000,
+      sessions: [wireTranscripts],
+    })
+    assert.equal('issues' in okV2, false)
+    if ('value' in okV2) {
+      assert.deepEqual(okV2.value.sessions[0]?.projects, [
+        'gladeai/glade-board',
+        'gladeai/workbench',
+      ])
+    }
+
+    const badV2 = gladeSessionsV2FrameSchema['~standard'].validate({
+      machineId: 'mac:Studio',
+      publishedAt: '2026-12-31T00:00:00.000Z',
+      ttlMs: 60_000,
+      sessions: [
+        {
+          ...wireTranscripts,
+          projects: ['gladeai/glade-board', '/srv/private/path'],
+        },
+      ],
+    })
+    assert.ok('issues' in badV2 && badV2.issues && badV2.issues.length > 0)
+
+    const traversalV2 = gladeSessionsV2FrameSchema['~standard'].validate({
+      machineId: 'mac:Studio',
+      publishedAt: '2026-12-31T00:00:00.000Z',
+      ttlMs: 60_000,
+      sessions: [
+        {
+          ...wireTranscripts,
+          projects: ['gladeai/glade-board', '../secret'],
+        },
+      ],
+    })
+    assert.ok(
+      'issues' in traversalV2 &&
+        traversalV2.issues &&
+        traversalV2.issues.length > 0,
+    )
+  })
 })
