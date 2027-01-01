@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 644" width="680" height="644" role="img" aria-labelledby="title" aria-describedby="desc">
-  <title id="title">Single Virtual Workbench overview: one personal fleet over hosted Board, three execution tiers, and honest physical boundaries</title>
-  <desc id="desc">An operator works from their current keyboard through a Lead Session and a calm Interrupt Tray connected across their personal fleet over one Hosted Board coordination fabric. Routine browser loops stay local to each machine with persistent personas locked and ephemeral checks concurrent; bounded remote commands run silently inside standing envelopes or escalate through a device-signed human confirmation gate; full async colleagues handle multi-step work. Hardware authentication stays physically on the machine displaying Chrome, and routine work never interrupts the operator.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 564" width="680" height="564" role="img" aria-labelledby="title" aria-describedby="desc">
+  <title id="title">Single Virtual Workbench overview: local-first execution, hosted Board bridge, quiet attention filter, and honest physical boundaries</title>
+  <desc id="desc">Two peer machines sit on either side of an open Hosted Board bridge: Your Keyboard on the left and a Remote Fleet Host on the right. In the top silent zone, chatty browser loops stay inside Your Keyboard via a local loopback link to the Local Desktop Broker without touching Hosted Board, while bounded standing-envelope checks, opt-in remote browser checks, and async colleagues cross Hosted Board silently to the Remote Fleet Host (where dedicated personas stay locked and ephemeral checks run concurrently). In the middle filtered human zone, only four human-only or global event classes cross back from the Remote Fleet Host into the Calm Interrupt Tray, and clicking approve signs the decision inside an isolated OS Key Hub (Keychain or DPAPI) before sending a device-signed approval back to verified execution. In the bottom honest-boundaries zone, hardware authentication (Touch ID, Windows Hello, passkeys) stays inside a dashed Physical Screen boundary on the Remote Fleet Host with no crossing arrow, paired with a note on the provisional working default.</desc>
   <style>
     :root {
       --paper: #f8f6f1;
@@ -27,114 +27,139 @@
         --warn: #e07a3f;
       }
     }
-    text { font: 11.5px var(--sans); fill: var(--ink2); }
-    .heading { font: 600 16px var(--serif); fill: var(--ink); }
-    .subhead { font: 600 14.5px var(--serif); fill: var(--ink); }
-    .highlight { font: 600 11.5px var(--sans); fill: var(--teal); }
-    .label { font: 600 9.5px var(--mono); letter-spacing: 1.2px; fill: var(--ink3); }
-    .contract { font: 600 23px var(--serif); }
-    .note { font: italic 12px var(--serif); fill: var(--ink3); }
+    text { font: 11px var(--sans); fill: var(--ink2); }
+    .heading { font: 600 15.5px var(--serif); fill: var(--ink); }
+    .subhead { font: 600 13.5px var(--serif); fill: var(--ink); }
+    .highlight { font: 600 11px var(--sans); fill: var(--teal); }
+    .label { font: 600 9.5px var(--mono); letter-spacing: 1.1px; fill: var(--ink3); }
+    .edge { font: 600 10.5px var(--sans); fill: var(--ink); }
+    .edge-sub { font: 10px var(--sans); fill: var(--ink3); }
+    .note { font: italic 11px var(--serif); fill: var(--ink3); }
     .ink { fill: var(--ink); }
     .teal { fill: var(--teal); }
     .rust { fill: var(--warn); }
     .rule { fill: none; stroke: var(--hair); }
   </style>
-  <rect width="680" height="644" fill="var(--paper)"/>
+  <rect width="680" height="564" fill="var(--paper)"/>
 
-  <!-- Band 1: Where You Work -->
+  <!-- Header -->
   <g text-anchor="middle">
-    <path class="rule" d="M28 18.5H180 M500 18.5H656"/>
-    <text class="label" x="340" y="22">SINGLE VIRTUAL WORKBENCH · YOUR KEYBOARD</text>
+    <path class="rule" d="M20 18.5H174 M506 18.5H660"/>
+    <text class="label" x="340" y="22">SINGLE VIRTUAL WORKBENCH · LOCALITY &amp; FABRIC</text>
 
-    <text class="heading" x="166" y="50">Lead Session</text>
-    <text x="166" y="69">Runs checks, browser verifications &amp; delegations</text>
-    <text class="highlight" x="166" y="87">Same workflow from any machine in the fleet</text>
+    <text class="heading" x="132" y="48">Your Keyboard</text>
+    <text x="132" y="65">e.g. macOS laptop · Lead &amp; Tray</text>
 
-    <text class="heading" x="514" y="50">Calm Interrupt Tray</text>
-    <text x="514" y="69">Quiet by default · human-only interruptions</text>
-    <text class="highlight" x="514" y="87">Approve once, remember, or deny from here</text>
+    <text class="heading teal" x="340" y="48">Hosted Board</text>
+    <text x="340" y="65">Sleep-safe fleet fabric</text>
+
+    <text class="heading" x="548" y="48">Remote Fleet Host</text>
+    <text x="548" y="65">e.g. Windows desktop or VM</text>
   </g>
 
-  <!-- Central Conduit: Hosted Board -->
+  <!-- Two Physical Host Plates (open paper center is the Hosted Board fabric) -->
+  <rect x="20" y="80" width="224" height="464" rx="4" fill="var(--surface)" stroke="var(--hair)"/>
+  <rect x="436" y="80" width="224" height="464" rx="4" fill="var(--surface)" stroke="var(--hair)"/>
+
+  <!-- Subtle zone dividers inside both hosts (y = 258 and y = 430) -->
+  <path class="rule" d="M32 258.5H232 M448 258.5H648"/>
+  <path class="rule" d="M32 430.5H232 M448 430.5H648"/>
+
+  <!-- ================= ZONE 1: SILENT EXECUTION (LOCAL VS. FABRIC) ================= -->
   <g>
-    <g fill="none" stroke="var(--teal)" stroke-width="6" stroke-linecap="butt">
-      <path d="M336 196 C336 154 166 154 166 108"/>
-      <path d="M344 196 C344 168 514 176 514 152 V108"/>
-    </g>
-    <path class="teal" d="M158.5 110 H173.5 L166 99 Z M506.5 110 H521.5 L514 99 Z"/>
+    <!-- Left Host: Lead Session + self-contained Local Desktop Broker loop -->
+    <text class="label teal" x="34" y="100">LOCAL-FIRST · SILENT</text>
 
-    <!-- Explicit Human Confirmation Gate framing the Interrupt Tray conduit -->
-    <rect x="372" y="125" width="284" height="24" rx="3" fill="var(--paper)" stroke="var(--warn)" stroke-width="1.1"/>
-    <text class="label rust" x="514" y="140.5" text-anchor="middle">DEVICE-SIGNED · HUMAN CONFIRMATION</text>
+    <text class="subhead" x="54" y="124">Lead Session</text>
+    <text x="54" y="140">Same workflow from any host</text>
+    <text x="54" y="155">Checks, tests &amp; delegations</text>
 
-    <!-- Central conduit neck -->
-    <rect x="331" y="194" width="18" height="86" fill="var(--teal)"/>
-    <path fill="none" stroke="var(--paper)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
-          d="M335.5 242 L340 237 L344.5 242 M335.5 230 L340 225 L344.5 230"/>
+    <!-- Closed loopback curve staying strictly inside Your Keyboard -->
+    <path fill="none" stroke="var(--teal)" stroke-width="2" stroke-linecap="round"
+          d="M42 130 C31 130 31 204 42 204"/>
+    <path class="teal" d="M40 126.2 L47 130 L40 133.8 Z"/>
+    <path class="teal" d="M40 200.2 L47 204 L40 207.8 Z"/>
 
-    <!-- Three execution tiers converging into the fabric -->
-    <g fill="none" stroke="var(--teal)" stroke-width="4.5" stroke-linecap="butt">
-      <path d="M132 344 C132 312 334 312 334 278"/>
-      <path d="M340 344 V278"/>
-      <path d="M551 344 C551 312 346 312 346 278"/>
-    </g>
+    <text class="subhead" x="54" y="198">Local Desktop Broker</text>
+    <text class="highlight" x="54" y="214">Zero Board clicks by default</text>
+    <text x="54" y="230">Chatty browser loops stay local</text>
+    <text class="note" x="54" y="246">Protects shared team quota</text>
+
+    <!-- Middle Fabric Lane 1: Silent bounded cross-machine execution (Left -> Right, 14px uniform gap) -->
+    <text class="edge teal" x="340" y="122" text-anchor="middle">Bounded checks &amp; async work</text>
+    <path fill="none" stroke="var(--teal)" stroke-width="2.2" d="M258 133 H414"/>
+    <path class="teal" d="M413 128.5 L422 133 L413 137.5 Z"/>
+    <text class="edge-sub" x="340" y="149" text-anchor="middle">Silent · zero tray noise</text>
+    <text class="edge-sub" x="340" y="164" text-anchor="middle">envelopes · browser · colleagues</text>
+
+    <!-- Right Host: Standing Envelopes & Colleagues + Remote Desktop Broker -->
+    <text class="label teal" x="450" y="100">REMOTE EXECUTION · SILENT</text>
+
+    <text class="subhead" x="450" y="124">Envelopes &amp; Colleagues</text>
+    <text class="highlight" x="450" y="140">In-policy checks run silently</text>
+    <text x="450" y="155">Async work runs in worktrees</text>
+
+    <path class="rule" d="M450 170.5H646"/>
+
+    <text class="subhead" x="450" y="192">Remote Desktop Broker</text>
+    <text x="450" y="208">Dedicated personas stay locked</text>
+    <text class="highlight" x="450" y="224">Ephemeral checks run concurrently</text>
+    <text x="450" y="240">Opt-in targeting for host-specific UI</text>
   </g>
 
-  <!-- Conduit left & right annotations -->
-  <g text-anchor="end">
-    <text class="label teal" x="310" y="208">ONE COORDINATION FABRIC</text>
-    <text class="contract teal" x="310" y="236">Hosted Board</text>
-    <text x="310" y="256">Sleep-safe across macOS &amp; Windows</text>
-  </g>
+  <!-- ================= ZONE 2: FILTERED HUMAN LOOP & DEVICE-SIGNED GATE ================= -->
   <g>
-    <text x="370" y="208">Typed cross-machine requests &amp; signed approvals</text>
-    <text x="370" y="227">Immutable audit log &amp; live peer presence</text>
-    <text x="370" y="246">Shared team quota protected by keeping</text>
-    <text x="370" y="264">chatty browser loops local to each host</text>
+    <!-- Row 2a: Escalation (Right -> Left, Rust, 14px uniform gap) -->
+    <text class="label rust" x="34" y="278">ATTENTION FILTER</text>
+    <text class="subhead" x="34" y="299">Calm Interrupt Tray</text>
+    <text x="34" y="315">Approve once, remember, or deny</text>
+    <text x="34" y="330">Vaults · handoffs · grants · exec</text>
+
+    <text class="edge rust" x="340" y="290" text-anchor="middle">Human-only escalations</text>
+    <path fill="none" stroke="var(--warn)" stroke-width="2.2" d="M422 301 H266"/>
+    <path class="rust" d="M267 296.5 L258 301 L267 305.5 Z"/>
+    <text class="edge-sub" x="340" y="317" text-anchor="middle">4 classes only · quiet by default</text>
+
+    <text class="label rust" x="450" y="278">OUT-OF-POLICY OR AUTH</text>
+    <text class="subhead" x="450" y="299">Fail-Closed Challenge</text>
+    <text x="450" y="315">Mints single-use challenge</text>
+    <text x="450" y="330">Routine checks never reach here</text>
+
+    <!-- Row 2b: Device-Signed Confirmation (Left -> Right, Teal, 14px uniform gap) -->
+    <rect x="32" y="348" width="200" height="68" rx="3" fill="var(--paper)" stroke="var(--warn)" stroke-width="1.1"/>
+    <text class="label rust" x="43" y="366">ISOLATED OS KEY HUB</text>
+    <text class="subhead" x="43" y="384">Device-Signed Gate</text>
+    <text x="43" y="400">OS Keychain / DPAPI · isolated</text>
+
+    <text class="edge teal" x="340" y="371" text-anchor="middle">Signed approval (opt-in)</text>
+    <path fill="none" stroke="var(--teal)" stroke-width="2.2" d="M258 382 H414"/>
+    <path class="teal" d="M413 377.5 L422 382 L413 386.5 Z"/>
+    <text class="edge-sub" x="340" y="398" text-anchor="middle">Background grants &amp; commands</text>
+
+    <text class="label teal" x="450" y="363">PINNED PEER VERIFY</text>
+    <text class="subhead" x="450" y="383">Verified Execution</text>
+    <text x="450" y="399">Verifies key, nonce &amp; freshness</text>
+    <text x="450" y="414">Runs once or pins exact command</text>
   </g>
 
-  <!-- Band 2: Three Layered Execution Tiers -->
+  <!-- ================= ZONE 3: HONEST BOUNDARIES (DOES NOT CROSS FABRIC) ================= -->
   <g>
-    <rect x="28" y="346" width="628" height="122" rx="4" fill="var(--surface)"/>
-    <path class="rule" d="M28 346.5H656 M28 468.5H656"/>
-    <path class="rule" d="M237.5 360V454 M446.5 360V454"/>
+    <!-- Left Host: Provisional Working Default -->
+    <text class="label" x="34" y="451">PROVISIONAL TRUST MODEL</text>
+    <text class="subhead" x="34" y="471">Honest Working Defaults</text>
+    <text x="34" y="489">Local-only unless opted in; host-</text>
+    <text x="34" y="504">narrowed until microVMs land.</text>
+    <text class="note" x="34" y="524">Slated for post-E2E distillation.</text>
 
-    <g text-anchor="middle">
-      <text class="label" x="132" y="368">LOCAL-FIRST BROWSER</text>
-      <text class="subhead" x="132" y="391">Native Desktop Broker</text>
-      <text class="highlight" x="132" y="410">Zero Board clicks by default</text>
-      <text x="132" y="429">Dedicated personas stay locked</text>
-      <text x="132" y="447">Ephemeral checks run concurrently</text>
+    <!-- Middle Open Space: Deliberate absence of crossing arrow -->
+    <text class="note" x="340" y="484" text-anchor="middle">Hardware auth does not</text>
+    <text class="note" x="340" y="499" text-anchor="middle">teleport across Board</text>
 
-      <text class="label" x="342" y="368">BOUNDED REMOTE CHECKS</text>
-      <text class="subhead" x="342" y="391">Standing Envelopes</text>
-      <text class="highlight" x="342" y="410">Silent when inside policy</text>
-      <text x="342" y="429">Out-of-envelope prompts once</text>
-      <text x="342" y="447">No LLM startup or token tax</text>
-
-      <text class="label" x="551" y="368">OPEN-ENDED WORK</text>
-      <text class="subhead" x="551" y="391">Async Colleagues</text>
-      <text class="highlight" x="551" y="410">Substantive multi-step tasks</text>
-      <text x="551" y="429">Isolated Git worktree edits</text>
-      <text x="551" y="447">Independent verdict &amp; review</text>
-    </g>
-  </g>
-
-  <!-- Escalation & Physical Boundary rail (clean left gutter, zero crossings) -->
-  <g>
-    <path fill="none" stroke="var(--warn)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"
-          d="M28 556 H14 V270 H322"/>
-    <path class="rust" d="M319 265.5 L328 270 L319 274.5 Z"/>
-    <text class="label rust" x="28" y="286">ESCALATIONS &amp; HANDOFFS ONLY</text>
-  </g>
-
-  <!-- Band 3: Honest Boundaries -->
-  <g>
-    <rect x="28" y="494" width="628" height="130" rx="4" fill="var(--surface)" stroke="var(--warn)" stroke-width="1.1" stroke-dasharray="4 3"/>
-    <text class="label rust" x="46" y="516">HONEST BOUNDARIES · PHYSICAL SCREENS &amp; PROVISIONAL TRUST</text>
-    <text class="heading" x="46" y="539">Hardware Auth Stays Physical; Remote Approval Is Opt-In</text>
-    <text x="46" y="560"><tspan class="ink">Physical handoffs:</tspan> Touch ID, Windows Hello &amp; passkeys occur on the machine displaying Chrome.</text>
-    <text x="46" y="579"><tspan class="ink">Isolated device keys:</tspan> cross-machine approvals are signed inside each host's OS-protected key hub.</text>
-    <text class="note" x="46" y="604">Routine checks and ephemeral browser verifications stay silent; device-signed confirmation is a provisional working default.</text>
+    <!-- Right Host: Dashed Physical Screen Boundary -->
+    <rect x="448" y="444" width="200" height="86" rx="3" fill="var(--paper)" stroke="var(--warn)" stroke-width="1.1" stroke-dasharray="4 3"/>
+    <text class="label rust" x="459" y="463">PHYSICAL SCREEN ONLY</text>
+    <text class="subhead" x="459" y="482">Hardware Auth Boundary</text>
+    <text x="459" y="499">Touch ID · Win Hello · Passkeys</text>
+    <text x="459" y="515">Sign-in &amp; Resume stay local</text>
   </g>
 </svg>
