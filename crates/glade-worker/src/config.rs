@@ -1006,17 +1006,25 @@ fn parse_reconnect_url(val: &toml::Value, label: &str) -> Result<String, String>
             "Invalid {label}.reconnect_url: must be a non-empty URL without control characters."
         ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let is_https = lower.starts_with("https://");
-    let is_local_http = lower.starts_with("http://localhost:")
-        || lower.starts_with("http://localhost/")
-        || lower == "http://localhost"
-        || lower.starts_with("http://127.0.0.1:")
-        || lower.starts_with("http://127.0.0.1/")
-        || lower == "http://127.0.0.1";
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("Invalid {label}.reconnect_url \"{trimmed}\": not a valid URL."))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Invalid {label}.reconnect_url \"{trimmed}\": must not contain embedded credentials."
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(format!(
+            "Invalid {label}.reconnect_url \"{trimmed}\": missing host."
+        ));
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let is_https = parsed.scheme() == "https";
+    let is_local_http = parsed.scheme() == "http"
+        && matches!(host_lower.as_str(), "localhost" | "127.0.0.1" | "[::1]");
     if !is_https && !is_local_http {
         return Err(format!(
-            "Invalid {label}.reconnect_url \"{trimmed}\": must use https:// (or http://localhost / http://127.0.0.1)."
+            "Invalid {label}.reconnect_url \"{trimmed}\": must use https:// (or loopback http://localhost / http://127.0.0.1 / http://[::1])."
         ));
     }
     Ok(trimmed.to_owned())
@@ -1189,6 +1197,16 @@ pub fn parse_credentials_config_from_table(
             .map(|v| parse_preserve_env(v, &label))
             .transpose()?
             .unwrap_or_default();
+        if let Some(grant_name) = grant.as_deref()
+            && (probe.is_some()
+                || reconnect_url.is_some()
+                || reconnect_command.is_some()
+                || !preserve_env.is_empty())
+        {
+            return Err(format!(
+                "Invalid {label}: when \"grant = \\\"{grant_name}\\\"\" is set, define probe, reconnect_url, reconnect_command, and preserve_env on [grants.{grant_name}] rather than overriding per capability."
+            ));
+        }
         out.insert(
             name.clone(),
             CredentialBindingConfig {
@@ -4566,10 +4584,23 @@ reconnect_command = "kit login"
 
         // Missing grant target fails closed
         assert!(parse_targets_config("[credentials.foo]\ngrant = \"nonexistent\"\n").is_err());
-        // Unsafe reconnect_url scheme fails closed
+        // Unsafe reconnect_url schemes or userinfo smuggling fail closed
         assert!(
             parse_targets_config("[grants.bad]\nreconnect_url = \"javascript:alert(1)\"\n")
                 .is_err()
+        );
+        assert!(
+            parse_targets_config(
+                "[grants.bad]\nreconnect_url = \"http://localhost:5173@evil.example/connect\"\n"
+            )
+            .is_err()
+        );
+        // Per-capability overrides alongside `grant = "..."` fail closed so grant probes stay canonical
+        assert!(
+            parse_targets_config(
+                "[grants.g]\nprobe = [\"true\"]\n[credentials.c]\ngrant = \"g\"\nprobe = [\"false\"]\n"
+            )
+            .is_err()
         );
         // Unknown key fails closed
         assert!(parse_targets_config("[credentials.foo]\nsecret = \"nope\"\n").is_err());
