@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 644" width="680" height="644" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 644" width="680" height="644" role="img" aria-labelledby="title" aria-describedby="desc">
   <title id="title">Single Virtual Workbench overview: one personal fleet over hosted Board, three execution tiers, and honest physical boundaries</title>
   <desc id="desc">An operator works from their current keyboard through a Lead Session and a calm Interrupt Tray connected across their personal fleet over one Hosted Board coordination fabric. Routine browser loops stay local to each machine with persistent personas locked and ephemeral checks concurrent; bounded remote commands run silently inside standing envelopes or escalate through a device-signed human confirmation gate; full async colleagues handle multi-step work. Hardware authentication stays physically on the machine displaying Chrome, and routine work never interrupts the operator.</desc>
   <style>
@@ -58,10 +58,10 @@
   <!-- Central Conduit: Hosted Board -->
   <g>
     <g fill="none" stroke="var(--teal)" stroke-width="6" stroke-linecap="butt">
-      <path d="M336 196 C336 154 166 154 166 106"/>
-      <path d="M344 196 C344 168 514 176 514 152 V106"/>
+      <path d="M336 196 C336 154 166 154 166 108"/>
+      <path d="M344 196 C344 168 514 176 514 152 V108"/>
     </g>
-    <path class="teal" d="M158.5 108 H173.5 L166 97 Z M506.5 108 H521.5 L514 97 Z"/>
+    <path class="teal" d="M158.5 110 H173.5 L166 99 Z M506.5 110 H521.5 L514 99 Z"/>
 
     <!-- Explicit Human Confirmation Gate framing the Interrupt Tray conduit -->
     <rect x="372" y="125" width="284" height="24" rx="3" fill="var(--paper)" stroke="var(--warn)" stroke-width="1.1"/>
