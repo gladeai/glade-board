@@ -23,6 +23,8 @@ import {
   type PlanDecisionOutcome,
   type PlanEnforcementSpec,
   type PlanExecutionRefusalCode,
+  type PlanInputCoverageSummary,
+  type PlanInputMissingPolicy,
   type PlanRunStatus,
   type PlanTemplateApprovalReason,
   type PlanTemplateState,
@@ -129,6 +131,15 @@ export interface PlanAutomationInboxEntry {
   readonly approvalReason?: PlanTemplateApprovalReason | undefined
   readonly previousApprovedDigest?: string | undefined
   readonly preStepsSummary: readonly string[]
+  readonly postStepsSummary?: readonly string[] | undefined
+  readonly inputsSummary?:
+    | readonly {
+        readonly id: string
+        readonly label: string
+        readonly onMissing: PlanInputMissingPolicy
+        readonly needs: readonly string[]
+      }[]
+    | undefined
   readonly promptText?: string | undefined
   readonly brokerNonce: string
   readonly updatedAt: string
@@ -252,6 +263,7 @@ export interface PlanManualRunInput {
   readonly slug: string
   readonly interactive?: boolean | undefined
   readonly wait?: boolean | undefined
+  readonly waive?: readonly string[] | undefined
   readonly surface?: 'cli-local' | 'workbench-local' | undefined
 }
 
@@ -261,6 +273,7 @@ export interface PlanManualRunResult {
   readonly runId: string
   readonly status: PlanRunStatus
   readonly skippedAgent?: boolean | undefined
+  readonly inputCoverage?: PlanInputCoverageSummary | undefined
   readonly proposalId?: string | undefined
   readonly boardUnreachable?: boolean | undefined
   readonly error?: string | undefined
@@ -434,6 +447,8 @@ export class PlanControlHub {
     {
       stage: Exclude<PlanRunDetailStage, 'finished'>
       preSteps: PlanRecentRunStepRecord[]
+      postSteps: PlanRecentRunStepRecord[]
+      inputCoverage?: PlanInputCoverageSummary | undefined
       backend?: PlanRunBackend | undefined
       model?: string | undefined
     }
@@ -504,7 +519,11 @@ export class PlanControlHub {
 
   registerActiveRun(run: PlanActiveRunSnapshot): () => void {
     this.activeRuns.set(run.runId, run)
-    this.activeRunMeta.set(run.runId, { stage: 'starting', preSteps: [] })
+    this.activeRunMeta.set(run.runId, {
+      stage: 'starting',
+      preSteps: [],
+      postSteps: [],
+    })
     return () => {
       this.activeRuns.delete(run.runId)
       this.activeRunMeta.delete(run.runId)
@@ -525,6 +544,23 @@ export class PlanControlHub {
     const meta = this.activeRunMeta.get(runId)
     if (meta && meta.preSteps.length < PLAN_RUN_PRE_STEPS_MAX) {
       meta.preSteps.push(step)
+    }
+  }
+
+  recordActiveRunPostStep(runId: string, step: PlanRecentRunStepRecord): void {
+    const meta = this.activeRunMeta.get(runId)
+    if (meta && meta.postSteps.length < PLAN_RUN_PRE_STEPS_MAX) {
+      meta.postSteps.push(step)
+    }
+  }
+
+  setActiveRunInputCoverage(
+    runId: string,
+    coverage: PlanInputCoverageSummary,
+  ): void {
+    const meta = this.activeRunMeta.get(runId)
+    if (meta) {
+      meta.inputCoverage = coverage
     }
   }
 
@@ -579,6 +615,12 @@ export class PlanControlHub {
         run: sanitizeTerminalRunForWire(terminal),
         stage: 'finished',
         preSteps: sanitizePreStepsForWire(preSteps),
+        ...(terminal.postSteps && terminal.postSteps.length > 0
+          ? { postSteps: sanitizePreStepsForWire(terminal.postSteps) }
+          : {}),
+        ...(terminal.inputCoverage !== undefined
+          ? { inputCoverage: terminal.inputCoverage }
+          : {}),
         activity: activityRes.activity,
         activityTruncated: activityRes.activityTruncated,
         ...(finalRes.finalText !== undefined
@@ -611,6 +653,10 @@ export class PlanControlHub {
     const meta = this.activeRunMeta.get(runId)
     const stage: PlanRunDetailStage = meta?.stage ?? 'starting'
     const preSteps = meta ? sanitizePreStepsForWire(meta.preSteps) : []
+    const postSteps =
+      meta && meta.postSteps.length > 0
+        ? sanitizePreStepsForWire(meta.postSteps)
+        : undefined
     const [activityRes, finalRes] = await Promise.all([
       readBoundedRunnerActivity(this.rootDir, runId, {
         finished: false,
@@ -630,6 +676,10 @@ export class PlanControlHub {
       },
       stage,
       preSteps,
+      ...(postSteps !== undefined ? { postSteps } : {}),
+      ...(meta?.inputCoverage !== undefined
+        ? { inputCoverage: meta.inputCoverage }
+        : {}),
       activity: activityRes.activity,
       activityTruncated: activityRes.activityTruncated,
       ...(finalRes.finalText !== undefined
@@ -855,6 +905,23 @@ export class PlanControlHub {
         preStepsSummary: def.preSteps.map(
           (step) => `${step.id}: ${step.command.join(' ')}`,
         ),
+        ...(def.postSteps.length > 0
+          ? {
+              postStepsSummary: def.postSteps.map(
+                (step) => `${step.id}: ${step.command.join(' ')}`,
+              ),
+            }
+          : {}),
+        ...(def.inputs.length > 0
+          ? {
+              inputsSummary: def.inputs.map((input) => ({
+                id: input.id,
+                label: input.label ?? input.id,
+                onMissing: input.onMissing,
+                needs: input.needs ?? [],
+              })),
+            }
+          : {}),
         ...(def.agent !== undefined
           ? { promptText: def.agent.promptText }
           : {}),
@@ -1684,6 +1751,23 @@ export class PlanControlHub {
         'wait must be a boolean when provided.',
       )
     }
+    let waive: string[] | undefined
+    if (input.waive !== undefined) {
+      if (
+        !Array.isArray(input.waive) ||
+        input.waive.length > 64 ||
+        input.waive.some(
+          (entry) => typeof entry !== 'string' || entry.trim().length === 0,
+        )
+      ) {
+        throw new PlanControlIpcError(
+          400,
+          'invalid_waive',
+          'waive must be an array of non-empty input IDs.',
+        )
+      }
+      waive = [...new Set(input.waive.map((entry) => entry.trim()))]
+    }
     if (
       input.surface !== undefined &&
       input.surface !== 'cli-local' &&
@@ -1706,6 +1790,20 @@ export class PlanControlHub {
         'template_not_found',
         `No automation found with slug "${slug}".`,
       )
+    }
+    if (waive && waive.length > 0) {
+      const declaredIds = new Set(
+        matched.definition.inputs.map((inp) => inp.id),
+      )
+      for (const waivedId of waive) {
+        if (!declaredIds.has(waivedId)) {
+          throw new PlanControlIpcError(
+            400,
+            'unknown_waived_input',
+            `Cannot waive unknown input "${waivedId}" for automation "${slug}".`,
+          )
+        }
+      }
     }
     if (matched.approvalState !== 'approved') {
       throw new PlanControlIpcError(
@@ -1777,6 +1875,7 @@ export class PlanControlHub {
         machineId: this.machineId,
         triggerKind: 'manual',
         triggerKey: planTriggerKey({ triggerKind: 'manual', runId }),
+        ...(waive && waive.length > 0 ? { waive } : {}),
         surface,
         interactive,
         board: this.board,
@@ -1801,6 +1900,9 @@ export class PlanControlHub {
         agentExecutor: executor,
         onStageChange: (stage) => this.updateActiveRunStage(runId, stage),
         onPreStepComplete: (step) => this.recordActiveRunPreStep(runId, step),
+        onPostStepComplete: (step) => this.recordActiveRunPostStep(runId, step),
+        onInputCoverage: (coverage) =>
+          this.setActiveRunInputCoverage(runId, coverage),
         onTargetResolved: (info) => this.setActiveRunTarget(runId, info),
         gitRunner: this.gitRunner,
         signal: this.shutdownCtrl.signal,
@@ -1817,6 +1919,9 @@ export class PlanControlHub {
       runId: res.runId,
       status: res.status,
       skippedAgent: res.skippedAgent,
+      ...(res.inputCoverage !== undefined
+        ? { inputCoverage: res.inputCoverage }
+        : {}),
       ...(res.proposal !== undefined
         ? { proposalId: res.proposal.stored.proposal.proposalId }
         : {}),

@@ -126,6 +126,7 @@ export function sanitizedAutomationEnv(
   options: {
     readonly baseEnv?: NodeJS.ProcessEnv | undefined
     readonly preserveKeys?: readonly string[] | undefined
+    readonly runDir?: string | undefined
   } = {},
 ): NodeJS.ProcessEnv {
   const source = options.baseEnv ?? process.env
@@ -141,6 +142,9 @@ export function sanitizedAutomationEnv(
   }
   env.GLADE_AUTOMATION_RUN = '1'
   env.GLADE_ORIGIN_KIND = 'automation'
+  if (options.runDir) {
+    env.GLADE_RUN_DIR = options.runDir
+  }
   return env
 }
 

@@ -174,6 +174,9 @@ export function formatPlanInboxText(inbox: PlanControlInboxSnapshot): string {
       lines.push(
         `  [AUTH_REQUIRED] ${rec.automationSlug} · scope=${rec.authScope} · failures=${String(rec.failureCount)} · lastSeen=${rec.lastSeenAt}`,
       )
+      if (rec.reconnectUrl) {
+        lines.push(`    Reconnect:   ${rec.reconnectUrl}`)
+      }
       if (rec.reconnectCommand) {
         lines.push(`    Reconnect:   ${rec.reconnectCommand}`)
       }
@@ -224,9 +227,25 @@ export function formatPlanInspectAutomationText(
   if (auto.enforcement.tier === 'host-narrowed') {
     lines.push(`  Notice:       ${auto.enforcement.narrowingNotice}`)
   }
+  if (auto.inputsSummary && auto.inputsSummary.length > 0) {
+    lines.push(`  Inputs (${String(auto.inputsSummary.length)}):`)
+    for (const input of auto.inputsSummary) {
+      const needs =
+        input.needs.length > 0 ? ` needs=[${input.needs.join(', ')}]` : ''
+      lines.push(
+        `    - ${input.id} (${input.label}, on_missing=${input.onMissing}${needs})`,
+      )
+    }
+  }
   if (auto.preStepsSummary.length > 0) {
     lines.push(`  Pre-steps (${String(auto.preStepsSummary.length)}):`)
     for (const step of auto.preStepsSummary) {
+      lines.push(`    - ${step}`)
+    }
+  }
+  if (auto.postStepsSummary && auto.postStepsSummary.length > 0) {
+    lines.push(`  Post-steps (${String(auto.postStepsSummary.length)}):`)
+    for (const step of auto.postStepsSummary) {
       lines.push(`    - ${step}`)
     }
   }
@@ -571,15 +590,23 @@ export async function runPlanCliCommand(
     const slug = subArgs[1]
     if (!slug || slug.startsWith('--')) {
       throw new Error(
-        'Usage: glade-board plan run <slug> [--interactive] [--wait] [--json]',
+        'Usage: glade-board plan run <slug> [--waive <input-id>[,<id>...]] [--interactive] [--wait] [--json]',
       )
     }
     const interactive = subArgs.includes('--interactive')
     const wait = subArgs.includes('--wait')
+    const waiveRaw = flagValue(subArgs, '--waive')
+    const waive = waiveRaw
+      ? waiveRaw
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : undefined
     const result = await client.runPlanAutomation({
       slug,
       interactive,
       wait,
+      ...(waive && waive.length > 0 ? { waive } : {}),
       surface: 'cli-local',
     })
     if (jsonOutput) {

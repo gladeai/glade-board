@@ -5,11 +5,12 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
 } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { Board, MessageView } from '@vercel/board'
 import type {
   BoardBlock,
@@ -38,6 +39,9 @@ import {
   type PlanAccessSpec,
   type PlanEnforcementSpec,
   type PlanExecutionRefusalCode,
+  type PlanInputCoverageEntry,
+  type PlanInputCoverageSummary,
+  type PlanInputStatus,
   type PlanMissedWindowDisposition,
   type PlanPreflightExpectation,
   type PlanRunStatus,
@@ -46,6 +50,8 @@ import {
 } from '@gladeai/glade-board-protocol/plan'
 import { reduceProtocolThread } from '@gladeai/glade-board-protocol/protocol'
 import type {
+  AutomationInputConfig,
+  AutomationPostStepConfig,
   AutomationPreStepConfig,
   DiscoveredAutomation,
   NormalizedAutomationDefinition,
@@ -143,6 +149,8 @@ export interface PlanRecentRunRecord {
   readonly summary?: string | undefined
   readonly error?: string | undefined
   readonly preSteps?: readonly PlanRecentRunStepRecord[] | undefined
+  readonly postSteps?: readonly PlanRecentRunStepRecord[] | undefined
+  readonly inputCoverage?: PlanInputCoverageSummary | undefined
   readonly backend?: 'claude' | 'codex' | 'google' | undefined
   readonly model?: string | undefined
   readonly costUsd?: number | undefined
@@ -816,6 +824,7 @@ export interface AuthRequiredStateRecord {
   readonly firstSeenAt: string
   readonly lastSeenAt: string
   readonly nextNotifyAt: string
+  readonly reconnectUrl?: string | undefined
   readonly reconnectCommand?: string | undefined
   readonly lastSummary: string
 }
@@ -854,6 +863,7 @@ export async function recordAuthRequiredFailure(options: {
   readonly rootDir: string
   readonly automationSlug: string
   readonly authScope: string
+  readonly reconnectUrl?: string | undefined
   readonly reconnectCommand?: string | undefined
   readonly summary: string
   readonly nowMs: number
@@ -891,6 +901,11 @@ export async function recordAuthRequiredFailure(options: {
     firstSeenAt: prev?.firstSeenAt ?? nowIso,
     lastSeenAt: nowIso,
     nextNotifyAt,
+    ...(options.reconnectUrl !== undefined
+      ? { reconnectUrl: options.reconnectUrl }
+      : prev?.reconnectUrl !== undefined
+        ? { reconnectUrl: prev.reconnectUrl }
+        : {}),
     ...(options.reconnectCommand !== undefined
       ? { reconnectCommand: options.reconnectCommand }
       : prev?.reconnectCommand !== undefined
@@ -934,8 +949,561 @@ export async function clearAuthRequiredForSlug(
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic `pre_steps` execution with `sanitizedAutomationEnv()`
+// Machine-local credential fulfillment (`[credentials.*]` -> `[grants.*]`),
+// broker-owned `input-coverage.json`, and deterministic `pre_steps`/`post_steps`
 // ---------------------------------------------------------------------------
+
+export const DEFAULT_CREDENTIAL_PROBE_TIMEOUT_MS = 30_000
+
+export interface ResolvedCredentialFulfillment {
+  readonly handle: string
+  readonly backingGrant: string
+  readonly probe?: readonly string[] | undefined
+  readonly reconnectUrl?: string | undefined
+  readonly reconnectCommand?: string | undefined
+  readonly preserveEnv: readonly string[]
+}
+
+/**
+ * Resolve a declared capability handle (`[credentials.<capability>]`) against
+ * machine-local `targets.toml`, inheriting `probe`, `reconnectUrl`,
+ * `reconnectCommand`, and `preserveEnv` from any referenced `[grants.<grant>]`.
+ */
+export function resolveCredentialFulfillment(
+  handle: string,
+  targetsConfig?: TargetsConfig | undefined,
+): ResolvedCredentialFulfillment {
+  const cred = targetsConfig?.credentials?.[handle]
+  const grantName = cred?.grant
+  const grant = grantName ? targetsConfig?.grants?.[grantName] : undefined
+  if (grantName) {
+    const preserveEnv = [...new Set(grant?.preserveEnv ?? [])].sort()
+    return {
+      handle,
+      backingGrant: grantName,
+      probe: grant?.probe,
+      reconnectUrl: grant?.reconnectUrl,
+      reconnectCommand: grant?.reconnectCommand,
+      preserveEnv,
+    }
+  }
+  const preserveEnv = [...new Set(cred?.preserveEnv ?? [])].sort()
+  return {
+    handle,
+    backingGrant: handle,
+    probe: cred?.probe,
+    reconnectUrl: cred?.reconnectUrl,
+    reconnectCommand: cred?.reconnectCommand,
+    preserveEnv,
+  }
+}
+
+export function resolvePreserveEnvForCredentials(
+  handles: readonly string[] | undefined,
+  targetsConfig?: TargetsConfig | undefined,
+  extraPreserve?: readonly string[] | undefined,
+): readonly string[] {
+  const keys = new Set<string>(extraPreserve ?? [])
+  for (const handle of handles ?? []) {
+    const resolved = resolveCredentialFulfillment(handle, targetsConfig)
+    for (const k of resolved.preserveEnv) {
+      keys.add(k)
+    }
+  }
+  return [...keys]
+}
+
+export function expandStepArgv(
+  command: readonly string[],
+  runDir?: string | undefined,
+): readonly string[] {
+  if (!runDir) return command
+  return command.map((arg) => {
+    if (arg === '$GLADE_RUN_DIR' || arg === '${GLADE_RUN_DIR}') return runDir
+    if (arg.startsWith('$GLADE_RUN_DIR/')) {
+      return join(runDir, arg.slice('$GLADE_RUN_DIR/'.length))
+    }
+    if (arg.startsWith('${GLADE_RUN_DIR}/')) {
+      return join(runDir, arg.slice('${GLADE_RUN_DIR}/'.length))
+    }
+    return arg
+      .replaceAll('${GLADE_RUN_DIR}', runDir)
+      .replaceAll('$GLADE_RUN_DIR', runDir)
+  })
+}
+
+function hasAsciiControl(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+async function resolveContainedRealFile(
+  rootDir: string,
+  relPath: string,
+): Promise<string | null> {
+  if (
+    !relPath ||
+    isAbsolute(relPath) ||
+    hasAsciiControl(relPath) ||
+    relPath.includes('\\')
+  ) {
+    return null
+  }
+  const lexicalRoot = resolve(rootDir)
+  const lexicalCandidate = resolve(lexicalRoot, relPath)
+  const lexicalRel = relative(lexicalRoot, lexicalCandidate)
+  if (!lexicalRel || lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) {
+    return null
+  }
+  try {
+    const realRoot = await realpath(lexicalRoot)
+    const realCandidate = await realpath(lexicalCandidate)
+    const realRel = relative(realRoot, realCandidate)
+    if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) {
+      return null
+    }
+    return realCandidate
+  } catch {
+    return null
+  }
+}
+
+function isSafeReconnectUrl(raw: string): boolean {
+  if (!raw || raw.length > 2048 || hasAsciiControl(raw)) return false
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return false
+  }
+  if (parsed.username || parsed.password) return false
+  if (parsed.protocol === 'https:') return true
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname.toLowerCase()
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+  }
+  return false
+}
+
+interface ParsedCoverageObservation {
+  readonly status: PlanInputStatus
+  readonly detail?: string | undefined
+  readonly reconnectUrl?: string | undefined
+  readonly reconnectCommand?: string | undefined
+}
+
+function sanitizeSingleLineControlChars(
+  raw: string,
+  maxLen: number,
+): string | undefined {
+  let cleaned = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      cleaned += ' '
+    } else if (code >= 0x20 && code !== 0x7f) {
+      cleaned += raw[i]
+    }
+  }
+  const trimmed = cleaned.replace(/\s+/g, ' ').trim()
+  return trimmed.length > 0 ? trimmed.slice(0, maxLen) : undefined
+}
+
+function classifyCoverageStatus(raw: {
+  readonly status?: unknown
+  readonly ok?: unknown
+  readonly authRequired?: unknown
+  readonly error?: unknown
+  readonly detail?: unknown
+  readonly reconnectUrl?: unknown
+  readonly reconnectCommand?: unknown
+}): ParsedCoverageObservation {
+  const detail =
+    typeof raw.detail === 'string'
+      ? sanitizeSingleLineControlChars(raw.detail, 1024)
+      : typeof raw.error === 'string'
+        ? sanitizeSingleLineControlChars(raw.error, 1024)
+        : undefined
+  const rawReconnectUrl =
+    typeof raw.reconnectUrl === 'string' ? raw.reconnectUrl.trim() : ''
+  const reconnectUrl = isSafeReconnectUrl(rawReconnectUrl)
+    ? rawReconnectUrl
+    : undefined
+  const rawReconnectCommand =
+    typeof raw.reconnectCommand === 'string' ? raw.reconnectCommand.trim() : ''
+  const reconnectCommand =
+    rawReconnectCommand.length > 0 &&
+    rawReconnectCommand.length <= 512 &&
+    !hasAsciiControl(rawReconnectCommand)
+      ? rawReconnectCommand
+      : undefined
+
+  // Coverage files are untrusted with respect to waivers: `waived` may only be
+  // synthesized by the broker from explicit manual `waivedInputs`.
+  if (
+    raw.status === 'fresh' ||
+    raw.status === 'ok' ||
+    raw.status === 'degraded' ||
+    raw.status === 'missing' ||
+    raw.status === 'auth_required'
+  ) {
+    return {
+      status: raw.status,
+      ...(detail ? { detail } : {}),
+      ...(reconnectUrl ? { reconnectUrl } : {}),
+      ...(reconnectCommand ? { reconnectCommand } : {}),
+    }
+  }
+  if (raw.status === 'waived') {
+    return {
+      status: 'missing',
+      detail:
+        detail ??
+        'Coverage file attempted to self-waive an input; only manual triggers may waive inputs.',
+    }
+  }
+  if (raw.ok === true) {
+    return {
+      status: 'fresh',
+      ...(detail ? { detail } : {}),
+    }
+  }
+  if (raw.ok === false) {
+    const looksAuth =
+      raw.authRequired === true ||
+      Boolean(reconnectUrl) ||
+      Boolean(detail && AUTH_WALL_PATTERNS.some((re) => re.test(detail)))
+    return {
+      status: looksAuth ? 'auth_required' : 'missing',
+      ...(detail ? { detail } : {}),
+      ...(reconnectUrl ? { reconnectUrl } : {}),
+      ...(reconnectCommand ? { reconnectCommand } : {}),
+    }
+  }
+  return {
+    status: 'missing',
+    ...(detail ? { detail } : {}),
+    ...(reconnectUrl ? { reconnectUrl } : {}),
+    ...(reconnectCommand ? { reconnectCommand } : {}),
+  }
+}
+
+async function readCoverageObservations(options: {
+  readonly preSteps: readonly AutomationPreStepConfig[]
+  readonly cwd?: string | undefined
+  readonly runDir: string
+}): Promise<Map<string, ParsedCoverageObservation>> {
+  const out = new Map<string, ParsedCoverageObservation>()
+  for (const step of options.preSteps) {
+    if (!step.coverageFile) continue
+    let resolvedPath: string | null = null
+    if (step.coverageFile.startsWith('$GLADE_RUN_DIR/')) {
+      resolvedPath = await resolveContainedRealFile(
+        options.runDir,
+        step.coverageFile.slice('$GLADE_RUN_DIR/'.length),
+      )
+    } else if (options.cwd) {
+      resolvedPath = await resolveContainedRealFile(
+        options.cwd,
+        step.coverageFile,
+      )
+    }
+    if (!resolvedPath) continue
+    let rawText: string
+    try {
+      rawText = await readFile(resolvedPath, 'utf8')
+    } catch {
+      continue
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawText)
+    } catch {
+      continue
+    }
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      continue
+    }
+    const obj = parsed as Record<string, unknown>
+
+    // Shape 1: `{ connectors: [{ name, ok, error?, reconnectUrl?, reconnectCommand? }] }`
+    if (Array.isArray(obj.connectors)) {
+      for (const item of obj.connectors) {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+          continue
+        }
+        const rec = item as Record<string, unknown>
+        const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+        if (!name) continue
+        out.set(name, classifyCoverageStatus(rec))
+      }
+    }
+
+    // Shape 2: `{ inputs: { [id]: { status?, ok?, detail?, error?, authRequired?, reconnectUrl?, reconnectCommand? } } }`
+    if (
+      typeof obj.inputs === 'object' &&
+      obj.inputs !== null &&
+      !Array.isArray(obj.inputs)
+    ) {
+      for (const [id, rawVal] of Object.entries(
+        obj.inputs as Record<string, unknown>,
+      )) {
+        if (
+          typeof rawVal !== 'object' ||
+          rawVal === null ||
+          Array.isArray(rawVal)
+        ) {
+          continue
+        }
+        out.set(id, classifyCoverageStatus(rawVal as Record<string, unknown>))
+      }
+    }
+  }
+  return out
+}
+
+export interface EvaluateAutomationInputsResult {
+  readonly summary: PlanInputCoverageSummary
+  readonly coveragePath: string
+  readonly blockingInputs: readonly PlanInputCoverageEntry[]
+  readonly authBlockingInput?: PlanInputCoverageEntry | undefined
+  readonly degradedByInputs: boolean
+}
+
+/**
+ * Evaluate declared `[[inputs]]` deterministically on the host broker before
+ * invoking the LLM turn: probes each referenced backing grant at most once per
+ * run, merges any `pre_steps` `coverage_file` observations, applies run-scoped
+ * human waivers, and writes an immutable mode-`0600` `input-coverage.json`
+ * manifest into `<runDir>/`.
+ */
+export async function evaluateAutomationInputs(options: {
+  readonly inputs: readonly AutomationInputConfig[]
+  readonly preSteps: readonly AutomationPreStepConfig[]
+  readonly targetsConfig?: TargetsConfig | undefined
+  readonly cwd?: string | undefined
+  readonly runDir: string
+  readonly waivedInputs?: readonly string[] | undefined
+  readonly baseEnv?: NodeJS.ProcessEnv | undefined
+  readonly probeTimeoutMs?: number | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly nowMs: number
+}): Promise<EvaluateAutomationInputsResult> {
+  const waivedSet = new Set(options.waivedInputs ?? [])
+  const probeTimeoutMs =
+    options.probeTimeoutMs ?? DEFAULT_CREDENTIAL_PROBE_TIMEOUT_MS
+
+  // Probe each unique backing grant at most once per run.
+  const grantProbeResults = new Map<
+    string,
+    {
+      readonly ok: boolean
+      readonly detail?: string | undefined
+    }
+  >()
+
+  for (const inp of options.inputs) {
+    for (const need of inp.needs ?? []) {
+      if (options.signal?.aborted) {
+        const abortErr = new Error('Input credential probing aborted.')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
+      const resolved = resolveCredentialFulfillment(need, options.targetsConfig)
+      if (!resolved.probe || resolved.probe.length === 0) continue
+      if (grantProbeResults.has(resolved.backingGrant)) continue
+
+      const expanded = expandStepArgv(resolved.probe, options.runDir)
+      const [cmd, ...args] = expanded
+      if (!cmd) continue
+
+      const env = sanitizedAutomationEnv({
+        baseEnv: options.baseEnv,
+        preserveKeys: resolved.preserveEnv,
+        runDir: options.runDir,
+      })
+      const probeCtrl = new AbortController()
+      const onParentAbort = () => probeCtrl.abort()
+      options.signal?.addEventListener('abort', onParentAbort, { once: true })
+      const timer = setTimeout(() => probeCtrl.abort(), probeTimeoutMs)
+      try {
+        const res = await runSubprocess(cmd, args, {
+          cwd: options.cwd,
+          env,
+          signal: probeCtrl.signal,
+        })
+        if (options.signal?.aborted) {
+          const abortErr = new Error('Input credential probing aborted.')
+          abortErr.name = 'AbortError'
+          throw abortErr
+        }
+        const ok = res.code === 0
+        const rawOut = (res.stderr || res.stdout).trim()
+        grantProbeResults.set(resolved.backingGrant, {
+          ok,
+          ...(rawOut ? { detail: rawOut.slice(0, 1024) } : {}),
+        })
+      } catch (err) {
+        if (options.signal?.aborted) {
+          throw err
+        }
+        grantProbeResults.set(resolved.backingGrant, {
+          ok: false,
+          detail: (err instanceof Error ? err.message : String(err)).slice(
+            0,
+            1024,
+          ),
+        })
+      } finally {
+        clearTimeout(timer)
+        options.signal?.removeEventListener('abort', onParentAbort)
+      }
+    }
+  }
+
+  const coverageObservations = await readCoverageObservations({
+    preSteps: options.preSteps,
+    cwd: options.cwd,
+    runDir: options.runDir,
+  })
+
+  const entries: PlanInputCoverageEntry[] = []
+  const blockingInputs: PlanInputCoverageEntry[] = []
+  let degradedByInputs = false
+
+  for (const inp of options.inputs) {
+    const resolvedNeeds = (inp.needs ?? []).map((need) =>
+      resolveCredentialFulfillment(need, options.targetsConfig),
+    )
+    const primaryGrant = resolvedNeeds[0]?.backingGrant
+    const fallbackReconnectUrl = resolvedNeeds.find(
+      (n) => n.reconnectUrl,
+    )?.reconnectUrl
+    const fallbackReconnectCommand = resolvedNeeds.find(
+      (n) => n.reconnectCommand,
+    )?.reconnectCommand
+
+    // Start fail-closed: an input is missing until a probe or coverage observation
+    // explicitly establishes availability.
+    let status: PlanInputStatus = 'missing'
+    let detail: string | undefined
+    let backingGrant = primaryGrant
+    let reconnectUrl = fallbackReconnectUrl
+    let reconnectCommand = fallbackReconnectCommand
+
+    // 1. Check credential probe failures first.
+    const failedNeed = resolvedNeeds.find((n) => {
+      const probeRes = grantProbeResults.get(n.backingGrant)
+      return probeRes !== undefined && !probeRes.ok
+    })
+    if (failedNeed) {
+      const probeRes = grantProbeResults.get(failedNeed.backingGrant)!
+      status = 'auth_required'
+      backingGrant = failedNeed.backingGrant
+      detail =
+        probeRes.detail ??
+        `Credential probe for "${failedNeed.backingGrant}" failed.`
+      reconnectUrl = failedNeed.reconnectUrl ?? reconnectUrl
+      reconnectCommand = failedNeed.reconnectCommand ?? reconnectCommand
+    } else {
+      // 2. Merge pre_step coverage file observation if present.
+      const obs = coverageObservations.get(inp.id)
+      if (obs) {
+        status = obs.status
+        detail = obs.detail
+        reconnectUrl = obs.reconnectUrl ?? reconnectUrl
+        reconnectCommand = obs.reconnectCommand ?? reconnectCommand
+      } else if (
+        resolvedNeeds.length > 0 &&
+        resolvedNeeds.every(
+          (n) => grantProbeResults.get(n.backingGrant)?.ok === true,
+        )
+      ) {
+        status = 'fresh'
+      } else {
+        const unprobed = resolvedNeeds.find(
+          (n) => grantProbeResults.get(n.backingGrant) === undefined,
+        )
+        detail = unprobed
+          ? `No credential probe or coverage observation established availability for "${unprobed.handle}".`
+          : `No coverage observation found for input "${inp.id}".`
+      }
+    }
+
+    const isUnhealthy =
+      status === 'missing' ||
+      status === 'auth_required' ||
+      status === 'degraded'
+    if (waivedSet.has(inp.id) && isUnhealthy) {
+      status = 'waived'
+      degradedByInputs = true
+    } else if (isUnhealthy) {
+      if (inp.onMissing === 'required') {
+        // Required missing / auth_required / degraded blocks LLM execution fail-closed.
+      } else {
+        degradedByInputs = true
+      }
+    }
+
+    const entry: PlanInputCoverageEntry = {
+      id: inp.id,
+      ...(inp.label ? { label: inp.label } : {}),
+      onMissing: inp.onMissing,
+      status,
+      ...(inp.needs && inp.needs.length > 0 ? { needs: inp.needs } : {}),
+      ...(backingGrant ? { backingGrant } : {}),
+      ...(status === 'auth_required' && reconnectUrl ? { reconnectUrl } : {}),
+      ...(status === 'auth_required' && reconnectCommand
+        ? { reconnectCommand }
+        : {}),
+      ...(detail ? { detail } : {}),
+    }
+    entries.push(entry)
+    if (
+      entry.onMissing === 'required' &&
+      (entry.status === 'missing' ||
+        entry.status === 'auth_required' ||
+        entry.status === 'degraded')
+    ) {
+      blockingInputs.push(entry)
+    }
+  }
+
+  const evaluatedAt = new Date(options.nowMs).toISOString()
+  const activeWaived = entries
+    .filter((e) => e.status === 'waived')
+    .map((e) => e.id)
+  const summary: PlanInputCoverageSummary = {
+    evaluatedAt,
+    allRequiredSatisfied: blockingInputs.length === 0,
+    ...(activeWaived.length > 0 ? { waivedInputs: activeWaived } : {}),
+    entries,
+  }
+  const coveragePath = join(options.runDir, 'input-coverage.json')
+  await writePrivateFileAtomic(
+    coveragePath,
+    `${JSON.stringify({ schema: 1, ...summary }, null, 2)}\n`,
+  )
+
+  const authBlockingInput = blockingInputs.find(
+    (e) => e.status === 'auth_required',
+  )
+
+  return {
+    summary,
+    coveragePath,
+    blockingInputs,
+    ...(authBlockingInput ? { authBlockingInput } : {}),
+    degradedByInputs,
+  }
+}
 
 export interface PreStepsRunResult {
   readonly steps: readonly GladePlanStepV1[]
@@ -947,7 +1515,9 @@ export interface PreStepsRunResult {
 export async function runAutomationPreSteps(options: {
   readonly runId: string
   readonly preSteps: readonly AutomationPreStepConfig[]
+  readonly targetsConfig?: TargetsConfig | undefined
   readonly cwd?: string | undefined
+  readonly runDir?: string | undefined
   readonly preserveEnvKeys?: readonly string[] | undefined
   readonly baseEnv?: NodeJS.ProcessEnv | undefined
   readonly stepTimeoutMs?: number | undefined
@@ -959,10 +1529,6 @@ export async function runAutomationPreSteps(options: {
 }): Promise<PreStepsRunResult> {
   const now = options.now ?? (() => Date.now())
   const stepTimeoutMs = options.stepTimeoutMs ?? DEFAULT_PRE_STEP_TIMEOUT_MS
-  const env = sanitizedAutomationEnv({
-    baseEnv: options.baseEnv,
-    preserveKeys: options.preserveEnvKeys,
-  })
   const completedSteps: GladePlanStepV1[] = []
 
   for (const step of options.preSteps) {
@@ -974,7 +1540,8 @@ export async function runAutomationPreSteps(options: {
         failureReason: `Aborted before pre_step "${step.id}".`,
       }
     }
-    const [cmd, ...args] = step.command
+    const expandedCommand = expandStepArgv(step.command, options.runDir)
+    const [cmd, ...args] = expandedCommand
     if (!cmd) {
       return {
         steps: completedSteps,
@@ -983,6 +1550,16 @@ export async function runAutomationPreSteps(options: {
         failureReason: `Empty command for pre_step "${step.id}".`,
       }
     }
+
+    const env = sanitizedAutomationEnv({
+      baseEnv: options.baseEnv,
+      preserveKeys: resolvePreserveEnvForCredentials(
+        step.credentials,
+        options.targetsConfig,
+        options.preserveEnvKeys,
+      ),
+      runDir: options.runDir,
+    })
 
     const startedMs = now()
     const stepController = new AbortController()
@@ -1047,6 +1624,125 @@ export async function runAutomationPreSteps(options: {
   return {
     steps: completedSteps,
     skipAgent: false,
+    failed: false,
+  }
+}
+
+export interface PostStepsRunResult {
+  readonly steps: readonly GladePlanStepV1[]
+  readonly failed: boolean
+  readonly failureReason?: string | undefined
+}
+
+/**
+ * Execute linear deterministic `[[post_steps]]` after the agent turn finishes,
+ * enforcing per-step `credentials` isolation via `sanitizedAutomationEnv()`
+ * and `run_if` gating (`agent_ok` vs `always`).
+ */
+export async function runAutomationPostSteps(options: {
+  readonly runId: string
+  readonly postSteps: readonly AutomationPostStepConfig[]
+  readonly agentStatus: Exclude<PlanRunStatus, 'running' | 'skipped_overlap'>
+  readonly targetsConfig?: TargetsConfig | undefined
+  readonly cwd?: string | undefined
+  readonly runDir?: string | undefined
+  readonly preserveEnvKeys?: readonly string[] | undefined
+  readonly baseEnv?: NodeJS.ProcessEnv | undefined
+  readonly stepTimeoutMs?: number | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly now?: (() => number) | undefined
+  readonly onStep?:
+    | ((step: GladePlanStepV1) => Promise<void> | void)
+    | undefined
+}): Promise<PostStepsRunResult> {
+  const now = options.now ?? (() => Date.now())
+  const stepTimeoutMs = options.stepTimeoutMs ?? DEFAULT_PRE_STEP_TIMEOUT_MS
+  const completedSteps: GladePlanStepV1[] = []
+  const agentSucceeded = options.agentStatus === 'ok'
+
+  for (const step of options.postSteps) {
+    if (step.runIf === 'agent_ok' && !agentSucceeded) {
+      continue
+    }
+    if (options.signal?.aborted) {
+      return {
+        steps: completedSteps,
+        failed: true,
+        failureReason: `Aborted before post_step "${step.id}".`,
+      }
+    }
+    const expandedCommand = expandStepArgv(step.command, options.runDir)
+    const [cmd, ...args] = expandedCommand
+    if (!cmd) {
+      return {
+        steps: completedSteps,
+        failed: true,
+        failureReason: `Empty command for post_step "${step.id}".`,
+      }
+    }
+
+    const env = sanitizedAutomationEnv({
+      baseEnv: options.baseEnv,
+      preserveKeys: resolvePreserveEnvForCredentials(
+        step.credentials,
+        options.targetsConfig,
+        options.preserveEnvKeys,
+      ),
+      runDir: options.runDir,
+    })
+
+    const startedMs = now()
+    const stepController = new AbortController()
+    const onParentAbort = () => stepController.abort()
+    options.signal?.addEventListener('abort', onParentAbort, { once: true })
+    const effectiveTimeoutMs = step.timeoutMs ?? stepTimeoutMs
+    const timer = setTimeout(() => stepController.abort(), effectiveTimeoutMs)
+
+    let execResult
+    try {
+      execResult = await runSubprocess(cmd, args, {
+        cwd: options.cwd,
+        env,
+        signal: stepController.signal,
+      })
+    } finally {
+      clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onParentAbort)
+    }
+
+    const finishedMs = now()
+    const exitCode = execResult.code ?? (execResult.signal ? 128 : 1)
+    const rawOut = (execResult.stderr || execResult.stdout).trim()
+    const summary =
+      rawOut.length > 0
+        ? rawOut.slice(0, 1024)
+        : `post_step "${step.id}" exited with code ${exitCode}.`
+
+    const stepFrame: GladePlanStepV1 = {
+      runId: options.runId,
+      stepId: step.id,
+      kind: 'post-step',
+      exitCode,
+      durationMs: Math.max(0, finishedMs - startedMs),
+      summary,
+      completedAt: new Date(finishedMs).toISOString(),
+    }
+    completedSteps.push(stepFrame)
+    if (options.onStep) {
+      await options.onStep(stepFrame)
+    }
+
+    if (exitCode !== 0 && !step.continueOnNonzero) {
+      return {
+        steps: completedSteps,
+        failed: true,
+        failureReason: `post_step "${step.id}" failed with exit code ${exitCode}.`,
+      }
+    }
+  }
+
+  return {
+    steps: completedSteps,
     failed: false,
   }
 }
@@ -2520,6 +3216,7 @@ export interface ExecuteAutomationRunOptions {
   readonly triggerKey: string
   readonly scheduledAt?: string | undefined
   readonly missedWindowDisposition?: PlanMissedWindowDisposition | undefined
+  readonly waive?: readonly string[] | undefined
   readonly surface?: 'cli-local' | 'workbench-local' | 'scheduler' | undefined
   readonly interactive?: boolean | undefined
   readonly board?: Board | null | undefined
@@ -2536,9 +3233,17 @@ export interface ExecuteAutomationRunOptions {
   readonly agentExecutor: (
     input: AutomationAgentTurnInput,
   ) => Promise<AutomationAgentTurnOutput>
-  readonly onStageChange?: ((stage: 'pre-step' | 'agent') => void) | undefined
+  readonly onStageChange?:
+    | ((stage: 'pre-step' | 'agent' | 'post-step') => void)
+    | undefined
   readonly onPreStepComplete?:
     | ((step: PlanRecentRunStepRecord) => void)
+    | undefined
+  readonly onPostStepComplete?:
+    | ((step: PlanRecentRunStepRecord) => void)
+    | undefined
+  readonly onInputCoverage?:
+    | ((coverage: PlanInputCoverageSummary) => void)
     | undefined
   readonly onTargetResolved?:
     | ((info: {
@@ -2557,6 +3262,8 @@ export interface ExecuteAutomationRunResult {
   readonly skippedAgent: boolean
   readonly summary?: string | undefined
   readonly preSteps?: readonly PlanRecentRunStepRecord[] | undefined
+  readonly postSteps?: readonly PlanRecentRunStepRecord[] | undefined
+  readonly inputCoverage?: PlanInputCoverageSummary | undefined
   readonly boardUnreachable?: boolean | undefined
   readonly proposal?: IngestProposalResult | undefined
   readonly worktreeDisposedImmediately: boolean
@@ -2598,6 +3305,25 @@ export async function executeAutomationRun(
     throw new Error(
       `Automation "${def.slug}" is paused; scheduled cron execution refused.`,
     )
+  }
+
+  const waivedInputs = [
+    ...new Set((options.waive ?? []).map((s) => s.trim()).filter(Boolean)),
+  ]
+  if (waivedInputs.length > 0) {
+    if (options.triggerKind !== 'manual') {
+      throw new Error(
+        `Run-scoped input waivers are only permitted on manual runs (got triggerKind="${options.triggerKind}").`,
+      )
+    }
+    const declaredInputIds = new Set(def.inputs.map((inp) => inp.id))
+    for (const waived of waivedInputs) {
+      if (!declaredInputIds.has(waived)) {
+        throw new Error(
+          `Cannot waive unknown input "${waived}" for automation "${def.slug}".`,
+        )
+      }
+    }
   }
 
   const effectivePolicy = resolveEffectiveAutomationPolicy(
@@ -2746,6 +3472,9 @@ export async function executeAutomationRun(
   let emittedProposal: IngestProposalResult | undefined
   let outcome: ExecuteAutomationRunResult | undefined
   let completedPreSteps: readonly PlanRecentRunStepRecord[] = []
+  let completedPostSteps: readonly PlanRecentRunStepRecord[] = []
+  let evaluatedInputCoverage: PlanInputCoverageSummary | undefined
+  let degradedByInputs = false
   let measuredCostUsd: number | undefined
   let postedStarted = false
   let postedTerminal = false
@@ -2781,6 +3510,7 @@ export async function executeAutomationRun(
         ...(options.missedWindowDisposition !== undefined
           ? { missedWindowDisposition: options.missedWindowDisposition }
           : {}),
+        ...(waivedInputs.length > 0 ? { waivedInputs } : {}),
         origin: {
           kind: 'automation',
           surface:
@@ -2836,7 +3566,9 @@ export async function executeAutomationRun(
       const preRes = await runAutomationPreSteps({
         runId,
         preSteps: def.preSteps,
+        targetsConfig: options.targetsConfig,
         cwd: effectiveCwd,
+        runDir,
         signal: options.signal,
         now,
         onStep: async (step) => {
@@ -2901,6 +3633,134 @@ export async function executeAutomationRun(
           skippedAgent: true,
           worktreeDisposedImmediately: false,
           error: preRes.failureReason,
+        }
+      }
+    }
+
+    // 5b. Evaluate declared `[[inputs]]` deterministically before invoking the LLM.
+    if (!outcome && def.inputs.length > 0) {
+      let covRes: EvaluateAutomationInputsResult | undefined
+      try {
+        covRes = await evaluateAutomationInputs({
+          inputs: def.inputs,
+          preSteps: def.preSteps,
+          targetsConfig: options.targetsConfig,
+          cwd: effectiveCwd,
+          runDir,
+          waivedInputs,
+          signal: options.signal,
+          nowMs: now(),
+        })
+      } catch (err) {
+        if (options.signal?.aborted) {
+          const abortIso = new Date(now()).toISOString()
+          const abortMsg = 'Automation aborted during input evaluation.'
+          await postRunFrame({
+            runId,
+            templateId: def.templateId,
+            definitionDigest: def.definitionDigest,
+            slug: def.slug,
+            machineId: options.machineId,
+            phase: 'completed',
+            status: 'failed',
+            recordedAt: abortIso,
+          })
+          postedTerminal = true
+          outcome = {
+            runId,
+            status: 'failed',
+            skippedAgent: true,
+            worktreeDisposedImmediately: false,
+            error: abortMsg,
+          }
+        } else {
+          throw err
+        }
+      }
+      if (covRes) {
+        evaluatedInputCoverage = covRes.summary
+        degradedByInputs = covRes.degradedByInputs
+        options.onInputCoverage?.(covRes.summary)
+      }
+
+      if (covRes && covRes.blockingInputs.length > 0) {
+        const gateMs = now()
+        const gateIso = new Date(gateMs).toISOString()
+        const blockedLabels = covRes.blockingInputs
+          .map((e) => e.label ?? e.id)
+          .join(', ')
+
+        if (covRes.authBlockingInput) {
+          const authInput = covRes.authBlockingInput
+          const authScope = authInput.backingGrant
+            ? `grant:${authInput.backingGrant}`
+            : `input:${authInput.id}`
+          const errorSummary =
+            authInput.detail ??
+            `Required input "${authInput.label ?? authInput.id}" requires re-authentication.`
+          const authResult = await recordAuthRequiredFailure({
+            rootDir: options.rootDir,
+            automationSlug: def.slug,
+            authScope,
+            ...(authInput.reconnectUrl
+              ? { reconnectUrl: authInput.reconnectUrl }
+              : {}),
+            ...(authInput.reconnectCommand
+              ? { reconnectCommand: authInput.reconnectCommand }
+              : {}),
+            summary: errorSummary,
+            nowMs: gateMs,
+          })
+          await postRunFrame({
+            runId,
+            templateId: def.templateId,
+            definitionDigest: def.definitionDigest,
+            slug: def.slug,
+            machineId: options.machineId,
+            phase: 'completed',
+            status: 'auth_required',
+            authScope,
+            ...(authInput.reconnectUrl
+              ? { reconnectUrl: authInput.reconnectUrl }
+              : {}),
+            ...(authInput.reconnectCommand
+              ? { reconnectCommand: authInput.reconnectCommand }
+              : {}),
+            inputCoverage: covRes.summary,
+            recordedAt: gateIso,
+          })
+          postedTerminal = true
+          outcome = {
+            runId,
+            status: 'auth_required',
+            skippedAgent: true,
+            inputCoverage: covRes.summary,
+            worktreeDisposedImmediately: false,
+            authRequired: authResult,
+            error: `Required input(s) blocked on authentication: ${blockedLabels}`,
+          }
+        } else {
+          const failMsg = `Required input(s) unavailable before agent turn: ${blockedLabels}`
+          await postRunFrame({
+            runId,
+            templateId: def.templateId,
+            definitionDigest: def.definitionDigest,
+            slug: def.slug,
+            machineId: options.machineId,
+            phase: 'completed',
+            status: 'failed',
+            inputCoverage: covRes.summary,
+            recordedAt: gateIso,
+          })
+          postedTerminal = true
+          outcome = {
+            runId,
+            status: 'failed',
+            skippedAgent: true,
+            inputCoverage: covRes.summary,
+            worktreeDisposedImmediately: false,
+            error: failMsg,
+          }
         }
       }
     }
@@ -3047,7 +3907,51 @@ export async function executeAutomationRun(
         await clearAuthRequiredForSlug(options.rootDir, def.slug)
       }
 
-      // 8. Ingest broker-verified `proposal-candidate.json` (if emitted).
+      // 8. Execute linear deterministic `[[post_steps]]` after the agent turn.
+      let postStepError: string | undefined
+      if (def.postSteps.length > 0) {
+        options.onStageChange?.('post-step')
+        const postRes = await runAutomationPostSteps({
+          runId,
+          postSteps: def.postSteps,
+          agentStatus: finalStatus,
+          targetsConfig: options.targetsConfig,
+          cwd: effectiveCwd,
+          runDir,
+          signal: options.signal,
+          now,
+          onStep: async (step) => {
+            options.onPostStepComplete?.({
+              stepId: step.stepId,
+              exitCode: step.exitCode ?? 0,
+              durationMs: step.durationMs,
+              summary: step.summary.slice(0, 512),
+            })
+            if (!options.board) return
+            await options.board.post(channel, {
+              text: formatPlanStepBlock(step),
+              id: planStepIdempotencyKey({ runId, stepId: step.stepId }),
+              noSync: true,
+            })
+          },
+        })
+        completedPostSteps = postRes.steps.map((step) => ({
+          stepId: step.stepId,
+          exitCode: step.exitCode ?? 0,
+          durationMs: step.durationMs,
+          summary: step.summary.slice(0, 512),
+        }))
+        if (postRes.failed) {
+          finalStatus = 'failed'
+          postStepError = postRes.failureReason
+        }
+      }
+
+      if (finalStatus === 'ok' && degradedByInputs) {
+        finalStatus = 'degraded'
+      }
+
+      // 8b. Ingest broker-verified `proposal-candidate.json` (if emitted).
       if (finalStatus === 'ok' || finalStatus === 'degraded') {
         const maybeProposal = await ingestProposalCandidate({
           runDir,
@@ -3084,14 +3988,21 @@ export async function executeAutomationRun(
         ...(authResult?.record.authScope
           ? { authScope: authResult.record.authScope }
           : {}),
+        ...(authResult?.record.reconnectUrl
+          ? { reconnectUrl: authResult.record.reconnectUrl }
+          : {}),
         ...(authResult?.record.reconnectCommand
           ? { reconnectCommand: authResult.record.reconnectCommand }
           : {}),
+        ...(evaluatedInputCoverage !== undefined
+          ? { inputCoverage: evaluatedInputCoverage }
+          : {}),
         ...(turnOut.usage !== undefined ? { usage: turnOut.usage } : {}),
-        recordedAt: new Date(turnFinishedMs).toISOString(),
+        recordedAt: new Date(now()).toISOString(),
       })
       postedTerminal = true
 
+      const combinedError = postStepError ?? turnOut.errorMessage
       outcome = {
         runId,
         status: finalStatus,
@@ -3102,12 +4013,16 @@ export async function executeAutomationRun(
         ...(completedPreSteps.length > 0
           ? { preSteps: completedPreSteps }
           : {}),
+        ...(completedPostSteps.length > 0
+          ? { postSteps: completedPostSteps }
+          : {}),
+        ...(evaluatedInputCoverage !== undefined
+          ? { inputCoverage: evaluatedInputCoverage }
+          : {}),
         ...(emittedProposal !== undefined ? { proposal: emittedProposal } : {}),
         worktreeDisposedImmediately: false,
         ...(authResult !== undefined ? { authRequired: authResult } : {}),
-        ...(turnOut.errorMessage !== undefined
-          ? { error: turnOut.errorMessage }
-          : {}),
+        ...(combinedError !== undefined ? { error: combinedError } : {}),
       }
     }
   } catch (err) {
@@ -3138,6 +4053,12 @@ export async function executeAutomationRun(
       durationMs: Math.max(0, failedMs - startedMs),
       skippedAgent: false,
       ...(completedPreSteps.length > 0 ? { preSteps: completedPreSteps } : {}),
+      ...(completedPostSteps.length > 0
+        ? { postSteps: completedPostSteps }
+        : {}),
+      ...(evaluatedInputCoverage !== undefined
+        ? { inputCoverage: evaluatedInputCoverage }
+        : {}),
       ...(resolvedBackend ? { backend: resolvedBackend } : {}),
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(measuredCostUsd !== undefined ? { costUsd: measuredCostUsd } : {}),
@@ -3167,6 +4088,12 @@ export async function executeAutomationRun(
     ...(completedPreSteps.length > 0 && !outcome!.preSteps
       ? { preSteps: completedPreSteps }
       : {}),
+    ...(completedPostSteps.length > 0 && !outcome!.postSteps
+      ? { postSteps: completedPostSteps }
+      : {}),
+    ...(evaluatedInputCoverage !== undefined && !outcome!.inputCoverage
+      ? { inputCoverage: evaluatedInputCoverage }
+      : {}),
     worktreeDisposedImmediately,
   }
   const finishedMs = now()
@@ -3185,6 +4112,12 @@ export async function executeAutomationRun(
     ...(finalOutcome.error !== undefined ? { error: finalOutcome.error } : {}),
     ...(finalOutcome.preSteps !== undefined
       ? { preSteps: finalOutcome.preSteps }
+      : {}),
+    ...(finalOutcome.postSteps !== undefined
+      ? { postSteps: finalOutcome.postSteps }
+      : {}),
+    ...(finalOutcome.inputCoverage !== undefined
+      ? { inputCoverage: finalOutcome.inputCoverage }
       : {}),
     ...(resolvedBackend ? { backend: resolvedBackend } : {}),
     ...(resolvedModel ? { model: resolvedModel } : {}),
@@ -3283,11 +4216,19 @@ export async function runPlanSchedulerTick(options: {
   }) => (() => void) | void
   readonly onRunStageChange?: (
     runId: string,
-    stage: 'pre-step' | 'agent',
+    stage: 'pre-step' | 'agent' | 'post-step',
   ) => void
   readonly onRunPreStepComplete?: (
     runId: string,
     step: PlanRecentRunStepRecord,
+  ) => void
+  readonly onRunPostStepComplete?: (
+    runId: string,
+    step: PlanRecentRunStepRecord,
+  ) => void
+  readonly onRunInputCoverage?: (
+    runId: string,
+    coverage: PlanInputCoverageSummary,
   ) => void
   readonly onRunTargetResolved?: (
     runId: string,
@@ -3425,6 +4366,10 @@ export async function runPlanSchedulerTick(options: {
         onStageChange: (stage) => options.onRunStageChange?.(runId, stage),
         onPreStepComplete: (step) =>
           options.onRunPreStepComplete?.(runId, step),
+        onPostStepComplete: (step) =>
+          options.onRunPostStepComplete?.(runId, step),
+        onInputCoverage: (coverage) =>
+          options.onRunInputCoverage?.(runId, coverage),
         onTargetResolved: (info) => options.onRunTargetResolved?.(runId, info),
         gitRunner: options.gitRunner,
         signal: options.signal,

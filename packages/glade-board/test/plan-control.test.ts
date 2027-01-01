@@ -1231,4 +1231,168 @@ describe('plan-control & plan-cli (RFC 0011 Slice 1c local IPC, WAL, delegation 
     assert.equal(noCfgRes.status, 'refused')
     assert.equal(noCfgRes.errorCode, 'policy_denied')
   })
+
+  it('forwards waive over POST /v1/plans/run and exposes inputsSummary, reconnectUrl, postSteps, and inputCoverage', async (t) => {
+    const workerBin = await resolveGladeWorkerBinary({ managedRoot: null })
+    assert.ok(workerBin)
+    const tmp = await mkdtemp(join(tmpdir(), 'glade-plan-ipc-waive-'))
+    t.after(() => rm(tmp, { recursive: true, force: true }))
+
+    const repoDir = join(tmp, 'repo')
+    await mkdir(join(repoDir, '.glade', 'automations'), { recursive: true })
+    const postScript = `process.stdout.write('imported:' + process.argv[1]);`
+    await writeFile(
+      join(repoDir, '.glade', 'automations', 'morning-prep.toml'),
+      `
+schema = 1
+slug = "morning-prep"
+project = "acme/web"
+title = "Morning Prep"
+coordination = "local"
+
+[schedule]
+cron = "30 7 * * 1-5"
+timezone = "America/Los_Angeles"
+missed_window = "4h"
+
+[policy]
+interactive_approval = "deny"
+max_turns = 5
+max_budget_usd = 1.5
+
+[enforcement]
+tier = "host-narrowed"
+colleague = "work-claude"
+workspace_mode = "required"
+allowed_tools = ["Read", "Write"]
+
+[access]
+workspace = "repo-write"
+network = "scoped-egress"
+credentials = ["personal-gmail-readonly"]
+
+[[inputs]]
+id = "personal-gmail"
+label = "Personal Gmail"
+on_missing = "required"
+needs = ["personal-gmail-readonly"]
+
+[[post_steps]]
+id = "import-brief"
+command = [${JSON.stringify(process.execPath)}, "-e", ${JSON.stringify(postScript)}, "$GLADE_RUN_DIR/brief.json"]
+run_if = "agent_ok"
+
+[agent]
+prompt = "Synthesize brief"
+can_propose_plans = false
+`,
+      'utf8',
+    )
+
+    const configPath = join(tmp, 'targets.toml')
+    await writeFile(configPath, '', 'utf8')
+    const baseTargets = makeTargetsConfig(repoDir)
+    const targetsConfig: TargetsConfig = {
+      ...baseTargets,
+      grants: {
+        'google-personal': {
+          probe: [process.execPath, '-e', 'process.exit(1)'],
+          reconnectUrl: 'http://localhost:5173/api/connect/google-personal',
+          reconnectCommand:
+            'open http://localhost:5173/api/connect/google-personal',
+          preserveEnv: [],
+        },
+      },
+      credentials: {
+        'personal-gmail-readonly': {
+          grant: 'google-personal',
+          preserveEnv: [],
+        },
+      },
+    }
+
+    const planHub = new PlanControlHub({
+      rootDir: tmp,
+      configPath,
+      binaryPath: workerBin,
+      machineId: 'mac:test-host',
+      targetsConfig,
+      agentExecutor: async () => ({
+        status: 'ok',
+        summary: 'Brief complete',
+        exitCode: 0,
+      }),
+    })
+    const desktopHub = new DesktopHandoffControlHub({
+      rootDir: tmp,
+      sweepIntervalMs: 0,
+    })
+    const server = await startDesktopControlIpcServer({
+      hub: desktopHub,
+      planHub,
+      rootDir: tmp,
+    })
+    t.after(async () => {
+      await server.close()
+      desktopHub.close()
+      planHub.close()
+    })
+
+    const client = createDesktopControlIpcClient({
+      socketPath: server.socketPath,
+    })
+
+    const inbox0 = await client.getPlansInbox()
+    const auto0 = inbox0.automations.find((a) => a.slug === 'morning-prep')!
+    assert.equal(auto0.inputsSummary?.[0]?.id, 'personal-gmail')
+    assert.equal(auto0.inputsSummary?.[0]?.onMissing, 'required')
+    assert.equal(auto0.postStepsSummary?.length, 1)
+
+    await client.submitPlanDecision({
+      targetKind: 'template',
+      targetId: auto0.templateId,
+      targetDigest: auto0.definitionDigest,
+      decision: 'approved',
+      confirmationSurface: 'workbench-local',
+      brokerNonce: auto0.brokerNonce,
+    })
+
+    // Without waive, missing required input fails closed with auth_required and surfaces reconnectUrl.
+    const gatedRun = await client.runPlanAutomation({
+      slug: 'morning-prep',
+      wait: true,
+    })
+    assert.equal(gatedRun.status, 'auth_required')
+    assert.equal(gatedRun.inputCoverage?.allRequiredSatisfied, false)
+    assert.equal(gatedRun.inputCoverage?.entries[0]?.status, 'auth_required')
+
+    const inboxAfterGate = await client.getPlansInbox()
+    const authCard = inboxAfterGate.authRequired.find(
+      (a) => a.automationSlug === 'morning-prep',
+    )
+    assert.equal(
+      authCard?.reconnectUrl,
+      'http://localhost:5173/api/connect/google-personal',
+    )
+
+    // With manual waive, run proceeds through agent + post_steps and marks degraded.
+    const waivedRun = await client.runPlanAutomation({
+      slug: 'morning-prep',
+      wait: true,
+      waive: ['personal-gmail'],
+    })
+    assert.equal(waivedRun.status, 'degraded')
+    assert.deepEqual(waivedRun.inputCoverage?.waivedInputs, ['personal-gmail'])
+
+    const detail = await client.getPlanRunDetail(waivedRun.runId)
+    assert.equal(detail.stage, 'finished')
+    assert.equal(
+      'status' in detail.run ? detail.run.status : undefined,
+      'degraded',
+    )
+    assert.equal(detail.postSteps?.length, 1)
+    assert.equal(detail.postSteps?.[0]?.stepId, 'import-brief')
+    assert.equal(detail.postSteps?.[0]?.exitCode, 0)
+    assert.deepEqual(detail.inputCoverage?.waivedInputs, ['personal-gmail'])
+  })
 })

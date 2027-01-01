@@ -481,6 +481,34 @@ pub struct PlansUsageGateConfig {
     pub max_repeated_tool_calls: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialGrantConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconnect_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconnect_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserve_env: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialBindingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconnect_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconnect_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserve_env: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetsConfig {
@@ -492,6 +520,10 @@ pub struct TargetsConfig {
     pub desktop: Option<DesktopConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plans: Option<PlansUsageGateConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<std::collections::BTreeMap<String, CredentialGrantConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<std::collections::BTreeMap<String, CredentialBindingConfig>>,
     pub targets: Vec<DelegationTarget>,
     pub aliases: Vec<AliasMapping>,
     pub projects: Vec<ProjectPolicy>,
@@ -822,11 +854,36 @@ pub fn parse_targets_config(source: &str) -> Result<TargetsConfig, String> {
         None => None,
     };
 
+    let grants = match doc.get("grants") {
+        Some(raw_grants) => {
+            let Some(grants_table) = raw_grants.as_table() else {
+                return Err("Invalid [grants]: expected a TOML table.".into());
+            };
+            Some(parse_grants_config_from_table(grants_table)?)
+        }
+        None => None,
+    };
+
+    let credentials = match doc.get("credentials") {
+        Some(raw_credentials) => {
+            let Some(creds_table) = raw_credentials.as_table() else {
+                return Err("Invalid [credentials]: expected a TOML table.".into());
+            };
+            Some(parse_credentials_config_from_table(
+                creds_table,
+                grants.as_ref(),
+            )?)
+        }
+        None => None,
+    };
+
     Ok(TargetsConfig {
         board,
         sessions,
         desktop,
         plans,
+        grants,
+        credentials,
         targets,
         aliases,
         projects,
@@ -898,6 +955,270 @@ pub fn parse_plans_config_from_table(
         max_tokens_daily_global: parse_positive_u64_field(table, "max_tokens_daily_global")?,
         max_repeated_tool_calls: parse_positive_u64_field(table, "max_repeated_tool_calls")?,
     })
+}
+
+fn is_valid_credential_handle(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn parse_probe_argv(val: &toml::Value, label: &str) -> Result<Vec<String>, String> {
+    let Some(arr) = val.as_array() else {
+        return Err(format!(
+            "Invalid {label}.probe: expected a non-empty string array."
+        ));
+    };
+    if arr.is_empty() {
+        return Err(format!(
+            "Invalid {label}.probe: must contain at least one element."
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("Invalid {label}.probe: entries must be strings."));
+        };
+        if s.trim().is_empty() || has_ascii_control(s) {
+            return Err(format!(
+                "Invalid {label}.probe: entries must be non-empty strings without control characters."
+            ));
+        }
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_reconnect_url(val: &toml::Value, label: &str) -> Result<String, String> {
+    let Some(raw) = val.as_str() else {
+        return Err(format!("Invalid {label}.reconnect_url: expected a string."));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || has_ascii_control(trimmed) {
+        return Err(format!(
+            "Invalid {label}.reconnect_url: must be a non-empty URL without control characters."
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("Invalid {label}.reconnect_url \"{trimmed}\": not a valid URL."))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Invalid {label}.reconnect_url \"{trimmed}\": must not contain embedded credentials."
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(format!(
+            "Invalid {label}.reconnect_url \"{trimmed}\": missing host."
+        ));
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let is_https = parsed.scheme() == "https";
+    let is_local_http = parsed.scheme() == "http"
+        && matches!(host_lower.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    if !is_https && !is_local_http {
+        return Err(format!(
+            "Invalid {label}.reconnect_url \"{trimmed}\": must use https:// (or loopback http://localhost / http://127.0.0.1 / http://[::1])."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_reconnect_command(val: &toml::Value, label: &str) -> Result<String, String> {
+    let Some(raw) = val.as_str() else {
+        return Err(format!(
+            "Invalid {label}.reconnect_command: expected a string."
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || has_ascii_control(trimmed) {
+        return Err(format!(
+            "Invalid {label}.reconnect_command: must be a non-empty single-line string."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_preserve_env(val: &toml::Value, label: &str) -> Result<Vec<String>, String> {
+    let Some(arr) = val.as_array() else {
+        return Err(format!(
+            "Invalid {label}.preserve_env: expected a string array."
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            return Err(format!(
+                "Invalid {label}.preserve_env: entries must be strings."
+            ));
+        };
+        let trimmed = raw.trim();
+        let valid = !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && (trimmed.as_bytes()[0].is_ascii_alphabetic() || trimmed.as_bytes()[0] == b'_')
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid {
+            return Err(format!(
+                "Invalid {label}.preserve_env entry \"{raw}\": must be a valid environment variable name."
+            ));
+        }
+        out.push(trimmed.to_owned());
+    }
+    Ok(out)
+}
+
+pub fn parse_grants_config_from_table(
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<std::collections::BTreeMap<String, CredentialGrantConfig>, String> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "probe",
+        "reconnect_url",
+        "reconnect_command",
+        "preserve_env",
+    ];
+    let mut out = std::collections::BTreeMap::new();
+    for (name, raw_val) in table {
+        if !is_valid_credential_handle(name) {
+            return Err(format!(
+                "Invalid [grants.{name}]: grant name must match [a-z0-9][a-z0-9._-]{{0,63}}."
+            ));
+        }
+        let Some(entry) = raw_val.as_table() else {
+            return Err(format!("Invalid [grants.{name}]: expected a TOML table."));
+        };
+        let label = format!("[grants.{name}]");
+        for key in entry.keys() {
+            if !ALLOWED_KEYS.contains(&key.as_str()) {
+                return Err(format!("Unknown {label} key \"{key}\"."));
+            }
+        }
+        let probe = entry
+            .get("probe")
+            .map(|v| parse_probe_argv(v, &label))
+            .transpose()?;
+        let reconnect_url = entry
+            .get("reconnect_url")
+            .map(|v| parse_reconnect_url(v, &label))
+            .transpose()?;
+        let reconnect_command = entry
+            .get("reconnect_command")
+            .map(|v| parse_reconnect_command(v, &label))
+            .transpose()?;
+        let preserve_env = entry
+            .get("preserve_env")
+            .map(|v| parse_preserve_env(v, &label))
+            .transpose()?
+            .unwrap_or_default();
+        out.insert(
+            name.clone(),
+            CredentialGrantConfig {
+                probe,
+                reconnect_url,
+                reconnect_command,
+                preserve_env,
+            },
+        );
+    }
+    Ok(out)
+}
+
+pub fn parse_credentials_config_from_table(
+    table: &toml::map::Map<String, toml::Value>,
+    grants: Option<&std::collections::BTreeMap<String, CredentialGrantConfig>>,
+) -> Result<std::collections::BTreeMap<String, CredentialBindingConfig>, String> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "grant",
+        "probe",
+        "reconnect_url",
+        "reconnect_command",
+        "preserve_env",
+    ];
+    let mut out = std::collections::BTreeMap::new();
+    for (name, raw_val) in table {
+        if !is_valid_credential_handle(name) {
+            return Err(format!(
+                "Invalid [credentials.{name}]: credential name must match [a-z0-9][a-z0-9._-]{{0,63}}."
+            ));
+        }
+        let Some(entry) = raw_val.as_table() else {
+            return Err(format!(
+                "Invalid [credentials.{name}]: expected a TOML table."
+            ));
+        };
+        let label = format!("[credentials.{name}]");
+        for key in entry.keys() {
+            if !ALLOWED_KEYS.contains(&key.as_str()) {
+                return Err(format!("Unknown {label} key \"{key}\"."));
+            }
+        }
+        let grant = match entry.get("grant") {
+            Some(v) => {
+                let Some(s) = v.as_str() else {
+                    return Err(format!("Invalid {label}.grant: expected a string."));
+                };
+                let trimmed = s.trim();
+                if !is_valid_credential_handle(trimmed) {
+                    return Err(format!(
+                        "Invalid {label}.grant \"{trimmed}\": must match [a-z0-9][a-z0-9._-]{{0,63}}."
+                    ));
+                }
+                let exists = grants.is_some_and(|g| g.contains_key(trimmed));
+                if !exists {
+                    return Err(format!(
+                        "Invalid {label}.grant \"{trimmed}\": no matching [grants.{trimmed}] entry in targets.toml."
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let probe = entry
+            .get("probe")
+            .map(|v| parse_probe_argv(v, &label))
+            .transpose()?;
+        let reconnect_url = entry
+            .get("reconnect_url")
+            .map(|v| parse_reconnect_url(v, &label))
+            .transpose()?;
+        let reconnect_command = entry
+            .get("reconnect_command")
+            .map(|v| parse_reconnect_command(v, &label))
+            .transpose()?;
+        let preserve_env = entry
+            .get("preserve_env")
+            .map(|v| parse_preserve_env(v, &label))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(grant_name) = grant.as_deref()
+            && (probe.is_some()
+                || reconnect_url.is_some()
+                || reconnect_command.is_some()
+                || !preserve_env.is_empty())
+        {
+            return Err(format!(
+                "Invalid {label}: when \"grant = \\\"{grant_name}\\\"\" is set, define probe, reconnect_url, reconnect_command, and preserve_env on [grants.{grant_name}] rather than overriding per capability."
+            ));
+        }
+        out.insert(
+            name.clone(),
+            CredentialBindingConfig {
+                grant,
+                probe,
+                reconnect_url,
+                reconnect_command,
+                preserve_env,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn has_ascii_control(raw: &str) -> bool {
@@ -4212,5 +4533,80 @@ max_repeated_tool_calls = 4
         assert!(parse_targets_config("[plans]\nunknown_key = 1\n").is_err());
         assert!(parse_targets_config("[plans]\nmax_turns_per_run = 0\n").is_err());
         assert!(parse_targets_config("[plans]\nmax_budget_usd_per_run = -1.0\n").is_err());
+    }
+
+    #[test]
+    fn grants_and_credentials_parse_shared_backing_grants_and_fail_closed() {
+        let cfg = parse_targets_config(
+            r#"
+[grants.daily-google-personal]
+probe = ["node", "app/scripts/daily-store.ts", "gmail", "list", "--max", "1", "--json"]
+reconnect_url = "https://daily.localhost/api/connect/google-personal"
+preserve_env = ["VERCEL_OIDC_TOKEN"]
+
+[credentials.personal-gmail-readonly]
+grant = "daily-google-personal"
+
+[credentials.personal-calendar-readonly]
+grant = "daily-google-personal"
+
+[credentials.work-kit]
+probe = ["kit", "call", "gmail", "gmail_users_getProfile", "{}"]
+reconnect_command = "kit login"
+"#,
+        )
+        .unwrap();
+        let grants = cfg.grants.expect("expected [grants]");
+        assert_eq!(grants.len(), 1);
+        assert_eq!(
+            grants["daily-google-personal"].reconnect_url.as_deref(),
+            Some("https://daily.localhost/api/connect/google-personal")
+        );
+        assert_eq!(
+            grants["daily-google-personal"].preserve_env,
+            vec!["VERCEL_OIDC_TOKEN"]
+        );
+
+        let creds = cfg.credentials.expect("expected [credentials]");
+        assert_eq!(creds.len(), 3);
+        assert_eq!(
+            creds["personal-gmail-readonly"].grant.as_deref(),
+            Some("daily-google-personal")
+        );
+        assert_eq!(
+            creds["personal-calendar-readonly"].grant.as_deref(),
+            Some("daily-google-personal")
+        );
+        assert_eq!(
+            creds["work-kit"].reconnect_command.as_deref(),
+            Some("kit login")
+        );
+
+        // Missing grant target fails closed
+        assert!(parse_targets_config("[credentials.foo]\ngrant = \"nonexistent\"\n").is_err());
+        // Unsafe reconnect_url schemes or userinfo smuggling fail closed
+        assert!(
+            parse_targets_config("[grants.bad]\nreconnect_url = \"javascript:alert(1)\"\n")
+                .is_err()
+        );
+        assert!(
+            parse_targets_config(
+                "[grants.bad]\nreconnect_url = \"http://localhost:5173@evil.example/connect\"\n"
+            )
+            .is_err()
+        );
+        // Per-capability overrides alongside `grant = "..."` fail closed so grant probes stay canonical
+        assert!(
+            parse_targets_config(
+                "[grants.g]\nprobe = [\"true\"]\n[credentials.c]\ngrant = \"g\"\nprobe = [\"false\"]\n"
+            )
+            .is_err()
+        );
+        // Unknown key fails closed
+        assert!(parse_targets_config("[credentials.foo]\nsecret = \"nope\"\n").is_err());
+        // Invalid env var name fails closed
+        assert!(
+            parse_targets_config("[credentials.foo]\npreserve_env = [\"BAD-NAME\"]\n").is_err()
+        );
     }
 }

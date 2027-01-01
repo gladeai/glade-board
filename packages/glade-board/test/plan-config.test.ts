@@ -587,4 +587,149 @@ prompt = "Summarize today's focus."
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('parses [[inputs]], [[post_steps]], and pre_step credentials/coverage_file into canonical definitionDigest', async () => {
+    const baseToml = `
+schema = 1
+slug = "morning-prep"
+project = "wycats/daily"
+title = "Weekday Morning Prep"
+coordination = "local"
+
+[schedule]
+cron = "30 7 * * 1-5"
+timezone = "America/Los_Angeles"
+missed_window = "4h"
+
+[policy]
+interactive_approval = "deny"
+max_turns = 8
+max_budget_usd = 1.5
+
+[enforcement]
+tier = "host-narrowed"
+colleague = "personal-claude"
+workspace_mode = "required"
+allowed_tools = ["Read", "Write"]
+
+[access]
+workspace = "repo-write"
+network = "scoped-egress"
+credentials = ["personal-gmail-readonly", "personal-calendar-readonly", "daily-neon", "work-kit"]
+
+[[inputs]]
+id = "personal-gmail"
+label = "Personal Gmail"
+on_missing = "required"
+needs = ["personal-gmail-readonly"]
+
+[[inputs]]
+id = "notion-meetings"
+label = "Notion Meetings"
+on_missing = "optional"
+needs = ["work-kit"]
+
+[[pre_steps]]
+id = "gather-inputs"
+command = ["node", "app/scripts/morning-prep-inputs.ts"]
+credentials = ["personal-gmail-readonly", "daily-neon"]
+coverage_file = "scratch/morning-prep-inputs.json"
+
+[[post_steps]]
+id = "import-brief"
+command = ["node", "app/scripts/daily-store.ts", "brief", "import", "$GLADE_RUN_DIR/brief.json"]
+credentials = ["daily-neon"]
+run_if = "agent_ok"
+
+[agent]
+prompt = "Synthesize the morning brief."
+can_propose_plans = false
+`
+    const parsed = await parseAutomationToml(baseToml, {
+      source: 'repository',
+      filePath: '/repo/.glade/automations/morning-prep.toml',
+      repoRoot: '/repo',
+    })
+    assert.equal(parsed.inputs.length, 2)
+    assert.equal(parsed.inputs[0]?.onMissing, 'required')
+    assert.deepEqual(parsed.inputs[0]?.needs, ['personal-gmail-readonly'])
+    assert.equal(
+      parsed.preSteps[0]?.coverageFile,
+      'scratch/morning-prep-inputs.json',
+    )
+    assert.equal(parsed.postSteps.length, 1)
+    assert.equal(parsed.postSteps[0]?.runIf, 'agent_ok')
+    assert.deepEqual(parsed.postSteps[0]?.credentials, ['daily-neon'])
+
+    // Demoting a required input to optional must invalidate definitionDigest.
+    const demoted = await parseAutomationToml(
+      baseToml.replace('on_missing = "required"', 'on_missing = "optional"'),
+      {
+        source: 'repository',
+        filePath: '/repo/.glade/automations/morning-prep.toml',
+        repoRoot: '/repo',
+      },
+    )
+    assert.notEqual(demoted.definitionDigest, parsed.definitionDigest)
+
+    // Duplicate step IDs across pre_steps and post_steps fail closed.
+    await assert.rejects(
+      () =>
+        parseAutomationToml(
+          baseToml.replace('id = "import-brief"', 'id = "gather-inputs"'),
+          {
+            source: 'repository',
+            filePath: '/repo/.glade/automations/morning-prep.toml',
+            repoRoot: '/repo',
+          },
+        ),
+      /Duplicate step id/,
+    )
+
+    // Escaping coverage_file paths fail closed during TOML parsing.
+    await assert.rejects(
+      () =>
+        parseAutomationToml(
+          baseToml.replace(
+            'coverage_file = "scratch/morning-prep-inputs.json"',
+            'coverage_file = "../outside.json"',
+          ),
+          {
+            source: 'repository',
+            filePath: '/repo/.glade/automations/morning-prep.toml',
+            repoRoot: '/repo',
+          },
+        ),
+      /must not traverse outside/,
+    )
+
+    // Undeclared credentials in inputs.needs, pre_steps.credentials, or post_steps.credentials fail closed.
+    await assert.rejects(
+      () =>
+        parseAutomationToml(
+          baseToml.replace('needs = ["work-kit"]', 'needs = ["secret-admin"]'),
+          {
+            source: 'repository',
+            filePath: '/repo/.glade/automations/morning-prep.toml',
+            repoRoot: '/repo',
+          },
+        ),
+      /not declared in \[access\]\.credentials/,
+    )
+    await assert.rejects(
+      () =>
+        parseAutomationToml(
+          baseToml.replace(
+            'credentials = ["daily-neon"]',
+            'credentials = ["secret-admin"]',
+          ),
+          {
+            source: 'repository',
+            filePath: '/repo/.glade/automations/morning-prep.toml',
+            repoRoot: '/repo',
+          },
+        ),
+      /not declared in \[access\]\.credentials/,
+    )
+  })
 })

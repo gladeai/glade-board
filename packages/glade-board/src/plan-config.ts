@@ -46,11 +46,29 @@ export interface AutomationPolicyConfig {
   readonly maxBudgetUsd?: number | undefined
 }
 
+export interface AutomationInputConfig {
+  readonly id: string
+  readonly label?: string | undefined
+  readonly onMissing: 'required' | 'optional'
+  readonly needs?: readonly string[] | undefined
+}
+
 export interface AutomationPreStepConfig {
   readonly id: string
   readonly command: readonly string[]
+  readonly credentials?: readonly string[] | undefined
+  readonly coverageFile?: string | undefined
   readonly continueOnNonzero?: boolean | undefined
   readonly skipAgentIfExitZero?: boolean | undefined
+  readonly timeoutMs?: number | undefined
+}
+
+export interface AutomationPostStepConfig {
+  readonly id: string
+  readonly command: readonly string[]
+  readonly credentials?: readonly string[] | undefined
+  readonly runIf: 'agent_ok' | 'always'
+  readonly continueOnNonzero?: boolean | undefined
   readonly timeoutMs?: number | undefined
 }
 
@@ -73,7 +91,9 @@ export interface NormalizedAutomationDefinition {
   readonly policy: AutomationPolicyConfig
   readonly enforcement: PlanEnforcementSpec
   readonly access: PlanAccessSpec
+  readonly inputs: readonly AutomationInputConfig[]
   readonly preSteps: readonly AutomationPreStepConfig[]
+  readonly postSteps: readonly AutomationPostStepConfig[]
   readonly agent?: AutomationAgentConfig | undefined
   readonly definitionDigest: string
   readonly templateId: string
@@ -244,6 +264,102 @@ function assertAllowedKeys(
   }
 }
 
+function hasAsciiControl(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+async function assertContainedCoverageFile(
+  coverageFile: string,
+  stepId: string,
+  repoRoot?: string | undefined,
+): Promise<void> {
+  if (hasAsciiControl(coverageFile) || coverageFile.includes('\\')) {
+    throw new Error(
+      `pre_step "${stepId}".coverage_file "${coverageFile}" contains forbidden characters.`,
+    )
+  }
+  const isRunDirPath = coverageFile.startsWith('$GLADE_RUN_DIR/')
+  const relCandidate = isRunDirPath
+    ? coverageFile.slice('$GLADE_RUN_DIR/'.length)
+    : coverageFile
+  if (!relCandidate || isAbsolute(relCandidate)) {
+    throw new Error(
+      `pre_step "${stepId}".coverage_file "${coverageFile}" must be a contained relative path.`,
+    )
+  }
+  const segments = relCandidate.split('/')
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error(
+      `pre_step "${stepId}".coverage_file "${coverageFile}" must not traverse outside its root.`,
+    )
+  }
+  const syntheticRoot = resolve('/glade-coverage-root')
+  const syntheticTarget = resolve(syntheticRoot, relCandidate)
+  const syntheticRel = relative(syntheticRoot, syntheticTarget)
+  if (
+    !syntheticRel ||
+    syntheticRel.startsWith('..') ||
+    isAbsolute(syntheticRel)
+  ) {
+    throw new Error(
+      `pre_step "${stepId}".coverage_file "${coverageFile}" escapes its root.`,
+    )
+  }
+  // Walk up to the nearest existing ancestor under repoRoot so symlinked
+  // directories (e.g. `scratch -> /tmp`) are caught even when the coverage file
+  // has not been created yet.
+  if (!isRunDirPath && repoRoot) {
+    let realRoot: string
+    try {
+      realRoot = await realpath(repoRoot)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code === 'ENOENT') return
+      throw err
+    }
+    let probePath = resolve(realRoot, relCandidate)
+    while (true) {
+      try {
+        const realProbe = await realpath(probePath)
+        const realRel = relative(realRoot, realProbe)
+        if (realRel.startsWith('..') || isAbsolute(realRel)) {
+          throw new Error(
+            `pre_step "${stepId}".coverage_file "${coverageFile}" resolves outside "${repoRoot}".`,
+          )
+        }
+        break
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code
+        if (code !== 'ENOENT') {
+          throw err
+        }
+        const parent = dirname(probePath)
+        if (parent === probePath) break
+        probePath = parent
+      }
+    }
+  }
+}
+
+function assertDeclaredCredentialsSubset(
+  handles: readonly string[] | undefined,
+  allowed: ReadonlySet<string>,
+  label: string,
+): void {
+  if (!handles) return
+  for (const handle of handles) {
+    if (!allowed.has(handle)) {
+      throw new Error(
+        `${label} references credential "${handle}" which is not declared in [access].credentials.`,
+      )
+    }
+  }
+}
+
 async function readContainedPromptFile(
   rootDir: string,
   promptFile: string,
@@ -285,9 +401,12 @@ const TOP_KEYS = new Set([
   'policy',
   'enforcement',
   'access',
+  'inputs',
   'pre_steps',
+  'post_steps',
   'agent',
 ])
+const INPUT_KEYS = new Set(['id', 'label', 'on_missing', 'needs'])
 const SCHEDULE_KEYS = new Set(['cron', 'timezone', 'missed_window'])
 const POLICY_KEYS = new Set([
   'interactive_approval',
@@ -325,8 +444,18 @@ const ACCESS_KEYS = new Set([
 const PRE_STEP_KEYS = new Set([
   'id',
   'command',
+  'credentials',
+  'coverage_file',
   'continue_on_nonzero',
   'skip_agent_if_exit_zero',
+  'timeout_ms',
+])
+const POST_STEP_KEYS = new Set([
+  'id',
+  'command',
+  'credentials',
+  'run_if',
+  'continue_on_nonzero',
   'timeout_ms',
 ])
 const AGENT_KEYS = new Set(['prompt_file', 'prompt', 'can_propose_plans'])
@@ -531,20 +660,59 @@ export async function parseAutomationToml(
   if (typeof access === 'string') {
     throw new Error(`Invalid [access]: ${access}`)
   }
+  const allowedAccessCredentials = new Set(access.credentials)
+
+  // [[inputs]]
+  const inputs: AutomationInputConfig[] = []
+  if (raw.inputs !== undefined) {
+    if (!Array.isArray(raw.inputs)) {
+      throw new Error('[[inputs]] must be an array of tables.')
+    }
+    const seenInputIds = new Set<string>()
+    for (const item of raw.inputs) {
+      const inp = asTable(item, '[[inputs]]')
+      assertAllowedKeys(inp, INPUT_KEYS, '[[inputs]]')
+      const id = reqString(inp, 'id', '[[inputs]]')
+      if (seenInputIds.has(id)) {
+        throw new Error(`Duplicate input id "${id}".`)
+      }
+      seenInputIds.add(id)
+      const label = optString(inp, 'label', '[[inputs]]')
+      const rawOnMissing =
+        optString(inp, 'on_missing', '[[inputs]]') ?? 'required'
+      if (rawOnMissing !== 'required' && rawOnMissing !== 'optional') {
+        throw new Error(
+          `input "${id}".on_missing must be "required" or "optional" (got "${rawOnMissing}").`,
+        )
+      }
+      const needs = optStringArray(inp, 'needs', '[[inputs]]')
+      assertDeclaredCredentialsSubset(
+        needs,
+        allowedAccessCredentials,
+        `input "${id}".needs`,
+      )
+      inputs.push({
+        id,
+        ...(label !== undefined ? { label } : {}),
+        onMissing: rawOnMissing,
+        ...(needs !== undefined && needs.length > 0 ? { needs } : {}),
+      })
+    }
+  }
 
   // [[pre_steps]]
   const preSteps: AutomationPreStepConfig[] = []
+  const seenStepIds = new Set<string>()
   if (raw.pre_steps !== undefined) {
     if (!Array.isArray(raw.pre_steps)) {
       throw new Error('[[pre_steps]] must be an array of tables.')
     }
-    const seenStepIds = new Set<string>()
     for (const item of raw.pre_steps) {
       const st = asTable(item, '[[pre_steps]]')
       assertAllowedKeys(st, PRE_STEP_KEYS, '[[pre_steps]]')
       const id = reqString(st, 'id', '[[pre_steps]]')
       if (seenStepIds.has(id)) {
-        throw new Error(`Duplicate pre_step id "${id}".`)
+        throw new Error(`Duplicate step id "${id}".`)
       }
       seenStepIds.add(id)
       const command = optStringArray(st, 'command', '[[pre_steps]]')
@@ -552,6 +720,16 @@ export async function parseAutomationToml(
         throw new Error(
           `pre_step "${id}" requires a non-empty command argv array.`,
         )
+      }
+      const credentials = optStringArray(st, 'credentials', '[[pre_steps]]')
+      assertDeclaredCredentialsSubset(
+        credentials,
+        allowedAccessCredentials,
+        `pre_step "${id}".credentials`,
+      )
+      const coverageFile = optString(st, 'coverage_file', '[[pre_steps]]')
+      if (coverageFile !== undefined) {
+        await assertContainedCoverageFile(coverageFile, id, opts.repoRoot)
       }
       if (
         st.continue_on_nonzero !== undefined &&
@@ -582,11 +760,80 @@ export async function parseAutomationToml(
       preSteps.push({
         id,
         command,
+        ...(credentials !== undefined && credentials.length > 0
+          ? { credentials }
+          : {}),
+        ...(coverageFile !== undefined ? { coverageFile } : {}),
         ...(st.continue_on_nonzero !== undefined
           ? { continueOnNonzero: st.continue_on_nonzero }
           : {}),
         ...(st.skip_agent_if_exit_zero !== undefined
           ? { skipAgentIfExitZero: st.skip_agent_if_exit_zero }
+          : {}),
+        ...(st.timeout_ms !== undefined ? { timeoutMs: st.timeout_ms } : {}),
+      })
+    }
+  }
+
+  // [[post_steps]]
+  const postSteps: AutomationPostStepConfig[] = []
+  if (raw.post_steps !== undefined) {
+    if (!Array.isArray(raw.post_steps)) {
+      throw new Error('[[post_steps]] must be an array of tables.')
+    }
+    for (const item of raw.post_steps) {
+      const st = asTable(item, '[[post_steps]]')
+      assertAllowedKeys(st, POST_STEP_KEYS, '[[post_steps]]')
+      const id = reqString(st, 'id', '[[post_steps]]')
+      if (seenStepIds.has(id)) {
+        throw new Error(`Duplicate step id "${id}".`)
+      }
+      seenStepIds.add(id)
+      const command = optStringArray(st, 'command', '[[post_steps]]')
+      if (!command || command.length === 0) {
+        throw new Error(
+          `post_step "${id}" requires a non-empty command argv array.`,
+        )
+      }
+      const credentials = optStringArray(st, 'credentials', '[[post_steps]]')
+      assertDeclaredCredentialsSubset(
+        credentials,
+        allowedAccessCredentials,
+        `post_step "${id}".credentials`,
+      )
+      const rawRunIf = optString(st, 'run_if', '[[post_steps]]') ?? 'agent_ok'
+      if (rawRunIf !== 'agent_ok' && rawRunIf !== 'always') {
+        throw new Error(
+          `post_step "${id}".run_if must be "agent_ok" or "always" (got "${rawRunIf}").`,
+        )
+      }
+      if (
+        st.continue_on_nonzero !== undefined &&
+        typeof st.continue_on_nonzero !== 'boolean'
+      ) {
+        throw new Error(
+          `post_step "${id}".continue_on_nonzero must be a boolean.`,
+        )
+      }
+      if (
+        st.timeout_ms !== undefined &&
+        (typeof st.timeout_ms !== 'number' ||
+          !Number.isInteger(st.timeout_ms) ||
+          st.timeout_ms < 1000)
+      ) {
+        throw new Error(
+          `post_step "${id}".timeout_ms must be an integer >= 1000.`,
+        )
+      }
+      postSteps.push({
+        id,
+        command,
+        ...(credentials !== undefined && credentials.length > 0
+          ? { credentials }
+          : {}),
+        runIf: rawRunIf,
+        ...(st.continue_on_nonzero !== undefined
+          ? { continueOnNonzero: st.continue_on_nonzero }
           : {}),
         ...(st.timeout_ms !== undefined ? { timeoutMs: st.timeout_ms } : {}),
       })
@@ -651,7 +898,9 @@ export async function parseAutomationToml(
       missedWindow: schedule.missedWindow,
     },
     policy,
+    ...(inputs.length > 0 ? { inputs } : {}),
     preSteps,
+    ...(postSteps.length > 0 ? { postSteps } : {}),
     access,
     enforcement,
     ...(agent !== undefined
@@ -683,7 +932,9 @@ export async function parseAutomationToml(
     policy,
     enforcement,
     access,
+    inputs,
     preSteps,
+    postSteps,
     ...(agent !== undefined ? { agent } : {}),
     definitionDigest,
     templateId,
