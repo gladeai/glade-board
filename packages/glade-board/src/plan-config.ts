@@ -264,6 +264,86 @@ function assertAllowedKeys(
   }
 }
 
+function hasAsciiControl(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+async function assertContainedCoverageFile(
+  coverageFile: string,
+  stepId: string,
+  repoRoot?: string | undefined,
+): Promise<void> {
+  if (hasAsciiControl(coverageFile) || coverageFile.includes('\\')) {
+    throw new Error(
+      `pre_step "${stepId}".coverage_file "${coverageFile}" contains forbidden characters.`,
+    )
+  }
+  const isRunDirPath = coverageFile.startsWith('$GLADE_RUN_DIR/')
+  const relCandidate = isRunDirPath
+    ? coverageFile.slice('$GLADE_RUN_DIR/'.length)
+    : coverageFile
+  if (!relCandidate || isAbsolute(relCandidate)) {
+    throw new Error(
+      `pre_step "${stepId}".coverage_file "${coverageFile}" must be a contained relative path.`,
+    )
+  }
+  const segments = relCandidate.split('/')
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error(
+      `pre_step "${stepId}".coverage_file "${coverageFile}" must not traverse outside its root.`,
+    )
+  }
+  const syntheticRoot = resolve('/glade-coverage-root')
+  const syntheticTarget = resolve(syntheticRoot, relCandidate)
+  const syntheticRel = relative(syntheticRoot, syntheticTarget)
+  if (
+    !syntheticRel ||
+    syntheticRel.startsWith('..') ||
+    isAbsolute(syntheticRel)
+  ) {
+    throw new Error(
+      `pre_step "${stepId}".coverage_file "${coverageFile}" escapes its root.`,
+    )
+  }
+  // If a workspace-relative coverage file already exists, also verify no symlink escape.
+  if (!isRunDirPath && repoRoot) {
+    try {
+      const realRoot = await realpath(repoRoot)
+      const realTarget = await realpath(resolve(realRoot, relCandidate))
+      const realRel = relative(realRoot, realTarget)
+      if (realRel.startsWith('..') || isAbsolute(realRel)) {
+        throw new Error(
+          `pre_step "${stepId}".coverage_file "${coverageFile}" resolves outside "${repoRoot}".`,
+        )
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code !== 'ENOENT') {
+        throw err
+      }
+    }
+  }
+}
+
+function assertDeclaredCredentialsSubset(
+  handles: readonly string[] | undefined,
+  allowed: ReadonlySet<string>,
+  label: string,
+): void {
+  if (!handles) return
+  for (const handle of handles) {
+    if (!allowed.has(handle)) {
+      throw new Error(
+        `${label} references credential "${handle}" which is not declared in [access].credentials.`,
+      )
+    }
+  }
+}
+
 async function readContainedPromptFile(
   rootDir: string,
   promptFile: string,
@@ -564,6 +644,7 @@ export async function parseAutomationToml(
   if (typeof access === 'string') {
     throw new Error(`Invalid [access]: ${access}`)
   }
+  const allowedAccessCredentials = new Set(access.credentials)
 
   // [[inputs]]
   const inputs: AutomationInputConfig[] = []
@@ -589,6 +670,11 @@ export async function parseAutomationToml(
         )
       }
       const needs = optStringArray(inp, 'needs', '[[inputs]]')
+      assertDeclaredCredentialsSubset(
+        needs,
+        allowedAccessCredentials,
+        `input "${id}".needs`,
+      )
       inputs.push({
         id,
         ...(label !== undefined ? { label } : {}),
@@ -620,11 +706,14 @@ export async function parseAutomationToml(
         )
       }
       const credentials = optStringArray(st, 'credentials', '[[pre_steps]]')
+      assertDeclaredCredentialsSubset(
+        credentials,
+        allowedAccessCredentials,
+        `pre_step "${id}".credentials`,
+      )
       const coverageFile = optString(st, 'coverage_file', '[[pre_steps]]')
-      if (coverageFile !== undefined && isAbsolute(coverageFile)) {
-        throw new Error(
-          `pre_step "${id}".coverage_file "${coverageFile}" must be a relative path.`,
-        )
+      if (coverageFile !== undefined) {
+        await assertContainedCoverageFile(coverageFile, id, opts.repoRoot)
       }
       if (
         st.continue_on_nonzero !== undefined &&
@@ -691,6 +780,11 @@ export async function parseAutomationToml(
         )
       }
       const credentials = optStringArray(st, 'credentials', '[[post_steps]]')
+      assertDeclaredCredentialsSubset(
+        credentials,
+        allowedAccessCredentials,
+        `post_step "${id}".credentials`,
+      )
       const rawRunIf = optString(st, 'run_if', '[[post_steps]]') ?? 'agent_ok'
       if (rawRunIf !== 'agent_ok' && rawRunIf !== 'always') {
         throw new Error(

@@ -615,7 +615,7 @@ allowed_tools = ["Read", "Write"]
 [access]
 workspace = "repo-write"
 network = "scoped-egress"
-credentials = ["personal-gmail-readonly", "personal-calendar-readonly", "daily-neon"]
+credentials = ["personal-gmail-readonly", "personal-calendar-readonly", "daily-neon", "work-kit"]
 
 [[inputs]]
 id = "personal-gmail"
@@ -684,6 +684,52 @@ can_propose_plans = false
           },
         ),
       /Duplicate step id/,
+    )
+
+    // Escaping coverage_file paths fail closed during TOML parsing.
+    await assert.rejects(
+      () =>
+        parseAutomationToml(
+          baseToml.replace(
+            'coverage_file = "scratch/morning-prep-inputs.json"',
+            'coverage_file = "../outside.json"',
+          ),
+          {
+            source: 'repository',
+            filePath: '/repo/.glade/automations/morning-prep.toml',
+            repoRoot: '/repo',
+          },
+        ),
+      /must not traverse outside/,
+    )
+
+    // Undeclared credentials in inputs.needs, pre_steps.credentials, or post_steps.credentials fail closed.
+    await assert.rejects(
+      () =>
+        parseAutomationToml(
+          baseToml.replace('needs = ["work-kit"]', 'needs = ["secret-admin"]'),
+          {
+            source: 'repository',
+            filePath: '/repo/.glade/automations/morning-prep.toml',
+            repoRoot: '/repo',
+          },
+        ),
+      /not declared in \[access\]\.credentials/,
+    )
+    await assert.rejects(
+      () =>
+        parseAutomationToml(
+          baseToml.replace(
+            'credentials = ["daily-neon"]',
+            'credentials = ["secret-admin"]',
+          ),
+          {
+            source: 'repository',
+            filePath: '/repo/.glade/automations/morning-prep.toml',
+            repoRoot: '/repo',
+          },
+        ),
+      /not declared in \[access\]\.credentials/,
     )
   })
 })

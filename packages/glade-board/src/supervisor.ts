@@ -1942,6 +1942,8 @@ export async function runSupervisedWorkers(
             planControlHub.recordActiveRunPreStep(runId, step),
           onRunPostStepComplete: (runId, step) =>
             planControlHub.recordActiveRunPostStep(runId, step),
+          onRunInputCoverage: (runId, coverage) =>
+            planControlHub.setActiveRunInputCoverage(runId, coverage),
           onRunTargetResolved: (runId, info) =>
             planControlHub.setActiveRunTarget(runId, info),
           agentExecutor: effectivePlanAgentExecutor,

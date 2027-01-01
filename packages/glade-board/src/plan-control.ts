@@ -448,6 +448,7 @@ export class PlanControlHub {
       stage: Exclude<PlanRunDetailStage, 'finished'>
       preSteps: PlanRecentRunStepRecord[]
       postSteps: PlanRecentRunStepRecord[]
+      inputCoverage?: PlanInputCoverageSummary | undefined
       backend?: PlanRunBackend | undefined
       model?: string | undefined
     }
@@ -550,6 +551,16 @@ export class PlanControlHub {
     const meta = this.activeRunMeta.get(runId)
     if (meta && meta.postSteps.length < PLAN_RUN_PRE_STEPS_MAX) {
       meta.postSteps.push(step)
+    }
+  }
+
+  setActiveRunInputCoverage(
+    runId: string,
+    coverage: PlanInputCoverageSummary,
+  ): void {
+    const meta = this.activeRunMeta.get(runId)
+    if (meta) {
+      meta.inputCoverage = coverage
     }
   }
 
@@ -666,6 +677,9 @@ export class PlanControlHub {
       stage,
       preSteps,
       ...(postSteps !== undefined ? { postSteps } : {}),
+      ...(meta?.inputCoverage !== undefined
+        ? { inputCoverage: meta.inputCoverage }
+        : {}),
       activity: activityRes.activity,
       activityTruncated: activityRes.activityTruncated,
       ...(finalRes.finalText !== undefined
@@ -1887,6 +1901,8 @@ export class PlanControlHub {
         onStageChange: (stage) => this.updateActiveRunStage(runId, stage),
         onPreStepComplete: (step) => this.recordActiveRunPreStep(runId, step),
         onPostStepComplete: (step) => this.recordActiveRunPostStep(runId, step),
+        onInputCoverage: (coverage) =>
+          this.setActiveRunInputCoverage(runId, coverage),
         onTargetResolved: (info) => this.setActiveRunTarget(runId, info),
         gitRunner: this.gitRunner,
         signal: this.shutdownCtrl.signal,

@@ -1482,6 +1482,181 @@ can_propose_plans = false
         marker.arg,
         join(rootDir, 'runs', waived.runId, 'brief.json'),
       )
+
+      // 4. `post_steps` with `run_if = "agent_ok"` MUST NOT run when the agent returns `degraded` (e.g., timeout/loop-breaker).
+      await rm(postMarkerFile, { force: true })
+      const degradedAgent = await executeAutomationRun({
+        automation,
+        targetsConfig,
+        rootDir,
+        machineId: 'mac:test',
+        triggerKind: 'manual',
+        triggerKey: 'manual:run-degraded-agent',
+        waive: ['personal-gmail', 'personal-calendar'],
+        nonceStore: new LocalProposalNonceStore(),
+        repoDir,
+        workspaceDir: repoDir,
+        agentExecutor: async () => ({
+          status: 'degraded',
+          summary: 'Timed out mid-turn.',
+        }),
+      })
+      assert.equal(degradedAgent.status, 'degraded')
+      assert.equal(degradedAgent.postSteps?.length ?? 0, 0)
+
+      // 5. Coverage files cannot self-waive, inject unsafe reconnectUrl, or pass degraded/unprobed required inputs.
+      const covPath = join(repoDir, 'cov.json')
+      await writeFile(
+        covPath,
+        JSON.stringify({
+          inputs: {
+            'self-waived': {
+              status: 'waived',
+              reconnectUrl: 'javascript:alert(1)',
+            },
+            'degraded-req': { status: 'degraded', detail: 'stale cache' },
+            'evil-url': {
+              ok: false,
+              reconnectUrl: 'http://evil.example/phish',
+              detail: '401 unauthorized',
+            },
+          },
+        }),
+        'utf8',
+      )
+      const strictToml = `
+schema = 1
+slug = "strict-cov"
+project = "wycats/daily"
+coordination = "local"
+
+[schedule]
+cron = "0 8 * * *"
+timezone = "America/Los_Angeles"
+
+[enforcement]
+tier = "host-narrowed"
+colleague = "personal-claude"
+workspace_mode = "required"
+allowed_tools = ["Read"]
+
+[access]
+workspace = "read-only"
+network = "none"
+credentials = ["cap-probed", "cap-unprobed"]
+
+[[inputs]]
+id = "self-waived"
+on_missing = "required"
+
+[[inputs]]
+id = "degraded-req"
+on_missing = "required"
+
+[[inputs]]
+id = "evil-url"
+on_missing = "required"
+
+[[inputs]]
+id = "partial-needs"
+on_missing = "required"
+needs = ["cap-probed", "cap-unprobed"]
+
+[[pre_steps]]
+id = "noop"
+command = [${JSON.stringify(process.execPath)}, "-e", "process.exit(0)"]
+coverage_file = "cov.json"
+
+[agent]
+prompt = "Should not run"
+`
+      const strictDef = await parseAutomationToml(strictToml, {
+        source: 'repository',
+        filePath: join(repoDir, '.glade', 'automations', 'strict-cov.toml'),
+        repoRoot: repoDir,
+      })
+      const strictAuto: DiscoveredAutomation = {
+        definition: strictDef,
+        approvalState: 'approved',
+        enabled: true,
+        template: {
+          templateId: strictDef.templateId,
+          machineId: 'mac:test',
+          slug: strictDef.slug,
+          title: strictDef.title,
+          project: strictDef.project,
+          source: strictDef.source,
+          coordination: strictDef.coordination,
+          enabled: true,
+          state: 'approved',
+          stateSeq: 1,
+          definitionDigest: strictDef.definitionDigest,
+          scheduleSummary: `${strictDef.schedule.cron} (${strictDef.schedule.timezone})`,
+          access: strictDef.access,
+          enforcement: strictDef.enforcement,
+          capabilities: {
+            canRunNow: true,
+            canToggleEnabled: true,
+            canApproveLocally: true,
+            canEditScheduleInUi: false,
+          },
+          updatedAt: '2026-12-31T15:00:00.000Z',
+        },
+      }
+      const strictTargets: TargetsConfig = {
+        ...targetsConfig,
+        grants: {
+          'ok-grant': {
+            probe: [process.execPath, '-e', 'process.exit(0)'],
+            preserveEnv: [],
+          },
+        },
+        credentials: {
+          'cap-probed': { grant: 'ok-grant', preserveEnv: [] },
+        },
+      }
+      const strictRes = await executeAutomationRun({
+        automation: strictAuto,
+        targetsConfig: strictTargets,
+        rootDir,
+        machineId: 'mac:test',
+        triggerKind: 'manual',
+        triggerKey: 'manual:run-strict',
+        nonceStore: new LocalProposalNonceStore(),
+        repoDir,
+        workspaceDir: repoDir,
+        agentExecutor: async () => ({ status: 'ok', summary: 'unreachable' }),
+      })
+      assert.equal(strictRes.skippedAgent, true)
+      assert.equal(strictRes.inputCoverage?.allRequiredSatisfied, false)
+      const byId = new Map(
+        (strictRes.inputCoverage?.entries ?? []).map((e) => [e.id, e]),
+      )
+      assert.equal(byId.get('self-waived')?.status, 'missing')
+      assert.equal(byId.get('self-waived')?.reconnectUrl, undefined)
+      assert.equal(byId.get('degraded-req')?.status, 'degraded')
+      assert.equal(byId.get('evil-url')?.status, 'auth_required')
+      assert.equal(byId.get('evil-url')?.reconnectUrl, undefined)
+      assert.equal(byId.get('partial-needs')?.status, 'missing')
+
+      // 6. Parent signal abort during probing returns `failed` rather than recording `auth_required`.
+      const abortCtrl = new AbortController()
+      abortCtrl.abort()
+      const abortedRes = await executeAutomationRun({
+        automation,
+        targetsConfig,
+        rootDir,
+        machineId: 'mac:test',
+        triggerKind: 'manual',
+        triggerKey: 'manual:run-aborted',
+        nonceStore: new LocalProposalNonceStore(),
+        repoDir,
+        workspaceDir: repoDir,
+        signal: abortCtrl.signal,
+        agentExecutor: async () => ({ status: 'ok', summary: 'unreachable' }),
+      })
+      assert.equal(abortedRes.status, 'failed')
+      assert.equal(abortedRes.authRequired, undefined)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

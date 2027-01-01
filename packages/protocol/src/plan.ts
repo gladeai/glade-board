@@ -2026,6 +2026,7 @@ export const gladePlanRunSchema = makeSchema<GladePlanRunV1>(
       reconnectCommand: { type: 'string', minLength: 1, maxLength: 512 },
       inputCoverage: {
         type: 'object',
+        additionalProperties: false,
         required: ['evaluatedAt', 'allRequiredSatisfied', 'entries'],
         properties: {
           evaluatedAt: { type: 'string', minLength: 20, maxLength: 64 },
@@ -2035,7 +2036,47 @@ export const gladePlanRunSchema = makeSchema<GladePlanRunV1>(
             maxItems: 64,
             items: { type: 'string', minLength: 1, maxLength: 128 },
           },
-          entries: { type: 'array', maxItems: 64 },
+          entries: {
+            type: 'array',
+            maxItems: 64,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['id', 'onMissing', 'status'],
+              properties: {
+                id: { type: 'string', minLength: 1, maxLength: 128 },
+                label: { type: 'string', minLength: 1, maxLength: 256 },
+                onMissing: {
+                  type: 'string',
+                  enum: ['required', 'optional'],
+                },
+                status: {
+                  type: 'string',
+                  enum: [
+                    'fresh',
+                    'ok',
+                    'degraded',
+                    'missing',
+                    'auth_required',
+                    'waived',
+                  ],
+                },
+                needs: {
+                  type: 'array',
+                  maxItems: 32,
+                  items: { type: 'string', minLength: 1, maxLength: 128 },
+                },
+                backingGrant: { type: 'string', minLength: 1, maxLength: 128 },
+                reconnectUrl: { type: 'string', minLength: 1, maxLength: 2048 },
+                reconnectCommand: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: 512,
+                },
+                detail: { type: 'string', minLength: 1, maxLength: 1024 },
+              },
+            },
+          },
         },
       },
       usage: {

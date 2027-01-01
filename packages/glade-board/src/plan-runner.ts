@@ -5,6 +5,7 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -1022,13 +1023,60 @@ export function expandStepArgv(
   })
 }
 
-function resolveContainedFile(rootDir: string, relPath: string): string | null {
-  if (isAbsolute(relPath)) return null
-  const resolvedRoot = resolve(rootDir)
-  const candidate = resolve(resolvedRoot, relPath)
-  const rel = relative(resolvedRoot, candidate)
-  if (rel.startsWith('..') || isAbsolute(rel)) return null
-  return candidate
+function hasAsciiControl(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+async function resolveContainedRealFile(
+  rootDir: string,
+  relPath: string,
+): Promise<string | null> {
+  if (
+    !relPath ||
+    isAbsolute(relPath) ||
+    hasAsciiControl(relPath) ||
+    relPath.includes('\\')
+  ) {
+    return null
+  }
+  const lexicalRoot = resolve(rootDir)
+  const lexicalCandidate = resolve(lexicalRoot, relPath)
+  const lexicalRel = relative(lexicalRoot, lexicalCandidate)
+  if (!lexicalRel || lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) {
+    return null
+  }
+  try {
+    const realRoot = await realpath(lexicalRoot)
+    const realCandidate = await realpath(lexicalCandidate)
+    const realRel = relative(realRoot, realCandidate)
+    if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) {
+      return null
+    }
+    return realCandidate
+  } catch {
+    return null
+  }
+}
+
+function isSafeReconnectUrl(raw: string): boolean {
+  if (!raw || raw.length > 2048 || hasAsciiControl(raw)) return false
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return false
+  }
+  if (parsed.username || parsed.password) return false
+  if (parsed.protocol === 'https:') return true
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname.toLowerCase()
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+  }
+  return false
 }
 
 interface ParsedCoverageObservation {
@@ -1053,29 +1101,39 @@ function classifyCoverageStatus(raw: {
       : typeof raw.error === 'string' && raw.error.trim().length > 0
         ? raw.error.trim().slice(0, 1024)
         : undefined
-  const reconnectUrl =
-    typeof raw.reconnectUrl === 'string' && raw.reconnectUrl.trim().length > 0
-      ? raw.reconnectUrl.trim().slice(0, 2048)
-      : undefined
+  const rawReconnectUrl =
+    typeof raw.reconnectUrl === 'string' ? raw.reconnectUrl.trim() : ''
+  const reconnectUrl = isSafeReconnectUrl(rawReconnectUrl)
+    ? rawReconnectUrl
+    : undefined
   const reconnectCommand =
     typeof raw.reconnectCommand === 'string' &&
     raw.reconnectCommand.trim().length > 0
       ? raw.reconnectCommand.trim().slice(0, 512)
       : undefined
 
+  // Coverage files are untrusted with respect to waivers: `waived` may only be
+  // synthesized by the broker from explicit manual `waivedInputs`.
   if (
     raw.status === 'fresh' ||
     raw.status === 'ok' ||
     raw.status === 'degraded' ||
     raw.status === 'missing' ||
-    raw.status === 'auth_required' ||
-    raw.status === 'waived'
+    raw.status === 'auth_required'
   ) {
     return {
       status: raw.status,
       ...(detail ? { detail } : {}),
       ...(reconnectUrl ? { reconnectUrl } : {}),
       ...(reconnectCommand ? { reconnectCommand } : {}),
+    }
+  }
+  if (raw.status === 'waived') {
+    return {
+      status: 'missing',
+      detail:
+        detail ??
+        'Coverage file attempted to self-waive an input; only manual triggers may waive inputs.',
     }
   }
   if (raw.ok === true) {
@@ -1114,12 +1172,15 @@ async function readCoverageObservations(options: {
     if (!step.coverageFile) continue
     let resolvedPath: string | null = null
     if (step.coverageFile.startsWith('$GLADE_RUN_DIR/')) {
-      resolvedPath = resolveContainedFile(
+      resolvedPath = await resolveContainedRealFile(
         options.runDir,
         step.coverageFile.slice('$GLADE_RUN_DIR/'.length),
       )
     } else if (options.cwd) {
-      resolvedPath = resolveContainedFile(options.cwd, step.coverageFile)
+      resolvedPath = await resolveContainedRealFile(
+        options.cwd,
+        step.coverageFile,
+      )
     }
     if (!resolvedPath) continue
     let rawText: string
@@ -1223,6 +1284,11 @@ export async function evaluateAutomationInputs(options: {
 
   for (const inp of options.inputs) {
     for (const need of inp.needs ?? []) {
+      if (options.signal?.aborted) {
+        const abortErr = new Error('Input credential probing aborted.')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
       const resolved = resolveCredentialFulfillment(need, options.targetsConfig)
       if (!resolved.probe || resolved.probe.length === 0) continue
       if (grantProbeResults.has(resolved.backingGrant)) continue
@@ -1246,6 +1312,11 @@ export async function evaluateAutomationInputs(options: {
           env,
           signal: probeCtrl.signal,
         })
+        if (options.signal?.aborted) {
+          const abortErr = new Error('Input credential probing aborted.')
+          abortErr.name = 'AbortError'
+          throw abortErr
+        }
         const ok = res.code === 0
         const rawOut = (res.stderr || res.stdout).trim()
         grantProbeResults.set(resolved.backingGrant, {
@@ -1259,6 +1330,9 @@ export async function evaluateAutomationInputs(options: {
             : {}),
         })
       } catch (err) {
+        if (options.signal?.aborted) {
+          throw err
+        }
         grantProbeResults.set(resolved.backingGrant, {
           ok: false,
           detail: (err instanceof Error ? err.message : String(err)).slice(
@@ -1301,7 +1375,9 @@ export async function evaluateAutomationInputs(options: {
       (n) => n.reconnectCommand,
     )?.reconnectCommand
 
-    let status: PlanInputStatus = 'ok'
+    // Start fail-closed: an input is missing until a probe or coverage observation
+    // explicitly establishes availability.
+    let status: PlanInputStatus = 'missing'
     let detail: string | undefined
     let backingGrant = primaryGrant
     let reconnectUrl = fallbackReconnectUrl
@@ -1330,11 +1406,19 @@ export async function evaluateAutomationInputs(options: {
         reconnectUrl = obs.reconnectUrl ?? reconnectUrl
         reconnectCommand = obs.reconnectCommand ?? reconnectCommand
       } else if (
-        resolvedNeeds.some(
+        resolvedNeeds.length > 0 &&
+        resolvedNeeds.every(
           (n) => grantProbeResults.get(n.backingGrant)?.ok === true,
         )
       ) {
         status = 'fresh'
+      } else {
+        const unprobed = resolvedNeeds.find(
+          (n) => grantProbeResults.get(n.backingGrant) === undefined,
+        )
+        detail = unprobed
+          ? `No credential probe or coverage observation established availability for "${unprobed.handle}".`
+          : `No coverage observation found for input "${inp.id}".`
       }
     }
 
@@ -1346,8 +1430,8 @@ export async function evaluateAutomationInputs(options: {
       status = 'waived'
       degradedByInputs = true
     } else if (isUnhealthy) {
-      if (inp.onMissing === 'required' && status !== 'degraded') {
-        // Required missing / auth_required blocks LLM execution.
+      if (inp.onMissing === 'required') {
+        // Required missing / auth_required / degraded blocks LLM execution fail-closed.
       } else {
         degradedByInputs = true
       }
@@ -1369,7 +1453,9 @@ export async function evaluateAutomationInputs(options: {
     entries.push(entry)
     if (
       entry.onMissing === 'required' &&
-      (entry.status === 'missing' || entry.status === 'auth_required')
+      (entry.status === 'missing' ||
+        entry.status === 'auth_required' ||
+        entry.status === 'degraded')
     ) {
       blockingInputs.push(entry)
     }
@@ -1557,8 +1643,7 @@ export async function runAutomationPostSteps(options: {
   const now = options.now ?? (() => Date.now())
   const stepTimeoutMs = options.stepTimeoutMs ?? DEFAULT_PRE_STEP_TIMEOUT_MS
   const completedSteps: GladePlanStepV1[] = []
-  const agentSucceeded =
-    options.agentStatus === 'ok' || options.agentStatus === 'degraded'
+  const agentSucceeded = options.agentStatus === 'ok'
 
   for (const step of options.postSteps) {
     if (step.runIf === 'agent_ok' && !agentSucceeded) {
@@ -3142,6 +3227,9 @@ export interface ExecuteAutomationRunOptions {
   readonly onPostStepComplete?:
     | ((step: PlanRecentRunStepRecord) => void)
     | undefined
+  readonly onInputCoverage?:
+    | ((coverage: PlanInputCoverageSummary) => void)
+    | undefined
   readonly onTargetResolved?:
     | ((info: {
         readonly backend?: 'claude' | 'codex' | 'google' | undefined
@@ -3536,20 +3624,51 @@ export async function executeAutomationRun(
 
     // 5b. Evaluate declared `[[inputs]]` deterministically before invoking the LLM.
     if (!outcome && def.inputs.length > 0) {
-      const covRes = await evaluateAutomationInputs({
-        inputs: def.inputs,
-        preSteps: def.preSteps,
-        targetsConfig: options.targetsConfig,
-        cwd: effectiveCwd,
-        runDir,
-        waivedInputs,
-        signal: options.signal,
-        nowMs: now(),
-      })
-      evaluatedInputCoverage = covRes.summary
-      degradedByInputs = covRes.degradedByInputs
+      let covRes: EvaluateAutomationInputsResult | undefined
+      try {
+        covRes = await evaluateAutomationInputs({
+          inputs: def.inputs,
+          preSteps: def.preSteps,
+          targetsConfig: options.targetsConfig,
+          cwd: effectiveCwd,
+          runDir,
+          waivedInputs,
+          signal: options.signal,
+          nowMs: now(),
+        })
+      } catch (err) {
+        if (options.signal?.aborted) {
+          const abortIso = new Date(now()).toISOString()
+          const abortMsg = 'Automation aborted during input evaluation.'
+          await postRunFrame({
+            runId,
+            templateId: def.templateId,
+            definitionDigest: def.definitionDigest,
+            slug: def.slug,
+            machineId: options.machineId,
+            phase: 'completed',
+            status: 'failed',
+            recordedAt: abortIso,
+          })
+          postedTerminal = true
+          outcome = {
+            runId,
+            status: 'failed',
+            skippedAgent: true,
+            worktreeDisposedImmediately: false,
+            error: abortMsg,
+          }
+        } else {
+          throw err
+        }
+      }
+      if (covRes) {
+        evaluatedInputCoverage = covRes.summary
+        degradedByInputs = covRes.degradedByInputs
+        options.onInputCoverage?.(covRes.summary)
+      }
 
-      if (covRes.blockingInputs.length > 0) {
+      if (covRes && covRes.blockingInputs.length > 0) {
         const gateMs = now()
         const gateIso = new Date(gateMs).toISOString()
         const blockedLabels = covRes.blockingInputs
@@ -4092,6 +4211,10 @@ export async function runPlanSchedulerTick(options: {
     runId: string,
     step: PlanRecentRunStepRecord,
   ) => void
+  readonly onRunInputCoverage?: (
+    runId: string,
+    coverage: PlanInputCoverageSummary,
+  ) => void
   readonly onRunTargetResolved?: (
     runId: string,
     info: {
@@ -4230,6 +4353,8 @@ export async function runPlanSchedulerTick(options: {
           options.onRunPreStepComplete?.(runId, step),
         onPostStepComplete: (step) =>
           options.onRunPostStepComplete?.(runId, step),
+        onInputCoverage: (coverage) =>
+          options.onRunInputCoverage?.(runId, coverage),
         onTargetResolved: (info) => options.onRunTargetResolved?.(runId, info),
         gitRunner: options.gitRunner,
         signal: options.signal,
