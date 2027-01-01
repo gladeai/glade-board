@@ -136,11 +136,30 @@ export interface PlansUsageGateConfig {
   readonly maxRepeatedToolCalls?: number | undefined
 }
 
+export interface CredentialGrantConfig {
+  readonly probe?: readonly string[] | undefined
+  readonly reconnectUrl?: string | undefined
+  readonly reconnectCommand?: string | undefined
+  readonly preserveEnv?: readonly string[] | undefined
+}
+
+export interface CredentialBindingConfig {
+  readonly grant?: string | undefined
+  readonly probe?: readonly string[] | undefined
+  readonly reconnectUrl?: string | undefined
+  readonly reconnectCommand?: string | undefined
+  readonly preserveEnv?: readonly string[] | undefined
+}
+
 export interface TargetsConfig {
   readonly board?: BoardConnectionConfig | undefined
   readonly sessions?: SessionSharingConfig | undefined
   readonly desktop?: DesktopConfig | undefined
   readonly plans?: PlansUsageGateConfig | undefined
+  readonly grants?: Readonly<Record<string, CredentialGrantConfig>> | undefined
+  readonly credentials?:
+    | Readonly<Record<string, CredentialBindingConfig>>
+    | undefined
   readonly targets: readonly DelegationTarget[]
   readonly aliases: readonly AliasMapping[]
   readonly projects: readonly ProjectPolicy[]

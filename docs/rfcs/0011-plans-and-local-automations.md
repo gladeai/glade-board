@@ -302,7 +302,13 @@ RFC 0011 resolves both cleanly inside the linear `pre_steps -> agent -> post_ste
 id = "personal-gmail"
 label = "Personal Gmail"
 on_missing = "required"          # "required" (fail closed before LLM) | "optional" (record degraded)
-needs = ["daily-google-personal"]
+needs = ["personal-gmail-readonly"]
+
+[[inputs]]
+id = "personal-calendar"
+label = "Personal Calendar"
+on_missing = "required"
+needs = ["personal-calendar-readonly"]
 
 [[inputs]]
 id = "notion-meetings"
@@ -313,7 +319,7 @@ needs = ["work-kit"]
 [[pre_steps]]
 id = "gather-inputs"
 command = ["node", "app/scripts/morning-prep-inputs.ts", "--output", "scratch/morning-prep-inputs.json"]
-credentials = ["work-kit", "daily-google-personal", "daily-neon"]
+credentials = ["work-kit", "personal-gmail-readonly", "personal-calendar-readonly", "daily-neon"]
 coverage_file = "scratch/morning-prep-inputs.json"
 
 [agent]
@@ -328,20 +334,26 @@ credentials = ["daily-neon"]
 run_if = "agent_ok"              # "agent_ok" (default) | "always"
 ```
 
-- **Portable declarations vs. machine-local fulfillment (`[credentials.<name>]`):** Repository TOML files name abstract credential handles (`needs = ["daily-google-personal"]`, `credentials = ["daily-neon"]`) and never embed local binaries, URLs, or secrets. Each workstation binds those handles under `[credentials.<name>]` in `~/.config/agent-delegation/targets.toml` (Slice 1: `probe` command/check + `reconnect` URL or CLI command + optional env/keychain binding; Slice 2: upgrades transparently to an SCB Authoring Grant without changing any repo TOML file):
+- **Portable capability declarations vs. machine-local backing grants (`[credentials.<capability>]` + `[grants.<grant>]`):** Repository TOML files name narrow **capabilities** (`personal-gmail-readonly`, `personal-calendar-readonly`, `daily-neon`) — the unit that Plan review reads and that Slice 2 SCB L7 rules narrow — and never embed local binaries, OAuth consent bundles, URLs, or secrets. Each workstation binds those capabilities under `[credentials.<capability>]` in `~/.config/agent-delegation/targets.toml`, optionally pointing multiple read-only capabilities at one shared **backing grant** under `[grants.<grant>]` (for example, one Vercel Connect OAuth grant whose provider lacks refresh-token downscoping). Backing grants carry `probe` + `reconnect_url` / `reconnect_command` so `auth_required` alerts and reconnect prompts dedupe to one Tier 2 card per `(automationSlug, grant)` instead of nagging twice, while write capabilities MUST bind to a separate backing grant / connector and never join a read-only grant. In Slice 2 (`scb-sandbox`), each `[credentials.<capability>]` entry attaches its own SCB L7 allowlist (`GET gmail.googleapis.com/...` vs. `GET www.googleapis.com/calendar/v3/...`) on top of the shared backing grant without changing any repository TOML file:
 
 ```toml
 # Machine-local fulfillment (~/.config/agent-delegation/targets.toml)
-[credentials.daily-google-personal]
+[grants.daily-google-personal]
 probe = ["node", "app/scripts/daily-store.ts", "gmail", "list", "--max", "1", "--json"]
 reconnect_url = "https://daily.localhost/api/connect/google-personal"
+
+[credentials.personal-gmail-readonly]
+grant = "daily-google-personal"
+
+[credentials.personal-calendar-readonly]
+grant = "daily-google-personal"
 
 [credentials.work-kit]
 probe = ["kit", "call", "gmail", "gmail_users_getProfile", "{\"userId\":\"me\"}"]
 reconnect_command = "kit login"
 ```
 
-- **Broker-owned input coverage & fail-closed gate:** Before launching the agent turn, `supervisor.ts` evaluates every declared `[[inputs]]` entry from `[credentials.<name>]` probes and any `pre_steps` `coverage_file`, writes an immutable broker-owned **`input-coverage.json`** into `runs/<runId>/`, and mirrors the structured summary on `glade-plan.run@1`. If any `required` input is unavailable and not explicitly waived for this run, `supervisor.ts` refuses to invoke the LLM turn, finishes `auth_required` (when credential-bound) or `failed`, and surfaces the exact `reconnect_url` / `reconnect_command` from `[credentials.<name>]`. If only `optional` inputs are unavailable, the run proceeds and finishes `degraded` with `inputCoverage` recorded deterministically by the broker.
+- **Broker-owned input coverage & fail-closed gate:** Before launching the agent turn, `supervisor.ts` evaluates every declared `[[inputs]]` entry from `[credentials.<capability>]` / `[grants.<grant>]` probes (running each backing grant's probe at most once per run) and any `pre_steps` `coverage_file`, writes an immutable broker-owned **`input-coverage.json`** into `runs/<runId>/`, and mirrors the structured summary on `glade-plan.run@1`. If any `required` input is unavailable and not explicitly waived for this run, `supervisor.ts` refuses to invoke the LLM turn, finishes `auth_required` (when credential-bound, keyed by the backing grant so multiple affected capabilities collapse into one Tier 2 reconnect card) or `failed`, and surfaces the exact `reconnect_url` / `reconnect_command` from the failing grant/credential. If only `optional` inputs are unavailable, the run proceeds and finishes `degraded` with `inputCoverage` recorded deterministically by the broker.
 - **Linear `[[post_steps]]` with per-step credential isolation:** `[[post_steps]]` execute sequentially via `sanitizedAutomationEnv()` after the agent turn exits cleanly (`run_if = "agent_ok"` by default), receiving only their own declared `credentials` (plus `GLADE_RUN_DIR` and read access to the agent's output artifact). Pure-synthesis agent turns can therefore hold `credentials = []` and zero `Bash` tool access while deterministic import, persistence, or notification commands run under explicit broker-verified steps.
 - **Run-scoped human input waiver (not a `Proposed Plan`):** When a `required` input is down and the operator intentionally wants a one-off partial run right now (*"Run once without Personal Gmail"*), the operator triggers an explicit local manual run carrying `waive: ["personal-gmail"]` over `control.sock` (`POST /v1/plans/run { slug, waive?: string[] }`). The supervisor records `waivedInputs` on `glade-plan.trigger@1`, bypasses only the named required-input gates for that single run, marks the resulting `Execution Plan` `degraded` with `waivedInputs` visible in `inputCoverage`, and leaves the standing `PlanTemplate` completely unchanged. Waivers are **not** modeled as `Proposed Plans` (a waiver narrows input requirements for one human-triggered run rather than escalating authority for an agent-discovered action), and unattended cron ticks never carry waivers.
 
@@ -900,7 +912,7 @@ Three targeted naming and boundary questions are intentionally flagged for align
 
 1. **Canonical name for run-scoped human input waivers:** Is `waive` on `POST /v1/plans/run` / `glade-plan.trigger@1.waivedInputs` the right shared vocabulary, or should it align with another term in the upstream Plan contract (for example, `overrideMissingInputs` or `allowDegradedInputs`)?
 2. **Pinning `pre_steps` / `post_steps` script bytes by default vs. opt-in:** In Slice 1, `definitionDigest` pins the normalized TOML commands and `prompt_file` bytes, while referenced repo scripts (`app/scripts/*.ts`) evolve with git commits. Should hashing referenced local script bytes into `definitionDigest` be opt-in per step (`pin_files = [...]`) or default-on once Slice 2 `scb-sandbox` lands?
-3. **Per-step credential handles and SCB per-resource grant alignment:** How tightly should `[credentials.<name>]` in Slice 1 `targets.toml` mirror the exact per-resource Authoring Grant shape shared across Plans, Vercel Connect/Kit, and SCB v0.1 so Slice 2 migration is strictly additive?
+3. **Per-capability SCB Authoring Grant alignment (`[credentials.<capability>]` → `[grants.<grant>]`):** Slice 1 separates declared capabilities (`[credentials.<capability>]`) from shared backing OAuth grants (`[grants.<grant>]`) so reconnect UX dedupes cleanly without conflating Plan intent with provider consent bundles. How tightly should Slice 2's per-capability L7 rules mirror the exact Authoring Grant shape shared across Plans, Vercel Connect/Kit, and SCB v0.1 so upgrading a `[credentials.<capability>]` binding is strictly additive?
 
 ## Future Possibilities
 

@@ -46,11 +46,29 @@ export interface AutomationPolicyConfig {
   readonly maxBudgetUsd?: number | undefined
 }
 
+export interface AutomationInputConfig {
+  readonly id: string
+  readonly label?: string | undefined
+  readonly onMissing: 'required' | 'optional'
+  readonly needs?: readonly string[] | undefined
+}
+
 export interface AutomationPreStepConfig {
   readonly id: string
   readonly command: readonly string[]
+  readonly credentials?: readonly string[] | undefined
+  readonly coverageFile?: string | undefined
   readonly continueOnNonzero?: boolean | undefined
   readonly skipAgentIfExitZero?: boolean | undefined
+  readonly timeoutMs?: number | undefined
+}
+
+export interface AutomationPostStepConfig {
+  readonly id: string
+  readonly command: readonly string[]
+  readonly credentials?: readonly string[] | undefined
+  readonly runIf: 'agent_ok' | 'always'
+  readonly continueOnNonzero?: boolean | undefined
   readonly timeoutMs?: number | undefined
 }
 
@@ -73,7 +91,9 @@ export interface NormalizedAutomationDefinition {
   readonly policy: AutomationPolicyConfig
   readonly enforcement: PlanEnforcementSpec
   readonly access: PlanAccessSpec
+  readonly inputs: readonly AutomationInputConfig[]
   readonly preSteps: readonly AutomationPreStepConfig[]
+  readonly postSteps: readonly AutomationPostStepConfig[]
   readonly agent?: AutomationAgentConfig | undefined
   readonly definitionDigest: string
   readonly templateId: string
@@ -285,9 +305,12 @@ const TOP_KEYS = new Set([
   'policy',
   'enforcement',
   'access',
+  'inputs',
   'pre_steps',
+  'post_steps',
   'agent',
 ])
+const INPUT_KEYS = new Set(['id', 'label', 'on_missing', 'needs'])
 const SCHEDULE_KEYS = new Set(['cron', 'timezone', 'missed_window'])
 const POLICY_KEYS = new Set([
   'interactive_approval',
@@ -325,8 +348,18 @@ const ACCESS_KEYS = new Set([
 const PRE_STEP_KEYS = new Set([
   'id',
   'command',
+  'credentials',
+  'coverage_file',
   'continue_on_nonzero',
   'skip_agent_if_exit_zero',
+  'timeout_ms',
+])
+const POST_STEP_KEYS = new Set([
+  'id',
+  'command',
+  'credentials',
+  'run_if',
+  'continue_on_nonzero',
   'timeout_ms',
 ])
 const AGENT_KEYS = new Set(['prompt_file', 'prompt', 'can_propose_plans'])
@@ -532,25 +565,65 @@ export async function parseAutomationToml(
     throw new Error(`Invalid [access]: ${access}`)
   }
 
+  // [[inputs]]
+  const inputs: AutomationInputConfig[] = []
+  if (raw.inputs !== undefined) {
+    if (!Array.isArray(raw.inputs)) {
+      throw new Error('[[inputs]] must be an array of tables.')
+    }
+    const seenInputIds = new Set<string>()
+    for (const item of raw.inputs) {
+      const inp = asTable(item, '[[inputs]]')
+      assertAllowedKeys(inp, INPUT_KEYS, '[[inputs]]')
+      const id = reqString(inp, 'id', '[[inputs]]')
+      if (seenInputIds.has(id)) {
+        throw new Error(`Duplicate input id "${id}".`)
+      }
+      seenInputIds.add(id)
+      const label = optString(inp, 'label', '[[inputs]]')
+      const rawOnMissing =
+        optString(inp, 'on_missing', '[[inputs]]') ?? 'required'
+      if (rawOnMissing !== 'required' && rawOnMissing !== 'optional') {
+        throw new Error(
+          `input "${id}".on_missing must be "required" or "optional" (got "${rawOnMissing}").`,
+        )
+      }
+      const needs = optStringArray(inp, 'needs', '[[inputs]]')
+      inputs.push({
+        id,
+        ...(label !== undefined ? { label } : {}),
+        onMissing: rawOnMissing,
+        ...(needs !== undefined && needs.length > 0 ? { needs } : {}),
+      })
+    }
+  }
+
   // [[pre_steps]]
   const preSteps: AutomationPreStepConfig[] = []
+  const seenStepIds = new Set<string>()
   if (raw.pre_steps !== undefined) {
     if (!Array.isArray(raw.pre_steps)) {
       throw new Error('[[pre_steps]] must be an array of tables.')
     }
-    const seenStepIds = new Set<string>()
     for (const item of raw.pre_steps) {
       const st = asTable(item, '[[pre_steps]]')
       assertAllowedKeys(st, PRE_STEP_KEYS, '[[pre_steps]]')
       const id = reqString(st, 'id', '[[pre_steps]]')
       if (seenStepIds.has(id)) {
-        throw new Error(`Duplicate pre_step id "${id}".`)
+        throw new Error(`Duplicate step id "${id}".`)
       }
       seenStepIds.add(id)
       const command = optStringArray(st, 'command', '[[pre_steps]]')
       if (!command || command.length === 0) {
         throw new Error(
           `pre_step "${id}" requires a non-empty command argv array.`,
+        )
+      }
+      const credentials = optStringArray(st, 'credentials', '[[pre_steps]]')
+      const coverageFile = optString(st, 'coverage_file', '[[pre_steps]]')
+      if (coverageFile !== undefined && isAbsolute(coverageFile)) {
+        throw new Error(
+          `pre_step "${id}".coverage_file "${coverageFile}" must be a relative path.`,
         )
       }
       if (
@@ -582,11 +655,75 @@ export async function parseAutomationToml(
       preSteps.push({
         id,
         command,
+        ...(credentials !== undefined && credentials.length > 0
+          ? { credentials }
+          : {}),
+        ...(coverageFile !== undefined ? { coverageFile } : {}),
         ...(st.continue_on_nonzero !== undefined
           ? { continueOnNonzero: st.continue_on_nonzero }
           : {}),
         ...(st.skip_agent_if_exit_zero !== undefined
           ? { skipAgentIfExitZero: st.skip_agent_if_exit_zero }
+          : {}),
+        ...(st.timeout_ms !== undefined ? { timeoutMs: st.timeout_ms } : {}),
+      })
+    }
+  }
+
+  // [[post_steps]]
+  const postSteps: AutomationPostStepConfig[] = []
+  if (raw.post_steps !== undefined) {
+    if (!Array.isArray(raw.post_steps)) {
+      throw new Error('[[post_steps]] must be an array of tables.')
+    }
+    for (const item of raw.post_steps) {
+      const st = asTable(item, '[[post_steps]]')
+      assertAllowedKeys(st, POST_STEP_KEYS, '[[post_steps]]')
+      const id = reqString(st, 'id', '[[post_steps]]')
+      if (seenStepIds.has(id)) {
+        throw new Error(`Duplicate step id "${id}".`)
+      }
+      seenStepIds.add(id)
+      const command = optStringArray(st, 'command', '[[post_steps]]')
+      if (!command || command.length === 0) {
+        throw new Error(
+          `post_step "${id}" requires a non-empty command argv array.`,
+        )
+      }
+      const credentials = optStringArray(st, 'credentials', '[[post_steps]]')
+      const rawRunIf = optString(st, 'run_if', '[[post_steps]]') ?? 'agent_ok'
+      if (rawRunIf !== 'agent_ok' && rawRunIf !== 'always') {
+        throw new Error(
+          `post_step "${id}".run_if must be "agent_ok" or "always" (got "${rawRunIf}").`,
+        )
+      }
+      if (
+        st.continue_on_nonzero !== undefined &&
+        typeof st.continue_on_nonzero !== 'boolean'
+      ) {
+        throw new Error(
+          `post_step "${id}".continue_on_nonzero must be a boolean.`,
+        )
+      }
+      if (
+        st.timeout_ms !== undefined &&
+        (typeof st.timeout_ms !== 'number' ||
+          !Number.isInteger(st.timeout_ms) ||
+          st.timeout_ms < 1000)
+      ) {
+        throw new Error(
+          `post_step "${id}".timeout_ms must be an integer >= 1000.`,
+        )
+      }
+      postSteps.push({
+        id,
+        command,
+        ...(credentials !== undefined && credentials.length > 0
+          ? { credentials }
+          : {}),
+        runIf: rawRunIf,
+        ...(st.continue_on_nonzero !== undefined
+          ? { continueOnNonzero: st.continue_on_nonzero }
           : {}),
         ...(st.timeout_ms !== undefined ? { timeoutMs: st.timeout_ms } : {}),
       })
@@ -651,7 +788,9 @@ export async function parseAutomationToml(
       missedWindow: schedule.missedWindow,
     },
     policy,
+    ...(inputs.length > 0 ? { inputs } : {}),
     preSteps,
+    ...(postSteps.length > 0 ? { postSteps } : {}),
     access,
     enforcement,
     ...(agent !== undefined
@@ -683,7 +822,9 @@ export async function parseAutomationToml(
     policy,
     enforcement,
     access,
+    inputs,
     preSteps,
+    postSteps,
     ...(agent !== undefined ? { agent } : {}),
     definitionDigest,
     templateId,

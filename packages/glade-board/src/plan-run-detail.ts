@@ -1,6 +1,7 @@
 import { constants as fsConstants } from 'node:fs'
 import { lstat, open, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { PlanInputCoverageSummary } from '@gladeai/glade-board-protocol/plan'
 import type {
   PlanRecentRunRecord,
   PlanRecentRunStepRecord,
@@ -15,7 +16,12 @@ export const PLAN_RUN_PRE_STEPS_MAX = 64
 
 const UTC_ISO_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/
 
-export type PlanRunDetailStage = 'starting' | 'pre-step' | 'agent' | 'finished'
+export type PlanRunDetailStage =
+  | 'starting'
+  | 'pre-step'
+  | 'agent'
+  | 'post-step'
+  | 'finished'
 
 export type PlanRunBackend = 'claude' | 'codex' | 'google'
 
@@ -52,6 +58,8 @@ export interface PlanRunDetailSnapshot {
   readonly run: PlanActiveRunWireSnapshot | PlanTerminalRunWireSnapshot
   readonly stage: PlanRunDetailStage
   readonly preSteps: readonly PlanRecentRunStepRecord[]
+  readonly postSteps?: readonly PlanRecentRunStepRecord[] | undefined
+  readonly inputCoverage?: PlanInputCoverageSummary | undefined
   readonly activity: readonly PlanRunDetailActivity[]
   readonly activityTruncated: boolean
   readonly finalText?: string | undefined

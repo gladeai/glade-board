@@ -25,7 +25,9 @@ import {
   gladePlanProposalSchema,
   gladePlanProtocol,
   gladePlanRunSchema,
+  gladePlanStepSchema,
   gladePlanTemplateSchema,
+  gladePlanTriggerSchema,
   hasProposalExecutionAttempt,
   isValidAutomationSlug,
   PLAN_BOARD_SCHEMAS,
@@ -635,5 +637,79 @@ describe('glade-plan.*@1 protocol (RFC 0011)', () => {
     const deskReduced = reduceProtocolThread(gladeDesktopProtocol, thread)
     assert.deepEqual(deskReduced.diagnostics, [])
     assert.equal(deskReduced.state.requests.length, 0)
+  })
+
+  it('validates waivedInputs, post-step frames, and broker inputCoverage on run frames', () => {
+    const manualTrigger = gladePlanTriggerSchema['~standard'].validate({
+      runId: 'run_0123456789abcdef',
+      templateId: 'tpl:repository:morning-prep',
+      slug: 'morning-prep',
+      machineId: 'mac:dev',
+      triggerKind: 'manual',
+      triggerKey: 'manual:run_0123456789abcdef',
+      waivedInputs: ['personal-gmail'],
+      origin: { kind: 'automation', surface: 'cli-local' },
+      triggeredAt: '2026-12-31T15:00:00.000Z',
+    })
+    assert.equal(
+      'issues' in manualTrigger && Boolean(manualTrigger.issues),
+      false,
+    )
+
+    const cronWaive = gladePlanTriggerSchema['~standard'].validate({
+      runId: 'run_0123456789abcdef',
+      templateId: 'tpl:repository:morning-prep',
+      slug: 'morning-prep',
+      machineId: 'mac:dev',
+      triggerKind: 'cron',
+      triggerKey: 'cron:2026-12-31T15:00:00.000Z',
+      waivedInputs: ['personal-gmail'],
+      origin: { kind: 'automation', surface: 'scheduler' },
+      triggeredAt: '2026-12-31T15:00:00.000Z',
+    })
+    assert.equal('issues' in cronWaive && Boolean(cronWaive.issues), true)
+
+    const postStep = gladePlanStepSchema['~standard'].validate({
+      runId: 'run_0123456789abcdef',
+      stepId: 'import-brief',
+      kind: 'post-step',
+      exitCode: 0,
+      durationMs: 412,
+      summary: 'Imported brief into Neon DailyStore.',
+      completedAt: '2026-12-31T15:00:05.000Z',
+    })
+    assert.equal('issues' in postStep && Boolean(postStep.issues), false)
+
+    const runWithCoverage = gladePlanRunSchema['~standard'].validate({
+      runId: 'run_0123456789abcdef',
+      templateId: 'tpl:repository:morning-prep',
+      definitionDigest: 'a'.repeat(64),
+      slug: 'morning-prep',
+      machineId: 'mac:dev',
+      phase: 'completed',
+      status: 'auth_required',
+      authScope: 'grant:daily-google-personal',
+      reconnectUrl: 'https://daily.localhost/api/connect/google-personal',
+      inputCoverage: {
+        evaluatedAt: '2026-12-31T15:00:01.000Z',
+        allRequiredSatisfied: false,
+        entries: [
+          {
+            id: 'personal-gmail',
+            label: 'Personal Gmail',
+            onMissing: 'required',
+            status: 'auth_required',
+            needs: ['personal-gmail-readonly'],
+            backingGrant: 'daily-google-personal',
+            reconnectUrl: 'https://daily.localhost/api/connect/google-personal',
+          },
+        ],
+      },
+      recordedAt: '2026-12-31T15:00:02.000Z',
+    })
+    assert.equal(
+      'issues' in runWithCoverage && Boolean(runWithCoverage.issues),
+      false,
+    )
   })
 })

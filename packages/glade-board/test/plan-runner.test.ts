@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -1255,6 +1255,233 @@ can_propose_plans = true
         )
         assert.equal(st.mode & 0o777, 0o600)
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('dedupes backing-grant probes, gates required inputs fail-closed, honors manual waive, and runs linear post_steps', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'glade-plan-inputs-post-'))
+    const rootDir = join(dir, 'root')
+    const repoDir = join(dir, 'repo')
+    await mkdir(rootDir, { recursive: true })
+    await mkdir(repoDir, { recursive: true })
+
+    try {
+      const probeCountFile = join(dir, 'probe-count.txt')
+      const postMarkerFile = join(dir, 'post-marker.json')
+      const postScript = `const fs=require('node:fs'); fs.writeFileSync(process.argv[1], JSON.stringify({ runDir: process.env.GLADE_RUN_DIR, arg: process.argv[2] }));`
+      const toml = `
+schema = 1
+slug = "morning-prep"
+project = "wycats/daily"
+title = "Morning Prep"
+coordination = "local"
+
+[schedule]
+cron = "30 7 * * 1-5"
+timezone = "America/Los_Angeles"
+missed_window = "4h"
+
+[policy]
+interactive_approval = "deny"
+max_turns = 5
+max_budget_usd = 1.5
+
+[enforcement]
+tier = "host-narrowed"
+colleague = "personal-claude"
+workspace_mode = "required"
+allowed_tools = ["Read", "Write"]
+
+[access]
+workspace = "repo-write"
+network = "scoped-egress"
+credentials = ["personal-gmail-readonly", "personal-calendar-readonly", "daily-neon"]
+
+[[inputs]]
+id = "personal-gmail"
+label = "Personal Gmail"
+on_missing = "required"
+needs = ["personal-gmail-readonly"]
+
+[[inputs]]
+id = "personal-calendar"
+label = "Personal Calendar"
+on_missing = "required"
+needs = ["personal-calendar-readonly"]
+
+[[post_steps]]
+id = "import-brief"
+command = [${JSON.stringify(process.execPath)}, "-e", ${JSON.stringify(postScript)}, ${JSON.stringify(postMarkerFile)}, "$GLADE_RUN_DIR/brief.json"]
+credentials = ["daily-neon"]
+run_if = "agent_ok"
+
+[agent]
+prompt = "Synthesize brief"
+can_propose_plans = false
+`
+      const def = await parseAutomationToml(toml, {
+        source: 'repository',
+        filePath: join(repoDir, '.glade/automations/morning-prep.toml'),
+        repoRoot: repoDir,
+      })
+      const automation: DiscoveredAutomation = {
+        definition: def,
+        approvalState: 'approved',
+        enabled: true,
+        template: {
+          templateId: def.templateId,
+          machineId: 'mac:test',
+          slug: def.slug,
+          title: def.title,
+          project: def.project,
+          source: def.source,
+          coordination: def.coordination,
+          enabled: true,
+          state: 'approved',
+          stateSeq: 1,
+          definitionDigest: def.definitionDigest,
+          scheduleSummary: `${def.schedule.cron} (${def.schedule.timezone})`,
+          access: def.access,
+          enforcement: def.enforcement,
+          capabilities: {
+            canRunNow: true,
+            canToggleEnabled: true,
+            canApproveLocally: true,
+            canEditScheduleInUi: false,
+          },
+          updatedAt: '2026-12-31T15:00:00.000Z',
+        },
+      }
+      const targetsConfig: TargetsConfig = {
+        grants: {
+          'daily-google-personal': {
+            probe: [
+              process.execPath,
+              '-e',
+              `const fs=require('node:fs'); const f=${JSON.stringify(probeCountFile)}; const n=(fs.existsSync(f)?Number(fs.readFileSync(f,'utf8')):0)+1; fs.writeFileSync(f,String(n)); process.stderr.write('UserAuthorizationRequiredError'); process.exit(1);`,
+            ],
+            reconnectUrl: 'https://daily.localhost/api/connect/google-personal',
+          },
+        },
+        credentials: {
+          'personal-gmail-readonly': { grant: 'daily-google-personal' },
+          'personal-calendar-readonly': { grant: 'daily-google-personal' },
+          'daily-neon': { preserveEnv: ['DATABASE_URL'] },
+        },
+        targets: [
+          {
+            kind: 'colleague',
+            name: 'personal-claude',
+            backend: 'claude',
+            domain: 'personal',
+          },
+        ],
+        aliases: [],
+        projects: [
+          {
+            pattern: 'wycats/daily',
+            allowedDomains: ['personal'],
+            preferDomain: 'personal',
+            workspace: repoDir,
+          },
+        ],
+      }
+
+      // 1. Failing shared backing grant probes ONCE, blocks LLM, and collapses auth_required to grant:daily-google-personal.
+      let agentInvocations = 0
+      const blocked = await executeAutomationRun({
+        automation,
+        targetsConfig,
+        rootDir,
+        machineId: 'mac:test',
+        triggerKind: 'manual',
+        triggerKey: 'manual:run-1',
+        nonceStore: new LocalProposalNonceStore(),
+        repoDir,
+        workspaceDir: repoDir,
+        agentExecutor: async () => {
+          agentInvocations += 1
+          return { status: 'ok', summary: 'should not run' }
+        },
+      })
+      assert.equal(blocked.status, 'auth_required')
+      assert.equal(blocked.skippedAgent, true)
+      assert.equal(agentInvocations, 0)
+      assert.equal(
+        blocked.authRequired?.record.authScope,
+        'grant:daily-google-personal',
+      )
+      assert.equal(
+        blocked.authRequired?.record.reconnectUrl,
+        'https://daily.localhost/api/connect/google-personal',
+      )
+      assert.equal(await readFile(probeCountFile, 'utf8'), '1')
+      const coverageDisk = JSON.parse(
+        await readFile(
+          join(rootDir, 'runs', blocked.runId, 'input-coverage.json'),
+          'utf8',
+        ),
+      ) as { allRequiredSatisfied: boolean; entries: Array<{ status: string }> }
+      assert.equal(coverageDisk.allRequiredSatisfied, false)
+      assert.equal(coverageDisk.entries.length, 2)
+      assert.equal(coverageDisk.entries[0]?.status, 'auth_required')
+
+      // 2. Cron trigger cannot carry waive (fail closed).
+      await assert.rejects(
+        () =>
+          executeAutomationRun({
+            automation,
+            targetsConfig,
+            rootDir,
+            machineId: 'mac:test',
+            triggerKind: 'cron',
+            triggerKey: 'cron:2026-12-31T15:30:00.000Z',
+            waive: ['personal-gmail', 'personal-calendar'],
+            nonceStore: new LocalProposalNonceStore(),
+            repoDir,
+            workspaceDir: repoDir,
+            agentExecutor: async () => ({ status: 'ok', summary: 'nope' }),
+          }),
+        /only permitted on manual runs/,
+      )
+
+      // 3. Manual run with run-scoped waive proceeds as degraded and executes post_steps with $GLADE_RUN_DIR.
+      const waived = await executeAutomationRun({
+        automation,
+        targetsConfig,
+        rootDir,
+        machineId: 'mac:test',
+        triggerKind: 'manual',
+        triggerKey: 'manual:run-2',
+        waive: ['personal-gmail', 'personal-calendar'],
+        nonceStore: new LocalProposalNonceStore(),
+        repoDir,
+        workspaceDir: repoDir,
+        agentExecutor: async () => {
+          agentInvocations += 1
+          return { status: 'ok', summary: 'Synthesized partial brief.' }
+        },
+      })
+      assert.equal(waived.status, 'degraded')
+      assert.equal(waived.skippedAgent, false)
+      assert.equal(agentInvocations, 1)
+      assert.deepEqual(waived.inputCoverage?.waivedInputs, [
+        'personal-gmail',
+        'personal-calendar',
+      ])
+      assert.equal(waived.postSteps?.length, 1)
+      assert.equal(waived.postSteps?.[0]?.stepId, 'import-brief')
+      const marker = JSON.parse(await readFile(postMarkerFile, 'utf8')) as {
+        runDir: string
+        arg: string
+      }
+      assert.equal(marker.runDir, join(rootDir, 'runs', waived.runId))
+      assert.equal(
+        marker.arg,
+        join(rootDir, 'runs', waived.runId, 'brief.json'),
+      )
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

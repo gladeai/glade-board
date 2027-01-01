@@ -265,6 +265,35 @@ export interface GladePlanTemplateV1 {
   readonly updatedAt: string
 }
 
+export type PlanInputMissingPolicy = 'required' | 'optional'
+
+export type PlanInputStatus =
+  | 'fresh'
+  | 'ok'
+  | 'degraded'
+  | 'missing'
+  | 'auth_required'
+  | 'waived'
+
+export interface PlanInputCoverageEntry {
+  readonly id: string
+  readonly label?: string | undefined
+  readonly onMissing: PlanInputMissingPolicy
+  readonly status: PlanInputStatus
+  readonly needs?: readonly string[] | undefined
+  readonly backingGrant?: string | undefined
+  readonly reconnectUrl?: string | undefined
+  readonly reconnectCommand?: string | undefined
+  readonly detail?: string | undefined
+}
+
+export interface PlanInputCoverageSummary {
+  readonly evaluatedAt: string
+  readonly allRequiredSatisfied: boolean
+  readonly waivedInputs?: readonly string[] | undefined
+  readonly entries: readonly PlanInputCoverageEntry[]
+}
+
 export interface GladePlanTriggerV1 {
   readonly runId: string
   readonly templateId: string
@@ -274,6 +303,7 @@ export interface GladePlanTriggerV1 {
   readonly triggerKey: string
   readonly scheduledAt?: string | undefined
   readonly missedWindowDisposition?: PlanMissedWindowDisposition | undefined
+  readonly waivedInputs?: readonly string[] | undefined
   readonly origin: {
     readonly kind: 'automation'
     readonly surface?: 'cli-local' | 'workbench-local' | 'scheduler' | undefined
@@ -284,7 +314,7 @@ export interface GladePlanTriggerV1 {
 export interface GladePlanStepV1 {
   readonly runId: string
   readonly stepId: string
-  readonly kind: 'pre-step' | 'agent-turn'
+  readonly kind: 'pre-step' | 'agent-turn' | 'post-step'
   readonly exitCode?: number | undefined
   readonly durationMs: number
   readonly skippedAgent?: boolean | undefined
@@ -316,7 +346,9 @@ export interface GladePlanRunV1 {
   readonly phase: PlanRunPhase
   readonly status: PlanRunStatus
   readonly authScope?: string | undefined
+  readonly reconnectUrl?: string | undefined
   readonly reconnectCommand?: string | undefined
+  readonly inputCoverage?: PlanInputCoverageSummary | undefined
   readonly usage?: PlanRunUsage | undefined
   readonly scbSummary?: PlanRunScbSummary | undefined
   readonly recordedAt: string
@@ -1529,6 +1561,7 @@ const TRIGGER_KEYS = new Set([
   'triggerKey',
   'scheduledAt',
   'missedWindowDisposition',
+  'waivedInputs',
   'origin',
   'triggeredAt',
 ])
@@ -1559,6 +1592,11 @@ export const gladePlanTriggerSchema = makeSchema<GladePlanTriggerV1>(
       missedWindowDisposition: {
         type: 'string',
         enum: ['on-time', 'coalesced-wake', 'skipped-outside-window'],
+      },
+      waivedInputs: {
+        type: 'array',
+        maxItems: 64,
+        items: { type: 'string', minLength: 1, maxLength: 128 },
       },
       origin: {
         type: 'object',
@@ -1624,6 +1662,23 @@ export const gladePlanTriggerSchema = makeSchema<GladePlanTriggerV1>(
       }
       missedWindowDisposition = o.missedWindowDisposition
     }
+    let waivedInputs: readonly string[] | undefined
+    if (o.waivedInputs !== undefined) {
+      const parsed = validateStringList(
+        o.waivedInputs,
+        'trigger.waivedInputs',
+        {
+          min: 0,
+          max: 64,
+          maxLen: 128,
+        },
+      )
+      if (typeof parsed === 'string') return parsed
+      if (parsed.length > 0 && o.triggerKind !== 'manual') {
+        return 'trigger.waivedInputs is only permitted when triggerKind is "manual".'
+      }
+      waivedInputs = parsed
+    }
     const originObj = asObj(o.origin)
     if (!originObj) return 'trigger.origin is required.'
     const originExtra = checkAllowedKeys(
@@ -1658,6 +1713,9 @@ export const gladePlanTriggerSchema = makeSchema<GladePlanTriggerV1>(
         : {}),
       ...(missedWindowDisposition !== undefined
         ? { missedWindowDisposition }
+        : {}),
+      ...(waivedInputs !== undefined && waivedInputs.length > 0
+        ? { waivedInputs }
         : {}),
       origin: {
         kind: 'automation',
@@ -1695,7 +1753,7 @@ export const gladePlanStepSchema = makeSchema<GladePlanStepV1>(
     properties: {
       runId: { type: 'string', minLength: 1, maxLength: 128 },
       stepId: { type: 'string', minLength: 1, maxLength: 128 },
-      kind: { type: 'string', enum: ['pre-step', 'agent-turn'] },
+      kind: { type: 'string', enum: ['pre-step', 'agent-turn', 'post-step'] },
       exitCode: { type: 'integer' },
       durationMs: { type: 'integer', minimum: 0 },
       skippedAgent: { type: 'boolean' },
@@ -1728,8 +1786,12 @@ export const gladePlanStepSchema = makeSchema<GladePlanStepV1>(
     ) {
       return 'Missing or invalid required fields on glade-plan.step@1.'
     }
-    if (o.kind !== 'pre-step' && o.kind !== 'agent-turn') {
-      return 'step.kind must be "pre-step" or "agent-turn".'
+    if (
+      o.kind !== 'pre-step' &&
+      o.kind !== 'agent-turn' &&
+      o.kind !== 'post-step'
+    ) {
+      return 'step.kind must be "pre-step", "agent-turn", or "post-step".'
     }
     let exitCode: number | undefined
     if (o.exitCode !== undefined) {
@@ -1778,7 +1840,9 @@ const RUN_KEYS = new Set([
   'phase',
   'status',
   'authScope',
+  'reconnectUrl',
   'reconnectCommand',
+  'inputCoverage',
   'usage',
   'scbSummary',
   'recordedAt',
@@ -1790,6 +1854,31 @@ const RUN_STATUSES = new Set<PlanRunStatus>([
   'failed',
   'auth_required',
   'skipped_overlap',
+])
+const INPUT_STATUSES = new Set<PlanInputStatus>([
+  'fresh',
+  'ok',
+  'degraded',
+  'missing',
+  'auth_required',
+  'waived',
+])
+const INPUT_COVERAGE_KEYS = new Set([
+  'evaluatedAt',
+  'allRequiredSatisfied',
+  'waivedInputs',
+  'entries',
+])
+const INPUT_COVERAGE_ENTRY_KEYS = new Set([
+  'id',
+  'label',
+  'onMissing',
+  'status',
+  'needs',
+  'backingGrant',
+  'reconnectUrl',
+  'reconnectCommand',
+  'detail',
 ])
 const RUN_USAGE_KEYS = new Set([
   'turns',
@@ -1803,6 +1892,102 @@ const RUN_SCB_KEYS = new Set([
   'hosts',
   'rejectedCount',
 ])
+
+function validateInputCoverageSummary(
+  input: unknown,
+): PlanInputCoverageSummary | string {
+  const o = asObj(input)
+  if (!o) return 'run.inputCoverage must be an object.'
+  const extra = checkAllowedKeys(o, INPUT_COVERAGE_KEYS, 'run.inputCoverage')
+  if (extra) return extra
+  const evaluatedAt = reqStr(o, 'evaluatedAt', 64)
+  if (!evaluatedAt || parseIsoUtcMs(evaluatedAt) === null) {
+    return 'run.inputCoverage.evaluatedAt must be a valid ISO-8601 timestamp.'
+  }
+  if (typeof o.allRequiredSatisfied !== 'boolean') {
+    return 'run.inputCoverage.allRequiredSatisfied must be a boolean.'
+  }
+  let waivedInputs: readonly string[] | undefined
+  if (o.waivedInputs !== undefined) {
+    const parsed = validateStringList(
+      o.waivedInputs,
+      'run.inputCoverage.waivedInputs',
+      { min: 0, max: 64, maxLen: 128 },
+    )
+    if (typeof parsed === 'string') return parsed
+    waivedInputs = parsed
+  }
+  if (!Array.isArray(o.entries) || o.entries.length > 64) {
+    return 'run.inputCoverage.entries must be an array of at most 64 items.'
+  }
+  const entries: PlanInputCoverageEntry[] = []
+  for (const rawEntry of o.entries) {
+    const e = asObj(rawEntry)
+    if (!e) return 'run.inputCoverage.entries items must be objects.'
+    const eExtra = checkAllowedKeys(
+      e,
+      INPUT_COVERAGE_ENTRY_KEYS,
+      'run.inputCoverage.entries[]',
+    )
+    if (eExtra) return eExtra
+    const id = reqStr(e, 'id', 128)
+    if (!id) return 'run.inputCoverage entry requires non-empty id.'
+    if (e.onMissing !== 'required' && e.onMissing !== 'optional') {
+      return 'run.inputCoverage entry.onMissing must be "required" or "optional".'
+    }
+    if (
+      typeof e.status !== 'string' ||
+      !INPUT_STATUSES.has(e.status as PlanInputStatus)
+    ) {
+      return 'Invalid run.inputCoverage entry.status.'
+    }
+    const label = optStr(e, 'label', 256)
+    if (!label.ok) return label.error
+    let needs: readonly string[] | undefined
+    if (e.needs !== undefined) {
+      const parsed = validateStringList(e.needs, 'run.inputCoverage.needs', {
+        min: 0,
+        max: 32,
+        maxLen: 128,
+      })
+      if (typeof parsed === 'string') return parsed
+      needs = parsed
+    }
+    const backingGrant = optStr(e, 'backingGrant', 128)
+    if (!backingGrant.ok) return backingGrant.error
+    const reconnectUrl = optStr(e, 'reconnectUrl', 2048)
+    if (!reconnectUrl.ok) return reconnectUrl.error
+    const reconnectCommand = optStr(e, 'reconnectCommand', 512)
+    if (!reconnectCommand.ok) return reconnectCommand.error
+    const detail = optStr(e, 'detail', 1024)
+    if (!detail.ok) return detail.error
+    entries.push({
+      id,
+      ...(label.value !== undefined ? { label: label.value } : {}),
+      onMissing: e.onMissing,
+      status: e.status as PlanInputStatus,
+      ...(needs !== undefined ? { needs } : {}),
+      ...(backingGrant.value !== undefined
+        ? { backingGrant: backingGrant.value }
+        : {}),
+      ...(reconnectUrl.value !== undefined
+        ? { reconnectUrl: reconnectUrl.value }
+        : {}),
+      ...(reconnectCommand.value !== undefined
+        ? { reconnectCommand: reconnectCommand.value }
+        : {}),
+      ...(detail.value !== undefined ? { detail: detail.value } : {}),
+    })
+  }
+  return {
+    evaluatedAt,
+    allRequiredSatisfied: o.allRequiredSatisfied,
+    ...(waivedInputs !== undefined && waivedInputs.length > 0
+      ? { waivedInputs }
+      : {}),
+    entries,
+  }
+}
 
 export const gladePlanRunSchema = makeSchema<GladePlanRunV1>(
   {
@@ -1837,7 +2022,22 @@ export const gladePlanRunSchema = makeSchema<GladePlanRunV1>(
         ],
       },
       authScope: { type: 'string', minLength: 1, maxLength: 256 },
+      reconnectUrl: { type: 'string', minLength: 1, maxLength: 2048 },
       reconnectCommand: { type: 'string', minLength: 1, maxLength: 512 },
+      inputCoverage: {
+        type: 'object',
+        required: ['evaluatedAt', 'allRequiredSatisfied', 'entries'],
+        properties: {
+          evaluatedAt: { type: 'string', minLength: 20, maxLength: 64 },
+          allRequiredSatisfied: { type: 'boolean' },
+          waivedInputs: {
+            type: 'array',
+            maxItems: 64,
+            items: { type: 'string', minLength: 1, maxLength: 128 },
+          },
+          entries: { type: 'array', maxItems: 64 },
+        },
+      },
       usage: {
         type: 'object',
         additionalProperties: false,
@@ -1916,8 +2116,16 @@ export const gladePlanRunSchema = makeSchema<GladePlanRunV1>(
     }
     const authScope = optStr(o, 'authScope', 256)
     if (!authScope.ok) return authScope.error
+    const reconnectUrl = optStr(o, 'reconnectUrl', 2048)
+    if (!reconnectUrl.ok) return reconnectUrl.error
     const reconnectCommand = optStr(o, 'reconnectCommand', 512)
     if (!reconnectCommand.ok) return reconnectCommand.error
+    let inputCoverage: PlanInputCoverageSummary | undefined
+    if (o.inputCoverage !== undefined) {
+      const parsed = validateInputCoverageSummary(o.inputCoverage)
+      if (typeof parsed === 'string') return parsed
+      inputCoverage = parsed
+    }
 
     let usage: PlanRunUsage | undefined
     if (o.usage !== undefined) {
@@ -1997,9 +2205,13 @@ export const gladePlanRunSchema = makeSchema<GladePlanRunV1>(
       phase: o.phase,
       status: o.status as PlanRunStatus,
       ...(authScope.value !== undefined ? { authScope: authScope.value } : {}),
+      ...(reconnectUrl.value !== undefined
+        ? { reconnectUrl: reconnectUrl.value }
+        : {}),
       ...(reconnectCommand.value !== undefined
         ? { reconnectCommand: reconnectCommand.value }
         : {}),
+      ...(inputCoverage !== undefined ? { inputCoverage } : {}),
       ...(usage !== undefined ? { usage } : {}),
       ...(scbSummary !== undefined ? { scbSummary } : {}),
       recordedAt,
