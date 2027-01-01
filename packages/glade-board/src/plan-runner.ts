@@ -1095,6 +1095,23 @@ interface ParsedCoverageObservation {
   readonly reconnectCommand?: string | undefined
 }
 
+function sanitizeSingleLineControlChars(
+  raw: string,
+  maxLen: number,
+): string | undefined {
+  let cleaned = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      cleaned += ' '
+    } else if (code >= 0x20 && code !== 0x7f) {
+      cleaned += raw[i]
+    }
+  }
+  const trimmed = cleaned.replace(/\s+/g, ' ').trim()
+  return trimmed.length > 0 ? trimmed.slice(0, maxLen) : undefined
+}
+
 function classifyCoverageStatus(raw: {
   readonly status?: unknown
   readonly ok?: unknown
@@ -1105,20 +1122,23 @@ function classifyCoverageStatus(raw: {
   readonly reconnectCommand?: unknown
 }): ParsedCoverageObservation {
   const detail =
-    typeof raw.detail === 'string' && raw.detail.trim().length > 0
-      ? raw.detail.trim().slice(0, 1024)
-      : typeof raw.error === 'string' && raw.error.trim().length > 0
-        ? raw.error.trim().slice(0, 1024)
+    typeof raw.detail === 'string'
+      ? sanitizeSingleLineControlChars(raw.detail, 1024)
+      : typeof raw.error === 'string'
+        ? sanitizeSingleLineControlChars(raw.error, 1024)
         : undefined
   const rawReconnectUrl =
     typeof raw.reconnectUrl === 'string' ? raw.reconnectUrl.trim() : ''
   const reconnectUrl = isSafeReconnectUrl(rawReconnectUrl)
     ? rawReconnectUrl
     : undefined
+  const rawReconnectCommand =
+    typeof raw.reconnectCommand === 'string' ? raw.reconnectCommand.trim() : ''
   const reconnectCommand =
-    typeof raw.reconnectCommand === 'string' &&
-    raw.reconnectCommand.trim().length > 0
-      ? raw.reconnectCommand.trim().slice(0, 512)
+    rawReconnectCommand.length > 0 &&
+    rawReconnectCommand.length <= 512 &&
+    !hasAsciiControl(rawReconnectCommand)
+      ? rawReconnectCommand
       : undefined
 
   // Coverage files are untrusted with respect to waivers: `waived` may only be

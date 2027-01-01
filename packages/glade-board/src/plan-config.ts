@@ -309,21 +309,37 @@ async function assertContainedCoverageFile(
       `pre_step "${stepId}".coverage_file "${coverageFile}" escapes its root.`,
     )
   }
-  // If a workspace-relative coverage file already exists, also verify no symlink escape.
+  // Walk up to the nearest existing ancestor under repoRoot so symlinked
+  // directories (e.g. `scratch -> /tmp`) are caught even when the coverage file
+  // has not been created yet.
   if (!isRunDirPath && repoRoot) {
+    let realRoot: string
     try {
-      const realRoot = await realpath(repoRoot)
-      const realTarget = await realpath(resolve(realRoot, relCandidate))
-      const realRel = relative(realRoot, realTarget)
-      if (realRel.startsWith('..') || isAbsolute(realRel)) {
-        throw new Error(
-          `pre_step "${stepId}".coverage_file "${coverageFile}" resolves outside "${repoRoot}".`,
-        )
-      }
+      realRoot = await realpath(repoRoot)
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code
-      if (code !== 'ENOENT') {
-        throw err
+      if (code === 'ENOENT') return
+      throw err
+    }
+    let probePath = resolve(realRoot, relCandidate)
+    while (true) {
+      try {
+        const realProbe = await realpath(probePath)
+        const realRel = relative(realRoot, realProbe)
+        if (realRel.startsWith('..') || isAbsolute(realRel)) {
+          throw new Error(
+            `pre_step "${stepId}".coverage_file "${coverageFile}" resolves outside "${repoRoot}".`,
+          )
+        }
+        break
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code
+        if (code !== 'ENOENT') {
+          throw err
+        }
+        const parent = dirname(probePath)
+        if (parent === probePath) break
+        probePath = parent
       }
     }
   }
