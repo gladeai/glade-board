@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 668" width="680" height="668" role="img" aria-labelledby="title" aria-describedby="desc">
+  <title id="title">RFC 0013 protocol flow and trust boundaries between mac:workstation and win:desktop over hosted Board</title>
+  <desc id="desc">Technical blueprint showing three cross-machine paths between mac:workstation and win:desktop over hosted @vercel/board noSync channels (exec/rpc, desktop/control, desktop/rpc). Path 1 shows silent fast-path execution: in-envelope glade-exec.request@1 running via execFile alongside a concurrent profileTier ephemeral browser check with no PersonaLockHandle. Path 2 shows out-of-envelope escalation: win:desktop mints a single-use brokerNonce and RFC 8785 JCS requestDigest, mac:workstation signs DeviceConfirmationProof inside its isolated control.sock Keychain hub with a unique decisionId, and win:desktop verifies isOwnerRecord, live pinned peer config, Ed25519 signature, nonce, and freshness before executing once. Path 3 shows two fail-closed boundaries: forged profile-null MCP frames are rejected without consuming brokerNonce, and physical-screen browser handoffs default to handoff_resume = physical-host-only.</desc>
+  <style>
+    :root {
+      --paper: #f8f6f1;
+      --surface: #f2efe8;
+      --ink: #1e1c1a;
+      --ink2: #57524c;
+      --ink3: #6e675f;
+      --hair: #e2ddd3;
+      --teal: #1b6460;
+      --warn: #9a3412;
+      --serif: "Iowan Old Style", "Palatino Linotype", Georgia, "Liberation Serif", serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, "Liberation Sans", sans-serif;
+      --mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #161513;
+        --surface: #1d1b18;
+        --ink: #ece7de;
+        --ink2: #ada69b;
+        --ink3: #958e83;
+        --hair: #2d2a25;
+        --teal: #62b8b2;
+        --warn: #e07a3f;
+      }
+    }
+    text { font: 11px var(--sans); fill: var(--ink2); }
+    .heading { font: 600 15px var(--serif); fill: var(--ink); }
+    .subhead { font: 600 13.5px var(--serif); fill: var(--ink); }
+    .code { font: 9.8px var(--mono); font-variant-ligatures: none; }
+    .label { font: 600 9.5px var(--mono); letter-spacing: 1.1px; fill: var(--ink3); }
+    .edge { font: 9.5px var(--mono); font-variant-ligatures: none; fill: var(--ink2); }
+    .note { font: italic 11.5px var(--serif); fill: var(--ink3); }
+    .ink { fill: var(--ink); }
+    .teal { fill: var(--teal); }
+    .rust { fill: var(--warn); }
+    .rule { fill: none; stroke: var(--hair); }
+  </style>
+  <rect width="680" height="668" fill="var(--paper)"/>
+
+  <!-- Header -->
+  <g text-anchor="middle">
+    <path class="rule" d="M28 18.5H136 M544 18.5H652"/>
+    <text class="label" x="340" y="22">PROTOCOL FLOW &amp; TRUST BOUNDARIES · CROSS-MACHINE RPC</text>
+
+    <text class="heading" x="116" y="48">mac:workstation</text>
+    <text class="code" x="116" y="65">Lead · Tray · control.sock</text>
+
+    <text class="heading teal" x="330" y="48">Hosted @vercel/board</text>
+    <text class="code teal" x="330" y="65">exec/rpc · desktop/{control,rpc}</text>
+
+    <text class="heading" x="550" y="48">win:desktop</text>
+    <text class="code" x="550" y="65">Supervisor · Broker · targets.toml</text>
+  </g>
+
+  <!-- Track 1: Silent Fast Path -->
+  <g>
+    <rect x="28" y="84" width="624" height="146" rx="4" fill="var(--surface)"/>
+    <path class="rule" d="M28 84.5H652 M28 230.5H652"/>
+    <text class="label teal" x="42" y="103">1 · SILENT FAST PATH (ZERO INTERRUPT TRAY NOISE)</text>
+
+    <!-- Row 1a: In-envelope remote_exec (14px uniform clearance on both ends) -->
+    <text class="code ink" x="42" y="130">remote_exec()</text>
+    <text x="42" y="146">as <tspan class="code">remote-exec</tspan></text>
+
+    <text class="edge teal" x="289" y="128" text-anchor="middle">glade-exec.request@1 · noSync</text>
+    <path fill="none" stroke="var(--teal)" stroke-width="2" d="M136 136 H434"/>
+    <path class="teal" d="M433 131.5 L442 136 L433 140.5 Z"/>
+
+    <text class="code ink" x="456" y="130">[[remote_exec.envelopes]]</text>
+    <text x="456" y="146"><tspan class="code">execFile</tspan> → scrubbed result</text>
+
+    <path class="rule" d="M42 161.5H638"/>
+
+    <!-- Row 1b: Concurrent ephemeral browser check (14px uniform clearance on both ends) -->
+    <text class="code ink" x="42" y="185">desktop_request()</text>
+    <text x="42" y="201">tier: <tspan class="code">'ephemeral'</tspan></text>
+
+    <text class="edge teal" x="299" y="183" text-anchor="middle">desktop/rpc · remote-desktop</text>
+    <path fill="none" stroke="var(--teal)" stroke-width="2" d="M156 191 H434"/>
+    <path class="teal" d="M433 186.5 L442 191 L433 195.5 Z"/>
+
+    <text class="code ink" x="456" y="185">Temp dir · --use-mock-keychain</text>
+    <text x="456" y="201">No lock; <tspan class="code">billing</tspan> stays undisturbed</text>
+    <text class="note" x="42" y="222">Both run concurrently under standing grants &amp; caps; temp browser dir deleted on Chrome exit.</text>
+  </g>
+
+  <!-- Track 2: Escalation & Device-Signed Confirmation -->
+  <g>
+    <rect x="28" y="246" width="624" height="226" rx="4" fill="var(--surface)"/>
+    <path class="rule" d="M28 246.5H652 M28 472.5H652"/>
+    <text class="label rust" x="42" y="265">2 · OUT-OF-ENVELOPE ESCALATION &amp; DEVICE-SIGNED CONFIRMATION</text>
+
+    <!-- Step 2a: Challenge minted on win:desktop (right -> left, 14px uniform clearance) -->
+    <text class="subhead" x="42" y="292">Interrupt Tray Card</text>
+    <text x="42" y="308"><tspan class="ink">Approve once</tspan> / <tspan class="ink">&amp; remember</tspan></text>
+
+    <text class="edge rust" x="322.5" y="289" text-anchor="middle">glade-exec.challenge@1 · max 5m</text>
+    <path fill="none" stroke="var(--warn)" stroke-width="2" d="M442 297 H211"/>
+    <path class="rust" d="M212 292.5 L203 297 L212 301.5 Z"/>
+
+    <text class="code ink" x="456" y="292">No envelope → fail closed</text>
+    <text x="456" y="308">Mint 24B <tspan class="code">brokerNonce</tspan> + JCS digest</text>
+
+    <path class="rule" d="M42 323.5H638"/>
+
+    <!-- Step 2b: Local signing in isolated control.sock hub (14px uniform clearance from plate & text) -->
+    <rect x="42" y="335" width="160" height="58" rx="3" fill="var(--paper)" stroke="var(--warn)" stroke-width="1.1"/>
+    <text class="label rust" x="54" y="351">ISOLATED SIGNING HUB</text>
+    <text class="code ink" x="54" y="367">control.sock + Keychain</text>
+    <text x="54" y="383">Signs JCS Ed25519 proof</text>
+
+    <text class="edge teal" x="329" y="356" text-anchor="middle">glade-exec.decision@1</text>
+    <path fill="none" stroke="var(--teal)" stroke-width="2.2" d="M216 364 H434"/>
+    <path class="teal" d="M433 359.5 L442 364 L433 368.5 Z"/>
+    <text class="edge" x="329" y="379" text-anchor="middle">DeviceConfirmationProof · unique id</text>
+
+    <text class="subhead" x="456" y="350">Fail-Closed Verification</text>
+    <text x="456" y="366"><tspan class="code">isOwnerRecord</tspan> · live peer · Ed25519</text>
+    <text x="456" y="382">UTC ≤2m · <tspan class="code">brokerNonce</tspan> · <tspan class="code">remember</tspan></text>
+
+    <path class="rule" d="M42 406.5H638"/>
+
+    <!-- Step 2c: Execution + WAL + Result (right -> left, 14px uniform clearance) -->
+    <text class="subhead" x="42" y="427">Lead Receives Result</text>
+    <text x="42" y="443">Optional exact-argv TOML pin</text>
+
+    <text class="edge teal" x="328" y="424" text-anchor="middle">glade-exec.result@1 · bounded</text>
+    <path fill="none" stroke="var(--teal)" stroke-width="2" d="M442 432 H222"/>
+    <path class="teal" d="M223 427.5 L214 432 L223 436.5 Z"/>
+
+    <text class="code ink" x="456" y="427">Consume nonce · run once</text>
+    <text x="456" y="443">Fsync mode-<tspan class="code">0600</tspan> audit WAL</text>
+    <text class="note" x="42" y="463">Same proof structure confirms remote desktop expand requests; brokerNonce is consumed only after every check passes.</text>
+  </g>
+
+  <!-- Track 3: Fail-Closed Security & Physical-Screen Boundaries -->
+  <g>
+    <rect x="28" y="488" width="624" height="160" rx="4" fill="var(--surface)" stroke="var(--warn)" stroke-width="1.1" stroke-dasharray="4 3"/>
+    <text class="label rust" x="44" y="510">3 · FAIL-CLOSED BOUNDARIES (NO FORGERY · NO TELEPORTED AUTH)</text>
+    <path class="rule" d="M340.5 522V634"/>
+
+    <!-- Left: Forged MCP attempt -->
+    <text class="subhead" x="44" y="536">Forged <tspan class="code">profile === null</tspan> MCP Decision</text>
+    <text x="44" y="556">MCP &amp; workers never touch <tspan class="code">control.sock</tspan> or</text>
+    <text x="44" y="573">the Keychain / DPAPI Ed25519 private key.</text>
+    <text x="44" y="594">Unique <tspan class="code">decisionId</tspan> blocks idempotency</text>
+    <text x="44" y="611">squatting; invalid frames are audited and</text>
+    <text x="44" y="628">dropped with <tspan class="code">brokerNonce</tspan> still live.</text>
+
+    <!-- Right: Physical-screen handoff -->
+    <text class="subhead" x="358" y="536">Physical-Screen Browser Handoff</text>
+    <text x="358" y="556">Defaults to <tspan class="code">handoff_resume = "physical-host-only"</tspan>.</text>
+    <text x="358" y="573">Any pinned peer may <tspan class="ink">Deny</tspan> or <tspan class="ink">Revoke</tspan> remotely.</text>
+    <text x="358" y="594">Remote <tspan class="code">resumed</tspan> fails closed unless opted into</text>
+    <text x="358" y="611"><tspan class="code">postcondition-verified-peer</tspan> and target Chrome</text>
+    <text x="358" y="628">satisfies the postcondition atomically.</text>
+  </g>
+</svg>
