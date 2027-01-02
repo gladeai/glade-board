@@ -19,6 +19,9 @@ import {
   formatPlanStepBlock,
   formatPlanTemplateBlock,
   formatPlanTriggerBlock,
+  GLADE_PLAN_RUN_V2_SCHEMA,
+  GLADE_PLAN_STEP_V2_SCHEMA,
+  GLADE_PLAN_TRIGGER_V2_SCHEMA,
   gladePlanBoardSchemas,
   gladePlanDecisionSchema,
   gladePlanExecutionSchema,
@@ -258,7 +261,7 @@ describe('glade-plan.*@1 protocol (RFC 0011)', () => {
       planExecutionIdempotencyKey({ proposalId: 'prop_1', phase: 'terminal' }),
       'exec:prop_1:1:terminal',
     )
-    assert.equal(Object.keys(gladePlanBoardSchemas).length, 7)
+    assert.equal(Object.keys(gladePlanBoardSchemas).length, 10)
   })
 
   it('computes distinct effectsDigest vs proposalDigest and verifies in constant time', async () => {
@@ -710,6 +713,257 @@ describe('glade-plan.*@1 protocol (RFC 0011)', () => {
     assert.equal(
       'issues' in runWithCoverage && Boolean(runWithCoverage.issues),
       false,
+    )
+  })
+
+  it('emits @2 blocks for v2-only trigger/step/run fields, keeps @1 for v1 payloads, and reduces both versions cleanly on a Board with frozen legacy @1 schemas', async () => {
+    const schemaIds = new Set(PLAN_BOARD_SCHEMAS.map((entry) => entry.schema))
+    assert.ok(schemaIds.has(GLADE_PLAN_TRIGGER_V2_SCHEMA))
+    assert.ok(schemaIds.has(GLADE_PLAN_STEP_V2_SCHEMA))
+    assert.ok(schemaIds.has(GLADE_PLAN_RUN_V2_SCHEMA))
+
+    const v1Trigger: GladePlanTriggerV1 = {
+      runId: 'run_v1_001',
+      templateId: 'tpl:repository:morning-prep',
+      slug: 'morning-prep',
+      machineId: 'mac:dev',
+      triggerKind: 'manual',
+      triggerKey: 'manual:run_v1_001',
+      origin: { kind: 'automation', surface: 'workbench-local' },
+      triggeredAt: '2026-12-31T15:00:00.000Z',
+    }
+    const v2Trigger: GladePlanTriggerV1 = {
+      ...v1Trigger,
+      runId: 'run_v2_001',
+      triggerKey: 'manual:run_v2_001',
+      waivedInputs: ['personal-gmail'],
+    }
+    assert.match(
+      formatPlanTriggerBlock(v1Trigger),
+      /```json#glade-plan\.trigger@1/,
+    )
+    assert.match(
+      formatPlanTriggerBlock(v2Trigger),
+      /```json#glade-plan\.trigger@2/,
+    )
+
+    const v1Step: GladePlanStepV1 = {
+      runId: 'run_v2_001',
+      stepId: 'gather-inputs',
+      kind: 'pre-step',
+      exitCode: 0,
+      durationMs: 120,
+      summary: 'ok',
+      completedAt: '2026-12-31T15:00:01.000Z',
+    }
+    const v2Step: GladePlanStepV1 = {
+      ...v1Step,
+      stepId: 'import-brief',
+      kind: 'post-step',
+    }
+    assert.match(formatPlanStepBlock(v1Step), /```json#glade-plan\.step@1/)
+    assert.match(formatPlanStepBlock(v2Step), /```json#glade-plan\.step@2/)
+
+    const v1Run: GladePlanRunV1 = {
+      runId: 'run_v2_001',
+      templateId: 'tpl:repository:morning-prep',
+      definitionDigest: DIGEST_A,
+      slug: 'morning-prep',
+      machineId: 'mac:dev',
+      phase: 'started',
+      status: 'running',
+      recordedAt: '2026-12-31T15:00:00.000Z',
+    }
+    const v2Run: GladePlanRunV1 = {
+      ...v1Run,
+      phase: 'completed',
+      status: 'auth_required',
+      authScope: 'grant:daily-google-personal',
+      reconnectUrl: 'https://daily.localhost/api/connect/google-personal',
+      inputCoverage: {
+        evaluatedAt: '2026-12-31T15:00:02.000Z',
+        allRequiredSatisfied: false,
+        entries: [
+          {
+            id: 'personal-gmail',
+            onMissing: 'required',
+            status: 'auth_required',
+          },
+        ],
+      },
+      recordedAt: '2026-12-31T15:00:03.000Z',
+    }
+    assert.match(formatPlanRunBlock(v1Run), /```json#glade-plan\.run@1/)
+    assert.match(formatPlanRunBlock(v2Run), /```json#glade-plan\.run@2/)
+
+    // Simulate a live Board initialized before RFC 0011 inputs/post_steps/waive
+    // whose @1 schemas are frozen without the new fields.
+    const client = board({ backend: local({ memory: true }) })
+    await client.createSchema({
+      name: 'glade-plan.trigger',
+      version: 1,
+      description: 'Legacy v1 trigger',
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'runId',
+          'templateId',
+          'slug',
+          'machineId',
+          'triggerKind',
+          'triggerKey',
+          'origin',
+          'triggeredAt',
+        ],
+        properties: {
+          runId: { type: 'string' },
+          templateId: { type: 'string' },
+          slug: { type: 'string' },
+          machineId: { type: 'string' },
+          triggerKind: { type: 'string', enum: ['cron', 'manual', 'board'] },
+          triggerKey: { type: 'string' },
+          origin: { type: 'object' },
+          triggeredAt: { type: 'string' },
+        },
+      },
+    })
+    await client.createSchema({
+      name: 'glade-plan.step',
+      version: 1,
+      description: 'Legacy v1 step',
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'runId',
+          'stepId',
+          'kind',
+          'durationMs',
+          'summary',
+          'completedAt',
+        ],
+        properties: {
+          runId: { type: 'string' },
+          stepId: { type: 'string' },
+          kind: { type: 'string', enum: ['pre-step', 'agent-turn'] },
+          exitCode: { type: 'integer' },
+          durationMs: { type: 'integer' },
+          summary: { type: 'string' },
+          completedAt: { type: 'string' },
+        },
+      },
+    })
+    await client.createSchema({
+      name: 'glade-plan.run',
+      version: 1,
+      description: 'Legacy v1 run',
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'runId',
+          'templateId',
+          'definitionDigest',
+          'slug',
+          'machineId',
+          'phase',
+          'status',
+          'recordedAt',
+        ],
+        properties: {
+          runId: { type: 'string' },
+          templateId: { type: 'string' },
+          definitionDigest: { type: 'string' },
+          slug: { type: 'string' },
+          machineId: { type: 'string' },
+          phase: { type: 'string', enum: ['started', 'completed'] },
+          status: { type: 'string' },
+          recordedAt: { type: 'string' },
+        },
+      },
+    })
+
+    // Register remaining schemas (skipping already-registered @1, adding @2).
+    const existing = new Set(
+      (await client.schemas()).map((s) => `${s.name}@${String(s.version)}`),
+    )
+    for (const entry of PLAN_BOARD_SCHEMAS) {
+      if (existing.has(entry.schema)) continue
+      const id = parseSchemaId(entry.schema)
+      assert.ok(id, entry.schema)
+      await client.createSchema({
+        ...id,
+        description: entry.description,
+        schema: entry.jsonSchema,
+      })
+    }
+
+    const channel = 'automations/morning-prep'
+    const posted = [
+      await client.post(channel, {
+        text: formatPlanTriggerBlock(v1Trigger),
+        noSync: true,
+      }),
+      await client.post(channel, {
+        text: formatPlanTriggerBlock(v2Trigger),
+        noSync: true,
+      }),
+      await client.post(channel, {
+        text: formatPlanStepBlock(v1Step),
+        noSync: true,
+      }),
+      await client.post(channel, {
+        text: formatPlanStepBlock(v2Step),
+        noSync: true,
+      }),
+      await client.post(channel, {
+        text: formatPlanRunBlock(v1Run),
+        noSync: true,
+      }),
+      await client.post(channel, {
+        text: formatPlanRunBlock(v2Run),
+        noSync: true,
+      }),
+    ]
+
+    const toMsg = (m: (typeof posted)[number]): BoardMessage => ({
+      id: m.id,
+      channel,
+      re: null,
+      by: OWNER,
+      noSync: m.noSync,
+      labels: {},
+      text: m.text,
+      blocks: m.blocks.map((b) => ({
+        schema: b.schema,
+        version: b.version,
+        data: b.data,
+      })),
+      createdAt: String(m.createdAt),
+    })
+    const thread: BoardThread = {
+      root: toMsg(posted[0]!),
+      replies: posted.slice(1).map(toMsg),
+    }
+    const reduced = reduceProtocolThread(gladePlanProtocol, thread, {
+      roleBindings: { owner: () => true, worker: () => true },
+    })
+    assert.deepEqual(reduced.diagnostics, [])
+    assert.equal(reduced.state.triggers.length, 2)
+    assert.deepEqual(reduced.state.triggers[1]?.data.waivedInputs, [
+      'personal-gmail',
+    ])
+    assert.equal(reduced.state.steps.length, 2)
+    assert.equal(reduced.state.steps[1]?.data.kind, 'post-step')
+    assert.equal(
+      reduced.state.latestRunById.run_v2_001?.data.inputCoverage
+        ?.allRequiredSatisfied,
+      false,
+    )
+    assert.equal(
+      reduced.state.latestRunById.run_v2_001?.data.reconnectUrl,
+      'https://daily.localhost/api/connect/google-personal',
     )
   })
 })
