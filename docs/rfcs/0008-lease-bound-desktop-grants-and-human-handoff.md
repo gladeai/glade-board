@@ -130,45 +130,7 @@ Overt normal-browser attachment (*"look at this tab I have open"*, via `@playwri
 
 To see how these pieces behave across normal work, human handoff, mid-task expansion, prompt injection, and termination, follow a delegated worker assigned to download a monthly invoice from `billing.example.com` inside the dedicated persistent profile.
 
-```mermaid
-sequenceDiagram
-    participant W as Delegated Worker (claimed)
-    participant B as Supervisor Desktop Broker
-    participant C as Dedicated Chrome (BrowserContext)
-    participant UI as Local UI / CLI
-    participant Board as Board (delegation + desktop/control)
-
-    Note over W,Board: Standing policy grants browser-origin https://billing.example.com (persona: billing)
-    B->>C: Launch private-pipe BrowserContext + CDP Fetch document/navigation fence
-    B->>Board: glade-desktop.grant@1 (desktop/control, noSync)
-    W->>B: navigate https://billing.example.com/invoices
-    C-->>B: Server 302 -> https://login.example.com/sso (stopped pre-hop by Fetch fence)
-    B-->>W: Scope refusal (records server-3xx redirect provenance)
-
-    W->>B: desktop_request(kind: "handoff", postcondition: url_matches)
-    B->>Board: glade-desktop.request@1 (delegation thread via board.as(profile), noSync)
-    B->>C: Quiesce & dispose upstream MCP backend; passthrough to verified 3xx SSO URL
-    W->>B: desktop_wait(requestId, waitMs) (bounded long-poll)
-    B-->>UI: Serves broker-derived provenance + untrusted reason
-    Note over C,UI: Human completes Touch ID passkey (incl. any OAuth popup) & clicks Resume
-    UI->>B: Local IPC { requestMessageId, requestDigest, decision: "resumed", brokerNonce }
-    B->>B: fsync local audit WAL (<1ms)
-    par Single-writer lease & write-ahead audit
-        B->>Board: held.renew() (live lease verification)
-        B->>Board: glade-desktop.decision@1 (desktop/control, outbox-backed on partial blip)
-    end
-    B->>B: Check originating opener postcondition -> satisfied
-    B->>C: Rotate clean Page (same cookies) + fresh outputDir & MCP backend
-    B-->>W: { status: "satisfied" }
-
-    W->>B: Click Download -> redirects to downloads.example.com
-    W->>B: desktop_request(kind: "expand", addOrigins: ["https://downloads.example.com"])
-    UI->>B: Local IPC (approved, brokerNonce) -> broker WAL + Board decision audit
-    B->>C: Update broker origin allowlist IN PLACE (tab & form state preserved)
-    W->>B: Download completes -> executeTurn() exits
-    B->>C: Await BrowserContext.close() before checkpoint/verdict
-    B->>Board: glade-desktop.grant-end@1 (endReason: "turn_ended")
-```
+![The worker cannot see the human sign in on the live tab. It resumes on a clean page and loses browser access at turn exit.](assets/0008-desktop-handoff.svg)
 
 #### Step 1: Ordinary in-scope navigation
 
@@ -192,7 +154,7 @@ The local UI sends `{ requestMessageId, requestDigest, decision: 'resumed', brok
 
 When the worker clicks the PDF link for the latest invoice, the portal redirects the download request to `https://downloads.example.com/files/inv-42.pdf`, which is outside `billing.example.com`. The worker requests an expansion with `desktop_request(kind: 'expand', addOrigins: ['https://downloads.example.com'])` and polls `desktop_wait`.
 
-The human approves locally. Because the broker owns both the `BrowserContext` and its live CDP `Fetch` origin allowlist, it appends `https://downloads.example.com` to the active grant's allowlist **in place**. Chrome stays open, the signed-in tab remains intact, and no open form state or element context is lost to a browser restart.
+The human approves locally. The local UI sends `decision: 'approved'` and the request's `brokerNonce` over IPC. As on Resume, the broker fsyncs its audit WAL, then renews the lease in parallel with posting `glade-desktop.decision@1` to `desktop/control`. Because the broker owns both the `BrowserContext` and its live CDP `Fetch` origin allowlist, it appends `https://downloads.example.com` to the active grant's allowlist **in place**. Chrome stays open, the signed-in tab remains intact, and no open form state or element context is lost to a browser restart.
 
 #### Step 4: Prompt injection hitting the non-grantable denylist
 

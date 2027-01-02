@@ -70,25 +70,9 @@ Almost every lifecycle bug above came from conflating three resources that actua
 
 Empirical measurement of **194 local AHP delegation threads** confirmed how sharply continuation warmth clusters in real use: **85%** of delegations finish in a single round, **15%** continue across multiple rounds (34 total follow-up hops), **94%** of follow-ups arrive within **40 minutes** (median **9–12 minutes**), and **0%** ever resume a days-old session live. Keeping resources warm while open plus a **60-minute** grace period after [RFC 0007](0007-read-to-settle-and-delegation-provenance.md) `read-to-settle` consumption (and a **24-hour** idle TTL for abandoned unsettled threads) captures virtually every real warm follow-up while bounding steady-state host occupancy to roughly 1–3 active sessions with valid working directories.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Active: Round 1 claim + materialize
-    Active --> RetainedOpen: Checkpoint uploaded & verdict posted (awaiting_review)
-    Active --> RetainedUncertain: Uncertain / interrupted exit (retainWorktree)
-    RetainedOpen --> ConsumedGrace: RFC 0007 board_inspect(role="owner") (60m grace)
-    RetainedOpen --> WarmReuse: needs_followup before 24h TTL
-    ConsumedGrace --> WarmReuse: needs_followup within 60m grace
-    WarmReuse --> Active: Atomic lease transfer (gen + 1)
-    RetainedOpen --> Settled: accepted / rejected / canceled
-    RetainedOpen --> Expired: 24h unsettled idle TTL
-    RetainedUncertain --> Settled: Reconciled / canceled & owner stopped
-    RetainedUncertain --> Expired: Owner stopped & TTL expired
-    ConsumedGrace --> Expired: 60m grace elapsed without successor
-    Settled --> Reaped: Reaper (liveness=stopped) -> dispose host -> rm dir -> tombstone
-    Expired --> Reaped: Reaper (liveness=stopped) -> dispose host -> rm dir -> tombstone
-    Reaped --> ColdContinuation: Later needs_followup (or other machine)
-    ColdContinuation --> Active: Explicit cold-start disposition + portable checkpoint + digest
-```
+![A follow-up can reuse the retained session before expiry. Once the reaper removes it, only an explicit cold start can continue the work.](assets/0009-resource-lifecycle.svg)
+
+A `needs_followup` review can transfer the lease directly from `RetainedOpen` before the `24h` idle TTL, or from `ConsumedGrace` within `60m` of owner consumption. An uncertain or interrupted exit takes a separate path: `retainWorktree` keeps the resource in `RetainedUncertain`. The reaper must confirm that the owner has stopped and that the thread has been reconciled or canceled (`Settled`) or its TTL has elapsed (`Expired`).
 
 ### Warm continuation versus explicit cold continuation
 
