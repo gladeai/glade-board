@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: accepted
 ---
 
 # RFC 0013: Cross-Machine Virtual Workbench
@@ -193,13 +193,13 @@ When the operator clicks **`Approve once`** on `mac:workstation`, `mac:workstati
 
 Two edge cases show where the boundary holds firm instead of pretending magic.
 
-**Prompt-injected MCP forgery attempt.** Suppose a compromised or prompt-injected tool running inside the lead's MCP environment on `mac:workstation` tries to bypass the Interrupt Tray by posting a forged `glade-desktop.decision@1` or `glade-exec.decision@1` directly onto hosted `@vercel/board` using the owner's `profile === null` Board token. Because the MCP process has no access to `control.sock` or `mac:workstation`'s Keychain-protected Ed25519 private key, its frame is either unsigned or signed by an unpinned key. Because decision idempotency keys carry a signer-generated unique suffix, the forged frame cannot even squat the real human's idempotency key: `win:desktop` rejects and audits the invalid frame without consuming `brokerNonce`, executes nothing, and keeps the challenge open for the operator's legitimate signed click.
+**Prompt-injected MCP forgery attempt.** Suppose a compromised or prompt-injected tool running inside the lead's MCP environment on `mac:workstation` tries to bypass the Interrupt Tray by posting a forged `glade-desktop.decision@2` (or unsigned `@1`) or `glade-exec.decision@1` directly onto hosted `@vercel/board` using the owner's `profile === null` Board token. Because the MCP process has no access to `control.sock` or `mac:workstation`'s Keychain-protected Ed25519 private key, its frame is either unsigned or signed by an unpinned key. Because decision idempotency keys carry a signer-generated unique suffix, the forged frame cannot even squat the real human's idempotency key: `win:desktop` rejects and audits the invalid frame without consuming `brokerNonce`, executes nothing, and keeps the challenge open for the operator's legitimate signed click.
 
 **Physical-screen SSO / passkey wall.** Suppose the lead later opens an authenticated remote browser session on `win:desktop` (using a `dedicated` persona) that redirects to an SSO passkey prompt. `win:desktop` suspends the broker session and posts `glade-desktop.request@1` (`kind: 'handoff'`). `mac:workstation`'s Interrupt Tray raises the alert immediately so the operator knows why the agent paused, displaying **`Physical screen required on win:desktop`**. Under the default `handoff_resume = "physical-host-only"` policy, remote Resume is disabled: the operator either completes the passkey prompt and clicks Resume locally on `win:desktop`, or clicks **Deny** from `mac:workstation` to end the check cleanly as `declined` without walking over.
 
 ## Reference-Level Explanation
 
-Because this is a Stage 1 proposal, the contracts below specify the normative security invariants, protocol topology, config surface, and working defaults; exact JSON Schema field bounds and wire error enums will be finalized during Stage 2 (`accepted`) review.
+The contracts below define the normative Stage 2 (`accepted`) security invariants, protocol schemas, config surfaces, field bounds, and wire error codes implemented across Slice 2.
 
 ### 1. Device identity and provisional device-signed confirmation
 
@@ -233,20 +233,22 @@ revoked = false                     # optional; true fails closed immediately
 
 `glade-worker config` validates `public_key` length and encoding, rejects duplicate `device_id` entries, rejects unknown scopes, and emits a doctor warning if `confirmation = "device-signed"` has an empty active `trusted_peers` list (local `control.sock` confirmation always remains available as a fallback on the host itself).
 
-#### Key custody and `control.sock` isolation
+#### Key custody, pairing, revocation, and `control.sock` isolation
 
-Each machine's signing keypair is an **Ed25519** key generated locally by the supervisor or CLI enrollment command and stored in an OS-protected keystore. On macOS, the key lives in the Login Keychain scoped to the user's `glade-board` service (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, non-exportable where supported); because unsigned or frequently rebuilt developer binaries trigger macOS Keychain ACL prompts on every rebuild, Stage 2 implementation must either ship a consistently signed `glade-worker` binary or helper, or adopt the macOS Data Protection Keychain strategy so routine upgrades do not degrade into password-prompt fatigue. On Windows, the key is stored as a DPAPI-protected blob (`CryptProtectData` with `CRYPTPROTECT_LOCAL_MACHINE` disabled, i.e., current-user scope) under a mode-restricted local state directory.
+Each machine's signing keypair is an **Ed25519** key generated locally by the supervisor or CLI enrollment command and stored in an OS-protected keystore. On macOS signed release builds (Developer ID signed in `.github/workflows/darwin-release-worker.yml`), the key lives in the Login Keychain scoped to `glade-worker`'s Developer ID and bundle identifier (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, non-exportable where supported) and is loaded **once at supervisor startup** into `glade-worker`'s process memory rather than re-read on each approval click. (macOS Data Protection Keychain is intentionally not used because standalone Mach-O CLI binaries lack app-bundle provisioning profiles and `keychain-access-groups` entitlements.) For unsigned or ad-hoc local developer builds (`cargo build`), whose CDHash changes on every rebuild, `glade-worker` supports an explicit dev-mode mode-`0600` keyfile fallback under local state (`device-signing.dev.key`) that signed release builds refuse to read and that `glade-worker doctor --json` and Workbench status surface clearly, avoiding Keychain password-prompt fatigue during local development. On Windows, the key is stored as a DPAPI-protected blob (`CryptProtectData` with `CRYPTPROTECT_LOCAL_MACHINE` disabled, i.e., current-user scope) under a mode-restricted local state directory and likewise loaded once at supervisor startup.
 
-Signing runs strictly inside the supervisor's `control.sock` process boundary (`DesktopHandoffControlHub` in `packages/glade-board/src/desktop-ipc.ts`). Neither `shim.sock`, nor `glade-board mcp`, nor any delegated worker subprocess ever receives the private key, keystore handles, or `control.sock` access. On the signing machine, triggering a signature still requires one of the existing human-facing local confirmation surfaces (`workbench-local`, `inspector-local` with its per-server loopback token, or interactive-TTY `cli-local`).
+Day-one peer enrollment uses an out-of-band Short Authentication String (SAS) pairing command (`glade-board device pair`) so operators never copy-paste raw base64 keys or trust unauthenticated Board announcements. Both peers exchange their `device_id`, `machine_id`, and Ed25519 public key and render a 6-digit / 6-word confirmation code computed over `SHA-256` of the sorted `(device_id, machine_id, public_key)` pair on both local TTYs or Workbench windows; only after explicit local confirmation on each side does `glade-worker` atomically write the pinned `[[devices.trusted_peers]]` entry to `targets.toml`. Revoking a lost or decommissioned machine runs via one command (`glade-board device revoke <deviceId>`), which atomically flips `revoked = true` in local `targets.toml` (enforced immediately on live reload without restarting `glade-board up`) and posts an optional best-effort advisory revocation notice on `desktop/control` so other Workbench windows flag the revoked peer; local `revoked = true` remains the sole authoritative gate and never depends on Board availability.
+
+Signing runs strictly inside the supervisor's `control.sock` process boundary (`DesktopHandoffControlHub` in `packages/glade-board/src/desktop-ipc.ts`). Neither `shim.sock`, nor `glade-board mcp`, nor any delegated worker subprocess ever receives the private key, keystore handles, or `control.sock` access. On the signing machine, triggering a signature still requires one of the existing human-facing local confirmation surfaces (`workbench-local`, `inspector-local` with its per-server loopback token, or interactive-TTY `cli-local`). Matching `plan-control.ts`, `control.sock` confirmation handlers bound their initial Board WAL flush wait (`3` seconds, returning `outboxQueued: true` while the background outbox finishes draining) so transient remote Board latency never trips `control.sock`'s `15`-second IPC timeout.
 
 #### Canonical signed payload, anti-squatting idempotency, and fail-closed verification
 
-Any remotely confirmed decision (an additive `glade-desktop.decision@1` / `@2` field or `glade-exec.decision@1`) carries a `deviceProof` object using consistent past-tense decisions (`'approved' | 'denied'` for `expand` and `remote_exec`; `'resumed' | 'denied'` for `handoff`) plus an explicit domain separator and `remember` binding:
+Any remotely confirmed decision (`glade-desktop.decision@2` or `glade-exec.decision@1`) carries a `deviceProof` object using consistent past-tense decisions (`'approved' | 'denied'` for `expand` and `remote_exec`; `'resumed' | 'denied'` for `handoff`) plus an explicit domain separator and `remember` binding:
 
 ```ts
 export interface DeviceConfirmationProof {
   readonly scheme: 'ed25519-jcs-v1'
-  readonly frameSchema: 'glade-desktop.decision@1' | 'glade-exec.decision@1'
+  readonly frameSchema: 'glade-desktop.decision@2' | 'glade-exec.decision@1'
   readonly signerDeviceId: string
   readonly signerMachineId: string
   readonly targetMachineId: string
@@ -278,7 +280,9 @@ On a standard same-user developer workstation, `DESKTOP_SAME_USER_NARROWING_NOTI
 
 #### Channel isolation, protocol compatibility, and frames
 
-Remote Command RPC uses a dedicated owner-only channel `EXEC_RPC_CHANNEL = 'exec/rpc'` and a separate [RFC 0004](0004-board-protocols.md) `defineProtocol` namespace `glade-exec` (`version: 1`), leaving `glade@1` and `glade-plan@1` untouched. (By contrast, `glade-desktop` receives additive extensions for `deviceProof` and `profileTier: 'ephemeral'`; Stage 2 will check whether existing pre-registered `@vercel/board` `glade-desktop.*@1` schemas with strict `additionalProperties: false` require publishing `glade-desktop.decision@2` / `glade-desktop.grant@2` while keeping `@1` readable in reducers.) Every `glade-exec.*@1` frame is posted with `noSync: true`.
+Remote Command RPC uses a dedicated owner-only channel `EXEC_RPC_CHANNEL = 'exec/rpc'` and a separate [RFC 0004](0004-board-protocols.md) `defineProtocol` namespace `glade-exec` (`version: 1`), leaving `glade@1` and `glade-plan@1` / `@2` untouched. Because hosted `@vercel/board` schema registrations are immutable once created and existing `glade-desktop.*@1` schemas in `packages/protocol/src/desktop.ts` enforce strict `additionalProperties: false` (the same constraint addressed for `glade-plan.*@2`), RFC 0013 publishes additive `glade-desktop.request@2`, `glade-desktop.decision@2`, and `glade-desktop.grant@2` schemas carrying `profileTier: 'dedicated' | 'ephemeral'` and optional `deviceProof` while `gladeDesktopProtocol` reducers accept both `@1` and `@2` frames seamlessly. Every `glade-exec.*@1` frame is posted with `noSync: true`.
+
+Wire frames on `exec/rpc` and `desktop/rpc` always carry a resolved, concrete `targetMachineId`. Any future capability-based routing (`os: windows`, `capability: browser-ephemeral` from [`ideas/capability-targeting-and-top-level-sessions.md`](ideas/capability-targeting-and-top-level-sessions.md)) resolves to a concrete `machineId` *before* computing `requestDigest` or posting frames so signatures, nonces, and audit records never depend on dynamic routing.
 
 | Frame Schema | Posted By | Idempotency Key | Authoritative Meaning |
 | --- | --- | --- | --- |
@@ -294,7 +298,7 @@ For `glade-exec.*@1`, `requestDigest` is the lowercase 64-char SHA-256 hex diges
 
 Interactive `glade-board mcp` servers and the owner CLI both post `glade-exec.request@1` through `raw.as('remote-exec')`, verified on the target via `isOwnerProfileRecord(msg, owner, 'remote-exec')` (paralleling RFC 0010's `session-reader`). `glade-exec.cancel@1` accepts either `isOwnerRecord(msg, ownerActor)` or `isOwnerProfileRecord(msg, owner, 'remote-exec')` so either the caller or a human operator can abort a pending or running command without needing a device signature. Any MCP process matching `detectDelegatedWorkerFence()` hides `remote_exec` from `tools/list` and rejects direct calls with `{ status: 'refused', code: 'delegated_worker_fenced' }`.
 
-Each target supervisor enforces an in-memory sliding-window rate limit (working default `20 req/60s`, matching `sessions/rpc`) and a concurrency cap (working default `2` concurrent remote commands per machine) so a runaway loop cannot saturate a peer or the shared `1,500 req/min` hosted Board quota. Both `stdout` and `stderr` pass through `scrubSecretsFromText` (`packages/protocol/src/session-secrets.ts`) before truncation to `max_output_bytes` (working default `16_384` bytes combined, staying safely under MCP host inline spill cliffs).
+Each target supervisor enforces an in-memory sliding-window rate limit (default `20 req/60s`, matching `sessions/rpc`) and a concurrency cap (default `2` concurrent remote commands per machine) so a runaway loop cannot saturate a peer or the shared `1,500 req/min` hosted Board quota. Both `stdout` and `stderr` pass through `scrubSecretsFromText` (`packages/protocol/src/session-secrets.ts`) before truncation to `max_output_bytes` (default `16_384` bytes combined, staying safely under MCP host inline spill cliffs).
 
 #### Standing envelopes and `Approve & remember`
 
@@ -319,9 +323,28 @@ timeout_seconds = 120
 enforcement = "host-narrowed"
 ```
 
-Envelopes match structured `argv` arrays executed directly via `execFile` (`shell: false`). Whenever `allow_extra_args = true`, `glade-worker` normalizes `argv_prefix[0]` by taking its lowercase basename with directory components and Windows executable suffixes (`.exe`, `.cmd`, `.bat`) stripped, and rejects general shells, inline interpreters, and command wrappers (`sh`, `bash`, `zsh`, `fish`, `cmd`, `powershell`, `pwsh`, `env`, `wsl`, `node`, `python`, `python3`, `ruby`, `perl`, and `osascript`) to prevent trivial envelope escape via extra arguments.
+Envelopes match structured `argv` arrays executed directly via `execFile` (`shell: false`). To keep standing command authorizations aligned with [RFC 0011](0011-plans-and-local-automations.md), `[[remote_exec.envelopes]]` shares RFC 0011's `PlanEnforcementSpec` (`host-narrowed` | `scb-sandbox`) and `PlanAccessSpec` vocabulary, canonical `RFC 8785` JCS digest helper, and non-shell argv validator while preserving the intentional distinction between RFC 0011's exact static step `command` arrays (`[[pre_steps]]` / `[[post_steps]]`) and `[[remote_exec.envelopes]]`'s bounded command-prefix allowlists (`argv_prefix` + opt-in `allow_extra_args`). Whenever `allow_extra_args = true`, `glade-worker` normalizes `argv_prefix[0]` by taking its lowercase basename with directory components and Windows executable suffixes (`.exe`, `.cmd`, `.bat`) stripped, and rejects general shells, inline interpreters, and command wrappers (`sh`, `bash`, `zsh`, `fish`, `cmd`, `powershell`, `pwsh`, `env`, `wsl`, `node`, `python`, `python3`, `ruby`, `perl`, and `osascript`) to prevent trivial envelope escape via extra arguments.
 
 Choosing `Approve & remember` (`decision: 'approved', remember: true`, bound inside `DeviceConfirmationProof`) appends a new `[[remote_exec.envelopes]]` entry on the target machine through `glade-worker`'s atomic TOML validator and writer, pinning `project`, exact `argv`, exact `cwd_rel`, `allow_extra_args = false`, and `env_allowlist = []`. It never synthesizes wildcard envelopes or persists caller-supplied environment overrides automatically. Every in-envelope run, escalation challenge, decision (including rejected or forged candidates), and result is fsynced to a mode-`0600` local audit WAL on the target machine before returning.
+
+#### Wire bounds and error enums (`glade-exec.*@1` and `glade-desktop.*@2`)
+
+All `glade-exec.*@1` and `glade-desktop.*@2` frames enforce strict `additionalProperties: false` and explicit schema bounds so malformed or abusive payloads fail closed at validation time:
+
+| Constraint | Normative Bound / Default |
+| --- | --- |
+| `argv` length & size | `1..64` non-empty entries, each `1..4096` UTF-8 bytes, total argv bytes `<= 16_384` |
+| `cwdRel` | Optional repo-relative path `<= 512` chars; no `..` escape; canonical `is_inside_root` verified |
+| `env` map | Optional `<= 32` entries; keys match `/^[A-Z_][A-Z0-9_]*$/` (`<= 128` chars), values `<= 4096` bytes; empty by default on escalations |
+| `reason` | Untrusted prose `1..1024` chars, visually fenced from broker-verified fields in UI |
+| `timeoutSeconds` / TTLs | `timeoutSeconds`: `1..600` (default `60`); `challenge` TTL: `<= 300s`; `DESKTOP_DECISION_FRESHNESS_MS`: `120_000ms` (`2m`); `brokerNonce`: `24` random bytes base64url (`32` chars) |
+| Output, concurrency & rate caps | `max_output_bytes`: `1024..65_536` (default `16_384` combined scrubbed UTF-8); `max_concurrent`: `1..8` (default `2`); sliding-window rate limit: `20 req/60s` |
+
+Normative structured wire error codes are fixed as closed string enums:
+
+- **Shared confirmation & fencing codes:** `delegated_worker_fenced`, `device_proof_required`, `device_proof_invalid`, `signer_not_trusted`, `signer_revoked`, `signer_scope_missing`, `nonce_mismatch`, `decision_expired`, `request_expired`.
+- **`glade-exec.*@1` refusal codes:** `remote_exec_disabled`, `envelope_escalation_disabled`, `invalid_argv`, `disallowed_wrapper_with_extra_args`, `cwd_outside_workspace`, `env_key_not_allowed`, `rate_limited`, `concurrency_limit_exceeded`, `target_offline`.
+- **`glade-desktop.*@2` & `desktop/rpc` refusal codes:** `ephemeral_capacity_exceeded`, `handoff_unsupported_for_ephemeral`, `ephemeral_profile_forbidden`, `physical_host_required`, `postcondition_required_for_remote_resume`, `postcondition_unsatisfied`, `remote_desktop_rate_limited`.
 
 ### 3. Local-first & opt-in remote `glade-desktop` and ephemeral verification contexts
 
@@ -337,9 +360,9 @@ The existing `'dedicated'` tier keeps its current behavior: it resolves `<profil
 
 The new `'ephemeral'` tier removes artificial serialization across concurrent read-only checks. Multiple ephemeral sessions may run concurrently **across distinct attempts or lead sessions** alongside active `'dedicated'` persona sessions, while preserving RFC 0008's invariant that any single attempt holds at most one live grant at a time. `[[desktop.standing_grants]]` accepts `profile_tier = "ephemeral"` to authorize silent ephemeral checks against listed `allowed_origins`, and `crates/glade-worker/src/config.rs` rejects setting `profile` on any ephemeral standing grant fail-closed.
 
-Each ephemeral session allocates a fresh mode-`0700` directory under `<profile_root>/ephemeral/<grantId>` (recording a diagnostic `owner.json` PID file), skips `PersonaLockHandle`, and awaits full Chrome process exit with bounded Windows file-handle retry before removing the directory in `finally`. On startup, `supervisor.ts` sweeps `<profile_root>/ephemeral/` to reap dead-PID orphan directories left behind by crashes. A machine-local concurrency cap (`[desktop].max_ephemeral_sessions`, working default `2`, max `4`) protects VM memory and CPU, failing fast with `ephemeral_capacity_exceeded` when saturated.
+Each ephemeral session allocates a fresh mode-`0700` directory under `<profile_root>/ephemeral/<grantId>` (recording a diagnostic `owner.json` PID file), skips `PersonaLockHandle`, and awaits full Chrome process exit with bounded Windows file-handle retry before removing the directory in `finally`. On startup and during periodic maintenance, `supervisor.ts` sweeps `<profile_root>/ephemeral/` to reap dead-PID orphan directories left behind by crashes. Machine-local resource caps protect 8–16 GiB VMs (`win:vm`) from thrashing alongside local builds: `[desktop].max_ephemeral_sessions` defaults to `2` (hard cap `4`, failing fast with `ephemeral_capacity_exceeded` when saturated), `[desktop].ephemeral_idle_ttl_seconds` defaults to `600` (`10` minutes, max `1800`), and `[desktop].ephemeral_max_ttl_seconds` defaults to `1800` (`30` minutes).
 
-Ephemeral Chrome instances launch with `--use-mock-keychain` (preventing macOS Keychain access to passkeys, passwords, or client TLS certificates), `--disable-extensions`, `downloadPolicy: 'disabled'`, zero inherited cookies, and the exact same CDP `Fetch` `BrowserOriginFence`, 16-tool positive allowlist, and permanent non-grantable denylist as `'dedicated'`. Calling `desktop_request(kind: 'handoff')` against an ephemeral grant fails closed with `handoff_unsupported_for_ephemeral` so stateless background verifications never pop sign-in windows; if a page redirects to a login wall, the caller receives the structured `origin_denied` provenance (`server-3xx-from-allowed`) and handles it cleanly as `auth_required`.
+Ephemeral Chrome instances are **strictly cookie-free in v1** (cloning read-only cookie snapshots from persistent personas is permanently forbidden so refresh-token rotation and session fixation cannot leak across tiers; authenticated verification workloads use a dedicated secondary persona). Each instance launches with `--use-mock-keychain` (preventing macOS Keychain access to passkeys, passwords, or client TLS certificates), `--disable-extensions`, `downloadPolicy: 'disabled'`, zero inherited cookies, and the exact same CDP `Fetch` `BrowserOriginFence`, 16-tool positive allowlist, and permanent non-grantable denylist as `'dedicated'`. Calling `desktop_request(kind: 'handoff')` against an ephemeral grant fails closed with `handoff_unsupported_for_ephemeral` so stateless background verifications never pop sign-in windows; if a page redirects to a login wall, the caller receives the structured `origin_denied` provenance (`server-3xx-from-allowed`) and handles it cleanly as `auth_required`.
 
 #### Local-first default and opt-in remote `desktop/rpc`
 
@@ -355,7 +378,7 @@ Operators who explicitly opt into `"postcondition-verified-peer"` allow a pinned
 
 ### 4. Unified Low-Noise Interrupt Tray projection
 
-Extend Workbench's RFC 0011 `PlanSource` aggregation model with a **Fleet Interrupt Projection** fed by owner-verified `noSync` streams from `desktop/control` and `exec/rpc` (while RFC 0011 `plans/control` stays strictly local-only on `control.sock` in Stage 1; see [Unresolved Questions](#5-convergence-with-stage-0-ideas-and-rfc-0011-plantemplate)). Additive `PlanInboxItem` fields in `@gladeai/glade-board-protocol/plan` extend `kind` with `'exec-challenge'` and `PlanAuthorityKind` (`authorityKind`) with `'peer-device-signed'` alongside `'local-control-sock'` and `'external-link-out'`.
+Extend Workbench's RFC 0011 `PlanSource` aggregation model with a **Fleet Interrupt Projection** fed by owner-verified `noSync` streams from `desktop/control` and `exec/rpc` (while RFC 0011 `plans/control` stays strictly local-only on `control.sock` in RFC 0013 v1; remote `"plan-decision"` scope and delegated-worker mid-turn `attention-request` convergence remain follow-up work under [Future Possibilities](#future-possibilities)). Additive `PlanInboxItem` fields in `@gladeai/glade-board-protocol/plan` extend `kind` with `'exec-challenge'` and `PlanAuthorityKind` (`authorityKind`) with `'peer-device-signed'` alongside `'local-control-sock'` and `'external-link-out'`.
 
 | Event Class | Tray Tier | Badge / Auto-Open | Allowed Actions from Peer Device |
 | --- | --- | --- | --- |
@@ -363,7 +386,7 @@ Extend Workbench's RFC 0011 `PlanSource` aggregation model with a **Fleet Interr
 | Remote `glade-desktop` `expand` request | Tier 1 (`live-blocking`) | Pinned, calm badge | `Approve` / `Approve & remember` (device-signed) / `Deny` |
 | Out-of-envelope `glade-exec.challenge@1` | Tier 1 (`live-blocking`) | Pinned, calm badge | `Approve once` / `Approve & remember` (device-signed) / `Deny` |
 | Credential unlock / `auth_required` reconnect | Tier 2 (`pending-plan`) | Calm count badge, never auto-opens | Inspect & reconnect on owning host |
-| RFC 0011 `Proposed Plan` / template re-approval | Tier 2 (`pending-plan`) | Calm count badge, never auto-opens | Local `control.sock` confirmation on owning host in Stage 1 (read-only cross-machine visibility) |
+| RFC 0011 `Proposed Plan` / template re-approval | Tier 2 (`pending-plan`) | Calm count badge, never auto-opens | Local `control.sock` confirmation on owning host in v1 (read-only cross-machine visibility) |
 | In-envelope `remote_exec` command | None (audit ledger only) | **Zero badge, zero toast** | N/A |
 | Ephemeral read-only browser verification (standing origin) | None (active strip only) | **Zero badge, zero toast** | `Stop / Revoke` if inspected |
 
@@ -413,30 +436,18 @@ The agent-side guardrails and operator tray come straight from [RFC 0010](0010-a
 
 ## Unresolved Questions
 
-### 1. Post-E2E axiom distillation pass
+All Stage 2 (`accepted`) protocol, custody, schema, and convergence decisions are settled above. One deliberate post-implementation question remains open and gates Stage 3 → Stage 4 (`available` → `recommended`):
 
-Device-signed confirmation over hosted `@vercel/board`, the four-class Interrupt Tray taxonomy, and the split between `remote_exec`, opt-in remote `glade-desktop`, and `board_delegate` are deliberately concrete **provisional working defaults**. Once all slices are implemented and dogfooded live end-to-end across a macOS, Windows, and VM fleet, we should run an explicit axiom distillation pass to test whether the trust boundary, approval primitives, and targeting model can collapse into a smaller, even more orthogonal set of invariants without losing real operational guarantees. Deferring that pass until after E2E validation prevents premature abstraction from erasing constraints discovered only in live cross-OS use.
+### 1. Post-E2E axiom distillation pass (Target: post-E2E, before `recommended`)
 
-### 2. Distributed `locald` dev-server routing across machines
-
-In cross-OS debugging, a very common workflow is editing code and running a local development server via `locald` (the repository's local dev-server supervisor configured by `locald.toml`) on `mac:workstation` while verifying the rendered page in `win:desktop`'s Chrome (or vice versa). Today, `http://localhost:3000` on `win:desktop` cannot reach a server bound to `mac:workstation`'s loopback without ad-hoc SSH tunnels or reverse-proxy scripts. Stage 2 or a follow-up RFC needs to decide whether `glade-board` should integrate with `locald` or a bounded origin-scoped tunnel, or keep remote browser checks pointed at preview URLs and target-local dev servers until a clean transport primitive exists.
-
-### 3. Key enrollment UX and lost-device revocation ergonomics
-
-Pinning peer Ed25519 public keys in `targets.toml` is simple to verify fail-closed, but the day-one UX matters: how should an operator pair `mac:workstation`, `win:desktop`, and `win:vm` without copy-pasting raw base64 keys or trusting an unauthenticated Board announcement? The leading candidate is a short-lived out-of-band SAS (Short Authentication String) pairing flow (`glade-board device pair` displaying a 6-word or 6-digit confirmation code on both local TTYs or Workbench windows) paired with one-command local revocation (`glade-board device revoke <deviceId>`) that immediately flips `revoked = true` and rotates local trust state. Stage 2 needs to settle the exact pairing UX and whether a revoked device should also broadcast an advisory revocation notice over `@vercel/board`.
-
-### 4. Ephemeral verification cookie isolation and VM resource caps
-
-The Stage 1 working default keeps `profileTier: 'ephemeral'` strictly cookie-free (zero inherited cookies from any persistent persona) and caps concurrency via `max_ephemeral_sessions = 2`. Stage 2 should confirm whether v1 permanently forbids read-only cookie snapshots cloned from a persistent persona (the simplest rule, with zero session-fixation or refresh-token rotation risk) or whether any authenticated read-only verification workload genuinely cannot be served by a dedicated secondary persona. It should also pin down the concrete memory, idle-TTL, and crash-orphan cleanup guarantees needed so `win:vm` (often provisioned with 8–16 GiB RAM) never thrashes under concurrent ephemeral Chrome instances alongside a local build.
-
-### 5. Convergence with Stage 0 ideas and RFC 0011 `PlanTemplate`
-
-This proposal intersects two Stage 0 ideas and [RFC 0011](0011-plans-and-local-automations.md). With [`ideas/capability-targeting-and-top-level-sessions.md`](ideas/capability-targeting-and-top-level-sessions.md), `remote_exec` and opt-in remote `glade-desktop` currently take an explicit `machineId` (such as `win:desktop`); Stage 2 should confirm the seam so future capability-based routing (`os: windows`, `capability: browser-ephemeral`) resolves to a concrete `machineId` before posting `exec/rpc` or `desktop/control` frames without changing the wire protocol.
-
-With [`ideas/plan-board-delegated-approvals.md`](ideas/plan-board-delegated-approvals.md) and [RFC 0011](0011-plans-and-local-automations.md), both `[[remote_exec.envelopes]]` and RFC 0011's `PlanTemplate` (`[[pre_steps]]` / `deterministic` actions) express standing, host-narrowed, non-LLM command authorizations. Stage 2 should decide whether `[[remote_exec.envelopes]]` compiles down to the same canonical command-envelope validator and digest rules as RFC 0011 `PlanTemplate` deterministic steps, whether RFC 0011 `plans/control` should later opt into remote device-signed approvals (adding a `"plan-decision"` peer scope and a challenge/nonce frame on `plans/control`, kept strictly local-only in Stage 1), and whether interactive mid-turn `attention-request` notifications from delegated workers should share the exact same `DeviceConfirmationProof` and Interrupt Tray projection.
+Device-signed confirmation over hosted `@vercel/board`, the four-class Interrupt Tray taxonomy, and the split between `remote_exec`, opt-in remote `glade-desktop`, and `board_delegate` are concrete working defaults built for live fleet validation. Once all Slice 2 pieces run end-to-end across a macOS, Windows desktop, and Windows VM fleet, we will run an explicit axiom distillation pass to test whether the trust boundary, approval primitives, and targeting model can collapse into a smaller, even more orthogonal set of invariants without losing operational guarantees. Deferring that pass until after E2E dogfooding prevents premature abstraction from erasing constraints discovered only in live cross-OS use.
 
 ## Future Possibilities
 
-Once RFC 0011 Slice 2's `vercel-labs/guest-sandbox` microVM and Sandbox Credential Binding (`scb-sandbox`) land, `[[remote_exec.envelopes]]` can declare `enforcement = "scb-sandbox"`, upgrading same-user narrowing into hard OS and network-edge containment without changing the `glade-exec.*@1` wire protocol.
+**Distributed `locald` dev-server routing across machines.** In cross-OS debugging, editing code and running a local dev server via `locald` on `mac:workstation` while verifying the rendered page in `win:desktop`'s Chrome (or vice versa) currently requires preview URLs or target-local dev servers because `http://localhost:3000` on `win:desktop` does not reach `mac:workstation`'s loopback. RFC 0013 v1 keeps remote browser checks pointed at preview URLs and target-local servers, leaving bounded origin-scoped `locald` tunneling across fleet peers to a dedicated follow-up RFC.
 
-Further out, combining RFC 0013 with [Capability-Based Harness Targeting and Cross-Machine Top-Level Sessions](ideas/capability-targeting-and-top-level-sessions.md) lets leads ask for *"a Windows ephemeral browser"* or *"a machine with the `billing` persona"* rather than hardcoding `win:desktop`, moving even closer to a location-transparent fleet. If future workloads ever demand live PTY streaming or high-FPS remote browser observation, an optional opportunistic direct transport could accelerate bulk payload streams while keeping `@vercel/board` and device-signed confirmation as the authoritative control and audit plane.
+**Remote RFC 0011 `plans/control` decisions and worker `attention-request` convergence.** Once `exec/rpc` and device-signed confirmation are proven in live use alongside ongoing RFC 0011 plan work, `plans/control` can opt into a `"plan-decision"` peer scope with challenge/nonce frames, and interactive mid-turn `attention-request` prompts from delegated workers ([`ideas/plan-board-delegated-approvals.md`](ideas/plan-board-delegated-approvals.md)) can share `DeviceConfirmationProof` and the same Interrupt Tray projection.
+
+**MicroVM enforcement (`scb-sandbox`).** Once RFC 0011 Slice 2's `vercel-labs/guest-sandbox` microVM and Sandbox Credential Binding (`scb-sandbox`) land, `[[remote_exec.envelopes]]` can declare `enforcement = "scb-sandbox"`, upgrading same-user narrowing into hard OS and network-edge containment without changing the `glade-exec.*@1` wire protocol.
+
+**Capability-based routing and opportunistic direct streams.** Combining RFC 0013 with [Capability-Based Harness Targeting and Cross-Machine Top-Level Sessions](ideas/capability-targeting-and-top-level-sessions.md) lets leads ask for *"a Windows ephemeral browser"* or *"a machine with the `billing` persona"* rather than hardcoding `win:desktop`, resolving to a concrete `machineId` before posting `exec/rpc` or `desktop/rpc` frames. If future workloads ever demand live PTY streaming or high-FPS remote browser observation, an optional opportunistic direct transport could accelerate bulk payload streams while keeping `@vercel/board` and device-signed confirmation as the authoritative control and audit plane.
