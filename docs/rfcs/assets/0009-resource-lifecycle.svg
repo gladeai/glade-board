@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 460" width="680" height="460"
+     role="img" aria-labelledby="title" aria-describedby="desc">
+  <title id="title">Warm reuse ends at the reaping gate</title>
+  <desc id="desc">A claim materializes an Active checkout. Upload and verdict leave it RetainedOpen. A needs_followup review can reuse it directly before the 24h idle TTL or within 60m of owner consumption. An interrupted exit instead leaves it RetainedUncertain until the owner stops and the thread is reconciled, canceled or expired. With no successor and liveness stopped, the reaper disposes the host, removes the directory and writes a tombstone. The dashed return starts a new session from a portable checkpoint and digest; it never revives the old one.</desc>
+  <style>
+    :root {
+      --paper: #f8f6f1; --surface: #f2efe8;
+      --ink: #1e1c1a; --ink2: #57524c; --ink3: #6e675f; --hair: #e2ddd3;
+      --teal: #1b6460; --warn: #9a3412;
+      --serif: "Newsreader", "Iowan Old Style", Georgia, serif;
+      --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+      --mono: ui-monospace, "Geist Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #161513; --surface: #1d1b18;
+        --ink: #ece7de; --ink2: #ada69b; --ink3: #958e83; --hair: #2d2a25;
+        --teal: #62b8b2; --warn: #e07a3f;
+      }
+    }
+    text { font: 14px var(--sans); fill: var(--ink2); }
+    .heading { font: 600 18px var(--serif); fill: var(--ink); }
+    .state { font: 600 15px var(--mono); fill: var(--ink); }
+    .code { font: 14px var(--mono); }
+    .teal { fill: var(--teal); }
+    .warn { fill: var(--warn); }
+    .rule { fill: none; stroke: var(--hair); }
+    .flow { fill: none; stroke: var(--teal); stroke-width: 2.5; stroke-linecap: round; }
+    .exit { fill: none; stroke: var(--warn); stroke-width: 1.8; }
+  </style>
+  <rect width="100%" height="100%" fill="var(--paper)"/>
+
+  <text class="heading teal" x="20" y="36">Warm follow-up</text>
+  <text class="heading warn" x="660" y="36" text-anchor="end">One-way reaping gate</text>
+  <path class="rule" d="M20 52.5H660"/>
+
+  <!-- A stopped owner is required even on the interrupted branch. -->
+  <g text-anchor="middle">
+    <text x="249" y="83">Interrupted exit</text>
+    <text class="state" x="249" y="106" textLength="153">RetainedUncertain</text>
+    <path class="exit" d="M94 157V126C94 109 102 101 119 101H151"/>
+    <path class="warn" d="M150 96L160 101 150 106Z"/>
+  </g>
+
+  <!-- An open review can also go straight to reuse without consumption. -->
+  <g text-anchor="middle">
+    <text class="state teal" x="94" y="184" textLength="54">Active</text>
+    <text class="state teal" x="249" y="184" textLength="108">RetainedOpen</text>
+    <text class="state teal" x="249" y="309" textLength="117">ConsumedGrace</text>
+    <text class="state teal" x="94" y="309" textLength="81">WarmReuse</text>
+    <text x="249" y="161">Upload + verdict</text>
+    <text x="249" y="334"><tspan class="code">60m</tspan> grace</text>
+    <text x="111" y="334">Atomic lease transfer</text>
+    <text class="code teal" x="111" y="356">gen + 1</text>
+    <text x="301" y="234">Owner</text>
+    <text x="301" y="254">reads</text>
+  </g>
+  <path class="flow" d="M135 179H173 M249 202V274 M176 304H157 M94 282V211"/>
+  <path class="teal" d="M172 174L182 179 172 184Z M244 273L249 283 254 273Z M158 299L148 304 158 309Z M89 212L94 202 99 212Z"/>
+  <path fill="none" stroke="var(--teal)" stroke-width="1.8" d="M210 202C210 243 125 243 125 274"/>
+  <path class="teal" d="M120 273L125 283 130 273Z"/>
+
+  <!-- Three retention paths share one exit, never a reverse transfer. -->
+  <rect x="486" y="67" width="174" height="280" fill="var(--surface)"/>
+  <path class="exit" d="M339 101C377 101 341 179 389 179 M317 179H520 M321 304C381 304 338 179 389 179"/>
+  <path stroke="var(--warn)" stroke-width="5.5" d="M486 67V167 M486 191V347"/>
+  <path class="warn" d="M519 174L529 179 519 184Z"/>
+  <g text-anchor="middle">
+    <text class="state warn" x="422" y="140">Settled</text>
+    <text x="422" y="161">or</text>
+    <text class="state warn" x="422" y="207">Expired</text>
+    <text x="422" y="232"><tspan class="code">24h</tspan> idle TTL</text>
+    <text x="422" y="252">or <tspan class="code">60m</tspan> grace</text>
+    <text x="422" y="272">elapsed</text>
+    <text x="573" y="98">No successor</text>
+    <text x="573" y="120">Owner stopped</text>
+    <text class="state warn" x="569" y="184" textLength="54">Reaped</text>
+    <text x="565" y="228">1. Dispose host</text>
+    <text x="565" y="254">2. Remove dir</text>
+    <text x="565" y="280">3. Tombstone</text>
+  </g>
+
+  <!-- The dashed path goes around the gate to a fresh checkout. -->
+  <path class="exit" stroke-dasharray="4 3" d="M609 179H620C636 179 644 187 644 203V375C644 393 635 402 617 402H434 M255 402H48C30 402 21 393 21 375V204C21 187 29 179 46 179"/>
+  <path class="warn" d="M435 397L425 402 435 407Z M45 174L55 179 45 184Z"/>
+  <g text-anchor="middle">
+    <text class="state warn" x="340" y="407" textLength="144">ColdContinuation</text>
+    <text x="340" y="436">Explicit cold-start disposition · portable <tspan class="code">inputCheckpoint</tspan> + digest</text>
+  </g>
+</svg>

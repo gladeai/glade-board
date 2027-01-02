@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 518" width="680" height="518"
+     role="img" aria-labelledby="title" aria-describedby="desc">
+  <title id="title">Blind live-tab handoff keeps Chrome open and the worker blind</title>
+  <desc id="desc">Read each band from left to right. The broker stops a server 302 before the SSO hop. On desktop_request it posts glade-desktop.request@1 on the delegation thread, disposes the upstream MCP backend and lets the human use the live tab. The worker polls desktop_wait without seeing the page. After local Resume, the broker records the decision, verifies the lease and opener, then returns satisfied with a clean Page and fresh MCP backend in the same authenticated context. Separate local approval adds the download origin without restarting the tab. Turn exit closes Chrome before checkpoint or verdict.</desc>
+  <style>
+    :root {
+      --paper: #f8f6f1; --surface: #f2efe8;
+      --ink: #1e1c1a; --ink2: #57524c; --ink3: #6e675f; --hair: #e2ddd3;
+      --teal: #1b6460; --warn: #9a3412;
+      --serif: "Newsreader", "Iowan Old Style", Georgia, serif;
+      --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+      --mono: ui-monospace, "Geist Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #161513; --surface: #1d1b18;
+        --ink: #ece7de; --ink2: #ada69b; --ink3: #958e83; --hair: #2d2a25;
+        --teal: #62b8b2; --warn: #e07a3f;
+      }
+    }
+    text { font: 14px var(--sans); fill: var(--ink2); }
+    .title { font: 600 26px var(--serif); fill: var(--ink); }
+    .heading { font: 600 18px var(--serif); fill: var(--ink); }
+    .code { font: 14px var(--mono); fill: var(--ink); }
+    .teal { fill: var(--teal); }
+    .warn { fill: var(--warn); }
+    .rule { fill: none; stroke: var(--hair); }
+    .flow { fill: none; stroke: var(--teal); stroke-width: 2.5; stroke-linecap: round; }
+  </style>
+  <rect width="100%" height="100%" fill="var(--paper)"/>
+
+  <text class="title" x="20" y="42">Blind live-tab handoff</text>
+  <text x="660" y="41" text-anchor="end">One claim · one browser context</text>
+  <path class="rule" d="M20 58.5H660"/>
+
+  <!-- Only the worker loses visibility between refusal and verified resume. -->
+  <text class="heading" x="32" y="87">Delegated Worker</text>
+  <g text-anchor="middle">
+    <text x="112" y="119">Open invoices</text>
+    <text class="code warn" x="340" y="119">desktop_request</text>
+    <text x="568" y="119">Request expansion</text>
+    <path class="flow" d="M32 136H210 M470 136H639"/>
+    <path fill="none" stroke="var(--warn)" stroke-width="2.5" stroke-dasharray="4 3" d="M210 136H470"/>
+    <path class="warn" d="M208 129h4v14h-4z M468 129h4v14h-4z"/>
+    <path class="teal" d="M638 131L648 136 638 141Z"/>
+    <text class="warn" x="112" y="164">Server 302 refused</text>
+    <text class="warn" x="340" y="164">Blind · poll <tspan class="code warn">desktop_wait</tspan></text>
+    <text x="568" y="164">Download invoice</text>
+  </g>
+
+  <rect x="20" y="185" width="640" height="147" fill="var(--surface)"/>
+  <path class="rule" d="M20 185.5H660 M20 331.5H660"/>
+  <text class="heading" x="32" y="214">Supervisor Desktop Broker + Dedicated Chrome</text>
+  <g text-anchor="middle">
+    <text x="112" y="246">CDP <tspan class="code">Fetch</tspan> fence</text>
+    <text class="warn" x="340" y="246">Upstream MCP disposed</text>
+    <text x="568" y="246">Rotate to clean <tspan class="code">Page</tspan></text>
+    <path fill="none" stroke="var(--teal)" stroke-width="5.5" d="M32 263H639"/>
+    <path class="teal" d="M638 256L648 263 638 270Z"/>
+    <text x="112" y="291">Stop before SSO</text>
+    <text class="teal" x="340" y="291">Live tab · same cookies</text>
+    <text x="568" y="291">Expand in place</text>
+    <text class="code teal" x="568" y="313">downloads.example.com</text>
+  </g>
+
+  <text class="heading" x="32" y="361">Local UI / Board control</text>
+  <g text-anchor="middle">
+    <text x="112" y="393">Standing grant</text>
+    <text class="warn" x="340" y="393">Touch ID passkey · Resume</text>
+    <text x="568" y="393">Approve expansion</text>
+    <text class="code teal" x="112" y="421">glade-desktop.grant@1</text>
+    <path class="rule" d="M232 416.5H331 M559 416.5H652"/>
+    <text x="445" y="421">Local IPC · <tspan class="code">brokerNonce</tspan></text>
+    <text x="327" y="451">Sync WAL + renew lease</text>
+    <text class="code teal" x="550" y="451">glade-desktop.decision@1</text>
+  </g>
+  <path class="rule" d="M20 468.5H660"/>
+  <text class="heading" x="32" y="495">Turn exit</text>
+  <text class="code" x="342" y="495" text-anchor="end">BrowserContext.close()</text>
+  <path class="flow" d="M356 490H412"/>
+  <path class="teal" d="M411 485L421 490 411 495Z"/>
+  <text class="code teal" x="434" y="495">glade-desktop.grant-end@1</text>
+</svg>
