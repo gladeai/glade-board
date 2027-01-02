@@ -1395,4 +1395,105 @@ can_propose_plans = false
     assert.equal(detail.postSteps?.[0]?.exitCode, 0)
     assert.deepEqual(detail.inputCoverage?.waivedInputs, ['personal-gmail'])
   })
+
+  it('bounds WAL flush wait on submitDecision so slow remote Board posts return promptly with outboxQueued: true', async (t) => {
+    const workerBin = await resolveGladeWorkerBinary({ managedRoot: null })
+    assert.ok(workerBin)
+    const dir = await mkdtemp(join(tmpdir(), 'plan-control-slow-flush-'))
+    t.after(async () => {
+      await rm(dir, { recursive: true, force: true })
+    })
+    const repoDir = join(dir, 'repo')
+    await mkdir(join(repoDir, '.glade', 'automations'), { recursive: true })
+    await writeFile(
+      join(repoDir, '.glade', 'automations', 'slow-flush.toml'),
+      `
+schema = 1
+slug = "slow-flush"
+project = "acme/web"
+title = "Slow Flush Test"
+coordination = "local"
+
+[schedule]
+cron = "30 7 * * 1-5"
+timezone = "America/Los_Angeles"
+missed_window = "4h"
+
+[policy]
+interactive_approval = "deny"
+max_turns = 2
+max_budget_usd = 0.5
+
+[enforcement]
+tier = "host-narrowed"
+colleague = "work-claude"
+workspace_mode = "required"
+allowed_tools = ["Read"]
+
+[access]
+workspace = "read-only"
+network = "none"
+credentials = []
+
+[agent]
+prompt = "Check status"
+can_propose_plans = false
+`,
+      'utf8',
+    )
+    const configPath = join(dir, 'targets.toml')
+    await writeFile(configPath, '', 'utf8')
+    const targetsConfig = makeTargetsConfig(repoDir)
+
+    let releaseAll!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseAll = resolve
+    })
+    const postedKeys: string[] = []
+    const slowPoster = {
+      async postPlanFrame(entry: { readonly idempotencyKey: string }) {
+        await gate
+        postedKeys.push(entry.idempotencyKey)
+        return { id: `msg_${postedKeys.length}` }
+      },
+    }
+
+    const hub = new PlanControlHub({
+      rootDir: dir,
+      configPath,
+      binaryPath: workerBin,
+      machineId: 'mac:test',
+      targetsConfig,
+      poster: slowPoster,
+      outboxFlushWaitMs: 30,
+      outboxRetryDelayMs: 0,
+    })
+    t.after(() => hub.close())
+
+    const inbox = await hub.getInbox()
+    const auto = inbox.automations[0]!
+    const t0 = Date.now()
+    const res = await hub.submitDecision({
+      targetKind: 'template',
+      targetId: auto.templateId,
+      targetDigest: auto.definitionDigest,
+      decision: 'approved',
+      confirmationSurface: 'workbench-local',
+      brokerNonce: auto.brokerNonce,
+    })
+    const elapsedMs = Date.now() - t0
+    assert.equal(res.ok, true)
+    if (res.targetKind === 'template') {
+      assert.equal(res.approvalState, 'approved')
+      assert.equal(res.outboxQueued, true)
+      assert.equal(res.decisionMessageId, null)
+    }
+    assert.ok(elapsedMs < 1_000, `expected bounded wait, took ${elapsedMs}ms`)
+
+    // Unblock the slow poster (decision + template frames) and verify background flush completes.
+    releaseAll()
+    const flushed = await hub.flushOutbox()
+    assert.equal(flushed.remaining, 0)
+    assert.equal(postedKeys.length, 2)
+  })
 })

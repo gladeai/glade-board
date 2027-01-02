@@ -1,4 +1,4 @@
-import type { BoardAuthor } from './board.ts'
+import { formatBoardBlock, type BoardAuthor } from './board.ts'
 import type { GladeCheckpointRef } from './collaboration.ts'
 import {
   canonicalizeJsonJcs,
@@ -9,6 +9,7 @@ import {
   defineProtocol,
   formatProtocolFrame,
   protocolBoardSchemas,
+  type ProtocolBoardSchemaRegistration,
   type ProtocolSchema,
 } from './protocol.ts'
 
@@ -23,8 +24,11 @@ export const AUTOMATIONS_CHANNEL_PREFIX = 'automations/' as const
 
 export const GLADE_PLAN_TEMPLATE_SCHEMA = 'glade-plan.template@1' as const
 export const GLADE_PLAN_TRIGGER_SCHEMA = 'glade-plan.trigger@1' as const
+export const GLADE_PLAN_TRIGGER_V2_SCHEMA = 'glade-plan.trigger@2' as const
 export const GLADE_PLAN_STEP_SCHEMA = 'glade-plan.step@1' as const
+export const GLADE_PLAN_STEP_V2_SCHEMA = 'glade-plan.step@2' as const
 export const GLADE_PLAN_RUN_SCHEMA = 'glade-plan.run@1' as const
+export const GLADE_PLAN_RUN_V2_SCHEMA = 'glade-plan.run@2' as const
 export const GLADE_PLAN_PROPOSAL_SCHEMA = 'glade-plan.proposal@1' as const
 export const GLADE_PLAN_DECISION_SCHEMA = 'glade-plan.decision@1' as const
 export const GLADE_PLAN_EXECUTION_SCHEMA = 'glade-plan.execution@1' as const
@@ -2749,13 +2753,15 @@ export const gladePlanProtocol = defineProtocol({
         'Automation trigger record (cron, manual, or board) on automations/<slug>.',
       by: ['owner'] as const,
       noSync: true,
+      acceptedVersions: [1, 2],
       schema: gladePlanTriggerSchema,
     },
     step: {
       description:
-        'Outcome of a deterministic pre_step or bounded agent turn on automations/<slug>.',
+        'Outcome of a deterministic pre_step, bounded agent turn, or post_step on automations/<slug>.',
       by: ['owner', 'worker'] as const,
       noSync: true,
+      acceptedVersions: [1, 2],
       schema: gladePlanStepSchema,
     },
     run: {
@@ -2763,6 +2769,7 @@ export const gladePlanProtocol = defineProtocol({
         '1:1 Execution Plan lifecycle record (started / completed) on automations/<slug>.',
       by: ['owner'] as const,
       noSync: true,
+      acceptedVersions: [1, 2],
       schema: gladePlanRunSchema,
     },
     proposal: {
@@ -2913,23 +2920,104 @@ export const gladePlanProtocol = defineProtocol({
   },
 })
 
-export const PLAN_BOARD_SCHEMAS = protocolBoardSchemas(gladePlanProtocol)
+export const PLAN_BOARD_SCHEMAS: readonly ProtocolBoardSchemaRegistration[] =
+  Object.freeze([
+    ...protocolBoardSchemas(gladePlanProtocol),
+    // Board schema registrations are immutable. Boards initialized before
+    // RFC 0011 inputs / post_steps / waive retain `@1` schemas without
+    // `waivedInputs`, `kind: "post-step"`, `reconnectUrl`, or `inputCoverage`,
+    // so register `@2` schemas alongside `@1` for frames carrying those fields.
+    Object.freeze({
+      schema: GLADE_PLAN_TRIGGER_V2_SCHEMA,
+      description:
+        'Automation trigger record (cron, manual, or board; with optional manual waivedInputs) on automations/<slug>.',
+      jsonSchema: Object.freeze({
+        ...gladePlanTriggerSchema['~standard'].jsonSchema.input({
+          target: 'draft-2020-12',
+        }),
+      }),
+    }),
+    Object.freeze({
+      schema: GLADE_PLAN_STEP_V2_SCHEMA,
+      description:
+        'Outcome of a deterministic pre_step, bounded agent turn, or post_step on automations/<slug>.',
+      jsonSchema: Object.freeze({
+        ...gladePlanStepSchema['~standard'].jsonSchema.input({
+          target: 'draft-2020-12',
+        }),
+      }),
+    }),
+    Object.freeze({
+      schema: GLADE_PLAN_RUN_V2_SCHEMA,
+      description:
+        '1:1 Execution Plan lifecycle record (started / completed; with optional inputCoverage and reconnectUrl) on automations/<slug>.',
+      jsonSchema: Object.freeze({
+        ...gladePlanRunSchema['~standard'].jsonSchema.input({
+          target: 'draft-2020-12',
+        }),
+      }),
+    }),
+  ])
 export const gladePlanBoardSchemas = PLAN_BOARD_SCHEMAS
+
+function validatePlanFrameSync<T>(
+  label: string,
+  schema: ProtocolSchema<T>,
+  data: T,
+): T {
+  const res = schema['~standard'].validate(data)
+  if ('then' in res) {
+    throw new Error(`Frame "${label}" validator must be synchronous.`)
+  }
+  if (res.issues !== undefined) {
+    const details = res.issues.map((i) => i.message).join('; ')
+    throw new Error(`Invalid ${label}: ${details}`)
+  }
+  return res.value
+}
 
 export function formatPlanTemplateBlock(data: GladePlanTemplateV1): string {
   return formatProtocolFrame(gladePlanProtocol, 'template', data)
 }
 
 export function formatPlanTriggerBlock(data: GladePlanTriggerV1): string {
-  return formatProtocolFrame(gladePlanProtocol, 'trigger', data)
+  const validated = validatePlanFrameSync(
+    'glade-plan.trigger',
+    gladePlanTriggerSchema,
+    data,
+  )
+  const schema =
+    validated.waivedInputs !== undefined && validated.waivedInputs.length > 0
+      ? GLADE_PLAN_TRIGGER_V2_SCHEMA
+      : GLADE_PLAN_TRIGGER_SCHEMA
+  return formatBoardBlock(schema, validated)
 }
 
 export function formatPlanStepBlock(data: GladePlanStepV1): string {
-  return formatProtocolFrame(gladePlanProtocol, 'step', data)
+  const validated = validatePlanFrameSync(
+    'glade-plan.step',
+    gladePlanStepSchema,
+    data,
+  )
+  const schema =
+    validated.kind === 'post-step'
+      ? GLADE_PLAN_STEP_V2_SCHEMA
+      : GLADE_PLAN_STEP_SCHEMA
+  return formatBoardBlock(schema, validated)
 }
 
 export function formatPlanRunBlock(data: GladePlanRunV1): string {
-  return formatProtocolFrame(gladePlanProtocol, 'run', data)
+  const validated = validatePlanFrameSync(
+    'glade-plan.run',
+    gladePlanRunSchema,
+    data,
+  )
+  const schema =
+    validated.inputCoverage !== undefined ||
+    validated.reconnectUrl !== undefined
+      ? GLADE_PLAN_RUN_V2_SCHEMA
+      : GLADE_PLAN_RUN_SCHEMA
+  return formatBoardBlock(schema, validated)
 }
 
 export function formatPlanProposalBlock(data: GladePlanProposalV1): string {

@@ -96,6 +96,7 @@ const VALID_DECISIONS = new Set<PlanDecisionOutcome>([
   'revoked',
 ])
 const DEFAULT_OUTBOX_RETRY_MS = 5_000
+const DEFAULT_OUTBOX_FLUSH_WAIT_MS = 3_000
 const DEFAULT_MANUAL_RUN_WAIT_MS = 1_500
 
 export class PlanControlIpcError extends Error {
@@ -392,6 +393,7 @@ export interface PlanControlHubOptions {
   readonly gitRunner?: GitCommandRunner | undefined
   readonly nowMs?: (() => number) | undefined
   readonly outboxRetryDelayMs?: number | undefined
+  readonly outboxFlushWaitMs?: number | undefined
   readonly manualRunInitialWaitMs?: number | undefined
 }
 
@@ -438,6 +440,7 @@ export class PlanControlHub {
   private readonly gitRunner: GitCommandRunner | undefined
   private readonly nowMs: () => number
   private readonly outboxRetryDelayMs: number
+  private readonly outboxFlushWaitMs: number
   private readonly manualRunInitialWaitMs: number
 
   private readonly templateNonces = new Map<string, string>()
@@ -484,6 +487,8 @@ export class PlanControlHub {
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.outboxRetryDelayMs =
       options.outboxRetryDelayMs ?? DEFAULT_OUTBOX_RETRY_MS
+    this.outboxFlushWaitMs =
+      options.outboxFlushWaitMs ?? DEFAULT_OUTBOX_FLUSH_WAIT_MS
     this.manualRunInitialWaitMs =
       options.manualRunInitialWaitMs ?? DEFAULT_MANUAL_RUN_WAIT_MS
   }
@@ -764,7 +769,27 @@ export class PlanControlHub {
     if (!this.poster) {
       return { messageId: null, queued: true }
     }
-    await this.flushOutbox().catch(() => undefined)
+    const flushPromise = this.flushOutbox().catch(() => undefined)
+    const waitMs = Math.max(0, this.outboxFlushWaitMs)
+    let timedOut = false
+    if (waitMs === 0) {
+      timedOut = true
+    } else {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      try {
+        timedOut = await Promise.race([
+          flushPromise.then(() => false),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(true), waitMs)
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+    if (timedOut) {
+      return { messageId: null, queued: true }
+    }
     const { ackedKeys } = await this.wal.readAllLines()
     const messageId = ackedKeys.get(entry.walKey) ?? null
     return { messageId, queued: messageId === null }
