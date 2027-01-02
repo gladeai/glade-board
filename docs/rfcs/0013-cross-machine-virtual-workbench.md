@@ -199,7 +199,7 @@ Two edge cases show where the boundary holds firm instead of pretending magic.
 
 ## Reference-Level Explanation
 
-The contracts below define the normative Stage 2 (`accepted`) security invariants, protocol schemas, config surfaces, field bounds, and wire error codes implemented across Slice 2.
+The contracts below define the normative Stage 2 (`accepted`) security invariants, protocol schemas, config surfaces, field bounds, and wire error codes to be implemented across Slice 2.
 
 ### 1. Device identity and provisional device-signed confirmation
 
@@ -239,7 +239,7 @@ Each machine's signing keypair is an **Ed25519** key generated locally by the su
 
 Day-one peer enrollment uses an out-of-band Short Authentication String (SAS) pairing command (`glade-board device pair`) so operators never copy-paste raw base64 keys or trust unauthenticated Board announcements. Both peers exchange their `device_id`, `machine_id`, and Ed25519 public key and render a 6-digit / 6-word confirmation code computed over `SHA-256` of the sorted `(device_id, machine_id, public_key)` pair on both local TTYs or Workbench windows; only after explicit local confirmation on each side does `glade-worker` atomically write the pinned `[[devices.trusted_peers]]` entry to `targets.toml`. Revoking a lost or decommissioned machine runs via one command (`glade-board device revoke <deviceId>`), which atomically flips `revoked = true` in local `targets.toml` (enforced immediately on live reload without restarting `glade-board up`) and posts an optional best-effort advisory revocation notice on `desktop/control` so other Workbench windows flag the revoked peer; local `revoked = true` remains the sole authoritative gate and never depends on Board availability.
 
-Signing runs strictly inside the supervisor's `control.sock` process boundary (`DesktopHandoffControlHub` in `packages/glade-board/src/desktop-ipc.ts`). Neither `shim.sock`, nor `glade-board mcp`, nor any delegated worker subprocess ever receives the private key, keystore handles, or `control.sock` access. On the signing machine, triggering a signature still requires one of the existing human-facing local confirmation surfaces (`workbench-local`, `inspector-local` with its per-server loopback token, or interactive-TTY `cli-local`). Matching `plan-control.ts`, `control.sock` confirmation handlers bound their initial Board WAL flush wait (`3` seconds, returning `outboxQueued: true` while the background outbox finishes draining) so transient remote Board latency never trips `control.sock`'s `15`-second IPC timeout.
+Signing runs strictly inside the supervisor's `control.sock` process boundary (`DesktopHandoffControlHub` in `packages/glade-board/src/desktop-ipc.ts`). Neither `shim.sock`, nor `glade-board mcp`, nor any delegated worker subprocess ever receives the private key, keystore handles, or `control.sock` access. On the signing machine, triggering a signature still requires one of the existing human-facing local confirmation surfaces (`workbench-local`, `inspector-local` with its per-server loopback token, or interactive-TTY `cli-local`). Adopting the pattern already landed in `plan-control.ts`, Slice 2 updates `DesktopHandoffControlHub` so confirmation handlers bound their initial Board WAL flush wait (`3` seconds, returning `outboxQueued: true` while the background outbox finishes draining) and transient remote Board latency never trips `control.sock`'s `15`-second IPC timeout.
 
 #### Canonical signed payload, anti-squatting idempotency, and fail-closed verification
 
