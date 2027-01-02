@@ -4,16 +4,16 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 2 | 1 | 3 | 5 | 0 |
+| 2 | 1 | 2 | 3 | 5 | 0 |
 
 ## Accepted (Stage 2)
 
 - [0011: Plans and Local Automations](0011-plans-and-local-automations.md)
+- [0013: Cross-Machine Virtual Workbench](0013-cross-machine-virtual-workbench.md)
 
 ## Proposals (Stage 1)
 
 - [0012: Non-Linear Agent Session Inspection](0012-non-linear-session-inspection.md)
-- [0013: Cross-Machine Virtual Workbench](0013-cross-machine-virtual-workbench.md)
 
 ## Available (Stage 3)
 
